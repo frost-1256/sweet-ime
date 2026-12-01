@@ -11,7 +11,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 sweet-engine = { path = "../engine" }
 sweet-zenz = { path = "../zenz" }
-windows-core = "0.62"
+windows-core = "0.100"
 windows-numerics = "0.3"
 
 [dependencies.windows]
