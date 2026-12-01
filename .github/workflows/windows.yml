@@ -155,7 +155,7 @@ jobs:
       - name: Set up Rust
         run: rustup toolchain install stable --profile minimal --target i686-pc-windows-msvc
 
-      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           # Only main saves: tag and PR runs restore its caches instead of
           # filling the 10 GB quota with copies that evict them.
@@ -240,7 +240,7 @@ jobs:
       - name: Set up Rust
         run: rustup toolchain install stable --profile minimal
 
-      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           # Only main saves: tag and PR runs restore its caches instead of
           # filling the 10 GB quota with copies that evict them.
@@ -287,7 +287,7 @@ jobs:
       - name: Set up Rust
         run: rustup toolchain install stable --profile minimal --target aarch64-linux-android --target x86_64-linux-android
 
-      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           # Only main saves: tag and PR runs restore its caches instead of
           # filling the 10 GB quota with copies that evict them.
@@ -462,7 +462,7 @@ jobs:
             libgl1-mesa-dev libegl1-mesa-dev libx11-dev \
             libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
 
-      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           # Only main saves: tag and PR runs restore its caches instead of
           # filling the 10 GB quota with copies that evict them.
