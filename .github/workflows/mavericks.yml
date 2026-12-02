@@ -121,13 +121,14 @@ jobs:
           VERSION: ${{ needs.build.outputs.version }}
         run: |
           sed "s/@VERSION@/$VERSION/g" > notes.md <<'NOTES'
-          v@VERSION@ をベースにした Intel Mac 向けの Mavericks バックポートです。設定アプリは含まれません。
+          v@VERSION@ をベースにした Intel Mac 向けの Mavericks バックポートです。デスクトップ版の設定アプリの代わりに、入力メニューの「設定…」から簡易設定ウィンドウを開けます。
 
           1. `SweetIME-Mavericks.zip` を展開します。
-          2. `Install Sweet IME.command` を実行します。
-          3. ログアウトして入り直し、システム環境設定の「キーボード」→「入力ソース」で Sweet IME を追加します。
+          2. 以前の版を入れている場合は、`~/Library/Input Methods/Sweet IME.app` を別の場所へ移します。
+          3. `Install Sweet IME.command` を実行します。
+          4. ログアウトして入り直し、システム環境設定の「キーボード」→「入力ソース」で Sweet IME を追加します。
 
-          OS X 10.9 SDK でリンクし、Intel CI で基本変換を確認しました。Mavericks 実機での動作は未確認です。
+          OS X 10.9 SDK でリンクし、Intel CI で基本変換と設定ウィンドウを確認しました。Mavericks 実機での動作は未確認です。
           NOTES
           gh release create "$GITHUB_REF_NAME" SweetIME-Mavericks.zip \
             --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --latest=false \
