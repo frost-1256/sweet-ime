@@ -14,6 +14,8 @@ use sweet_engine::{
     CandidateList, Converter, Dictionary, Key, ListKind, Options, Session, SpanAttr, paths,
 };
 
+mod mavericks;
+
 static CONVERTER: OnceLock<Converter> = OnceLock::new();
 static LIVE: LiveConversionWorker = LiveConversionWorker::new();
 
@@ -87,6 +89,13 @@ fn save_private_mode(converter: &Converter, on: bool) -> bool {
         }
     }
     saved
+}
+
+/// Makes the next settings check read the files again.
+fn forget_cached_settings() {
+    if let Some(cache) = SETTINGS_CACHE.get() {
+        *cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
 type NotifyFn = extern "C" fn(*mut c_void);

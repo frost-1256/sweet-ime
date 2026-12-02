@@ -27,7 +27,7 @@ try {
     } finally {
         $env:MACOSX_DEPLOYMENT_TARGET = $priorTarget
     }
-    foreach ($source in @('main', 'candidate_panel')) {
+    foreach ($source in @('main', 'candidate_panel', 'settings_window')) {
         & $clang -target x86_64-apple-macosx10.9 -isysroot $headers -DSWEET_MAVERICKS -fobjc-arc `
             -Wall -Wextra -Wno-unused-parameter -Werror=unguarded-availability `
             -c "macos/$source.m" -o "$output/$source.o"
@@ -39,7 +39,7 @@ try {
 
     $binary = "$output/SweetIME"
     & $linker -arch x86_64 -platform_version macos 10.9 10.9 -syslibroot $sdk -dead_strip `
-        -o $binary "$output/main.o" "$output/candidate_panel.o" "$output/compat.o" `
+        -o $binary "$output/main.o" "$output/candidate_panel.o" "$output/settings_window.o" "$output/compat.o" `
         "$output/x86_64-apple-darwin/release/libsweet_macos.a" `
         -framework AppKit -framework Carbon -framework CoreFoundation -framework InputMethodKit `
         -framework QuartzCore -framework Security -lSystem -liconv

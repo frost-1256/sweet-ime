@@ -22,3 +22,10 @@ const char *sweet_macos_snapshot(SweetContext *context);
 bool sweet_macos_live_pending(const SweetContext *context);
 bool sweet_macos_apply_live(SweetContext *context);
 void sweet_macos_set_notify(SweetContext *context, void (*callback)(void *), void *user);
+
+/* Settings window of the OS X 10.9 build (crates/macos/src/mavericks.rs). */
+bool sweet_macos_get_flag(const char *key, bool *value);
+bool sweet_macos_set_flag(const char *key, bool on);
+int64_t sweet_macos_learned_count(void);
+bool sweet_macos_forget_learning(void);
+const char *sweet_macos_version(void);

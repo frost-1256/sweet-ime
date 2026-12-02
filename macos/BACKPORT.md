@@ -11,7 +11,7 @@ main へはマージしない。
 ## 対象と検証
 
 - Mac Pro Mid 2010、OS X 10.9 Mavericks、GTX 680 を対象とし、まず x86_64 の InputMethodKit 本体と辞書で検証する。
-- 設定アプリは含めない。入力メニューの「設定…」と「Sweet IME について」も出さない。設定は `~/Library/Application Support/SweetIME/config.txt` を UTF-8 の `key = value` 形式で編集する。キーと値は `crates/engine/src/session/options.rs` を参照する。入力メニューのローマ字・直接入力とプライベートモードは使える。
+- 設定アプリ（egui）は含めない。代わりに入力メニューの「設定…」と「Sweet IME について」から、本体の AppKit 製の設定ウィンドウ（`macos/settings_window.m`）を開く。変換と学習の主なオン・オフ、学習データの消去、バージョンとライセンスを扱い、`crates/macos/src/mavericks.rs` の関数で `~/Library/Application Support/SweetIME/config.txt` を読み書きする。それ以外の設定（キー割り当てなど）は、そのファイルを UTF-8 の `key = value` 形式で編集する。キーと値は `crates/engine/src/session/options.rs` を参照する。AI モデルは `zenz.swz` を同じフォルダーに置く。
 - 初回起動と基本変換を辞書だけで検証し、その後 zenz を測る。AVX2 と FMA を利用できない x86 向けのスカラー分岐は既存の `crates/zenz/src/kernels.rs` にある。
 - 標準 Rust の x86_64 macOS 対応下限は 10.12。現行の `macos/build.sh` は macOS 15 向けの配布ビルド。
 - 最終成果物の Mach-O ロードコマンドと依存シンボルを `otool -l`、`otool -L`、`nm -u` で確認し、実機か同等の 10.9 環境で入力ソースの登録、再ログイン後の選択、ひらがな入力、候補表示、確定を確認する。

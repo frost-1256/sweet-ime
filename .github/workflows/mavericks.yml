@@ -89,6 +89,8 @@ jobs:
           codesign --force --sign - "$app"
           codesign --verify --strict "$app"
           "$app/Contents/MacOS/SweetIME" --smoke-test
+          # The settings window saves to a throwaway HOME.
+          HOME=$(mktemp -d) "$app/Contents/MacOS/SweetIME" --settings-window-smoke-test
           ditto -c -k "$work/payload" target/mavericks/SweetIME-Mavericks.zip
 
       - uses: actions/upload-artifact@v7

@@ -10,6 +10,9 @@
 
 #include "bridge.h"
 #include "candidate_panel.h"
+#ifdef SWEET_MAVERICKS
+#include "settings_window.h"
+#endif
 
 static NSRange NoReplacement(void) {
     return NSMakeRange(NSNotFound, 0);
@@ -338,8 +341,14 @@ static void OnLiveReady(void *user) {
     [self addMenuItem:@"直接入力" action:@selector(selectDirect:) checked:!enabled to:menu];
     [menu addItem:[NSMenuItem separatorItem]];
     [self addMenuItem:@"プライベートモード" action:@selector(togglePrivateMode:) checked:privateMode to:menu];
-    // The Mavericks build ships without the Settings app.
-    if ([[NSBundle mainBundle] URLForResource:@"Sweet IME Settings" withExtension:@"app"]) {
+    // The Mavericks build ships its own settings window instead of the
+    // Settings app.
+#ifdef SWEET_MAVERICKS
+    BOOL settings = YES;
+#else
+    BOOL settings = [[NSBundle mainBundle] URLForResource:@"Sweet IME Settings" withExtension:@"app"] != nil;
+#endif
+    if (settings) {
         [menu addItem:[NSMenuItem separatorItem]];
         [self addMenuItem:@"設定…" action:@selector(openSettings:) checked:NO to:menu];
         [self addMenuItem:@"Sweet IME について" action:@selector(openAbout:) checked:NO to:menu];
@@ -379,6 +388,11 @@ static void OnLiveReady(void *user) {
 }
 
 - (void)openSettingsPage:(NSString *)page {
+#ifdef SWEET_MAVERICKS
+    // One window holds the settings and the version.
+    [SweetSettingsWindow show];
+    return;
+#endif
     NSURL *url = [[NSBundle mainBundle] URLForResource:@"Sweet IME Settings" withExtension:@"app"];
     if (!url) return;
     // A running Settings app is only activated and keeps its arguments, so
@@ -449,6 +463,14 @@ int main(int argc, const char *argv[]) {
             return SweetCandidatePanelPreview([NSString stringWithUTF8String:argv[2]])
                 ? EXIT_SUCCESS : EXIT_FAILURE;
         }
+#ifdef SWEET_MAVERICKS
+        if (argc == 2 && strcmp(argv[1], "--settings-window-smoke-test") == 0) {
+            [NSApplication sharedApplication];
+            BOOL ok = SweetSettingsWindowSmokeTest();
+            if (!ok) fputs("Settings window smoke test failed.\n", stderr);
+            return ok ? EXIT_SUCCESS : EXIT_FAILURE;
+        }
+#endif
         NSString *dictionary = [bundle pathForResource:@"system" ofType:@"dict"];
         if (!dictionary || !sweet_macos_load(dictionary.fileSystemRepresentation)) {
             NSLog(@"Sweet IME could not load system.dict");
