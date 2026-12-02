@@ -1,10 +1,21 @@
-use sweet_ui::card;
+use sweet_ui::setting_row;
+#[cfg(not(windows))]
+use sweet_ui::{setting_divider, toggle};
 use sweet_ui::eframe::egui;
 
 pub struct FontPicker {
     family: String,
     families: Vec<String>,
+    /// Installed fonts being listed on another thread; listing them takes
+    /// long enough to stall the first frame of the page.
+    loading: Option<std::sync::mpsc::Receiver<Vec<String>>>,
     filter: String,
+    #[cfg(not(windows))]
+    font_size: u32,
+    #[cfg(not(windows))]
+    font_size_px: bool,
+    #[cfg(not(windows))]
+    vertical: bool,
 }
 
 impl FontPicker {
@@ -13,57 +24,91 @@ impl FontPicker {
         let family = sweet_engine::paths::load_candidate_font();
         #[cfg(not(windows))]
         let family = crate::fcitx_theme::candidate_font();
-        let mut families = installed_fonts();
-        families.sort_by_cached_key(|name| name.to_lowercase());
-        families.dedup();
+        #[cfg(not(windows))]
+        let (font_size, font_size_px) = crate::fcitx_theme::candidate_font_size();
+        let (sender, loading) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut families = installed_fonts();
+            families.sort_by_cached_key(|name| name.to_lowercase());
+            families.dedup();
+            let _ = sender.send(families);
+        });
         Self {
             family,
-            families,
+            families: Vec::new(),
+            loading: Some(loading),
             filter: String::new(),
+            #[cfg(not(windows))]
+            font_size,
+            #[cfg(not(windows))]
+            font_size_px,
+            #[cfg(not(windows))]
+            vertical: crate::fcitx_theme::vertical_candidate_list(),
         }
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, status: &mut Option<(String, bool)>) {
+        if let Some(loading) = &self.loading {
+            match loading.try_recv() {
+                Ok(families) => {
+                    self.families = families;
+                    self.loading = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(50));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.loading = None,
+            }
+        }
         #[cfg(windows)]
         let note = "インストール済みのフォントを選びます。アプリを切り替えると候補ウィンドウに反映されます。";
         #[cfg(not(windows))]
-        let note = "fcitx5 の Classic UI の候補に適用されます。Classic UI を使う他の入力メソッドにも反映されます。";
-        card(ui, "候補のフォント", note, |ui| {
+        let note = "fcitx5 の候補ウィンドウに適用されます。";
+        setting_row(ui, "候補のフォント", note, |ui| {
             let current = if self.family.is_empty() {
                 "標準"
             } else {
                 &self.family
             };
             let mut selected = None;
-            egui::ComboBox::from_id_salt("candidate-font")
-                .selected_text(current)
-                .height(300.0)
-                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                .show_ui(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.filter)
-                            .hint_text("フォント名で絞り込み"),
-                    );
-                    if ui
-                        .selectable_label(self.family.is_empty(), "標準")
-                        .clicked()
-                    {
-                        selected = Some(String::new());
-                        ui.close();
-                    }
-                    let filter = self.filter.trim().to_lowercase();
-                    for family in &self.families {
-                        if family.to_lowercase().contains(&filter)
-                            && ui
-                                .selectable_label(&self.family == family, family)
+            let combo_max_width = (ui.available_width() - 140.0).max(0.0).min(200.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(combo_max_width, ui.spacing().interact_size.y),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    sweet_ui::dropdown(ui, "candidate-font", current)
+                        .truncate()
+                        .height(300.0)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show_ui(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.filter)
+                                    .hint_text("フォント名で絞り込み"),
+                            );
+                            ui.add_space(sweet_ui::metrics::S);
+                            if ui
+                                .selectable_label(self.family.is_empty(), "標準")
                                 .clicked()
-                        {
-                            selected = Some(family.clone());
-                            ui.close();
-                        }
-                    }
-                });
-            if self.families.is_empty() {
+                            {
+                                selected = Some(String::new());
+                                ui.close();
+                            }
+                            let filter = self.filter.trim().to_lowercase();
+                            for family in &self.families {
+                                if family.to_lowercase().contains(&filter)
+                                    && ui
+                                        .selectable_label(&self.family == family, family)
+                                        .clicked()
+                                {
+                                    selected = Some(family.clone());
+                                    ui.close();
+                                }
+                            }
+                        });
+                },
+            );
+            if self.families.is_empty() && self.loading.is_none() {
                 ui.label("インストール済みフォントを取得できませんでした。");
             }
             if let Some(family) = selected.filter(|family| family != &self.family) {
@@ -77,6 +122,44 @@ impl FontPicker {
                 });
             }
         });
+
+        #[cfg(not(windows))]
+        {
+            setting_divider(ui);
+            setting_row(
+                ui,
+                "候補の文字サイズ",
+                "fcitx5 の候補ウィンドウの文字サイズを変えます。",
+                |ui| {
+                    let unit = if self.font_size_px { "px" } else { "pt" };
+                    let resp = ui.add(egui::Slider::new(&mut self.font_size, 8..=24).suffix(unit));
+                    if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                        *status = Some(
+                            match crate::fcitx_theme::apply_candidate_font_size(self.font_size) {
+                                Ok(()) => ("候補の文字サイズを保存しました。".into(), true),
+                                Err(error) => (error, false),
+                            },
+                        );
+                    }
+                },
+            );
+            setting_divider(ui);
+            setting_row(
+                ui,
+                "候補を縦に並べる",
+                "オフにすると候補を横並びで表示します。",
+                |ui| {
+                    if toggle(ui, &mut self.vertical).changed() {
+                        *status = Some(
+                            match crate::fcitx_theme::apply_vertical_candidate_list(self.vertical) {
+                                Ok(()) => ("候補の並べ方を保存しました。".into(), true),
+                                Err(error) => (error, false),
+                            },
+                        );
+                    }
+                },
+            );
+        }
     }
 }
 

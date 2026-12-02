@@ -25,11 +25,11 @@ fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
 }
 
-fn collect(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
     for e in std::fs::read_dir(dir)? {
         let p = e?.path();
         if p.is_dir() {
-            collect(root, &p, out)?;
+            collect(&p, out)?;
         } else {
             out.push(p);
         }
@@ -41,14 +41,20 @@ fn collect(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
 pub fn bundle(dir: &Path, out: &Path) -> io::Result<()> {
     let plain = plain_exe()?;
     let mut files = Vec::new();
-    collect(dir, dir, &mut files)?;
+    collect(dir, &mut files)?;
     files.sort();
+    if files.len() > u32::MAX as usize {
+        return Err(invalid("too many files"));
+    }
     let mut payload = Vec::new();
     payload.extend_from_slice(PAYLOAD_MAGIC);
     payload.extend_from_slice(&(files.len() as u32).to_le_bytes());
     for f in &files {
         let rel = f.strip_prefix(dir).map_err(|_| invalid("path"))?;
         let name = rel.to_string_lossy().replace('/', "\\");
+        if name.len() > u16::MAX as usize {
+            return Err(invalid("file name too long"));
+        }
         let data = std::fs::read(f)?;
         let comp = miniz_oxide::deflate::compress_to_vec(&data, 6);
         println!("  {name}: {} -> {} bytes", data.len(), comp.len());
@@ -79,7 +85,9 @@ fn locate(f: &mut std::fs::File) -> io::Result<Option<(u64, u64)>> {
         return Ok(None);
     }
     let plen = u64::from_le_bytes(tail[..8].try_into().unwrap());
-    let start = len.checked_sub(16 + plen).ok_or_else(|| invalid("payload length"))?;
+    let start = len
+        .checked_sub(16 + plen)
+        .ok_or_else(|| invalid("payload length"))?;
     Ok(Some((start, plen)))
 }
 
@@ -104,6 +112,30 @@ pub fn has_payload() -> bool {
         .is_ok_and(|p| p.is_some())
 }
 
+/// A payload name must be a plain relative path: no absolute paths, `..`,
+/// drive letters, alternate data streams or NUL.
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('\0')
+        && !name
+            .split(['\\', '/'])
+            .any(|component| component.contains(':'))
+        && Path::new(name)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+fn take<'a>(data: &'a [u8], pos: &mut usize, n: usize) -> io::Result<&'a [u8]> {
+    let end = pos
+        .checked_add(n)
+        .ok_or_else(|| invalid("truncated payload"))?;
+    let s = data
+        .get(*pos..end)
+        .ok_or_else(|| invalid("truncated payload"))?;
+    *pos = end;
+    Ok(s)
+}
+
 /// Reads and decompresses the payload.
 pub fn read() -> io::Result<Vec<Entry>> {
     let mut f = std::fs::File::open(std::env::current_exe()?)?;
@@ -115,24 +147,54 @@ pub fn read() -> io::Result<Vec<Entry>> {
         return Err(invalid("bad payload"));
     }
     let count = u32::from_le_bytes(p[8..12].try_into().unwrap()) as usize;
+    // Each entry needs at least 18 bytes (name length, size, compressed
+    // length, and the name/data themselves). Reject a count that cannot fit
+    // before reserving memory for it.
+    if count > (p.len() - 12) / 18 {
+        return Err(invalid("bad payload entry count"));
+    }
     let mut pos = 12;
-    let mut take = |n: usize| -> io::Result<&[u8]> {
-        let s = p.get(pos..pos + n).ok_or_else(|| invalid("truncated payload"))?;
-        pos += n;
-        Ok(s)
-    };
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::new();
+    out.try_reserve(count)
+        .map_err(|_| invalid("payload entry count too large"))?;
     for _ in 0..count {
-        let nlen = u16::from_le_bytes(take(2)?.try_into().unwrap()) as usize;
-        let name = String::from_utf8(take(nlen)?.to_vec()).map_err(|_| invalid("name"))?;
-        let size = u64::from_le_bytes(take(8)?.try_into().unwrap()) as usize;
-        let clen = u64::from_le_bytes(take(8)?.try_into().unwrap()) as usize;
-        let data = miniz_oxide::inflate::decompress_to_vec_with_limit(take(clen)?, size)
+        let nlen = u16::from_le_bytes(take(&p, &mut pos, 2)?.try_into().unwrap()) as usize;
+        let name = String::from_utf8(take(&p, &mut pos, nlen)?.to_vec())
+            .map_err(|_| invalid("name"))?;
+        let size = u64::from_le_bytes(take(&p, &mut pos, 8)?.try_into().unwrap()) as usize;
+        let clen = u64::from_le_bytes(take(&p, &mut pos, 8)?.try_into().unwrap()) as usize;
+        let data = miniz_oxide::inflate::decompress_to_vec_with_limit(take(&p, &mut pos, clen)?, size)
             .map_err(|_| invalid("corrupt file data"))?;
-        if data.len() != size || name.contains("..") {
+        if data.len() != size || !valid_name(&name) {
             return Err(invalid("corrupt payload entry"));
         }
         out.push(Entry { name, data });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn payload_names_must_be_plain_relative_paths() {
+        assert!(valid_name("x64\\sweet_tsf.dll"));
+        assert!(valid_name("licenses/sweet-ime.txt"));
+        assert!(!valid_name(""));
+        assert!(!valid_name("..\\evil"));
+        assert!(!valid_name("C:\\evil"));
+        assert!(!valid_name("x64\\sweet_tsf.dll:stream"));
+        assert!(!valid_name("x64\\a\0b"));
+    }
+
+    #[test]
+    fn take_rejects_length_overflow() {
+        let data = [0u8; 4];
+        let mut pos = 1;
+        assert!(take(&data, &mut pos, usize::MAX).is_err());
+        let mut pos = 0;
+        assert_eq!(take(&data, &mut pos, 2).unwrap(), &[0, 0]);
+        assert_eq!(pos, 2);
+    }
 }

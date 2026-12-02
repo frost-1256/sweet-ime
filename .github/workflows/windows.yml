@@ -2,11 +2,15 @@ name: Build, test and release
 
 on:
   push:
-    branches: [main, develop]
+    branches: [main]
     tags: ['v[0-9]*']
   pull_request:
     branches: [main, develop]
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -14,19 +18,138 @@ permissions:
 env:
   RUSTUP_TOOLCHAIN: stable
   MOZC_REF: 1527a4cd1217cec4611cd4bc8d46f8c66ea79e6a
+  # Ed25519 public key for the signed SHA256SUMS; empty disables manifest checks.
+  SWEET_IME_MANIFEST_PUBKEY: ${{ vars.SWEET_IME_MANIFEST_PUBKEY }}
 
 jobs:
+  changes:
+    name: Detect affected platforms
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      windows: ${{ steps.filter.outputs.windows }}
+      test: ${{ steps.filter.outputs.test }}
+      android: ${{ steps.filter.outputs.android }}
+      linux: ${{ steps.filter.outputs.linux }}
+      macos: ${{ steps.filter.outputs.macos }}
+    steps:
+      - name: Check out PR merge commit
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Classify changed paths
+        id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          all_true() {
+            {
+              echo "windows=true"
+              echo "test=true"
+              echo "android=true"
+              echo "linux=true"
+              echo "macos=true"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            all_true
+          fi
+          changed_paths="$RUNNER_TEMP/changed-paths"
+          if ! git diff -z --name-only --no-renames HEAD^1 HEAD > "$changed_paths"; then
+            all_true
+          fi
+
+          win=false
+          tst=false
+          and=false
+          lnx=false
+          mac=false
+
+          while IFS= read -r -d '' f; do
+            [ -z "$f" ] && continue
+            case "$f" in
+              *.md|docs/*|eval/*|.gitignore|.github/ISSUE_TEMPLATE/*|.github/dependabot.yml|.github/workflows/release-eligibility.yml)
+                ;;
+              LICENSE*)
+                win=true; lnx=true; mac=true
+                ;;
+              Cargo.toml|*/Cargo.toml|Cargo.lock|crates/engine/*|crates/zenz/*|crates/dictc/*|crates/ui/*|scripts/build-dictionary.ps1|scripts/fetch-sudachidict.ps1|.github/workflows/windows.yml)
+                win=true; tst=true; and=true; lnx=true; mac=true
+                ;;
+              crates/tsf/*|crates/tsf-shim/*|crates/installer/*)
+                win=true; tst=true
+                ;;
+              scripts/build.ps1|scripts/get-zenz.ps1)
+                win=true
+                ;;
+              crates/android/*)
+                and=true; tst=true
+                ;;
+              android/*)
+                and=true
+                ;;
+              crates/fcitx5/*)
+                lnx=true; tst=true
+                ;;
+              nix/*|flake.nix|flake.lock|scripts/package-linux.sh)
+                lnx=true
+                ;;
+              crates/macos/*)
+                mac=true; tst=true
+                ;;
+              macos/*|.github/workflows/macos.yml)
+                mac=true
+                ;;
+              crates/settings/*)
+                win=true; lnx=true; mac=true; tst=true
+                ;;
+              crates/cli/*)
+                tst=true
+                ;;
+              assets/*)
+                win=true; and=true; lnx=true; mac=true
+                ;;
+              crates/*)
+                win=true; tst=true; and=true; lnx=true; mac=true
+                ;;
+              *)
+                win=true; tst=true; and=true; lnx=true; mac=true
+                ;;
+            esac
+          done < "$changed_paths"
+
+          {
+            echo "windows=$win"
+            echo "test=$tst"
+            echo "android=$and"
+            echo "linux=$lnx"
+            echo "macos=$mac"
+          } >> "$GITHUB_OUTPUT"
+          echo "Detected: windows=$win test=$tst android=$and linux=$lnx macos=$mac"
+
   windows:
     name: Build the installer
+    needs: changes
+    if: needs.changes.outputs.windows == 'true'
     runs-on: windows-2025
     timeout-minutes: 30
+    env:
+      # Job-wide so the TSF harness build reuses the engine compiled for the
+      # installer instead of rebuilding it for a changed option_env!.
+      SWEET_IME_ALPHA_FEEDBACK_URL: ${{ vars.SWEET_IME_ALPHA_FEEDBACK_URL }}
+      WINDOWS_RELEASE_CONFIG: scripts/windows-ci-release.toml
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
       - name: Check out the Mozc dictionary
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: google/mozc
           ref: ${{ env.MOZC_REF }}
@@ -37,17 +160,53 @@ jobs:
       - name: Set up Rust
         run: rustup toolchain install stable --profile minimal --target i686-pc-windows-msvc
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          # Only main saves: tag and PR runs restore its caches instead of
+          # filling the 10 GB quota with copies that evict them.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Cache the system dictionary
+        id: dict-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: data/system.dict
+          key: dict-v1-${{ env.MOZC_REF }}-${{ hashFiles('scripts/build-dictionary.ps1', 'scripts/fetch-sudachidict.ps1', 'crates/dictc/**', 'crates/engine/src/dict.rs', 'crates/engine/src/romaji.rs', 'crates/engine/src/*.tsv') }}
+          enableCrossOsArchive: true
 
       - name: Build and verify the installer
-        run: ./scripts/build.ps1
+        env:
+          DICT_CACHE_HIT: ${{ steps.dict-cache.outputs.cache-hit }}
+        run: |
+          if ($env:DICT_CACHE_HIT -eq 'true') {
+            ./scripts/build.ps1 -Dictionary data/system.dict -CargoConfig $env:WINDOWS_RELEASE_CONFIG
+          } else {
+            # The installer script builds sweet-dictc alongside the other
+            # x64 packages when it needs to generate a dictionary.
+            ./scripts/build.ps1 -CargoConfig $env:WINDOWS_RELEASE_CONFIG
+            New-Item -ItemType Directory -Force data | Out-Null
+            Copy-Item dist/system.dict data/system.dict
+          }
+
+      - name: Cache the zenz model
+        id: zenz-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/zenz.swz
+          key: zenz-v1-xsmall-${{ hashFiles('scripts/get-zenz.ps1', 'crates/zenz/**') }}
 
       - name: Run the Windows TSF harness
         run: |
           $env:SWEET_IME_DICT = (Resolve-Path dist/system.dict).Path
           $env:SWEET_IME_ZENZ = Join-Path $env:RUNNER_TEMP 'zenz.swz'
-          ./scripts/get-zenz.ps1 -Out $env:SWEET_IME_ZENZ
-          cargo run --locked --release -p sweet-tsf --example harness
+          if (-not (Test-Path -LiteralPath $env:SWEET_IME_ZENZ)) {
+            ./scripts/get-zenz.ps1 -Out $env:SWEET_IME_ZENZ
+          }
+          # Same package set as scripts/build.ps1, so Cargo resolves the same
+          # features and reuses the installer's release artifacts.
+          cargo --config $env:WINDOWS_RELEASE_CONFIG build --locked --release -p sweet-tsf -p sweet-tsf-shim -p sweet-zenz -p sweet-settings -p sweet-installer --example harness
+          if ($LASTEXITCODE) { throw 'harness build failed' }
+          ./target/release/examples/harness.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $searchHarness = Join-Path $env:RUNNER_TEMP 'SearchHost.exe'
           Copy-Item target/release/examples/harness.exe $searchHarness
@@ -55,7 +214,7 @@ jobs:
           & $searchHarness
 
       - name: Store the installer
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: SweetIME-Windows
           path: out/SweetIME-Setup.exe
@@ -63,15 +222,26 @@ jobs:
 
   test:
     name: Test
+    needs: changes
+    if: needs.changes.outputs.test == 'true'
     runs-on: windows-2025
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
+      - name: Cache the system dictionary
+        id: dict-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: data/system.dict
+          key: dict-v1-${{ env.MOZC_REF }}-${{ hashFiles('scripts/build-dictionary.ps1', 'scripts/fetch-sudachidict.ps1', 'crates/dictc/**', 'crates/engine/src/dict.rs', 'crates/engine/src/romaji.rs', 'crates/engine/src/*.tsv') }}
+          enableCrossOsArchive: true
+
       - name: Check out the Mozc dictionary
-        uses: actions/checkout@v7
+        if: steps.dict-cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: google/mozc
           ref: ${{ env.MOZC_REF }}
@@ -82,9 +252,14 @@ jobs:
       - name: Set up Rust
         run: rustup toolchain install stable --profile minimal
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          # Only main saves: tag and PR runs restore its caches instead of
+          # filling the 10 GB quota with copies that evict them.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build the system dictionary
+        if: steps.dict-cache.outputs.cache-hit != 'true'
         run: ./scripts/build-dictionary.ps1 -Output data/system.dict
 
       - name: Test the workspace with the system dictionary
@@ -94,15 +269,26 @@ jobs:
 
   android:
     name: Build the APK
+    needs: changes
+    if: needs.changes.outputs.android == 'true'
     runs-on: windows-2025
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
+      - name: Cache the system dictionary
+        id: dict-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: data/system.dict
+          key: dict-v1-${{ env.MOZC_REF }}-${{ hashFiles('scripts/build-dictionary.ps1', 'scripts/fetch-sudachidict.ps1', 'crates/dictc/**', 'crates/engine/src/dict.rs', 'crates/engine/src/romaji.rs', 'crates/engine/src/*.tsv') }}
+          enableCrossOsArchive: true
+
       - name: Check out the Mozc dictionary
-        uses: actions/checkout@v7
+        if: steps.dict-cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: google/mozc
           ref: ${{ env.MOZC_REF }}
@@ -113,28 +299,66 @@ jobs:
       - name: Set up Rust
         run: rustup toolchain install stable --profile minimal --target aarch64-linux-android --target x86_64-linux-android
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          # Only main saves: tag and PR runs restore its caches instead of
+          # filling the 10 GB quota with copies that evict them.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build the system dictionary
+        if: steps.dict-cache.outputs.cache-hit != 'true'
+        run: ./scripts/build-dictionary.ps1 -Output data/system.dict
+
+      - name: Install the pinned cargo-ndk binary
+        run: |
+          $version = 'v4.1.2'
+          $package = "cargo-ndk-x86_64-pc-windows-msvc-$version"
+          $archive = Join-Path $env:RUNNER_TEMP "$package.zip"
+          Invoke-WebRequest "https://github.com/bbqsrc/cargo-ndk/releases/download/$version/$package.zip" -OutFile $archive
+          $want = 'e2687c647748a8fb1c06981a4fc39376a5b5f640474db3f73de7ae247b7c55e0'
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $want) {
+            throw 'cargo-ndk archive SHA-256 mismatch'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
+          Join-Path $env:RUNNER_TEMP $package | Add-Content -LiteralPath $env:GITHUB_PATH
 
       - name: Build the Android APK
+        env:
+          SWEET_IME_ALPHA_FEEDBACK_URL: ${{ vars.SWEET_IME_ALPHA_FEEDBACK_URL }}
+        run: |
+          $platform = Join-Path $env:ANDROID_HOME 'platforms\android-36\android.jar'
+          $buildTools = Join-Path $env:ANDROID_HOME 'build-tools\36.0.0'
+          if (-not ((Test-Path -LiteralPath $platform) -and (Test-Path -LiteralPath $buildTools))) {
+            $sdkmanager = Join-Path $env:ANDROID_HOME 'cmdline-tools\latest\bin\sdkmanager.bat'
+            & $sdkmanager --install 'platforms;android-36' 'build-tools;36.0.0' | Out-Null
+          }
+          $env:ANDROID_NDK_HOME = $env:ANDROID_NDK_LATEST_HOME
+          $env:JAVA_HOME = $env:JAVA_HOME_17_X64
+          # A tag build signs in the next step, which is the only step that
+          # sees the key. Other builds use the throwaway debug key so the
+          # emulator smoke test can install the APK.
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            ./android/build.ps1 -Dictionary data/system.dict -NoSign
+          } else {
+            ./android/build.ps1 -Dictionary data/system.dict
+          }
+
+      - name: Sign the Android APK
+        if: github.ref_type == 'tag'
         env:
           KEYSTORE_B64: ${{ secrets.SWEET_ANDROID_KEYSTORE_B64 }}
           SWEET_ANDROID_KEYSTORE_PASS: ${{ secrets.SWEET_ANDROID_KEYSTORE_PASS }}
         run: |
-          # Kept in the Rust cache (~/.cargo/bin): installed once.
-          cargo install cargo-ndk --locked --version 4.1.2
-          $sdkmanager = Join-Path $env:ANDROID_HOME 'cmdline-tools\latest\bin\sdkmanager.bat'
-          & $sdkmanager --install 'platforms;android-36' 'build-tools;36.0.0' | Out-Null
-          $env:ANDROID_NDK_HOME = $env:ANDROID_NDK_LATEST_HOME
-          $env:JAVA_HOME = $env:JAVA_HOME_17_X64
-          if ($env:KEYSTORE_B64) {
-            $ks = Join-Path $env:RUNNER_TEMP 'release.jks'
-            [IO.File]::WriteAllBytes($ks, [Convert]::FromBase64String($env:KEYSTORE_B64))
-            $env:SWEET_ANDROID_KEYSTORE = $ks
-          }
-          ./android/build.ps1
+          $ks = Join-Path $env:RUNNER_TEMP 'release.jks'
+          [IO.File]::WriteAllBytes($ks, [Convert]::FromBase64String($env:KEYSTORE_B64))
+          $tools = Join-Path $env:ANDROID_HOME 'build-tools\36.0.0'
+          # build.ps1 already zipaligns the unsigned APK.
+          & (Join-Path $tools 'apksigner.bat') sign --ks $ks --ks-pass env:SWEET_ANDROID_KEYSTORE_PASS --out out\SweetIME-Android.apk out\SweetIME-Android-unsigned.apk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & (Join-Path $tools 'apksigner.bat') verify --print-certs out\SweetIME-Android.apk
 
       - name: Store the APK
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: SweetIME-Android
           path: out/SweetIME-Android.apk
@@ -146,11 +370,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: SweetIME-Android
           path: out
@@ -172,6 +396,8 @@ jobs:
 
   linux:
     name: Test fcitx5 (${{ matrix.arch }})
+    needs: changes
+    # Always expand the matrix so both required checks run for every PR.
     strategy:
       fail-fast: false
       matrix:
@@ -180,18 +406,24 @@ jobs:
             runner: ubuntu-24.04
           - arch: aarch64
             runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ needs.changes.outputs.linux == 'true' && matrix.runner || 'ubuntu-24.04' }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - name: Report unaffected Linux build
+        if: needs.changes.outputs.linux != 'true'
+        run: echo "No changes affect the Linux build."
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: needs.changes.outputs.linux == 'true'
         with:
           persist-credentials: false
 
-      - uses: cachix/install-nix-action@bb0495a1086c46893eee56f32fd192dfe4a15bb9 # v32.0.0
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        if: needs.changes.outputs.linux == 'true'
 
       - name: Enable the public Cachix cache
         id: cachix
-        if: vars.CACHIX_CACHE_NAME != ''
+        if: needs.changes.outputs.linux == 'true' && vars.CACHIX_CACHE_NAME != ''
         continue-on-error: true
         uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
         with:
@@ -199,10 +431,12 @@ jobs:
           skipPush: 'true'
 
       - name: Build the Linux package
-        run: nix build -L
+        if: needs.changes.outputs.linux == 'true'
+        run: nix build --no-update-lock-file -L
 
       - name: Run the fcitx5 D-Bus harness
-        run: nix develop --command sh crates/fcitx5/tests/run-dbus-harness.sh result
+        if: needs.changes.outputs.linux == 'true'
+        run: nix develop --no-update-lock-file .#fcitx5-test --command sh crates/fcitx5/tests/run-dbus-harness.sh result
 
       - name: Publish the tested Linux package to Cachix
         if: github.event_name == 'push' && steps.cachix.outcome == 'success'
@@ -215,48 +449,266 @@ jobs:
             cachix push "$CACHIX_CACHE_NAME" ./result
           fi
 
+  linux-package:
+    name: Package Linux (${{ matrix.arch }})
+    needs: changes
+    if: needs.changes.outputs.linux == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Check out the Mozc dictionary
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: google/mozc
+          ref: ${{ env.MOZC_REF }}
+          path: third_party/mozc-data
+          sparse-checkout: src/data/dictionary_oss
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        timeout-minutes: 15
+        run: |
+          # Prefer Ubuntu's archive on x86_64. Keep the runner's mirrors
+          # available for failover and leave arm64 on its ports archive.
+          mirrors=/etc/apt/apt-mirrors.txt
+          if [[ "$(dpkg --print-architecture)" == amd64 && -s "$mirrors" ]]; then
+            fallbacks=$(awk '$1 !~ /^https?:\/\/archive\.ubuntu\.com\/ubuntu\/?$/ {
+              sub(/[[:space:]]priority:1$/, "\tpriority:2")
+              print
+            }' "$mirrors")
+            printf '%s\tpriority:1\n%s\n' https://archive.ubuntu.com/ubuntu/ "$fallbacks" |
+              sudo tee "$mirrors" > /dev/null
+          fi
+
+          apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=15
+                       -o Acquire::https::Timeout=15 -o Acquire::Languages=none)
+          tools=()
+          # The Ubuntu runner images already ship CMake on PATH.
+          command -v cmake >/dev/null || tools+=(cmake)
+          sudo apt-get "${apt_options[@]}" update
+          sudo apt-get "${apt_options[@]}" install -y --no-install-recommends \
+            "${tools[@]}" pkg-config unzip curl libfcitx5core-dev fcitx5-modules-dev \
+            libcairo2-dev libpango1.0-dev libwayland-bin libxcb-ewmh-dev \
+            libfontconfig1-dev libwayland-dev libxkbcommon-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libx11-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          # Only main saves: tag and PR runs restore its caches instead of
+          # filling the 10 GB quota with copies that evict them.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Cache the system dictionary
+        id: dict-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: data/system.dict
+          key: dict-v1-${{ env.MOZC_REF }}-${{ hashFiles('scripts/build-dictionary.ps1', 'scripts/fetch-sudachidict.ps1', 'crates/dictc/**', 'crates/engine/src/dict.rs', 'crates/engine/src/romaji.rs', 'crates/engine/src/*.tsv') }}
+          enableCrossOsArchive: true
+
+      - name: Build the Linux binary archive
+        env:
+          SWEET_IME_ALPHA_FEEDBACK_URL: ${{ vars.SWEET_IME_ALPHA_FEEDBACK_URL }}
+        run: bash scripts/package-linux.sh "${{ matrix.arch }}" "out/SweetIME-Linux-${{ matrix.arch }}.tar.gz"
+
+      - name: Store the Linux package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: SweetIME-Linux-${{ matrix.arch }}
+          path: out/SweetIME-Linux-${{ matrix.arch }}.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+
   macos:
     name: Test macOS
+    needs: changes
+    if: needs.changes.outputs.macos == 'true'
     uses: ./.github/workflows/macos.yml
+
+  audit:
+    name: Audit dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+      # audit-check publishes its result as a check run.
+      checks: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned cargo-audit binary
+        run: |
+          version=v0.23.0
+          package="cargo-audit-x86_64-unknown-linux-gnu-$version"
+          archive="$RUNNER_TEMP/$package.tgz"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit/$version/$package.tgz" \
+            --output "$archive"
+          printf '%s  %s\n' \
+            b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59 "$archive" |
+            sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" "$package/cargo-audit"
+          echo "$RUNNER_TEMP/$package" >> "$GITHUB_PATH"
+
+      - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  signing-check:
+    name: Check release signing key
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Sign and verify a test checksum
+        env:
+          SIGNING_KEY: ${{ secrets.SWEET_IME_SIGNING_KEY }}
+          MANIFEST_PUBKEY: ${{ vars.SWEET_IME_MANIFEST_PUBKEY }}
+        run: |
+          set -euo pipefail
+          test -n "$SIGNING_KEY" || { echo "::error::SWEET_IME_SIGNING_KEY is not set"; exit 1; }
+          test -n "$MANIFEST_PUBKEY" || { echo "::error::SWEET_IME_MANIFEST_PUBKEY is not set"; exit 1; }
+          printf 'test\n' > SHA256SUMS
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$SIGNING_KEY" > "$key"
+          openssl pkeyutl -sign -rawin -inkey "$key" -in SHA256SUMS -out SHA256SUMS.sig.bin
+          base64 -w0 SHA256SUMS.sig.bin > SHA256SUMS.sig
+          printf '%s' "$MANIFEST_PUBKEY" | base64 -d > pub.raw
+          test "$(wc -c < pub.raw)" -eq 32 || { echo "::error::public key is not 32 bytes"; exit 1; }
+          { printf '\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00'; cat pub.raw; } > pub.der
+          openssl pkey -pubin -inform DER -in pub.der -out pub.pem
+          openssl pkeyutl -verify -pubin -inkey pub.pem -rawin -in SHA256SUMS -sigfile SHA256SUMS.sig.bin
+          echo "signing key and public key match"
 
   release:
     name: Publish GitHub Release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, test, android-smoke, linux, macos]
+    needs: [windows, test, android-smoke, linux, linux-package, macos, audit]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Require the tagged commit to be on main
-        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      # A pre-release tag (with a hyphen, such as v1.0.0-alpha.1) may also
+      # come from develop. Other releases must be on main.
+      - name: Require the tagged commit to be on main, or develop for a pre-release
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            if [[ "$GITHUB_SHA" != "$(git rev-parse origin/main)" ]]; then
+              echo "::error::$RELEASE_TAG must point to the current main commit, not an older one."
+              exit 1
+            fi
+            exit 0
+          fi
+          if [[ "$RELEASE_TAG" == *-* ]] && git merge-base --is-ancestor "$GITHUB_SHA" origin/develop; then
+            exit 0
+          fi
+          echo "::error::$RELEASE_TAG must point to a commit on main (or on develop for a pre-release tag)."
+          exit 1
 
-      - uses: actions/download-artifact@v8
+      - name: Download release packages in parallel
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: SweetIME-Windows
+          pattern: 'SweetIME-{Windows,Android,macOS,Linux-x86_64,Linux-aarch64}'
+          merge-multiple: true
           path: out
 
-      - uses: actions/download-artifact@v8
-        with:
-          name: SweetIME-Android
-          path: out
+      - name: Write checksums
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          cd out
+          {
+            printf '# sweet-ime-release %s\n' "$RELEASE_TAG"
+            sha256sum \
+              SweetIME-Setup.exe \
+              SweetIME-Android.apk \
+              SweetIME-macOS.zip \
+              SweetIME-Linux-x86_64.tar.gz \
+              SweetIME-Linux-aarch64.tar.gz
+          } > SHA256SUMS
 
-      - uses: actions/download-artifact@v8
-        with:
-          name: SweetIME-macOS
-          path: out
+      - name: Install cosign
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
 
-      - name: Attach the Windows, Android and macOS packages
+      - name: Sign the checksums with cosign
+        run: cosign sign-blob --yes --bundle out/SHA256SUMS.bundle out/SHA256SUMS
+
+      - name: Sign the checksums with the release key
+        if: ${{ vars.SWEET_IME_MANIFEST_PUBKEY != '' }}
+        env:
+          SIGNING_KEY: ${{ secrets.SWEET_IME_SIGNING_KEY }}
+        run: |
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "::error::SWEET_IME_SIGNING_KEY is not set"
+            exit 1
+          fi
+          key=$(mktemp)
+          printf '%s' "$SIGNING_KEY" > "$key"
+          openssl pkeyutl -sign -rawin -inkey "$key" -in out/SHA256SUMS -out out/SHA256SUMS.sig.bin
+          base64 -w0 out/SHA256SUMS.sig.bin > out/SHA256SUMS.sig
+          rm -f "$key" out/SHA256SUMS.sig.bin
+
+      # Record where and how each package was built, so users can check a
+      # download with `gh attestation verify <file> --repo frost-1256/sweet-ime`.
+      - name: Attest the build provenance of the release packages
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: |
+            out/SweetIME-Setup.exe
+            out/SweetIME-Android.apk
+            out/SweetIME-macOS.zip
+            out/SweetIME-Linux-x86_64.tar.gz
+            out/SweetIME-Linux-aarch64.tar.gz
+            out/SHA256SUMS
+            out/SHA256SUMS.bundle
+
+      - name: Attach the release packages
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          files=(out/SweetIME-Setup.exe out/SweetIME-Android.apk out/SweetIME-macOS.zip)
+          files=(
+            out/SweetIME-Setup.exe
+            out/SweetIME-Android.apk
+            out/SweetIME-macOS.zip
+            out/SweetIME-Linux-x86_64.tar.gz
+            out/SweetIME-Linux-aarch64.tar.gz
+            out/SHA256SUMS
+            out/SHA256SUMS.bundle
+          )
+          # The signature is optional until the public-key variable is set.
+          if [ -f out/SHA256SUMS.sig ]; then
+            files+=(out/SHA256SUMS.sig)
+          fi
           tag_ref="refs/tags/$RELEASE_TAG"
           notes=""
           if [[ "$(git cat-file -t "$tag_ref")" == tag ]]; then
@@ -272,9 +724,10 @@ jobs:
               fi
             fi
             for f in "${files[@]}"; do
-              if ! grep -Fxq "$(basename "$f")" <<< "$assets"; then
-                gh release upload "$RELEASE_TAG" "$f"
-              fi
+              [ -f "$f" ] || continue
+              # Overwrite a stale asset rather than keeping whatever an earlier
+              # release job (or a compromised token) uploaded under that name.
+              gh release upload "$RELEASE_TAG" "$f" --clobber
             done
           else
             args=(--verify-tag --generate-notes)

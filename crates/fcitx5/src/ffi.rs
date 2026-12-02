@@ -54,7 +54,7 @@ pub unsafe extern "C" fn sweet_context_set_notify(
     });
 }
 
-/// Handles a key press. `sym` is an X keysym, `unicode` the character it
+/// Handles a key event. `sym` is an X keysym, `unicode` the character it
 /// types (0 if none), `mods` a combination of `MOD_*`. Returns `RESULT_*`
 /// flags.
 ///
@@ -105,7 +105,7 @@ pub unsafe extern "C" fn sweet_select_candidate(p: *mut SweetContext, index: u32
 pub unsafe extern "C" fn sweet_commit_all(p: *mut SweetContext) {
     let c = unsafe { ctx(p) };
     guard((), || {
-        c.session.commit_all();
+        c.session.commit_all(converter());
         c.snapshot();
     })
 }
@@ -124,6 +124,13 @@ pub unsafe extern "C" fn sweet_reset(p: *mut SweetContext) {
 /// # Safety
 /// `p` is a live context.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn sweet_reset_modifier_tap(p: *mut SweetContext) {
+    unsafe { ctx(p) }.modifier_tap = Default::default();
+}
+
+/// # Safety
+/// `p` is a live context.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_is_active(p: *mut SweetContext) -> bool {
     unsafe { ctx(p) }.session.is_active()
 }
@@ -135,6 +142,41 @@ pub unsafe extern "C" fn sweet_is_open(p: *mut SweetContext) -> bool {
     unsafe { ctx(p) }.open
 }
 
+/// Whether fcitx5 should show the input mode popup ("あ"/"A") on a mode switch.
+///
+/// # Safety
+/// `p` is a live context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sweet_mode_indicator(p: *mut SweetContext) -> bool {
+    let c = unsafe { ctx(p) };
+    c.reload_settings_if_changed();
+    c.session.options.mode_indicator
+}
+
+/// Whether private mode is on, for the status area menu.
+///
+/// # Safety
+/// `p` is a live context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sweet_private_mode(p: *mut SweetContext) -> bool {
+    let c = unsafe { ctx(p) };
+    guard(false, || {
+        c.reload_settings_if_changed();
+        c.session.options.private_mode
+    })
+}
+
+/// Turns private mode on or off and saves the setting. Returns whether it
+/// was saved; private mode applies to this context either way.
+///
+/// # Safety
+/// `p` is a live context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sweet_set_private_mode(p: *mut SweetContext, on: bool) -> bool {
+    let c = unsafe { ctx(p) };
+    guard(false, || c.set_private_mode(on))
+}
+
 /// # Safety
 /// `p` is a live context.
 #[unsafe(no_mangle)]
@@ -142,7 +184,7 @@ pub unsafe extern "C" fn sweet_set_open(p: *mut SweetContext, open: bool) {
     let c = unsafe { ctx(p) };
     guard((), || {
         if !open && c.session.is_active() {
-            c.session.commit_all();
+            c.session.commit_all(converter());
         }
         c.open = open;
         c.snapshot();
@@ -209,6 +251,9 @@ pub unsafe extern "C" fn sweet_preedit_span(
     end: *mut u32,
     attr: *mut u32,
 ) {
+    if start.is_null() || end.is_null() || attr.is_null() {
+        return;
+    }
     let c = unsafe { ctx(p) };
     let (s, e, a) = c.snap.spans.get(i as usize).copied().unwrap_or_default();
     unsafe {
@@ -270,4 +315,108 @@ pub unsafe extern "C" fn sweet_candidate_total(p: *mut SweetContext) -> u32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_candidate_kind(p: *mut SweetContext) -> u32 {
     unsafe { ctx(p) }.snap.kind
+}
+
+#[repr(C)]
+pub struct SweetUiTheme {
+    pub bg: [u8; 3],
+    pub text: [u8; 3],
+    pub sub: [u8; 3],
+    pub hover: [u8; 3],
+    pub accent: [u8; 3],
+    pub border: [u8; 3],
+    pub bg_alpha: f32,
+    pub hover_alpha: f32,
+    pub panel_padding: u8,
+    pub dark: bool,
+    pub gaming_mode: bool,
+    pub window_fade: bool,
+}
+
+/// Loads the active Sweet IME theme (including custom User Theme and opacity)
+/// for the native fcitx5 UI addon.
+///
+/// # Safety
+/// `out` must be a valid writable pointer to [`SweetUiTheme`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sweet_ui_load_theme(out: *mut SweetUiTheme) {
+    if out.is_null() {
+        return;
+    }
+    let theme = guard(
+        SweetUiTheme {
+            bg: [0x2c, 0x2c, 0x2c],
+            text: [0xff, 0xff, 0xff],
+            sub: [0xc5, 0xc5, 0xc5],
+            hover: [0xff, 0xff, 0xff],
+            accent: [0x60, 0xcd, 0xff],
+            border: [0x40, 0x40, 0x40],
+            bg_alpha: 1.0,
+            hover_alpha: 0.08,
+            panel_padding: 6,
+            dark: true,
+            gaming_mode: false,
+            window_fade: true,
+        },
+        || {
+            let opts = sweet_engine::paths::load_options();
+            let c = if opts.theme == sweet_engine::Theme::Custom {
+                sweet_engine::paths::load_user_theme().colors()
+            } else {
+                opts.theme.colors(false)
+            };
+            let accent = c.accent.unwrap_or(if c.dark {
+                sweet_engine::theme::Rgb(0x60, 0xcd, 0xff)
+            } else {
+                sweet_engine::theme::Rgb(0x00, 0x5f, 0xb8)
+            });
+            SweetUiTheme {
+                bg: [c.bg.0, c.bg.1, c.bg.2],
+                text: [c.text.0, c.text.1, c.text.2],
+                sub: [c.sub.0, c.sub.1, c.sub.2],
+                hover: [c.hover.0, c.hover.1, c.hover.2],
+                accent: [accent.0, accent.1, accent.2],
+                border: [c.border.0, c.border.1, c.border.2],
+                bg_alpha: c.bg_alpha.clamp(sweet_engine::theme::MIN_BG_ALPHA, 1.0),
+                hover_alpha: c.hover_alpha.clamp(0.0, 1.0),
+                panel_padding: c.panel_padding.clamp(
+                    sweet_engine::theme::MIN_PANEL_PADDING,
+                    sweet_engine::theme::MAX_PANEL_PADDING,
+                ),
+                dark: c.dark,
+                gaming_mode: opts.gaming_mode,
+                window_fade: opts.window_fade,
+            }
+        },
+    );
+    unsafe {
+        *out = theme;
+    }
+}
+
+/// Tells whether the focused field may contribute Alpha feedback. Call before
+/// each key press; it only takes effect when a composition starts.
+///
+/// # Safety
+/// `p` is a live context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sweet_set_feedback_field(p: *mut SweetContext, eligible: bool) {
+    let c = unsafe { ctx(p) };
+    guard((), || c.set_feedback_field(eligible))
+}
+
+/// Marks a password or otherwise private field, so conversions are not learned.
+///
+/// # Safety
+/// `p` is a live context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sweet_set_private(p: *mut SweetContext, private_field: bool) {
+    let c = unsafe { ctx(p) };
+    guard((), || c.set_private(private_field))
+}
+
+/// Sends pending Alpha feedback without waiting for the batch window.
+#[unsafe(no_mangle)]
+pub extern "C" fn sweet_feedback_flush() {
+    guard((), sweet_engine::alpha_feedback::flush_soon)
 }

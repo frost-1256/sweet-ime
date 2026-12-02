@@ -1,12 +1,17 @@
 //! JNI entry points and native context ownership.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
-use jni::JNIEnv;
-use jni::objects::{JClass, JString};
+use jni::objects::{GlobalRef, JClass, JString, JValue};
 use jni::sys::{jboolean, jint, jlong, jstring};
+use jni::{JNIEnv, JavaVM};
+use sweet_engine::{UserDictionary, alpha_feedback, user_dict::DEFAULT_POS};
 
-use super::{Context, FIELD, converter, init, pack_zenz, refine, refresh_converter};
+use super::{
+    Context, FIELD, cancel_refine, converter, feedback_debug, init, pack_zenz, refine,
+    refresh_converter,
+};
 
 fn guard<T>(default: T, f: impl FnOnce() -> T) -> T {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(default)
@@ -23,17 +28,22 @@ fn to_java(env: &mut JNIEnv, s: Option<String>) -> jstring {
     }
 }
 
-unsafe fn ctx<'a>(p: jlong) -> &'a mut Context {
-    unsafe { &mut *(p as *mut Context) }
+unsafe fn ctx<'a>(p: jlong) -> Option<&'a mut Context> {
+    if p == 0 {
+        None
+    } else {
+        Some(unsafe { &mut *(p as *mut Context) })
+    }
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_sweetime_Native_init(
     mut env: JNIEnv,
-    _: JClass,
+    class: JClass,
     dict: JString,
     files_dir: JString,
 ) -> jboolean {
+    register_uploader(&mut env, &class);
     let dict = to_string(&mut env, &dict);
     let files = to_string(&mut env, &files_dir);
     guard(false, || init(PathBuf::from(dict), &files)) as jboolean
@@ -62,7 +72,9 @@ pub unsafe extern "system" fn Java_io_github_sweetime_Native_key(
     p: jlong,
     code: jint,
 ) -> jstring {
-    let c = unsafe { ctx(p) };
+    let Some(c) = (unsafe { ctx(p) }) else {
+        return std::ptr::null_mut();
+    };
     let s = guard(None, || c.key(code));
     to_java(&mut env, s)
 }
@@ -76,7 +88,9 @@ pub unsafe extern "system" fn Java_io_github_sweetime_Native_symbol(
     p: jlong,
     code: jint,
 ) -> jstring {
-    let c = unsafe { ctx(p) };
+    let Some(c) = (unsafe { ctx(p) }) else {
+        return std::ptr::null_mut();
+    };
     let s = guard(None, || c.symbol(char::from_u32(code as u32)?));
     to_java(&mut env, s)
 }
@@ -90,7 +104,9 @@ pub unsafe extern "system" fn Java_io_github_sweetime_Native_select(
     p: jlong,
     index: jint,
 ) -> jstring {
-    let c = unsafe { ctx(p) };
+    let Some(c) = (unsafe { ctx(p) }) else {
+        return std::ptr::null_mut();
+    };
     let s = guard(None, || Some(c.select(index.max(0) as usize)));
     to_java(&mut env, s)
 }
@@ -105,7 +121,9 @@ pub unsafe extern "system" fn Java_io_github_sweetime_Native_undoCommit(
     text: JString,
 ) -> jstring {
     let text = to_string(&mut env, &text);
-    let c = unsafe { ctx(p) };
+    let Some(c) = (unsafe { ctx(p) }) else {
+        return std::ptr::null_mut();
+    };
     let s = guard(None, || c.undo_commit(&text));
     to_java(&mut env, s)
 }
@@ -118,7 +136,9 @@ pub unsafe extern "system" fn Java_io_github_sweetime_Native_commitAll(
     _: JClass,
     p: jlong,
 ) -> jstring {
-    let c = unsafe { ctx(p) };
+    let Some(c) = (unsafe { ctx(p) }) else {
+        return std::ptr::null_mut();
+    };
     let s = guard(None, || Some(c.commit_all()));
     to_java(&mut env, s)
 }
@@ -127,7 +147,7 @@ pub unsafe extern "system" fn Java_io_github_sweetime_Native_commitAll(
 /// `p` is a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_io_github_sweetime_Native_reset(_: JNIEnv, _: JClass, p: jlong) {
-    let c = unsafe { ctx(p) };
+    let Some(c) = (unsafe { ctx(p) }) else { return };
     guard((), || c.reset());
 }
 
@@ -139,7 +159,7 @@ pub unsafe extern "system" fn Java_io_github_sweetime_Native_reloadOptions(
     _: JClass,
     p: jlong,
 ) {
-    let c = unsafe { ctx(p) };
+    let Some(c) = (unsafe { ctx(p) }) else { return };
     guard((), || c.reload_options());
 }
 
@@ -151,7 +171,9 @@ pub unsafe extern "system" fn Java_io_github_sweetime_Native_converting(
     _: JClass,
     p: jlong,
 ) -> jboolean {
-    let c = unsafe { ctx(p) };
+    let Some(c) = (unsafe { ctx(p) }) else {
+        return 0;
+    };
     guard(false, || c.converting()) as jboolean
 }
 
@@ -164,7 +186,7 @@ pub unsafe extern "system" fn Java_io_github_sweetime_Native_setLeftContext(
     p: jlong,
     text: JString,
 ) {
-    let c = unsafe { ctx(p) };
+    let Some(c) = (unsafe { ctx(p) }) else { return };
     let t = to_string(&mut env, &text);
     guard((), || c.set_left_context(&t));
 }
@@ -177,7 +199,9 @@ pub unsafe extern "system" fn Java_io_github_sweetime_Native_liveRequest(
     _: JClass,
     p: jlong,
 ) -> jstring {
-    let c = unsafe { ctx(p) };
+    let Some(c) = (unsafe { ctx(p) }) else {
+        return std::ptr::null_mut();
+    };
     let s = guard(None, || {
         c.live_request().map(|(r, l)| format!("{r}{FIELD}{l}"))
     });
@@ -192,7 +216,10 @@ pub unsafe extern "system" fn Java_io_github_sweetime_Native_cloudReading(
     _: JClass,
     p: jlong,
 ) -> jstring {
-    to_java(&mut env, guard(None, || unsafe { ctx(p) }.cloud_reading()))
+    let Some(c) = (unsafe { ctx(p) }) else {
+        return std::ptr::null_mut();
+    };
+    to_java(&mut env, guard(None, || c.cloud_reading()))
 }
 
 /// # Safety
@@ -205,9 +232,12 @@ pub unsafe extern "system" fn Java_io_github_sweetime_Native_applyCloud(
     reading: JString,
     items: JString,
 ) -> jstring {
+    let Some(c) = (unsafe { ctx(p) }) else {
+        return std::ptr::null_mut();
+    };
     let reading = to_string(&mut env, &reading);
     let items = to_string(&mut env, &items);
-    let snapshot = guard(None, || unsafe { ctx(p) }.apply_cloud(&reading, &items));
+    let snapshot = guard(None, || c.apply_cloud(&reading, &items));
     to_java(&mut env, snapshot)
 }
 
@@ -219,7 +249,9 @@ pub unsafe extern "system" fn Java_io_github_sweetime_Native_liveCommitRequest(
     _: JClass,
     p: jlong,
 ) -> jstring {
-    let c = unsafe { ctx(p) };
+    let Some(c) = (unsafe { ctx(p) }) else {
+        return std::ptr::null_mut();
+    };
     let s = guard(None, || {
         c.live_commit_request()
             .map(|(r, l)| format!("{r}{FIELD}{l}"))
@@ -238,7 +270,9 @@ pub unsafe extern "system" fn Java_io_github_sweetime_Native_commitRefinedLive(
     left: JString,
     surface: JString,
 ) -> jstring {
-    let c = unsafe { ctx(p) };
+    let Some(c) = (unsafe { ctx(p) }) else {
+        return std::ptr::null_mut();
+    };
     let reading = to_string(&mut env, &reading);
     let left = to_string(&mut env, &left);
     let surface = to_string(&mut env, &surface);
@@ -259,6 +293,11 @@ pub extern "system" fn Java_io_github_sweetime_Native_refine(
     to_java(&mut env, s)
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_sweetime_Native_cancelRefine(_: JNIEnv, _: JClass) {
+    guard((), cancel_refine);
+}
+
 /// # Safety
 /// `p` is a live context.
 #[unsafe(no_mangle)]
@@ -269,7 +308,9 @@ pub unsafe extern "system" fn Java_io_github_sweetime_Native_applyLive(
     reading: JString,
     surface: JString,
 ) -> jstring {
-    let c = unsafe { ctx(p) };
+    let Some(c) = (unsafe { ctx(p) }) else {
+        return std::ptr::null_mut();
+    };
     let reading = to_string(&mut env, &reading);
     let surface = to_string(&mut env, &surface);
     let s = guard(None, || c.apply_live(&reading, &surface));
@@ -309,8 +350,86 @@ pub unsafe extern "system" fn Java_io_github_sweetime_Native_setPrivate(
     p: jlong,
     on: jboolean,
 ) {
-    let c = unsafe { ctx(p) };
+    let Some(c) = (unsafe { ctx(p) }) else { return };
     guard((), || c.set_private(on != 0));
+}
+
+/// Lists the reading and surface of each user dictionary entry as TSV.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_sweetime_Native_userWords(
+    mut env: JNIEnv,
+    _: JClass,
+    path: JString,
+) -> jstring {
+    let path = to_string(&mut env, &path);
+    let words = guard(None, || {
+        use std::fmt::Write;
+
+        let mut rows = String::new();
+        for word in UserDictionary::try_with_file(path).ok()?.words() {
+            let _ = writeln!(rows, "{}\t{}", word.reading, word.surface);
+        }
+        Some(rows)
+    });
+    to_java(&mut env, words)
+}
+
+/// Registers, edits or deletes a word, returning a Japanese error or null.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_sweetime_Native_updateUserWord(
+    mut env: JNIEnv,
+    _: JClass,
+    path: JString,
+    old_reading: JString,
+    old_surface: JString,
+    reading: JString,
+    surface: JString,
+    remove: jboolean,
+) -> jstring {
+    let path = to_string(&mut env, &path);
+    let old_reading = to_string(&mut env, &old_reading);
+    let old_surface = to_string(&mut env, &old_surface);
+    let reading = to_string(&mut env, &reading);
+    let surface = to_string(&mut env, &surface);
+    let error = guard(
+        Some("ユーザー辞書を更新できませんでした".into()),
+        || {
+            let Ok(mut dict) = UserDictionary::try_with_file(path) else {
+                return Some("ユーザー辞書を読み込めませんでした".into());
+            };
+            if old_reading.is_empty() && remove == 0 {
+                return dict
+                    .add(&reading, &surface, DEFAULT_POS, "")
+                    .err()
+                    .map(|error| error.to_string());
+            }
+            let Some(index) = dict
+                .words()
+                .iter()
+                .position(|word| word.reading == old_reading && word.surface == old_surface)
+            else {
+                return Some("この単語はユーザー辞書にありません".into());
+            };
+            if remove != 0 {
+                return dict
+                    .remove(index)
+                    .err()
+                    .map(|_| "単語を削除できませんでした".into());
+            }
+            let original = dict.words()[index].clone();
+            dict.replace(index, &reading, &surface, &original.pos, &original.comment)
+                .err()
+                .map(|error| error.to_string())
+        },
+    );
+    to_java(&mut env, error)
+}
+
+/// The user history at `path`, with the `history.dat` that
+/// v1.0.0-beta.8 wrote beside it merged in.
+fn history_at(path: String) -> sweet_engine::UserHistory {
+    let legacy = std::path::Path::new(&path).with_file_name("history.dat");
+    sweet_engine::UserHistory::with_file(path).with_legacy_file(legacy)
 }
 
 /// How many words the user history at `path` holds.
@@ -321,9 +440,7 @@ pub extern "system" fn Java_io_github_sweetime_Native_learnedCount(
     path: JString,
 ) -> jint {
     let path = to_string(&mut env, &path);
-    guard(0, || {
-        sweet_engine::UserHistory::with_file(path).len() as jint
-    })
+    guard(0, || history_at(path).len() as jint)
 }
 
 /// Forgets what the user history at `path` learned in the last `secs`
@@ -338,7 +455,7 @@ pub extern "system" fn Java_io_github_sweetime_Native_forgetLearned(
 ) -> jint {
     let path = to_string(&mut env, &path);
     guard(-1, || {
-        let mut h = sweet_engine::UserHistory::with_file(path);
+        let mut h = history_at(path);
         let n = h.len();
         let r = if secs > 0 {
             h.forget_recent(std::time::Duration::from_secs(secs as u64))
@@ -347,4 +464,155 @@ pub extern "system" fn Java_io_github_sweetime_Native_forgetLearned(
         };
         r.map_or(-1, |n| n as jint)
     })
+}
+
+/// The JVM and the `Native` class, for uploading Alpha feedback from the
+/// engine's worker thread. A thread attached from native code cannot look up
+/// app classes by name, so the class is kept from `init`.
+static JAVA: OnceLock<(JavaVM, GlobalRef)> = OnceLock::new();
+
+fn register_uploader(env: &mut JNIEnv, class: &JClass) {
+    if JAVA.get().is_some() {
+        return;
+    }
+    let (Ok(vm), Ok(class)) = (env.get_java_vm(), env.new_global_ref(class)) else {
+        return;
+    };
+    if JAVA.set((vm, class)).is_ok() {
+        alpha_feedback::set_uploader(upload);
+    }
+}
+
+/// Calls `Native.upload(url, invite, body)` (HttpsURLConnection) on the
+/// calling worker thread.
+fn upload(url: &str, invite: &str, body: &str) -> std::io::Result<()> {
+    let fail = |what: &str| std::io::Error::other(format!("feedback upload: {what}"));
+    let (vm, class) = JAVA.get().ok_or_else(|| fail("no JVM"))?;
+    let mut env = vm.attach_current_thread().map_err(|_| fail("attach"))?;
+    let class: &JClass = class.as_obj().into();
+    let (Ok(url), Ok(invite), Ok(body)) = (
+        env.new_string(url),
+        env.new_string(invite),
+        env.new_string(body),
+    ) else {
+        return Err(fail("strings"));
+    };
+    let sent = env
+        .call_static_method(
+            class,
+            "upload",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I",
+            &[
+                JValue::Object(&url),
+                JValue::Object(&invite),
+                JValue::Object(&body),
+            ],
+        )
+        .and_then(|v| v.i());
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    match sent {
+        Ok(code) if (200..300).contains(&code) => Ok(()),
+        Ok(-1) => Err(std::io::Error::other("接続できませんでした")),
+        Ok(code) => Err(std::io::Error::other(format!("HTTP {code}"))),
+        Err(_) => Err(fail("Java call failed")),
+    }
+}
+
+/// Whether the field may contribute Alpha feedback (see
+/// [`Context::set_feedback_field`]).
+///
+/// # Safety
+/// `p` is a live context.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_io_github_sweetime_Native_setFeedbackField(
+    _: JNIEnv,
+    _: JClass,
+    p: jlong,
+    on: jboolean,
+    input_type: jint,
+) {
+    let Some(c) = (unsafe { ctx(p) }) else { return };
+    guard((), || c.set_feedback_field(on != 0, input_type));
+}
+
+/// Sends pending feedback without waiting for the batch window.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_sweetime_Native_feedbackFlush(_: JNIEnv, _: JClass) {
+    guard((), alpha_feedback::flush_soon);
+}
+
+/// The compiled-in feedback destination, or null when this build cannot send.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_sweetime_Native_feedbackEndpoint(
+    mut env: JNIEnv,
+    _: JClass,
+) -> jstring {
+    let url = guard(None, || alpha_feedback::endpoint().map(str::to_owned));
+    to_java(&mut env, url)
+}
+
+/// Whether the consent file at `path` holds a valid consent.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_sweetime_Native_feedbackConsented(
+    mut env: JNIEnv,
+    _: JClass,
+    path: JString,
+) -> jboolean {
+    let path = to_string(&mut env, &path);
+    guard(false, || {
+        alpha_feedback::consent_at(Path::new(&path)).is_some()
+    }) as jboolean
+}
+
+/// Records consent with `invite` at `path`. Returns whether it was saved.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_sweetime_Native_feedbackEnable(
+    mut env: JNIEnv,
+    _: JClass,
+    path: JString,
+    invite: JString,
+) -> jboolean {
+    let path = to_string(&mut env, &path);
+    let invite = to_string(&mut env, &invite);
+    guard(false, || {
+        alpha_feedback::enable_at(Path::new(&path), invite.trim()).is_ok()
+    }) as jboolean
+}
+
+/// Withdraws consent. Returns whether no consent remains.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_sweetime_Native_feedbackDisable(
+    mut env: JNIEnv,
+    _: JClass,
+    path: JString,
+) -> jboolean {
+    let path = to_string(&mut env, &path);
+    guard(false, || {
+        alpha_feedback::disable_at(Path::new(&path)).is_ok()
+    }) as jboolean
+}
+
+/// The Alpha feedback state for the debug menu (no conversion text).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_sweetime_Native_feedbackDebug(
+    mut env: JNIEnv,
+    _: JClass,
+    consent_file: JString,
+) -> jstring {
+    let path = to_string(&mut env, &consent_file);
+    let report = guard(None, || Some(feedback_debug(Path::new(&path))));
+    to_java(&mut env, report)
+}
+
+/// Sends a fixed test record with the consent at `path`; false without consent.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_sweetime_Native_feedbackSendTest(
+    mut env: JNIEnv,
+    _: JClass,
+    path: JString,
+) -> jboolean {
+    let path = to_string(&mut env, &path);
+    guard(false, || alpha_feedback::send_test_at(Path::new(&path))) as jboolean
 }

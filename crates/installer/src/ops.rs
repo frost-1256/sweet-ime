@@ -27,8 +27,9 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub type Result<T> = std::result::Result<T, String>;
 
 pub fn target_dir() -> PathBuf {
-    let pf = std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into());
-    PathBuf::from(pf).join("SweetIME")
+    known_folder(&windows::Win32::UI::Shell::FOLDERID_ProgramFiles)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
+        .join("SweetIME")
 }
 
 pub fn has_shortcut() -> bool {
@@ -36,8 +37,10 @@ pub fn has_shortcut() -> bool {
 }
 
 fn shortcut_path() -> PathBuf {
-    let pd = std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into());
-    PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu\Programs").join("Sweet IME の設定.lnk")
+    known_folder(&windows::Win32::UI::Shell::FOLDERID_ProgramData)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+        .join(r"Microsoft\Windows\Start Menu\Programs")
+        .join("Sweet IME の設定.lnk")
 }
 
 pub fn is_installed() -> bool {
@@ -56,18 +59,63 @@ fn timestamp() -> u128 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())
 }
 
-/// Writes `data` to `dst`. A file in use (a loaded DLL, a mapped
-/// dictionary) cannot be overwritten but can be renamed, so move it aside.
+/// Returns true when `path` already exists with the exact bytes of `data`.
+fn file_matches(path: &Path, data: &[u8]) -> bool {
+    use std::io::Read;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() != data.len() as u64 {
+        return false;
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 64 * 1024];
+    let mut offset = 0;
+    while offset < data.len() {
+        let Ok(n) = f.read(&mut buf) else {
+            return false;
+        };
+        if n == 0 {
+            return false;
+        }
+        if offset + n > data.len() || buf[..n] != data[offset..offset + n] {
+            return false;
+        }
+        offset += n;
+    }
+    true
+}
+
+/// Writes `data` to `dst`. Skips rewriting when `dst` already has identical
+/// bytes (saving disk space for unchanged large files like `system.dict`).
+/// Always moves any existing file aside before writing so a failed write (such
+/// as disk full) restores the previous file instead of leaving a 0-byte file.
 fn replace_file(dst: &Path, data: &[u8]) -> Result<()> {
     if let Some(d) = dst.parent() {
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
-    if dst.exists() && std::fs::remove_file(dst).is_err() {
+    if file_matches(dst, data) {
+        return Ok(());
+    }
+    let mut backup = None;
+    if dst.exists() {
         let old = dst.with_extension(format!("{}.old", timestamp()));
         std::fs::rename(dst, &old).map_err(|e| format!("{}: {e}", dst.display()))?;
+        backup = Some(old);
+    }
+    if let Err(e) = std::fs::write(dst, data) {
+        let _ = std::fs::remove_file(dst);
+        if let Some(old) = backup {
+            let _ = std::fs::rename(&old, dst);
+        }
+        return Err(format!("{}: {e}", dst.display()));
+    }
+    if let Some(old) = backup {
         delete_later(&old);
     }
-    std::fs::write(dst, data).map_err(|e| format!("{}: {e}", dst.display()))
+    Ok(())
 }
 
 /// Deletes now, or at the next restart if the file is in use.
@@ -81,6 +129,17 @@ fn delete_later(p: &Path) {
 }
 
 pub fn copy_files(files: &[Entry], target: &Path) -> Result<()> {
+    // Reclaim leftovers from earlier updates first to maximize free disk space,
+    // excluding any core DLLs present in the incoming payload.
+    remove_old_files(target);
+    let incoming_cores: Vec<&str> = files
+        .iter()
+        .filter_map(|f| Path::new(&f.name).file_name().and_then(|n| n.to_str()))
+        .filter(|n| n.to_ascii_lowercase().starts_with("sweet_tsf_core-"))
+        .collect();
+    for arch in ["x64", "x86"] {
+        remove_old_cores(&target.join(arch), &incoming_cores);
+    }
     // core.txt last: running applications switch to the core it names, so
     // that core must already be in place.
     let is_core_txt = |f: &&Entry| Path::new(&f.name).file_name().is_some_and(|n| n == "core.txt");
@@ -90,22 +149,26 @@ pub fn copy_files(files: &[Entry], target: &Path) -> Result<()> {
     // Leftovers from earlier updates that are no longer in use.
     remove_old_files(target);
     for arch in ["x64", "x86"] {
-        remove_old_cores(&target.join(arch));
+        remove_old_cores(&target.join(arch), &[]);
     }
     Ok(())
 }
 
-/// Deletes the TSF cores that `core.txt` no longer names. Applications that
-/// have not switched to the new core yet keep theirs loaded, so those go at
-/// the next restart.
-fn remove_old_cores(dir: &Path) {
+/// Deletes the TSF cores that `core.txt` no longer names (and are not in
+/// `keep`). Applications that have not switched to the new core yet keep
+/// theirs loaded, so those go at the next restart.
+fn remove_old_cores(dir: &Path, keep: &[&str]) {
     let Ok(current) = std::fs::read_to_string(dir.join("core.txt")) else { return };
     let current = current.trim();
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let lower = name.to_ascii_lowercase();
-        if lower.starts_with("sweet_tsf_core-") && lower.ends_with(".dll") && !name.eq_ignore_ascii_case(current) {
+        if lower.starts_with("sweet_tsf_core-")
+            && lower.ends_with(".dll")
+            && !name.eq_ignore_ascii_case(current)
+            && !keep.iter().any(|k| name.eq_ignore_ascii_case(k))
+        {
             delete_later(&e.path());
         }
     }
@@ -130,8 +193,22 @@ pub fn write_uninstaller(target: &Path) -> Result<()> {
 }
 
 fn system_dir(name: &str) -> PathBuf {
-    let win = std::env::var_os("windir").unwrap_or_else(|| r"C:\Windows".into());
-    PathBuf::from(win).join(name)
+    known_folder(&windows::Win32::UI::Shell::FOLDERID_Windows)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join(name)
+}
+
+/// A known folder resolved by the shell, never from an environment variable
+/// that the user can override before elevation.
+fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::SHGetKnownFolderPath;
+    unsafe {
+        let path = SHGetKnownFolderPath(id, Default::default(), None).ok()?;
+        let text = path.to_string().ok()?;
+        CoTaskMemFree(Some(path.0 as *const _));
+        Some(PathBuf::from(text))
+    }
 }
 
 /// Registers (or with `unregister` removes) the DLL for one architecture.
@@ -333,9 +410,12 @@ pub fn remove_files(target: &Path) -> bool {
 
 /// Per-user settings, learning history and the downloaded model.
 pub fn remove_user_data() {
-    for var in ["APPDATA", "LOCALAPPDATA"] {
-        if let Some(d) = std::env::var_os(var) {
-            let p = PathBuf::from(d).join("SweetIME");
+    for id in [
+        &windows::Win32::UI::Shell::FOLDERID_RoamingAppData,
+        &windows::Win32::UI::Shell::FOLDERID_LocalAppData,
+    ] {
+        if let Some(d) = known_folder(id) {
+            let p = d.join("SweetIME");
             if p.exists() && std::fs::remove_dir_all(&p).is_err() {
                 remove_files(&p);
             }

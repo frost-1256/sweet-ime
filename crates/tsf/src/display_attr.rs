@@ -84,6 +84,9 @@ impl IEnumTfDisplayAttributeInfo_Impl for EnumInfo_Impl {
         Ok(EnumInfo { pos: Cell::new(self.pos.get()) }.into())
     }
     fn Next(&self, count: u32, out: *mut Option<ITfDisplayAttributeInfo>, fetched: *mut u32) -> Result<()> {
+        if out.is_null() && count > 0 {
+            return Err(E_INVALIDARG.into());
+        }
         let mut n = 0u32;
         while n < count && self.pos.get() < ALL.len() {
             unsafe { out.add(n as usize).write(Some(info(&ALL[self.pos.get()])?)) };
@@ -100,7 +103,7 @@ impl IEnumTfDisplayAttributeInfo_Impl for EnumInfo_Impl {
         Ok(())
     }
     fn Skip(&self, count: u32) -> Result<()> {
-        let p = self.pos.get() + count as usize;
+        let p = self.pos.get().saturating_add(count as usize);
         self.pos.set(p.min(ALL.len()));
         if p <= ALL.len() { Ok(()) } else { Err(S_FALSE.into()) }
     }

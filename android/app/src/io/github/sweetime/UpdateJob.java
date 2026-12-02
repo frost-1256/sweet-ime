@@ -10,7 +10,7 @@ public final class UpdateJob extends JobService {
         new Thread(() -> {
             boolean retry = false;
             try {
-                Updater.Release r = Updater.fetchLatest();
+                Updater.Release r = Updater.fetchLatest(Updater.channel(this));
                 Updater.checked(this);
                 if (Updater.offer(this, r)) Updater.notifyAvailable(this, r);
             } catch (Exception e) {

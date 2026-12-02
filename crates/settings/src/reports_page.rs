@@ -13,13 +13,24 @@ pub struct ReportsSection {
     confirm_clear: bool,
     reading: String,
     wanted: String,
+    #[cfg(any(windows, target_os = "linux"))]
+    feedback_invite: String,
+    /// The shared feedback debug log, newest first, and when it was read.
+    #[cfg(any(windows, target_os = "linux"))]
+    feedback_log: Option<(std::time::Instant, Vec<String>)>,
 }
 
 impl ReportsSection {
     pub fn new() -> Self {
         let path = paths::reports_file();
         let reports = path.as_deref().and_then(|p| reports::load(p).ok()).unwrap_or_default();
-        Self { path, reports, confirm_clear: false, reading: String::new(), wanted: String::new() }
+        Self {
+            path, reports, confirm_clear: false, reading: String::new(), wanted: String::new(),
+            #[cfg(any(windows, target_os = "linux"))]
+            feedback_invite: String::new(),
+            #[cfg(any(windows, target_os = "linux"))]
+            feedback_log: None,
+        }
     }
 
     fn reload(&mut self) {
@@ -39,10 +50,15 @@ impl ReportsSection {
         let Some(path) = &self.path else { return };
         let report = Report { reading: self.reading.trim().to_string(), text: self.wanted.trim().to_string() };
         *status = Some(match reports::add(path, report) {
-            Ok(_) => {
+            Ok(added) => {
                 self.reading.clear();
                 self.wanted.clear();
-                ("報告に追加しました。".to_string(), true)
+                let message = if added {
+                    "報告に追加しました。"
+                } else {
+                    "同じ報告がすでにあります。"
+                };
+                (message.to_string(), true)
             }
             Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
                 ("読みと期待する変換を入力してください。".to_string(), false)
@@ -53,6 +69,8 @@ impl ReportsSection {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, status: &mut Option<(String, bool)>) {
+        #[cfg(any(windows, target_os = "linux"))]
+        self.alpha_feedback_ui(ui, status);
         card_frame(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -86,15 +104,22 @@ impl ReportsSection {
                      直後に Ctrl+F12 を押しても追加できます(キーは「キー」で変えられます)。報告はこの PC の中だけに\
                      保存され、「GitHub に送る」で開く画面で内容を確かめて送信するまで、どこにも送られません。",
                 )
+                .small()
                 .weak(),
             );
             ui.horizontal(|ui| {
+                // The two fields share the row beside the button.
+                let add_w = ui.spacing().interact_size.y * 2.0;
+                let field_w = ((ui.available_width() - add_w) / 2.0 - ui.spacing().item_spacing.x).max(120.0);
                 let reading = egui::TextEdit::singleline(&mut self.reading).hint_text("読み(例: ほかにあんある)");
-                ui.add(reading.desired_width(180.0));
+                ui.add(reading.desired_width(field_w));
                 let wanted = egui::TextEdit::singleline(&mut self.wanted).hint_text("期待する変換(例: 他に案ある)");
-                ui.add(wanted.desired_width(180.0));
+                ui.add(wanted.desired_width(field_w));
                 let ready = !self.reading.trim().is_empty() && !self.wanted.trim().is_empty();
-                if ui.add_enabled(ready, egui::Button::new("追加")).clicked() {
+                if ui
+                    .add_enabled(ready, sweet_ui::accent_button(ui, "追加"))
+                    .clicked()
+                {
                     self.add(status);
                 }
             });
@@ -102,12 +127,19 @@ impl ReportsSection {
                 ui.label(RichText::new("まだありません。").weak());
             }
             let mut remove = None;
-            egui::ScrollArea::vertical().max_height(240.0).auto_shrink([false, true]).show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("conversion_reports")
+                .max_height(240.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
                 for (i, r) in self.reports.iter().enumerate() {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(&r.text).size(16.0));
+                        // In the order of the fields above and of the report sent to GitHub.
                         ui.label(RichText::new(&r.reading).weak());
+                        ui.label(RichText::new("→").weak());
+                        ui.label(RichText::new(&r.text).size(16.0));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_space(sweet_ui::metrics::S);
                             if ui.small_button("削除").clicked() {
                                 remove = Some(i);
                             }
@@ -115,9 +147,99 @@ impl ReportsSection {
                     });
                 }
             });
-            if let Some(i) = remove {
-                self.reports.remove(i);
-                self.save(status, "報告を 1 件消しました。");
+            if let (Some(i), Some(path)) = (remove, &self.path) {
+                *status = Some(match reports::remove(path, &self.reports[i]) {
+                    Ok(true) => ("報告を 1 件消しました。".into(), true),
+                    Ok(false) => ("報告はすでに変更または削除されています。".into(), false),
+                    Err(e) => (format!("削除できませんでした: {e}"), false),
+                });
+                self.reload();
+            }
+        });
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn alpha_feedback_ui(&mut self, ui: &mut egui::Ui, status: &mut Option<(String, bool)>) {
+        use sweet_engine::alpha_feedback as feedback;
+        let Some(endpoint) = feedback::endpoint() else { return };
+        card_frame(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Alpha 版の変換データ提供");
+            ui.label("同意すると、確定した日本語の読みと変換結果、候補を選び直した場合は最初の候補を、自動でまとめて開発者に送ります。");
+            ui.label("パスワード・PIN・プライベート欄と、入力欄の種類を確認できない場合は対象外です。送信対象には日本語の氏名や内容が含まれることがあります。");
+            ui.label("送信先では報告を非公開で保存し、30日で削除対象になります。同意を取り消すと以後の収集と送信が止まります。送信中・送信済みのデータは取り消せません。");
+            ui.label(RichText::new(endpoint).weak());
+            if feedback::consent().is_some() {
+                ui.label("データ提供に同意済み");
+                if ui.button("同意を取り消す").clicked() {
+                    *status = Some(match feedback::disable() {
+                        Ok(()) => ("データ提供を停止しました。".into(), true),
+                        Err(_) => ("データ提供を停止できませんでした。".into(), false),
+                    });
+                }
+            } else {
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.feedback_invite).password(true).hint_text("招待コード"));
+                    if ui.add_enabled(!self.feedback_invite.is_empty(), egui::Button::new("同意して提供を開始")).clicked() {
+                        *status = Some(match feedback::enable(self.feedback_invite.trim()) {
+                            Ok(()) => {
+                                self.feedback_invite.clear();
+                                ("データ提供を開始しました。".into(), true)
+                            }
+                            Err(_) => ("招待コードを確認してください。設定を保存できませんでした。".into(), false),
+                        });
+                    }
+                });
+            }
+            self.feedback_debug_ui(ui, status);
+        });
+    }
+
+    /// Alpha only: the events the IME processes logged while collecting and
+    /// sending, and buttons to send now or send a fixed test record.
+    #[cfg(any(windows, target_os = "linux"))]
+    fn feedback_debug_ui(&mut self, ui: &mut egui::Ui, status: &mut Option<(String, bool)>) {
+        use sweet_engine::alpha_feedback as feedback;
+        egui::CollapsingHeader::new("送信のデバッグ").show(ui, |ui| {
+            ui.label(RichText::new(
+                "IME を使っているアプリが記録した、収集と送信の出来事です。変換した文章そのものは記録しません。",
+            ).weak());
+            let mut reload = false;
+            ui.horizontal(|ui| {
+                if ui.button("状態を更新").clicked() {
+                    reload = true;
+                }
+                if ui.button("今すぐ送信").clicked() {
+                    *status = Some(match feedback::request_flush() {
+                        Ok(()) => ("送信待ちのデータを数秒以内に送ります。".into(), true),
+                        Err(e) => (format!("送信を要求できませんでした: {e}"), false),
+                    });
+                    reload = true;
+                }
+                if ui.button("テスト値を送信").clicked() {
+                    let (reading, text) = feedback::TEST_RECORD;
+                    *status = Some(if feedback::send_test() {
+                        (format!("「{reading} → {text}」を送ります。"), true)
+                    } else {
+                        ("先にデータ提供に同意してください。".into(), false)
+                    });
+                    reload = true;
+                }
+            });
+            let stale = self
+                .feedback_log
+                .as_ref()
+                .is_none_or(|(at, _)| at.elapsed() >= std::time::Duration::from_secs(2));
+            if reload || stale {
+                self.feedback_log = Some((std::time::Instant::now(), feedback::debug_log(30)));
+            }
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(2));
+            let lines = self.feedback_log.as_ref().map(|(_, l)| l.as_slice()).unwrap_or_default();
+            if lines.is_empty() {
+                ui.label(RichText::new("まだ記録はありません").weak());
+            }
+            for line in lines {
+                ui.label(RichText::new(line).monospace().size(12.0));
             }
         });
     }

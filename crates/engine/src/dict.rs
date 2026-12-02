@@ -3,7 +3,7 @@
 //! File layout (all integers little-endian, sections 8-byte aligned):
 //!
 //! ```text
-//! header (64 bytes)
+//! header (80 bytes)
 //!   magic      [u8; 8]  = b"SWDICT01"
 //!   dim        u32      number of POS ids (connection matrix is dim x dim)
 //!   unk_id     u16      POS id used for unknown words
@@ -67,17 +67,73 @@ impl PosClass {
 
     /// Classify from an id.def feature string such as `名詞,接尾,一般,*,*,*,*`.
     pub fn classify(feature: &str) -> Self {
-        let f: Vec<&str> = feature.split(',').collect();
-        let p0 = f.first().copied().unwrap_or("");
-        let p1 = f.get(1).copied().unwrap_or("");
+        let mut it = feature.split(',');
+        let p0 = it.next().unwrap_or("");
+        let p1 = it.next().unwrap_or("");
+        let p2 = it.next().unwrap_or("");
         match p0 {
             "BOS/EOS" => Self::Boundary,
             "助詞" | "助動詞" => Self::Functional,
+            "その他" if p1 == "間投" => Self::Functional,
+            "記号" if matches!(p1, "読点" | "句点" | "括弧閉") => Self::Functional,
             "接頭詞" => Self::Prefix,
-            "名詞" | "動詞" | "形容詞" if p1 == "接尾" => Self::Functional,
+            "記号" if p1 == "括弧開" => Self::Prefix,
+            "名詞" | "動詞" | "形容詞" if matches!(p1, "接尾" | "接尾可能") => {
+                Self::Functional
+            }
             "動詞" | "形容詞" if p1 == "非自立" => Self::Functional,
-            "名詞" if p1 != "非自立" && p1 != "代名詞" => Self::Noun,
+            "名詞" if matches!(p1, "特殊" | "非自立") && p2 == "助動詞語幹" => {
+                Self::Functional
+            }
+            "名詞" if p1 == "動詞非自立的" => Self::Functional,
+            "名詞"
+                if !matches!(
+                    p1,
+                    "非自立" | "代名詞" | "副詞可能" | "接続詞的" | "ナイ形容詞語幹" | "引用文字列"
+                ) =>
+            {
+                Self::Noun
+            }
             _ => Self::Content,
+        }
+    }
+}
+
+const META_CLASS_MASK: u8 = 0x07;
+const META_BOS_AUX: u8 = 0x08;
+const META_NON_NOUN: u8 = 0x10;
+fn classify_meta(feature: &str) -> u8 {
+    let mut meta = PosClass::classify(feature) as u8;
+    if feature.starts_with("動詞,非自立,") || feature.starts_with("形容詞,非自立,") {
+        meta |= META_BOS_AUX;
+    }
+    if !feature.starts_with("名詞") {
+        meta |= META_NON_NOUN;
+    }
+    meta
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::{META_BOS_AUX, META_CLASS_MASK, META_NON_NOUN, PosClass, classify_meta};
+
+    #[test]
+    fn cached_feature_flags_match_the_original_prefix_checks() {
+        for feature in [
+            "動詞,非自立,*,*,一段,基本形,来る",
+            "形容詞,非自立,*,*,形容詞,基本形,ない",
+            "動詞,自立,*,*,一段,基本形,来る",
+            "名詞,非自立,一般,*,*,*,こと",
+            "名詞,一般,*,*,*,*,*",
+            "",
+        ] {
+            let meta = classify_meta(feature);
+            assert_eq!(meta & META_CLASS_MASK, PosClass::classify(feature) as u8);
+            assert_eq!(
+                meta & META_BOS_AUX != 0,
+                feature.starts_with("動詞,非自立,") || feature.starts_with("形容詞,非自立,")
+            );
+            assert_eq!(meta & META_NON_NOUN != 0, !feature.starts_with("名詞"));
         }
     }
 }
@@ -117,10 +173,14 @@ pub struct Dictionary {
     ent_off: usize,
     ent_count: usize,
     str_off: usize,
+    str_end: usize,
     conn_off: usize,
-    class_off: usize,
-    /// id.def feature strings, when the file has them.
-    features: Vec<Box<str>>,
+    /// Precomputed coarse POS class and feature flags per POS id (`dim` bytes).
+    pos_meta: Box<[u8]>,
+    /// Start of the POS feature section in `map`, or 0 when absent.
+    feat_base: usize,
+    /// Relative byte offsets from `feat_base` for each feature record (`dim + 1` entries).
+    feat_offs: Box<[u32]>,
 }
 
 fn rd_u64(b: &[u8], o: usize) -> u64 {
@@ -143,56 +203,131 @@ impl Dictionary {
         // SAFETY: the dictionary file is treated as read-only and must not be
         // modified while mapped; all offsets are bounds-checked below.
         let map = Arc::new(unsafe { Mmap::map(&file)? });
+        if map.len() as u64 != file.metadata()?.len() {
+            return Err(invalid("dictionary changed while opening"));
+        }
         let b: &[u8] = &map;
         if b.len() < HEADER_LEN || &b[..8] != MAGIC {
             return Err(invalid("not a sweet-ime dictionary"));
         }
         let dim = rd_u32(b, 8) as usize;
         let unk_id = rd_u16(b, 12);
-        let fst_off = rd_u64(b, 16) as usize;
-        let fst_len = rd_u64(b, 24) as usize;
-        let ent_off = rd_u64(b, 32) as usize;
-        let ent_count = rd_u64(b, 40) as usize;
-        let str_off = rd_u64(b, 48) as usize;
-        let str_len = rd_u64(b, 56) as usize;
-        let conn_off = rd_u64(b, 64) as usize;
-        let class_off = conn_off + dim * dim * 2;
-        let end = class_off + dim;
-        if fst_off + fst_len > b.len()
-            || ent_off + ent_count * ENTRY_LEN > b.len()
-            || str_off + str_len > b.len()
-            || end > b.len()
+        if dim > usize::from(u16::MAX) + 1 || usize::from(unk_id) >= dim {
+            return Err(invalid("invalid dictionary POS count or unknown POS id"));
+        }
+        let read_size = |at| {
+            usize::try_from(rd_u64(b, at)).map_err(|_| invalid("dictionary section too large"))
+        };
+        let section_end = |start: usize, count: usize, width: usize| {
+            count
+                .checked_mul(width)
+                .and_then(|len| start.checked_add(len))
+                .filter(|&end| end <= b.len())
+                .ok_or_else(|| invalid("truncated dictionary"))
+        };
+        let fst_off = read_size(16)?;
+        let fst_len = read_size(24)?;
+        let fst_end = section_end(fst_off, fst_len, 1)?;
+        let ent_off = read_size(32)?;
+        let ent_count = read_size(40)?;
+        let ent_end = section_end(ent_off, ent_count, ENTRY_LEN)?;
+        let str_off = read_size(48)?;
+        let str_end = section_end(str_off, read_size(56)?, 1)?;
+        let conn_off = read_size(64)?;
+        let class_off = section_end(conn_off, dim, dim * 2)?;
+        let class_end = section_end(class_off, dim, 1)?;
+        let feat_off = read_size(72)?;
+        if fst_off < HEADER_LEN
+            || ent_off < fst_end
+            || str_off < ent_end
+            || conn_off < str_end
+            || (feat_off != 0 && feat_off < class_end)
         {
-            return Err(invalid("truncated dictionary"));
+            return Err(invalid("overlapping dictionary sections"));
+        }
+        let fst_bytes = &b[fst_off..fst_end];
+        if fst_bytes.len() < 36 {
+            return Err(invalid("truncated dictionary index"));
+        }
+        let version = rd_u64(fst_bytes, 0);
+        let footer = if version >= 3 { 20 } else { 16 };
+        let root = rd_u64(fst_bytes, fst_len - footer + 8);
+        let valid_root = if root == 0 {
+            fst_len == 16 + footer
+        } else {
+            root == (fst_len - footer - 1) as u64
+        };
+        if !valid_root || usize::try_from(rd_u64(fst_bytes, fst_len - footer)).is_err() {
+            return Err(invalid("invalid dictionary index footer"));
         }
         let fst = fst::Map::new(Bytes(map.clone(), fst_off, fst_len))
             .map_err(|e| invalid(&e.to_string()))?;
-        let feat_off = rd_u64(b, 72) as usize;
-        let mut features = Vec::new();
-        if feat_off != 0 {
+        if version >= 3 {
+            fst.as_fst().verify().map_err(|e| invalid(&e.to_string()))?;
+        }
+        let mut pos_meta = Vec::with_capacity(dim);
+        let feat_offs: Box<[u32]> = if feat_off != 0 {
+            let mut offs = Vec::with_capacity(dim + 1);
             let mut o = feat_off;
             for _ in 0..dim {
-                if o + 2 > b.len() {
-                    return Err(invalid("truncated POS features"));
-                }
+                let rel = u32::try_from(o - feat_off)
+                    .map_err(|_| invalid("POS feature section too large"))?;
+                offs.push(rel);
+                let start = section_end(o, 2, 1)?;
                 let n = rd_u16(b, o) as usize;
-                let s = b.get(o + 2..o + 2 + n).ok_or_else(|| invalid("truncated POS features"))?;
-                features.push(std::str::from_utf8(s).map_err(|_| invalid("bad POS feature"))?.into());
-                o += 2 + n;
+                let end = section_end(start, n, 1)?;
+                let feat =
+                    std::str::from_utf8(&b[start..end]).map_err(|_| invalid("bad POS feature"))?;
+                pos_meta.push(classify_meta(feat));
+                o = end;
             }
-        }
-        Ok(Self { map, fst, dim, unk_id, ent_off, ent_count, str_off, conn_off, class_off, features })
+            let end_rel = u32::try_from(o - feat_off)
+                .map_err(|_| invalid("POS feature section too large"))?;
+            offs.push(end_rel);
+            offs.into_boxed_slice()
+        } else {
+            for i in 0..dim {
+                pos_meta.push(PosClass::from_u8(b[class_off + i]) as u8);
+            }
+            Box::new([])
+        };
+        Ok(Self {
+            map,
+            fst,
+            dim,
+            unk_id,
+            ent_off,
+            ent_count,
+            str_off,
+            str_end,
+            conn_off,
+            pos_meta: pos_meta.into_boxed_slice(),
+            feat_base: feat_off,
+            feat_offs,
+        })
     }
 
     /// The POS id whose id.def feature is exactly `feature`, if the
     /// dictionary records features.
     pub fn pos_id(&self, feature: &str) -> Option<u16> {
-        self.features.iter().position(|f| &**f == feature).map(|i| i as u16)
+        if self.feat_offs.is_empty() {
+            return None;
+        }
+        (0..self.dim)
+            .find(|&i| self.feature(i as u16) == Some(feature))
+            .map(|i| i as u16)
     }
 
     /// The id.def feature of a POS id, if the dictionary records features.
+    #[inline]
     pub fn feature(&self, id: u16) -> Option<&str> {
-        self.features.get(usize::from(id)).map(|f| &**f)
+        let i = usize::from(id);
+        if i + 1 >= self.feat_offs.len() {
+            return None;
+        }
+        let start = self.feat_base + self.feat_offs[i] as usize + 2;
+        let end = self.feat_base + self.feat_offs[i + 1] as usize;
+        std::str::from_utf8(&self.map[start..end]).ok()
     }
 
     pub fn pos_count(&self) -> usize {
@@ -211,31 +346,99 @@ impl Dictionary {
     /// left id of the next word.
     #[inline]
     pub fn connection(&self, rid: u16, lid: u16) -> i32 {
-        let o = self.conn_off + (rid as usize * self.dim + lid as usize) * 2;
-        i16::from_le_bytes([self.map[o], self.map[o + 1]]) as i32
+        let (row, col) = (usize::from(rid), usize::from(lid));
+        if row >= self.dim || col >= self.dim {
+            return 0;
+        }
+        let Some(o) = row
+            .checked_mul(self.dim)
+            .and_then(|n| n.checked_add(col))
+            .and_then(|n| n.checked_mul(2))
+            .and_then(|n| n.checked_add(self.conn_off))
+        else {
+            return 0;
+        };
+        self.map
+            .get(o..o + 2)
+            .map_or(0, |b| i16::from_le_bytes([b[0], b[1]]) as i32)
+    }
+
+    /// Contiguous connection-cost row for `rid` on little-endian platforms when
+    /// properly aligned, enabling cache-friendly inner loops over `lid`.
+    #[inline]
+    pub(crate) fn connection_row_le(&self, rid: u16) -> Option<&[i16]> {
+        #[cfg(target_endian = "little")]
+        {
+            let start = self.conn_off + rid as usize * self.dim * 2;
+            let bytes = self.map.get(start..start + self.dim * 2)?;
+            if (bytes.as_ptr() as usize) % std::mem::align_of::<i16>() == 0 {
+                // SAFETY: length is `self.dim * 2` bytes, pointer is aligned to `i16`,
+                // and target endianness matches the little-endian dictionary layout.
+                return Some(unsafe {
+                    std::slice::from_raw_parts(bytes.as_ptr() as *const i16, self.dim)
+                });
+            }
+        }
+        None
     }
 
     #[inline]
     pub fn pos_class(&self, id: u16) -> PosClass {
-        PosClass::from_u8(self.map[self.class_off + id as usize])
+        self.pos_meta
+            .get(id as usize)
+            .map_or(PosClass::Content, |m| {
+                PosClass::from_u8(m & META_CLASS_MASK)
+            })
+    }
+
+    #[inline]
+    pub(crate) fn is_bos_auxiliary(&self, id: u16) -> bool {
+        self.pos_meta
+            .get(id as usize)
+            .is_some_and(|m| m & META_BOS_AUX != 0)
+    }
+
+    #[inline]
+    pub(crate) fn is_known_non_noun(&self, id: u16) -> bool {
+        self.pos_meta
+            .get(id as usize)
+            .is_some_and(|m| m & META_NON_NOUN != 0)
+    }
+
+    fn entry_range(&self, packed: u64) -> Option<std::ops::Range<usize>> {
+        let first = usize::try_from(packed >> 24).ok()?;
+        let count = (packed & 0xff_ffff) as usize;
+        let end = first.checked_add(count)?;
+        (end <= self.ent_count).then_some(first..end)
     }
 
     fn entries(&self, packed: u64) -> impl Iterator<Item = Entry<'_>> {
-        let first = (packed >> 24) as usize;
-        let count = (packed & 0xff_ffff) as usize;
         let b: &[u8] = &self.map;
-        (first..first + count).map(move |i| {
-            let o = self.ent_off + i * ENTRY_LEN;
-            let slen = rd_u16(b, o + 6) as usize;
-            let soff = self.str_off + rd_u32(b, o + 8) as usize;
-            Entry {
-                lid: rd_u16(b, o),
-                rid: rd_u16(b, o + 2),
-                cost: rd_u16(b, o + 4) as i16,
-                // Surfaces are validated UTF-8 at build time.
-                surface: std::str::from_utf8(&b[soff..soff + slen]).unwrap_or(""),
-            }
-        })
+        let str_bytes = &b[self.str_off..self.str_end];
+        self.entry_range(packed)
+            .into_iter()
+            .flatten()
+            .filter_map(move |i| {
+                let o = self.ent_off + i * ENTRY_LEN;
+                let lid = rd_u16(b, o);
+                let rid = rd_u16(b, o + 2);
+                if usize::from(lid) >= self.dim || usize::from(rid) >= self.dim {
+                    return None;
+                }
+                let slen = rd_u16(b, o + 6) as usize;
+                let soff = rd_u32(b, o + 8) as usize;
+                let end = soff.checked_add(slen)?;
+                // Validate each surface instead of trusting the whole table once:
+                // a file changed while mapped must not yield an invalid `&str`,
+                // and this stays O(surface) rather than O(table).
+                let surface = std::str::from_utf8(str_bytes.get(soff..end)?).ok()?;
+                Some(Entry {
+                    lid,
+                    rid,
+                    cost: rd_u16(b, o + 4) as i16,
+                    surface,
+                })
+            })
     }
 
     /// All words whose reading is exactly `reading`.
@@ -246,6 +449,53 @@ impl Dictionary {
         }
     }
 
+    pub(crate) fn lookup_entries<'a>(
+        &'a self,
+        reading: &str,
+    ) -> impl Iterator<Item = Entry<'a>> + use<'a> {
+        self.fst
+            .get(reading)
+            .into_iter()
+            .flat_map(|v| self.entries(v))
+    }
+
+    /// Calls `f(reading_len_bytes, lid, rid, cost)` for every word whose
+    /// reading is a prefix of `text` and longer than `skip` bytes, without
+    /// decoding surface strings. Returns how many bytes of `text` the search
+    /// read: no reading starts with `text[..n + 1]`, if `n < text.len()`.
+    pub(crate) fn common_prefix_costs_after(
+        &self,
+        text: &str,
+        skip: usize,
+        mut f: impl FnMut(usize, u16, u16, i16),
+    ) -> usize {
+        let fst = self.fst.as_fst();
+        let mut node = fst.root();
+        let mut out = Output::zero();
+        let b: &[u8] = &self.map;
+        for (i, &byte) in text.as_bytes().iter().enumerate() {
+            let Some(ti) = node.find_input(byte) else {
+                return i;
+            };
+            let t = node.transition(ti);
+            out = out.cat(t.out);
+            node = fst.node(t.addr);
+            if node.is_final() && i + 1 > skip && text.is_char_boundary(i + 1) {
+                let packed = out.cat(node.final_output()).value();
+                let len = i + 1;
+                for idx in self.entry_range(packed).into_iter().flatten() {
+                    let o = self.ent_off + idx * ENTRY_LEN;
+                    let lid = rd_u16(b, o);
+                    let rid = rd_u16(b, o + 2);
+                    if usize::from(lid) < self.dim && usize::from(rid) < self.dim {
+                        f(len, lid, rid, rd_u16(b, o + 4) as i16);
+                    }
+                }
+            }
+        }
+        text.len()
+    }
+
     /// Calls `f(reading_len_bytes, entry)` for every word whose reading is a
     /// prefix of `text`.
     pub fn common_prefix<'s>(&'s self, text: &str, mut f: impl FnMut(usize, Entry<'s>)) {
@@ -253,11 +503,13 @@ impl Dictionary {
         let mut node = fst.root();
         let mut out = Output::zero();
         for (i, &byte) in text.as_bytes().iter().enumerate() {
-            let Some(ti) = node.find_input(byte) else { return };
+            let Some(ti) = node.find_input(byte) else {
+                return;
+            };
             let t = node.transition(ti);
             out = out.cat(t.out);
             node = fst.node(t.addr);
-            if node.is_final() {
+            if node.is_final() && text.is_char_boundary(i + 1) {
                 let packed = out.cat(node.final_output()).value();
                 for e in self.entries(packed) {
                     f(i + 1, e);
@@ -282,15 +534,129 @@ impl Dictionary {
         limit: usize,
         mut visit: impl FnMut(&str, Entry<'s>),
     ) {
+        self.scan_predictions(prefix, false, limit, |reading, entry| {
+            visit(reading, entry);
+            true
+        });
+    }
+
+    fn scan_predictions<'s>(
+        &'s self,
+        prefix: &str,
+        strictly_longer: bool,
+        limit: usize,
+        mut visit: impl FnMut(&str, Entry<'s>) -> bool,
+    ) {
         use fst::{IntoStreamer, Streamer};
-        let mut upper = prefix.as_bytes().to_vec();
+        if limit == 0 {
+            return;
+        }
+        let mut upper = Vec::with_capacity(prefix.len() + 1);
+        upper.extend_from_slice(prefix.as_bytes());
         upper.push(0xff);
-        let mut stream = self.fst.range().ge(prefix).lt(upper).into_stream();
+        let range = self.fst.range();
+        let mut stream = if strictly_longer {
+            range.gt(prefix).lt(upper).into_stream()
+        } else {
+            range.ge(prefix).lt(upper).into_stream()
+        };
         let mut n = 0;
         while let Some((k, v)) = stream.next() {
-            let reading = String::from_utf8_lossy(k);
-            for e in self.entries(v) {
-                visit(&reading, e);
+            match std::str::from_utf8(k) {
+                Ok(reading) => {
+                    for e in self.entries(v) {
+                        if !visit(reading, e) {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => {
+                    let reading = String::from_utf8_lossy(k);
+                    for e in self.entries(v) {
+                        if !visit(&reading, e) {
+                            break;
+                        }
+                    }
+                }
+            }
+            n += 1;
+            if n >= limit {
+                break;
+            }
+        }
+    }
+}
+
+/// A dictionary entry whose surface is UTF-8 validated on demand.
+#[derive(Clone, Copy)]
+pub(crate) struct LazyEntry<'a> {
+    pub lid: u16,
+    pub rid: u16,
+    pub cost: i16,
+    surface_bytes: &'a [u8],
+}
+
+impl<'a> LazyEntry<'a> {
+    #[inline]
+    pub fn surface(self) -> Option<&'a str> {
+        std::str::from_utf8(self.surface_bytes).ok()
+    }
+}
+
+/// Visits dictionary words strictly longer than `prefix` (up to `limit`
+/// distinct readings), deferring surface UTF-8 validation until needed.
+/// `visit` receives `(extra_chars, entry)`; returning `false` skips remaining
+/// (higher-cost) homophones of the current reading.
+impl Dictionary {
+    pub(crate) fn for_each_completion_lazy<'s>(
+        &'s self,
+        prefix: &str,
+        limit: usize,
+        mut visit: impl FnMut(usize, LazyEntry<'s>) -> bool,
+    ) {
+        use fst::{IntoStreamer, Streamer};
+        if limit == 0 {
+            return;
+        }
+        let mut upper = Vec::with_capacity(prefix.len() + 1);
+        upper.extend_from_slice(prefix.as_bytes());
+        upper.push(0xff);
+        let mut stream = self.fst.range().gt(prefix).lt(upper).into_stream();
+        let b: &'s [u8] = &self.map;
+        let str_bytes = &b[self.str_off..self.str_end];
+        let mut n = 0;
+        while let Some((k, v)) = stream.next() {
+            // Dictionary keys are valid UTF-8; counting non-continuation bytes
+            // matches `chars().count()` without re-validating every key.
+            let extra_chars = k
+                .get(prefix.len()..)
+                .map_or(0, |tail| tail.iter().filter(|&&byte| (byte & 0xc0) != 0x80).count());
+            if let Some(range) = self.entry_range(v) {
+                for i in range {
+                    let o = self.ent_off + i * ENTRY_LEN;
+                    let lid = rd_u16(b, o);
+                    let rid = rd_u16(b, o + 2);
+                    if usize::from(lid) >= self.dim || usize::from(rid) >= self.dim {
+                        continue;
+                    }
+                    let slen = rd_u16(b, o + 6) as usize;
+                    let soff = rd_u32(b, o + 8) as usize;
+                    let Some(end) = soff.checked_add(slen) else {
+                        continue;
+                    };
+                    let Some(surface_bytes) = str_bytes.get(soff..end) else {
+                        continue;
+                    };
+                    let entry = LazyEntry {
+                        lid,
+                        rid,
+                        cost: rd_u16(b, o + 4) as i16,
+                        surface_bytes,
+                    };
+                    if !visit(extra_chars, entry) {
+                        break;
+                    }
+                }
             }
             n += 1;
             if n >= limit {
@@ -320,9 +686,14 @@ pub fn build(
         .unwrap_or(0) as u16;
 
     entries.sort_by(|a, b| {
-        a.reading.as_bytes().cmp(b.reading.as_bytes()).then(a.cost.cmp(&b.cost))
+        a.reading
+            .as_bytes()
+            .cmp(b.reading.as_bytes())
+            .then(a.cost.cmp(&b.cost))
     });
-    entries.dedup_by(|a, b| a.reading == b.reading && a.surface == b.surface && a.lid == b.lid && a.rid == b.rid);
+    entries.dedup_by(|a, b| {
+        a.reading == b.reading && a.surface == b.surface && a.lid == b.lid && a.rid == b.rid
+    });
 
     let mut strings: Vec<u8> = Vec::new();
     let mut string_ids: std::collections::HashMap<String, u32> = Default::default();
@@ -340,7 +711,10 @@ pub fn build(
             return Err(invalid("too many homophones"));
         }
         builder
-            .insert(entries[i].reading.as_bytes(), ((i as u64) << 24) | count as u64)
+            .insert(
+                entries[i].reading.as_bytes(),
+                ((i as u64) << 24) | count as u64,
+            )
             .map_err(|e| invalid(&e.to_string()))?;
         for e in &entries[i..j] {
             let off = *string_ids.entry(e.surface.clone()).or_insert_with(|| {

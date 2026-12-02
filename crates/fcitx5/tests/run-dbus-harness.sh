@@ -16,6 +16,18 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 mkdir -p "$tmp/config/fcitx5" "$tmp/data"
+mkdir -p "$tmp/config/sweet-ime"
+cat > "$tmp/config/sweet-ime/keymap.txt" <<KEYMAP
+#! version 3
+Kanji ime_toggle
+LeftAlt ime_off
+RightAlt ime_on
+Enter commit
+Escape cancel
+Space convert
+Tab suggest
+F7 katakana
+KEYMAP
 cat > "$tmp/config/fcitx5/profile" <<PROFILE
 [Groups/0]
 Name=Default
@@ -35,6 +47,8 @@ Layout=
 PROFILE
 
 export XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data"
+# The addon would start the settings app to check GitHub for updates.
+export SWEET_NO_UPDATE_CHECK=1
 export FCITX_ADDON_DIRS="$pkg/lib/fcitx5${FCITX_ADDON_DIRS:+:$FCITX_ADDON_DIRS}"
 export XDG_DATA_DIRS="$pkg/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 unset WAYLAND_DISPLAY DISPLAY
@@ -44,7 +58,9 @@ if [ -n "${SWEET_TEST_DBUS_CONFIG:-}" ]; then
     set -- "--config-file=$SWEET_TEST_DBUS_CONFIG"
 fi
 dbus-run-session "$@" -- sh -c '
-    fcitx5 --disable=wayland,waylandim,xim,kimpanel,notificationitem,classicui >"$1/fcitx5.log" 2>&1 &
+    # kimpanel stays idle until the harness takes over org.kde.impanel to
+    # read the status area menu at the end.
+    fcitx5 --disable=wayland,waylandim,xim,notificationitem,classicui >"$1/fcitx5.log" 2>&1 &
     pid=$!
     python3 "$2/dbus_harness.py"
     status=$?

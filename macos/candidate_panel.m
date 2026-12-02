@@ -30,16 +30,24 @@ static CGFloat LinearColorComponent(CGFloat component) {
 }
 
 static NSColor *SelectionTextColor(NSColor *background) {
+    static NSColor *cachedBackground = nil;
+    static NSColor *cachedTextColor = nil;
+    if (cachedBackground && [background isEqual:cachedBackground]) {
+        return cachedTextColor;
+    }
     NSColor *rgb = [background colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
     if (!rgb) return NSColor.whiteColor;
     CGFloat luminance = 0.2126 * LinearColorComponent(rgb.redComponent) +
                         0.7152 * LinearColorComponent(rgb.greenComponent) +
                         0.0722 * LinearColorComponent(rgb.blueComponent);
-    return luminance > 0.179 ? NSColor.blackColor : NSColor.whiteColor;
+    cachedBackground = background;
+    cachedTextColor = luminance > 0.179 ? NSColor.blackColor : NSColor.whiteColor;
+    return cachedTextColor;
 }
 
 @interface SweetCandidateRow : NSButton
 @property(nonatomic) BOOL highlightedCandidate;
+@property(nonatomic) CGFloat cachedLineHeight;
 @end
 
 @implementation SweetCandidateRow
@@ -70,7 +78,7 @@ static NSColor *SelectionTextColor(NSColor *background) {
     }
     NSMutableAttributedString *title = [self.attributedTitle mutableCopy];
     [title addAttribute:NSForegroundColorAttributeName value:textColor range:NSMakeRange(0, title.length)];
-    CGFloat height = ceil(title.size.height) + 1;
+    CGFloat height = self.cachedLineHeight > 0 ? self.cachedLineHeight : ceil(title.size.height) + 1;
     NSRect text = NSInsetRect(self.bounds, 5, 0);
     text.origin.y = floor(NSMidY(self.bounds) - height / 2);
     text.size.height = height;
@@ -92,10 +100,13 @@ static NSColor *SelectionTextColor(NSColor *background) {
 @implementation SweetCandidatePanel {
     void (^_selection)(NSUInteger);
     NSArray<NSString *> *_candidates;
+    NSMutableArray<SweetCandidateRow *> *_rowPool;
     NSArray<SweetCandidateRow *> *_rows;
     NSFont *_font;
     CGFloat _preferredWidth;
+    CGFloat _lineHeight;
     NSParagraphStyle *_titleStyle;
+    NSDictionary<NSAttributedStringKey, id> *_titleAttributes;
     NSUInteger _selectedRow;
 }
 
@@ -105,10 +116,13 @@ static NSColor *SelectionTextColor(NSColor *background) {
                              backing:NSBackingStoreBuffered defer:YES];
     if (self) {
         _selection = [selection copy];
+        _rowPool = [NSMutableArray arrayWithCapacity:9];
         _font = [NSFont systemFontOfSize:14];
         NSMutableParagraphStyle *titleStyle = [[NSMutableParagraphStyle alloc] init];
         titleStyle.lineBreakMode = NSLineBreakByTruncatingTail;
         _titleStyle = titleStyle;
+        _titleAttributes = @{NSFontAttributeName: _font, NSParagraphStyleAttributeName: _titleStyle};
+        _lineHeight = ceil([@"あ" sizeWithAttributes:_titleAttributes].height) + 1;
         _selectedRow = NSNotFound;
         self.level = NSStatusWindowLevel;
         self.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
@@ -166,24 +180,37 @@ static NSColor *SelectionTextColor(NSColor *background) {
     }
     BOOL changed = ![_candidates isEqualToArray:candidates];
     if (changed) {
-        for (NSView *row in _rows) [row removeFromSuperview];
+        NSUInteger oldCount = _rows.count;
+        NSUInteger newCount = candidates.count;
+        for (NSUInteger i = newCount; i < oldCount; i++) {
+            [_rows[i] removeFromSuperview];
+        }
         _candidates = [candidates copy];
-        NSMutableArray<SweetCandidateRow *> *rows = [NSMutableArray arrayWithCapacity:candidates.count];
+        NSMutableArray<SweetCandidateRow *> *rows = [NSMutableArray arrayWithCapacity:newCount];
         _preferredWidth = 0;
-        for (NSUInteger i = 0; i < candidates.count; i++) {
-            SweetCandidateRow *row = [[SweetCandidateRow alloc] initWithFrame:NSZeroRect];
+        for (NSUInteger i = 0; i < newCount; i++) {
+            SweetCandidateRow *row;
+            if (i < _rowPool.count) {
+                row = _rowPool[i];
+            } else {
+                row = [[SweetCandidateRow alloc] initWithFrame:NSZeroRect];
+                row.bordered = NO;
+                row.tag = (NSInteger)i;
+                row.target = self;
+                row.action = @selector(choose:);
+                row.cachedLineHeight = _lineHeight;
+                [_rowPool addObject:row];
+            }
             NSString *title = [NSString stringWithFormat:@"%lu.  %@", (unsigned long)i + 1, candidates[i]];
             row.attributedTitle = [[NSAttributedString alloc] initWithString:title
-                attributes:@{NSFontAttributeName: _font, NSParagraphStyleAttributeName: _titleStyle}];
-            row.bordered = NO;
-            row.tag = (NSInteger)i;
-            row.target = self;
-            row.action = @selector(choose:);
+                attributes:_titleAttributes];
 #ifndef SWEET_MAVERICKS
             if (@available(macOS 10.10, *)) [row setAccessibilityLabel:candidates[i]];
 #endif
             _preferredWidth = MAX(_preferredWidth, ceil(row.attributedTitle.size.width) + 20);
-            [self.contentView addSubview:row];
+            if (!row.superview) {
+                [self.contentView addSubview:row];
+            }
             [rows addObject:row];
         }
         _rows = rows;
@@ -192,11 +219,16 @@ static NSColor *SelectionTextColor(NSColor *background) {
 #endif
     }
     NSRect frame = SweetCandidatePanelFrame(candidates.count, _preferredWidth, anchor, screen.visibleFrame);
-    [self setFrame:frame display:NO];
+    BOOL frameChanged = !NSEqualRects(self.frame, frame);
+    if (frameChanged) {
+        [self setFrame:frame display:NO];
+    }
     for (NSUInteger i = 0; i < _rows.count; i++) {
         SweetCandidateRow *row = _rows[i];
-        row.frame = NSMakeRect(Padding, NSHeight(frame) - Padding - (i + 1) * RowHeight,
-                               NSWidth(frame) - 2 * Padding, RowHeight);
+        if (changed || frameChanged) {
+            row.frame = NSMakeRect(Padding, NSHeight(frame) - Padding - (i + 1) * RowHeight,
+                                   NSWidth(frame) - 2 * Padding, RowHeight);
+        }
         BOOL highlight = i == selected;
         if (changed || row.highlightedCandidate != highlight) {
             row.highlightedCandidate = highlight;
@@ -220,7 +252,9 @@ static NSColor *SelectionTextColor(NSColor *background) {
 }
 
 - (void)hide {
-    [self orderOut:nil];
+    if (self.visible) {
+        [self orderOut:nil];
+    }
 }
 
 @end

@@ -3,7 +3,6 @@
 //! those readings back their word, also inside a sentence ("githubni" ->
 //! GitHubに).
 
-use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::dict::{TECH_TERMS, VRCHAT_TERMS};
@@ -28,19 +27,44 @@ pub fn spellings() -> impl Iterator<Item = (&'static str, Option<&'static str>)>
 /// katakana and the spelling for a hiragana reading of the katakana. The
 /// katakana comes first among the candidates, then the spelling.
 pub fn katakana_name(reading: &str) -> Option<(&'static str, &'static str)> {
-    static NAMES: OnceLock<HashMap<String, (&'static str, &'static str)>> = OnceLock::new();
-    NAMES
-        .get_or_init(|| {
-            let mut names = HashMap::new();
-            for line in ENGLISH_WORDS.lines().filter(|line| !line.starts_with('#')) {
-                if let Some((spelling, kana)) = line.split_once('\t').filter(|(_, kana)| !kana.is_empty()) {
-                    names.entry(to_hiragana(kana)).or_insert((kana, spelling));
-                }
+    struct Names {
+        arena: Box<str>,
+        entries: Box<[(u32, u16, &'static str, &'static str)]>,
+    }
+    static NAMES: OnceLock<Names> = OnceLock::new();
+    let names = NAMES.get_or_init(|| {
+        let mut pairs: Vec<(String, &'static str, &'static str)> = Vec::new();
+        for line in ENGLISH_WORDS.lines().filter(|line| !line.starts_with('#')) {
+            if let Some((spelling, kana)) = line.split_once('\t').filter(|(_, kana)| !kana.is_empty()) {
+                pairs.push((to_hiragana(kana), kana, spelling));
             }
-            names
+        }
+        // Stable sort + dedup keeps the first occurrence in file order.
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        pairs.dedup_by(|a, b| a.0 == b.0);
+        let mut arena = String::with_capacity(pairs.iter().map(|p| p.0.len()).sum());
+        let mut entries = Vec::with_capacity(pairs.len());
+        for (hira, kana, spelling) in pairs {
+            let off = arena.len() as u32;
+            let len = hira.len() as u16;
+            arena.push_str(&hira);
+            entries.push((off, len, kana, spelling));
+        }
+        Names {
+            arena: arena.into_boxed_str(),
+            entries: entries.into_boxed_slice(),
+        }
+    });
+    names
+        .entries
+        .binary_search_by(|&(off, len, ..)| {
+            names.arena[off as usize..off as usize + len as usize].cmp(reading)
         })
-        .get(reading)
-        .copied()
+        .ok()
+        .map(|i| {
+            let (.., kana, spelling) = names.entries[i];
+            (kana, spelling)
+        })
 }
 
 fn to_hiragana(katakana: &str) -> String {
@@ -183,16 +207,77 @@ pub fn romaji_readings() -> &'static [(String, &'static str)] {
     READINGS.get_or_init(|| word_keys::bundled_readings(spellings()))
 }
 
+pub(crate) struct RomajiReadingIndex {
+    entries: Box<[(&'static str, &'static str)]>,
+    pub(crate) max_len: usize,
+}
+
+impl RomajiReadingIndex {
+    #[inline]
+    pub(crate) fn lookup_all(&self, reading: &str) -> &[(&'static str, &'static str)] {
+        if reading.len() > self.max_len {
+            return &[];
+        }
+        let lo = self.entries.partition_point(|&(r, _)| r < reading);
+        if self.entries.get(lo).map(|&(r, _)| r) != Some(reading) {
+            return &[];
+        }
+        let mut hi = lo + 1;
+        while hi < self.entries.len() && self.entries[hi].0 == reading {
+            hi += 1;
+        }
+        &self.entries[lo..hi]
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, reading: &str) -> Option<&'static str> {
+        self.lookup_all(reading).first().map(|&(_, s)| s)
+    }
+
+    #[inline]
+    pub(crate) fn contains_pair(&self, reading: &str, surface: &str) -> bool {
+        self.lookup_all(reading).iter().any(|&(_, s)| s == surface)
+    }
+}
+
+pub(crate) fn romaji_reading_index() -> &'static RomajiReadingIndex {
+    static INDEX: OnceLock<RomajiReadingIndex> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut entries: Vec<(&'static str, &'static str)> = romaji_readings()
+            .iter()
+            .map(|(r, s)| (r.as_str(), *s))
+            .collect();
+        let max_len = entries.iter().map(|(r, _)| r.len()).max().unwrap_or(0);
+        entries.sort_by_key(|&(r, _)| r);
+        RomajiReadingIndex {
+            entries: entries.into_boxed_slice(),
+            max_len,
+        }
+    })
+}
+
 /// A registered spelling adjacent to kana should be converted as part of
 /// the sentence, even if the entire sequence could be an unlisted word.
 pub(crate) fn has_bundled_part(text: &str) -> bool {
     let kana = |ch: char| ('ぁ'..='ゖ').contains(&ch);
     let adjoins_kana =
         |start: usize, end: usize| text[..start].ends_with(kana) || text[end..].starts_with(kana);
-    romaji_readings().iter().any(|(reading, _)| {
-        text.match_indices(reading.as_str())
-            .any(|(start, found)| adjoins_kana(start, start + found.len()))
-    }) || marked_spelling_matches(text).any(|(start, end, _)| adjoins_kana(start, end))
+    if text.bytes().any(|b| b.is_ascii_alphabetic()) {
+        let idx = romaji_reading_index();
+        for (start, _) in text.char_indices() {
+            let rest = &text[start..];
+            for (i, c) in rest.char_indices() {
+                let len = i + c.len_utf8();
+                if len > idx.max_len {
+                    break;
+                }
+                if !idx.lookup_all(&rest[..len]).is_empty() && adjoins_kana(start, start + len) {
+                    return true;
+                }
+            }
+        }
+    }
+    marked_spelling_matches(text).any(|(start, end, _)| adjoins_kana(start, end))
 }
 
 fn marked_spellings() -> &'static [(String, &'static str)] {
@@ -326,7 +411,7 @@ pub fn split_words(raw: &str, reading: &str) -> Vec<(String, String)> {
             let (from, to) = (chars[start].0, chars.get(end).map_or(reading.len(), |c| c.0));
             let span = &reading[from..to];
             // Bundled and listed words already convert with their spelling.
-            let known = romaji_readings().iter().any(|(r, _)| r == span) || word_index().get(span).is_some();
+            let known = romaji_reading_index().get(span).is_some() || word_index().get(span).is_some();
             if let Some(keys) = keys_for(raw, &reading[..from], &reading[..to]).filter(|_| !known) {
                 out.push((span.to_string(), keys));
             }
@@ -519,30 +604,60 @@ pub fn covers_letters(reading: &str, listed: bool) -> bool {
         return false;
     }
     let index = word_index();
+    let bundled = romaji_reading_index();
+    let max_scan = if listed {
+        bundled.max_len.max(index.max_len)
+    } else {
+        bundled.max_len
+    };
     let mut covered = vec![false; reading.len()];
     let mut mark = |start: usize, len: usize| {
         covered[start..start + len]
             .iter_mut()
             .for_each(|c| *c = true)
     };
-    for (r, _) in romaji_readings() {
-        for (start, _) in reading.match_indices(r.as_str()) {
-            mark(start, r.len());
+    for (start, _) in reading.char_indices() {
+        let rest = &reading[start..];
+        let mut has_ascii = false;
+        for (i, c) in rest.char_indices() {
+            let end = i + c.len_utf8();
+            if end > max_scan {
+                break;
+            }
+            if c.is_ascii_alphabetic() {
+                has_ascii = true;
+            }
+            if !has_ascii {
+                continue;
+            }
+            let sub = &rest[..end];
+            if bundled.get(sub).is_some() || (listed && index.get(sub).is_some()) {
+                mark(start, end);
+            }
         }
     }
     for (start, end, _) in marked_spelling_matches(reading) {
         mark(start, end - start);
     }
-    if listed {
-        for (start, _) in reading.char_indices() {
-            let rest = &reading[start..];
-            for (i, c) in rest.char_indices() {
-                let end = i + c.len_utf8();
-                if end > index.max_len {
+    for (merged, suffix_ch) in [("しゃ", 's'), ("ちゃ", 'c')] {
+        if !reading.contains(merged) {
+            continue;
+        }
+        let max_stem = max_scan.max(32);
+        let mut probe = String::new();
+        for (pos, _) in reading.match_indices(merged) {
+            let prefix = &reading[..pos];
+            for (start, _) in prefix.char_indices().rev() {
+                if pos - start > max_stem {
                     break;
                 }
-                if index.get(&rest[..end]).is_some() {
-                    mark(start, end);
+                probe.clear();
+                probe.push_str(&prefix[start..]);
+                probe.push(suffix_ch);
+                let matched =
+                    bundled.get(&probe).is_some() || (listed && index.get(&probe).is_some());
+                if matched {
+                    mark(start, pos - start);
                 }
             }
         }
@@ -553,20 +668,59 @@ pub fn covers_letters(reading: &str, listed: bool) -> bool {
         .all(|(b, c)| !b.is_ascii_alphabetic() || *c)
 }
 
+/// Whether `text` ends with a suffix that can match [`is_spelling`] with at
+/// least one ASCII letter. Used to avoid a full conversion on pending consonant
+/// keystrokes that cannot complete an English spelling.
+pub fn has_spelling_suffix(text: &str, listed: bool) -> bool {
+    if !text.bytes().any(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    let bundled = romaji_reading_index();
+    let index = word_index();
+    let max_scan = if listed {
+        bundled.max_len.max(index.max_len)
+    } else {
+        bundled.max_len
+    };
+    let mut has_ascii = false;
+    for (start, c) in text.char_indices().rev() {
+        let len = text.len() - start;
+        if len > max_scan {
+            break;
+        }
+        if c.is_ascii_alphabetic() {
+            has_ascii = true;
+        }
+        if !has_ascii {
+            continue;
+        }
+        let sub = &text[start..];
+        if bundled.get(sub).is_some() || (listed && index.get(sub).is_some()) {
+            return true;
+        }
+    }
+    marked_spellings()
+        .iter()
+        .any(|(r, _)| text.ends_with(r.as_str()))
+        || kana_spelled_readings()
+            .iter()
+            .any(|(r, _)| text.ends_with(r.as_str()))
+}
+
 /// Whether `surface` is a bundled spelling or listed word typed as
 /// `reading` (for keeping such words when reranking).
 pub fn is_spelling(reading: &str, surface: &str) -> bool {
-    word_index().get(reading) == Some(surface)
-        || romaji_readings()
-            .iter()
-            .any(|(r, s)| r == reading && *s == surface)
+    let has_letters = reading.bytes().any(|b| b.is_ascii_alphabetic());
+    // The word index and bundled lists yield ASCII spellings. Only the
+    // loanword rule can protect a non-ASCII surface.
+    if !surface.is_ascii() {
+        return has_letters && surface.chars().all(|c| matches!(c, 'ァ'..='ヺ' | 'ー'));
+    }
+    (has_letters
+        && (word_index().get(reading) == Some(surface)
+            || romaji_reading_index().contains_pair(reading, surface)))
         || marked_spellings().iter().any(|(r, s)| r == reading && *s == surface)
         || kana_spelled_readings().iter().any(|(r, s)| r == reading && *s == surface)
-        // A listed word's loanword (てst -> テスト): only these put katakana
-        // over letters.
-        || (reading.bytes().any(|b| b.is_ascii_alphabetic())
-            && !surface.is_empty()
-            && surface.chars().all(|c| matches!(c, 'ァ'..='ヺ' | 'ー')))
 }
 
 /// Whether `surface` is the English word typed as `reading`: ASCII

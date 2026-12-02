@@ -3,10 +3,16 @@ description: 新機能・改善を提案する
 title: "[Feature] "
 labels: ["enhancement"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        ※ 1 つの Issue には 1 つの問題だけを書いてください。別の問題は既存の Issue に追記せず、新しい Issue にしてください（[Issue のルール](https://github.com/frost-1256/sweet-ime/blob/main/CONTRIBUTING.ja.md#issue-を作る)）。
   - type: dropdown
     id: platform
     attributes:
       label: 対象プラットフォーム
+      description: 当てはまるものをすべて選んでください。
+      multiple: true
       options:
         - 全プラットフォーム
         - Windows

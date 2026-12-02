@@ -245,11 +245,11 @@ final class Icons {
 
     /** An open arrow head at (x, y) pointing right (dir 1) or left (-1). */
     private void arrowHead(Canvas c, float x, float y, int dir) {
-        Path p = new Path();
-        p.moveTo(x - 5 * dir, y - 5);
-        p.lineTo(x, y);
-        p.lineTo(x - 5 * dir, y + 5);
-        c.drawPath(p, stroke);
+        path.reset();
+        path.moveTo(x - 5 * dir, y - 5);
+        path.lineTo(x, y);
+        path.lineTo(x - 5 * dir, y + 5);
+        c.drawPath(path, stroke);
     }
 
     /** Adds a four-pointed star centered at (x, y) to the path. */

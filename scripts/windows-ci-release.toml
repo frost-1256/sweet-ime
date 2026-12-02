@@ -1,0 +1,11 @@
+# The Windows installer does not distribute PDB files. Keep third-party
+# dependencies on the workspace release profile so they reuse the Rust cache.
+[profile.release.package]
+sweet-dictc.debug = 0
+sweet-engine.debug = 0
+sweet-installer.debug = 0
+sweet-settings.debug = 0
+sweet-tsf.debug = 0
+sweet-tsf-shim.debug = 0
+sweet-ui.debug = 0
+sweet-zenz.debug = 0

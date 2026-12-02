@@ -1,35 +1,142 @@
 //! InputMethodKit bridge. The controller owns a context and calls it on the
 //! main thread. Only the shared engine's live conversion runs in the worker.
 
-use std::ffi::{CStr, CString, c_char};
-use std::sync::OnceLock;
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::json;
-use sweet_engine::keymap::{Action, Chord, Keymap};
+use sweet_engine::keymap::{Action, Chord, Keymap, ModifierTap};
 use sweet_engine::live::LiveConversionWorker;
 use sweet_engine::simeji;
-use sweet_engine::{CandidateList, Converter, Dictionary, Key, ListKind, Session, SpanAttr, paths};
+use sweet_engine::{
+    CandidateList, Converter, Dictionary, Key, ListKind, Options, Session, SpanAttr, paths,
+};
 
 static CONVERTER: OnceLock<Converter> = OnceLock::new();
 static LIVE: LiveConversionWorker = LiveConversionWorker::new();
+
+struct CachedSettings {
+    stamp: [Option<SystemTime>; 3],
+    checked_at: Instant,
+    options: Options,
+    keymap: Keymap,
+}
+
+static SETTINGS_CACHE: OnceLock<Mutex<Option<CachedSettings>>> = OnceLock::new();
+
+fn settings_stamp() -> [Option<SystemTime>; 3] {
+    [
+        paths::modified(paths::config_file()),
+        paths::modified(paths::keymap_file()),
+        paths::modified(paths::romaji_table_file()),
+    ]
+}
+
+fn load_cached_settings(converter: &Converter) -> (Options, Keymap) {
+    let cache = SETTINGS_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if let Some(entry) = guard.as_mut() {
+        if now.saturating_duration_since(entry.checked_at) < Duration::from_millis(500) {
+            return (entry.options, entry.keymap.clone());
+        }
+        entry.checked_at = now;
+        let stamp = settings_stamp();
+        if stamp == entry.stamp {
+            return (entry.options, entry.keymap.clone());
+        }
+        let options = paths::load_options();
+        converter.apply_options(&options);
+        let keymap = paths::load_keymap();
+        paths::apply_romaji_table();
+        entry.stamp = stamp;
+        entry.options = options;
+        entry.keymap = keymap.clone();
+        return (options, keymap);
+    }
+    let stamp = settings_stamp();
+    let options = paths::load_options();
+    converter.apply_options(&options);
+    let keymap = paths::load_keymap();
+    paths::apply_romaji_table();
+    *guard = Some(CachedSettings {
+        stamp,
+        checked_at: now,
+        options,
+        keymap: keymap.clone(),
+    });
+    (options, keymap)
+}
+
+/// Saves the private mode setting and applies it to every context in this
+/// process. Returns whether it was saved; when it was not, private mode still
+/// applies until the input method restarts or the settings change.
+fn save_private_mode(converter: &Converter, on: bool) -> bool {
+    let saved = paths::save_private_mode(on).is_ok();
+    let cache = SETTINGS_CACHE.get_or_init(|| Mutex::new(None));
+    // Read every setting again, as the next check would.
+    *cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    load_cached_settings(converter);
+    if !saved {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.as_mut() {
+            entry.options.private_mode = on;
+            converter.apply_options(&entry.options);
+        }
+    }
+    saved
+}
+
+type NotifyFn = extern "C" fn(*mut c_void);
+
+#[derive(Clone, Copy)]
+struct Notify {
+    callback: NotifyFn,
+    user: usize,
+}
+
+fn fire_notify(notify: &Mutex<Option<Notify>>) {
+    let guard = notify.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(n) = *guard {
+        (n.callback)(n.user as *mut c_void);
+    }
+}
 
 pub struct Context {
     converter: &'static Converter,
     session: Session,
     keymap: Keymap,
+    modifier_tap: ModifierTap,
     enabled: bool,
     live: Option<Receiver<(String, String)>>,
     cloud: Option<Receiver<simeji::Response>>,
+    notify: Arc<Mutex<Option<Notify>>>,
     snapshot: CString,
 }
 
 impl Context {
     fn reload(&mut self) {
-        let options = paths::load_options();
-        self.converter.apply_options(&options);
+        self.modifier_tap = ModifierTap::default();
+        let (options, keymap) = load_cached_settings(self.converter);
         self.session.options = options;
-        self.keymap = paths::load_keymap();
+        self.keymap = keymap;
+    }
+
+    /// The input menu chose ローマ字 (enabled) or 直接入力. Turning the IME
+    /// off commits the composition, as the toggle key does.
+    fn set_enabled(&mut self, enabled: bool) {
+        if !enabled && self.enabled {
+            self.finish(true);
+        }
+        self.enabled = enabled;
+    }
+
+    fn set_private_mode(&mut self, on: bool) -> bool {
+        let saved = save_private_mode(self.converter, on);
+        self.reload();
+        saved
     }
 
     fn handle(&mut self, vk: u16, character: u32, modifiers: u8) -> bool {
@@ -71,7 +178,11 @@ impl Context {
             || !(self.session.is_active()
                 || matches!(
                     key,
-                    Key::Char(_) | Key::ShiftedLetter(_) | Key::Space | Key::ReportCommit
+                    Key::Char(_)
+                        | Key::ShiftedLetter(_)
+                        | Key::Space
+                        | Key::HalfSpace
+                        | Key::ReportCommit
                 ))
             || !self.session.handle(self.converter, key)
         {
@@ -79,8 +190,11 @@ impl Context {
         }
         if let Some(reading) = cloud_reading {
             let (send, receive) = mpsc::channel();
+            let notify = Arc::clone(&self.notify);
             if self.session.request_simeji(reading, move |response| {
-                let _ = send.send(response);
+                if send.send(response).is_ok() {
+                    fire_notify(&notify);
+                }
             }) {
                 self.cloud = Some(receive);
             }
@@ -104,12 +218,18 @@ impl Context {
         }
         if let Some((reading, left_context)) = self.session.live_request() {
             let (send, receive) = mpsc::channel();
-            LIVE.submit(
+            let notify = Arc::clone(&self.notify);
+            let debounce =
+                std::time::Duration::from_millis(self.session.options.live_debounce_ms.into());
+            LIVE.submit_with_debounce(
                 self.converter,
                 reading,
                 left_context,
+                debounce,
                 move |reading, surface| {
-                    let _ = send.send((reading, surface));
+                    if send.send((reading, surface)).is_ok() {
+                        fire_notify(&notify);
+                    }
                 },
             );
             self.live = Some(receive);
@@ -141,10 +261,11 @@ impl Context {
     }
 
     fn finish(&mut self, commit: bool) {
+        self.modifier_tap = ModifierTap::default();
         self.live = None;
         self.cloud = None;
         if commit {
-            self.session.commit_all();
+            self.session.commit_all(Some(self.converter));
         } else {
             self.session.reset();
             self.session.take_commit();
@@ -188,60 +309,81 @@ impl Context {
     }
 }
 
+/// Runs `f`, turning panics into `default` so they never abort the input
+/// method process across the C boundary.
+fn guard<T>(default: T, f: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(default)
+}
+
 /// C entry points are declared in macos/bridge.h. The controller guarantees
 /// valid pointers and takes a copy of each snapshot before calling again.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_macos_load(dictionary: *const c_char) -> bool {
-    if CONVERTER.get().is_some() {
-        return true;
+    if dictionary.is_null() {
+        return false;
     }
-    let path = unsafe { CStr::from_ptr(dictionary) };
-    let Ok(path) = path.to_str() else {
-        return false;
-    };
-    let Ok(dictionary) = Dictionary::open(path) else {
-        return false;
-    };
-    let converter = paths::with_user_data(Converter::new(dictionary));
-    let mut models = std::env::var_os("SWEET_IME_ZENZ")
-        .map(std::path::PathBuf::from)
-        .into_iter()
-        .chain(paths::zenz_file());
-    let model = models.find_map(|path| sweet_zenz::Zenz::load(&path).ok());
-    let converter = match model {
-        Some(model) => converter.with_reranker(Box::new(sweet_zenz::ZenzReranker::new(model))),
-        None => converter,
-    };
-    let _ = CONVERTER.set(converter);
-    true
+    guard(false, || {
+        if CONVERTER.get().is_some() {
+            return true;
+        }
+        let Ok(path) = (unsafe { CStr::from_ptr(dictionary) }).to_str() else {
+            return false;
+        };
+        let Ok(dictionary) = Dictionary::open(path) else {
+            return false;
+        };
+        let converter = paths::with_user_data(Converter::new(dictionary));
+        let mut models = std::env::var_os("SWEET_IME_ZENZ")
+            .map(std::path::PathBuf::from)
+            .into_iter()
+            .chain(paths::zenz_file());
+        let cache = paths::zenz_cache_dir();
+        let model = models.find_map(|path| match &cache {
+            Some(c) => sweet_zenz::Zenz::load_cached(&path, c).ok(),
+            None => sweet_zenz::Zenz::load(&path).ok(),
+        });
+        let converter = match model {
+            Some(model) => converter.with_reranker(Box::new(sweet_zenz::ZenzReranker::new(model))),
+            None => converter,
+        };
+        let _ = CONVERTER.set(converter);
+        true
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sweet_macos_new() -> *mut Context {
-    let Some(converter) = CONVERTER.get() else {
-        return std::ptr::null_mut();
-    };
-    let mut context = Context {
-        converter,
-        session: Session::new(),
-        keymap: Keymap::default(),
-        enabled: true,
-        live: None,
-        cloud: None,
-        snapshot: CString::default(),
-    };
-    context.reload();
-    Box::into_raw(Box::new(context))
+    guard(std::ptr::null_mut(), || {
+        let Some(converter) = CONVERTER.get() else {
+            return std::ptr::null_mut();
+        };
+        let mut context = Context {
+            converter,
+            session: Session::new(),
+            keymap: Keymap::default(),
+            modifier_tap: ModifierTap::default(),
+            enabled: true,
+            live: None,
+            cloud: None,
+            notify: Arc::new(Mutex::new(None)),
+            snapshot: CString::default(),
+        };
+        context.reload();
+        Box::into_raw(Box::new(context))
+    })
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_macos_free(context: *mut Context) {
-    drop(unsafe { Box::from_raw(context) });
+    if context.is_null() {
+        return;
+    }
+    guard((), || drop(unsafe { Box::from_raw(context) }));
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sweet_macos_activate(context: &mut Context) {
-    context.reload();
+    guard((), || context.reload());
 }
 
 #[unsafe(no_mangle)]
@@ -251,58 +393,131 @@ pub extern "C" fn sweet_macos_key(
     character: u32,
     modifiers: u8,
 ) -> bool {
-    context.handle(vk, character, modifiers)
+    guard(false, || {
+        context.modifier_tap.press(0, false);
+        context.handle(vk, character, modifiers)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sweet_macos_modifier(
+    context: &mut Context,
+    vk: u16,
+    pressed: bool,
+    alone: bool,
+) -> bool {
+    guard(false, || {
+        if pressed {
+            context.modifier_tap.press(vk, alone);
+            false
+        } else {
+            context.modifier_tap.release(vk) && alone && context.handle(vk, 0, 0)
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sweet_macos_enabled(context: &Context) -> bool {
+    context.enabled
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sweet_macos_set_enabled(context: &mut Context, enabled: bool) {
+    guard((), || context.set_enabled(enabled));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sweet_macos_private_mode(context: &mut Context) -> bool {
+    guard(false, || {
+        load_cached_settings(context.converter).0.private_mode
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sweet_macos_set_private_mode(context: &mut Context, on: bool) -> bool {
+    guard(false, || context.set_private_mode(on))
+}
+
+/// Leaves a page request for the settings app, which macOS reuses when it is
+/// already running and so does not see new arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sweet_macos_request_settings_page(page: *const c_char) -> bool {
+    if page.is_null() {
+        return false;
+    }
+    guard(false, || {
+        let Ok(page) = (unsafe { CStr::from_ptr(page) }).to_str() else {
+            return false;
+        };
+        paths::request_settings_page(page).is_ok()
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sweet_macos_select(context: &mut Context, row: usize) -> bool {
-    context.select(row)
+    guard(false, || context.select(row))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sweet_macos_finish(context: &mut Context, commit: bool) {
-    context.finish(commit);
+    guard((), || context.finish(commit));
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sweet_macos_snapshot(context: &mut Context) -> *const c_char {
-    context.snapshot().as_ptr()
+    guard(std::ptr::null(), || context.snapshot().as_ptr())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sweet_macos_live_pending(context: &Context) -> bool {
-    context.live.is_some() || context.cloud.is_some()
+    guard(false, || context.live.is_some() || context.cloud.is_some())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sweet_macos_set_notify(
+    context: &mut Context,
+    callback: Option<NotifyFn>,
+    user: *mut c_void,
+) {
+    guard((), || {
+        *context.notify.lock().unwrap_or_else(|e| e.into_inner()) = callback.map(|cb| Notify {
+            callback: cb,
+            user: user as usize,
+        });
+    });
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sweet_macos_apply_live(context: &mut Context) -> bool {
-    if let Some(result) = context.cloud.as_ref().map(Receiver::try_recv) {
-        match result {
-            Ok(response) => {
-                context.cloud = None;
-                if context.session.apply_simeji(context.converter, response) {
-                    context.live = None;
-                    return true;
+    guard(false, || {
+        if let Some(result) = context.cloud.as_ref().map(Receiver::try_recv) {
+            match result {
+                Ok(response) => {
+                    context.cloud = None;
+                    if context.session.apply_simeji(context.converter, response) {
+                        context.live = None;
+                        return true;
+                    }
                 }
+                Err(TryRecvError::Disconnected) => {
+                    context.cloud = None;
+                    context.session.cancel_simeji();
+                }
+                Err(TryRecvError::Empty) => {}
             }
-            Err(TryRecvError::Disconnected) => {
-                context.cloud = None;
-                context.session.cancel_simeji();
+        }
+        match context.live.as_ref().map(Receiver::try_recv) {
+            Some(Ok((reading, surface))) => {
+                context.live = None;
+                context.session.apply_live(&reading, &surface)
             }
-            Err(TryRecvError::Empty) => {}
+            Some(Err(TryRecvError::Disconnected)) => {
+                context.live = None;
+                false
+            }
+            _ => false,
         }
-    }
-    match context.live.as_ref().map(Receiver::try_recv) {
-        Some(Ok((reading, surface))) => {
-            context.live = None;
-            context.session.apply_live(&reading, &surface)
-        }
-        Some(Err(TryRecvError::Disconnected)) => {
-            context.live = None;
-            false
-        }
-        _ => false,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -323,11 +538,28 @@ mod tests {
             converter,
             session: Session::new(),
             keymap: Keymap::default(),
+            modifier_tap: ModifierTap::default(),
             enabled: true,
             live: None,
             cloud: None,
+            notify: Arc::new(Mutex::new(None)),
             snapshot: CString::default(),
         };
+        context
+            .keymap
+            .bindings
+            .extend(Keymap::parse("#! version 3\nLeftAlt ime_off\nRightAlt ime_on\n").bindings);
+        assert!(!sweet_macos_modifier(&mut context, 0xA4, true, true));
+        assert!(sweet_macos_modifier(&mut context, 0xA4, false, true));
+        assert!(!context.enabled);
+        assert!(!sweet_macos_modifier(&mut context, 0xA5, true, true));
+        assert!(!sweet_macos_key(&mut context, 0x41, 'a' as u32, 4));
+        assert!(!sweet_macos_modifier(&mut context, 0xA5, false, true));
+        assert!(!context.enabled);
+        assert!(!sweet_macos_modifier(&mut context, 0xA5, true, true));
+        assert!(sweet_macos_modifier(&mut context, 0xA5, false, true));
+        assert!(context.enabled);
+
         context.session.options.live_conversion = false;
         assert!(context.handle(0x20, ' ' as u32, 0));
         let state: serde_json::Value =
@@ -355,5 +587,19 @@ mod tests {
             serde_json::from_slice(context.snapshot().to_bytes()).unwrap();
         assert_eq!(state["commit"], "仮名");
         assert_eq!(state["preedit"], "");
+
+        // Choosing 直接入力 from the input menu commits the composition.
+        for ch in "kana".chars() {
+            assert!(context.handle(ch.to_ascii_uppercase() as u16, ch as u32, 0));
+        }
+        context.set_enabled(false);
+        assert!(!sweet_macos_enabled(&context));
+        let state: serde_json::Value =
+            serde_json::from_slice(context.snapshot().to_bytes()).unwrap();
+        assert_eq!(state["commit"], "かな");
+        assert_eq!(state["preedit"], "");
+        assert!(!context.handle('A' as u16, 'a' as u32, 0));
+        context.set_enabled(true);
+        assert!(context.handle('A' as u16, 'a' as u32, 0));
     }
 }

@@ -2,11 +2,14 @@
 
 use std::cell::RefCell;
 
+use sweet_engine::keymap::{Chord, ModifierTap};
 use sweet_engine::live::LiveConversionWorker;
 use sweet_engine::{Keymap, Session};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetFocus};
 use windows::Win32::UI::TextServices::{
     CLSID_TF_CategoryMgr, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, IEnumTfDisplayAttributeInfo,
     ITfCategoryMgr, ITfCompartmentEventSink, ITfCompartmentEventSink_Impl, ITfCompartmentMgr,
@@ -19,11 +22,14 @@ use windows::Win32::UI::TextServices::{
     ITfThreadFocusSink_Impl, ITfThreadMgr, ITfThreadMgrEx, TF_LC_CHANGE, TF_MOD_ALT,
     TF_MOD_CONTROL, TF_MOD_SHIFT, TF_PRESERVEDKEY, TF_TMF_IMMERSIVEMODE, TfLayoutCode,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowThreadProcessId, IsWindow,
+};
 use windows_core::{BOOL, ComObject, GUID, IUnknownImpl, Interface, Ref, Result, implement};
 
 use crate::candidate_window::{BackgroundResult, CandidateWindow};
 use crate::keys::{self, Input, Toggle};
-use crate::langbar::ModeButton;
+use crate::langbar::{ButtonEvent, ModeButton};
 use crate::mode_indicator::ModeIndicator;
 use crate::{GUID_ATTR_CONVERTED, GUID_ATTR_FOCUSED, GUID_ATTR_INPUT, display_attr, edit};
 
@@ -43,6 +49,7 @@ struct State {
     session: Session,
     /// The current composition started with the preview on in a public field.
     typed_input_allowed: bool,
+    feedback_consent: Option<sweet_engine::alpha_feedback::Consent>,
     window: Option<CandidateWindow>,
     bitmap_candidates: bool,
     candidate_font: String,
@@ -57,8 +64,14 @@ struct State {
     /// "あ" / "A" badge near the caret.
     indicator: Option<ModeIndicator>,
     keymap: Keymap,
+    modifier_tap: ModifierTap,
+    modifier_context: Option<ITfContext>,
     /// Settings file times when last loaded.
-    settings_stamp: [Option<std::time::SystemTime>; 4],
+    settings_stamp: crate::SettingsStamp,
+    /// When the settings files were last checked.
+    settings_checked_at: Option<std::time::Instant>,
+    /// Cached open/close state while `openclose_sink` is advised.
+    open_cached: Option<bool>,
     /// The per-application settings turn the IME off in this application.
     app_off: bool,
     /// Open/close compartment event sink: (compartment source, cookie).
@@ -67,6 +80,9 @@ struct State {
     preserved: Vec<(GUID, TF_PRESERVEDKEY, Toggle)>,
     /// Looks taken for the composition's position since it was last found.
     relayout_tries: u32,
+    /// Key translated during `OnTestKeyDown`, reused by the immediately
+    /// following `OnKeyDown` to avoid calling `GetKeyboardState` + `ToUnicode` twice.
+    tested_key: Option<(u32, isize, Input)>,
 }
 
 /// GUID of the `i`-th preserved key.
@@ -114,6 +130,8 @@ impl TextService_Impl {
                 return;
             }
             st.ctx = Some(ctx.clone());
+            st.feedback_consent = None;
+            st.session.capture_feedback = false;
             st.session.cancel_simeji();
             st.layout_sink.take()
         };
@@ -130,7 +148,7 @@ impl TextService_Impl {
         }
     }
 
-    fn is_open(&self) -> bool {
+    fn query_open(&self) -> bool {
         let st = self.st.borrow();
         let Some(tm) = &st.thread_mgr else { return false };
         unsafe {
@@ -142,6 +160,22 @@ impl TextService_Impl {
         }
     }
 
+    fn is_open(&self) -> bool {
+        if let Ok(st) = self.st.try_borrow()
+            && st.openclose_sink.is_some()
+            && let Some(open) = st.open_cached
+        {
+            return open;
+        }
+        let open = self.query_open();
+        if let Ok(mut st) = self.st.try_borrow_mut()
+            && st.openclose_sink.is_some()
+        {
+            st.open_cached = Some(open);
+        }
+        open
+    }
+
     fn set_open(&self, open: bool) {
         let (tm, tid, button) = {
             let st = self.st.borrow();
@@ -149,20 +183,41 @@ impl TextService_Impl {
         };
         let Some(tm) = tm else { return };
         // Changing the value calls OnChange (mode badge) synchronously.
-        unsafe {
-            if let Ok(c) =
-                tm.cast::<ITfCompartmentMgr>().and_then(|m| m.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE))
-            {
-                let _ = c.SetValue(tid, &VARIANT::from(open as i32));
-            }
+        let applied = unsafe {
+            tm.cast::<ITfCompartmentMgr>()
+                .and_then(|m| m.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE))
+                .and_then(|c| c.SetValue(tid, &VARIANT::from(open as i32)))
+                .is_ok()
+        };
+        // If the compartment rejected the change, keep following its actual
+        // state rather than the requested one.
+        if let Ok(mut st) = self.st.try_borrow_mut()
+            && st.openclose_sink.is_some()
+        {
+            st.open_cached = applied.then_some(open);
         }
+        let open = if applied { open } else { self.is_open() };
         if let Some(b) = button {
             b.set_open(open);
         }
     }
 
     /// Re-reads options and key bindings if the settings app changed them.
-    fn reload_settings_if_changed(&self) {
+    /// Pass `force = true` on thread focus so changes made in the settings app
+    /// take effect immediately upon returning to an app.
+    fn reload_settings_if_changed(&self, force: bool) {
+        let now = std::time::Instant::now();
+        {
+            let Ok(mut st) = self.st.try_borrow_mut() else { return };
+            if !force
+                && st
+                    .settings_checked_at
+                    .is_some_and(|t| now.saturating_duration_since(t) < std::time::Duration::from_millis(500))
+            {
+                return;
+            }
+            st.settings_checked_at = Some(now);
+        }
         let stamp = crate::settings_stamp();
         let Ok(mut st) = self.st.try_borrow_mut() else { return };
         if st.settings_stamp != stamp {
@@ -171,8 +226,13 @@ impl TextService_Impl {
             st.candidate_font = sweet_engine::paths::load_candidate_font();
             st.keymap = sweet_engine::paths::load_keymap();
             st.app_off = crate::app_mode() == sweet_engine::app_modes::AppMode::Off;
+            let button = st.mode_button.clone();
+            let private = st.session.options.private_mode;
             drop(st);
             self.update_preserved_keys();
+            if let Some(b) = button {
+                b.set_private(private);
+            }
         }
     }
 
@@ -267,11 +327,17 @@ impl TextService_Impl {
             crate::debug_log!("mode badge: state busy");
             return;
         };
-        if st.indicator.is_none() {
-            st.indicator = ModeIndicator::new().inspect_err(|e| crate::debug_log!("mode badge: window {e}")).ok();
+        // Create the badge for this owner, as immersive hosts only show
+        // windows owned from creation.
+        if st.indicator.as_ref().is_none_or(|i| i.owner() != owner) {
+            st.indicator = None;
+            st.indicator = ModeIndicator::new(owner)
+                .inspect_err(|e| crate::debug_log!("mode badge: window {e}"))
+                .ok();
         }
         if let Some(i) = &st.indicator {
-            i.show(text, caret, owner);
+            let private = st.session.options.private_mode;
+            i.show(text, caret, private);
         }
     }
 
@@ -284,12 +350,136 @@ impl TextService_Impl {
         self.show_badge(if saved.is_ok() { "報告済み" } else { "報告できません" });
     }
 
-    /// The taskbar mode indicator was clicked.
-    fn on_mode_click(&self) {
+    /// The taskbar mode button was clicked or its menu chose a command.
+    fn on_button_event(&self, event: ButtonEvent) {
         let _ = crate::guard(|| {
-            self.handle_toggle(None, Toggle::Toggle);
+            self.reload_settings_if_changed(false);
+            match event {
+                ButtonEvent::LeftClick => self.handle_toggle(None, Toggle::Toggle),
+                ButtonEvent::RightClick(pt) => self.show_taskbar_menu(pt),
+                ButtonEvent::Menu(id) => self.on_menu(id),
+            }
             Ok(())
         });
+    }
+
+    /// Finds a live window on the current thread to own the taskbar popup menu.
+    fn menu_owner(&self) -> Option<HWND> {
+        let cur_tid = unsafe { GetCurrentThreadId() };
+        let on_this_thread = |hwnd: HWND| {
+            !hwnd.is_invalid()
+                && unsafe {
+                    IsWindow(Some(hwnd)).as_bool()
+                        && GetWindowThreadProcessId(hwnd, None) == cur_tid
+                }
+        };
+        let focused = unsafe { GetFocus() };
+        if on_this_thread(focused) {
+            return Some(focused);
+        }
+        let tm = self.st.try_borrow().ok().and_then(|st| st.thread_mgr.clone());
+        if let Some(hwnd) = tm.and_then(|tm| unsafe {
+            tm.GetFocus().ok()?.GetTop().ok()?.GetActiveView().ok()?.GetWnd().ok()
+        }) && on_this_thread(hwnd)
+        {
+            return Some(hwnd);
+        }
+        let foreground = unsafe { GetForegroundWindow() };
+        if on_this_thread(foreground) {
+            return Some(foreground);
+        }
+        let active = unsafe { GetActiveWindow() };
+        on_this_thread(active).then_some(active)
+    }
+
+    fn show_taskbar_menu(&self, pt: POINT) {
+        let open = self.is_open();
+        let (private, gaming_mode, window_fade, candidate_font) = self
+            .st
+            .try_borrow()
+            .map(|st| {
+                (
+                    st.session.options.private_mode,
+                    st.session.options.gaming_mode,
+                    st.session.options.window_fade,
+                    st.candidate_font.clone(),
+                )
+            })
+            .unwrap_or_else(|_| (false, false, true, String::new()));
+        let owner = self.menu_owner();
+        crate::debug_log!(
+            "taskbar menu: open={open} private={private} owner={}",
+            crate::window_text(owner)
+        );
+        let config = crate::taskbar_menu::MenuConfig {
+            open,
+            private,
+            gaming_mode,
+            window_fade,
+            font_family: &candidate_font,
+        };
+        let chosen = crate::taskbar_menu::show(owner, pt, &config);
+        crate::debug_log!("taskbar menu: chosen={chosen:?}");
+        if let Some(id) = chosen {
+            self.on_menu(id);
+        }
+    }
+
+    /// The taskbar menu was used.
+    fn on_menu(&self, id: u32) {
+        let _ = crate::guard(|| {
+            match id {
+                crate::langbar::MENU_ROMAN => self.handle_toggle(None, Toggle::On),
+                crate::langbar::MENU_DIRECT => self.handle_toggle(None, Toggle::Off),
+                crate::langbar::MENU_PRIVATE => self.toggle_private_mode(),
+                crate::langbar::MENU_SETTINGS => crate::launch_settings_page(None),
+                crate::langbar::MENU_ABOUT => crate::launch_settings_page(Some("about")),
+                _ => {}
+            }
+            Ok(())
+        });
+    }
+
+    /// Flips the stored private-mode option and applies it to this process.
+    fn toggle_private_mode(&self) {
+        // Flip what this session uses, which can differ from the file when
+        // an earlier save failed.
+        let Ok(on) = self.st.try_borrow().map(|st| !st.session.options.private_mode) else {
+            return;
+        };
+        let mut options = sweet_engine::paths::load_options();
+        options.private_mode = on;
+        let saved = sweet_engine::paths::save_options(&options)
+            .inspect_err(|e| crate::debug_log!("private mode: save failed: {e}"))
+            .is_ok();
+        // Force the flipped state in-process even if save_options failed (e.g.
+        // inside an AppContainer where config.txt is read-only).
+        let mut loaded = crate::load_options();
+        loaded.private_mode = on;
+        if let Some(c) = crate::converter() {
+            c.apply_options(&loaded);
+        }
+        // Taking the new stamp marks every setting as loaded, so refresh
+        // the others as the periodic reload would.
+        let stamp = crate::settings_stamp();
+        let button = {
+            let Ok(mut st) = self.st.try_borrow_mut() else { return };
+            st.session.options = loaded;
+            st.candidate_font = sweet_engine::paths::load_candidate_font();
+            st.keymap = sweet_engine::paths::load_keymap();
+            st.app_off = crate::app_mode() == sweet_engine::app_modes::AppMode::Off;
+            st.settings_stamp = stamp;
+            st.mode_button.clone()
+        };
+        self.update_preserved_keys();
+        if let Some(b) = button {
+            if on && !saved {
+                b.set_private_local_only();
+            } else {
+                b.set_private(on);
+            }
+        }
+        self.show_mode_indicator(self.is_open());
     }
 
     fn translate(&self, vk: u32, lparam: isize) -> Option<Input> {
@@ -300,14 +490,81 @@ impl TextService_Impl {
         keys::translate(&st.keymap, vk, lparam, st.session.is_active())
     }
 
-    /// Whether the key-down event would be consumed.
-    fn wants_key(&self, vk: u32, lparam: isize) -> bool {
-        let key = match self.translate(vk, lparam) {
-            None => return false,
-            Some(Input::Toggle(_)) => return true,
-            Some(Input::Key(k)) => k,
+    fn note_key_press(&self, ctx: Option<&ITfContext>, vk: u32, lparam: isize) -> bool {
+        let modifier = keys::modifier_vk(vk, lparam);
+        let mut st = self.st.borrow_mut();
+        if st.modifier_context.as_ref() != ctx {
+            st.modifier_tap = ModifierTap::default();
+            st.modifier_context = modifier.and(ctx).cloned();
+        }
+        st.modifier_tap.press(
+            modifier.unwrap_or_default(),
+            modifier.is_some_and(keys::modifier_alone),
+        );
+        modifier.is_some()
+    }
+
+    fn modifier_input(&self, ctx: Option<&ITfContext>, vk: u16, release: bool) -> Option<Input> {
+        let mut st = self.st.borrow_mut();
+        let tapped = if release {
+            st.modifier_tap.release(vk)
+        } else {
+            st.modifier_tap.will_release(vk)
         };
-        self.allows_key(key)
+        if !tapped
+            || st.app_off
+            || ctx.is_none()
+            || st.modifier_context.as_ref() != ctx
+            || !keys::modifier_alone(vk)
+        {
+            return None;
+        }
+        st.keymap
+            .lookup(Chord::key(vk), st.session.is_active())
+            .map(keys::action_input)
+    }
+
+    fn handle_input(&self, pic: Ref<ITfContext>, input: Input) -> Result<BOOL> {
+        let key = match input {
+            Input::Toggle(t) => {
+                self.handle_toggle(pic.as_ref(), t);
+                return Ok(BOOL(1));
+            }
+            Input::Key(key) => key,
+        };
+        if !self.allows_key(key) {
+            return Ok(BOOL(0));
+        }
+        let Some(conv) = crate::converter() else {
+            return Ok(BOOL(0));
+        };
+        let ctx = pic.ok()?.clone();
+        self.track_context(&ctx);
+        let cloud_reading = self.st.borrow().session.simeji_conversion_reading(key);
+        let consumed = self.st.borrow_mut().session.handle(conv, key);
+        let report = self.st.borrow_mut().session.take_report();
+        if let Some(report) = report {
+            let tid = self.st.borrow().tid;
+            let target = ctx.clone();
+            let allowed = std::rc::Rc::new(std::cell::Cell::new(false));
+            let checked = allowed.clone();
+            let checked_field = edit::request(&ctx, tid, move |ec| {
+                checked.set(document::private_field(&target, ec).ok() == Some(false));
+                Ok(())
+            });
+            if checked_field.is_ok() && allowed.get() {
+                self.save_report(report);
+            }
+            return Ok(BOOL(1));
+        }
+        if consumed {
+            if let Some(i) = &self.st.borrow().indicator {
+                i.hide();
+            }
+            self.update(&ctx, cloud_reading)?;
+            self.request_live_refinement();
+        }
+        Ok(BOOL(consumed as i32))
     }
 
     fn allows_key(&self, key: sweet_engine::Key) -> bool {
@@ -330,6 +587,7 @@ impl TextService_Impl {
             sweet_engine::Key::Char(_)
                 | sweet_engine::Key::ShiftedLetter(_)
                 | sweet_engine::Key::Space
+                | sweet_engine::Key::HalfSpace
         )
     }
 
@@ -345,9 +603,23 @@ impl TextService_Impl {
             return;
         };
         let hwnd = w.raw();
-        LIVE.submit(conv, reading, left_context, move |reading, surface| {
-            crate::candidate_window::post_live(hwnd, reading, surface);
-        });
+        let debounce = std::time::Duration::from_millis(st.session.options.live_debounce_ms.into());
+        let left_context_for_post = left_context.clone();
+        LIVE.submit_for_window(
+            hwnd,
+            conv,
+            reading,
+            left_context,
+            debounce,
+            move |reading, surface| {
+                crate::candidate_window::post_live(
+                    hwnd,
+                    reading,
+                    left_context_for_post.clone(),
+                    surface,
+                )
+            },
+        );
     }
 
     /// A background live conversion result arrived (UI thread).
@@ -355,7 +627,9 @@ impl TextService_Impl {
         let _ = crate::guard(|| {
             let Ok(mut st) = self.st.try_borrow_mut() else { return Ok(()) };
             let changed = match result {
-                BackgroundResult::Live(reading, surface) => st.session.apply_live(&reading, &surface),
+                BackgroundResult::Live(reading, left_context, surface) => {
+                    st.session.apply_live_for(&reading, &left_context, &surface)
+                }
                 BackgroundResult::Simeji(response) => {
                     st.thread_focused
                         && crate::converter().is_some_and(|conv| st.session.apply_simeji(conv, response))
@@ -432,7 +706,7 @@ impl TextService_Impl {
         edit::request(ctx, tid, move |ec| {
             update_document(&this, ec, &target)?;
             if let Some(reading) = &cloud_reading
-                && document::private_field(&target, ec).ok() == Some(false)
+                && document::feedback_field(&target, ec)
             {
                 let mut st = this.st.borrow_mut();
                 if let Some(hwnd) = st.window.as_ref().map(CandidateWindow::raw) {
@@ -446,6 +720,7 @@ impl TextService_Impl {
     }
 
     fn handle_toggle(&self, ctx: Option<&ITfContext>, t: Toggle) {
+        self.reload_settings_if_changed(false);
         let open = self.is_open();
         let new = match t {
             Toggle::Toggle => !open,
@@ -467,7 +742,7 @@ impl TextService_Impl {
                     if st.ctx.as_ref().is_some_and(|current| current != &destination) || st.session.preedit() != preedit {
                         return Ok(());
                     }
-                    st.session.commit_all();
+                    st.session.commit_all(crate::converter());
                     drop(st);
                     update_document(&this, ec, &destination)
                 });
@@ -489,7 +764,18 @@ fn make_window(
     owner: Option<HWND>,
     bitmap_popup: bool,
 ) -> Option<CandidateWindow> {
-    let w = CandidateWindow::new(owner, bitmap_popup).ok()?;
+    let w = CandidateWindow::new(owner, bitmap_popup)
+        .inspect_err(|e| {
+            crate::debug_log!(
+                "candidate window: create failed (bitmap {bitmap_popup}, owner {}): {e}",
+                crate::window_text(owner)
+            )
+        })
+        .ok()?;
+    crate::debug_log!(
+        "candidate window: created (bitmap {bitmap_popup}, owner {})",
+        crate::window_text(owner)
+    );
     w.warm_up();
     let t = this.clone();
     w.set_on_click(move |i| t.on_candidate_click(i));
@@ -527,6 +813,7 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
 
     fn Deactivate(&self) -> Result<()> {
         crate::guard(|| {
+            sweet_engine::alpha_feedback::flush_soon();
             let mut st = self.st.borrow_mut();
             if let Some(button) = st.mode_button.take() {
                 if let Some(mgr) = st.thread_mgr.as_ref().and_then(|tm| tm.cast::<ITfLangBarItemMgr>().ok()) {
@@ -564,6 +851,8 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
             st.window = None;
             st.indicator = None;
             st.ctx = None;
+            st.modifier_tap = ModifierTap::default();
+            st.modifier_context = None;
             Ok(())
         })
     }
@@ -618,6 +907,7 @@ impl ITfTextInputProcessorEx_Impl for TextService_Impl {
                 st.candidate_font = sweet_engine::paths::load_candidate_font();
                 st.keymap = sweet_engine::paths::load_keymap();
                 st.settings_stamp = crate::settings_stamp();
+                st.settings_checked_at = Some(std::time::Instant::now());
                 st.app_off = app_mode == AppMode::Off;
                 let imm = st.thread_mgr.as_ref().is_some_and(immersive);
                 crate::debug_log!("activate: immersive={imm}");
@@ -626,11 +916,13 @@ impl ITfTextInputProcessorEx_Impl for TextService_Impl {
                     st.window = make_window(&this, None, false);
                 }
             }
-            // Taskbar indicator ("あ" / "A"). The handler holds the service;
-            // Deactivate detaches it.
+            // Taskbar indicator ("あ" / "A"). The menu handler holds the
+            // service; Deactivate detaches it.
             {
                 let this: ComObject<TextService> = self.to_object();
-                let button = ComObject::new(ModeButton::new(true, move || this.on_mode_click()));
+                let private = self.st.borrow().session.options.private_mode;
+                let button =
+                    ComObject::new(ModeButton::new(true, private, move |ev| this.on_button_event(ev)));
                 let tm = self.st.borrow().thread_mgr.clone();
                 if let Some(mgr) = tm.and_then(|tm| tm.cast::<ITfLangBarItemMgr>().ok()) {
                     let item: ITfLangBarItem = button.to_interface();
@@ -686,8 +978,11 @@ impl ITfCompartmentEventSink_Impl for TextService_Impl {
             return Ok(());
         }
         let _ = crate::guard(|| {
-            let open = self.is_open();
-            let button = self.st.try_borrow().ok().and_then(|st| st.mode_button.clone());
+            let open = self.query_open();
+            let button = self.st.try_borrow_mut().ok().and_then(|mut st| {
+                st.open_cached = Some(open);
+                st.mode_button.clone()
+            });
             if let Some(b) = button {
                 b.set_open(open);
             }
@@ -700,59 +995,96 @@ impl ITfCompartmentEventSink_Impl for TextService_Impl {
 
 impl ITfKeyEventSink_Impl for TextService_Impl {
     fn OnSetFocus(&self, _foreground: BOOL) -> Result<()> {
+        if let Ok(mut st) = self.st.try_borrow_mut() {
+            st.modifier_tap = ModifierTap::default();
+            st.modifier_context = None;
+            st.tested_key = None;
+        }
+        let _ = crate::guard(|| {
+            self.reload_settings_if_changed(false);
+            Ok(())
+        });
         Ok(())
     }
 
-    fn OnTestKeyDown(&self, _pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
+    fn OnTestKeyDown(&self, pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
         crate::guard(|| {
-            let wants = self.wants_key(wparam.0 as u32, lparam.0);
-            crate::debug_log!("test key 0x{:02X} -> {wants}", wparam.0);
+            let vk = wparam.0 as u32;
+            let lp = lparam.0;
+            let modifier = self.note_key_press(pic.as_ref(), vk, lp);
+            let mut cached = None;
+            let wants = if modifier {
+                false
+            } else {
+                match self.translate(vk, lp) {
+                    Some(input @ Input::Toggle(_)) => {
+                        cached = Some((vk, lp, input));
+                        true
+                    }
+                    Some(input @ Input::Key(k)) if self.allows_key(k) => {
+                        cached = Some((vk, lp, input));
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if let Ok(mut st) = self.st.try_borrow_mut() {
+                st.tested_key = cached;
+            }
+            crate::key_log!("test key 0x{:02X} -> {wants}", wparam.0);
             Ok(BOOL(wants as i32))
         })
     }
 
-    fn OnTestKeyUp(&self, _pic: Ref<ITfContext>, _wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
-        Ok(BOOL(0))
+    fn OnTestKeyUp(&self, pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
+        crate::guard(|| {
+            let Some(vk) = keys::modifier_vk(wparam.0 as u32, lparam.0) else {
+                return Ok(BOOL(0));
+            };
+            let wants = match self.modifier_input(pic.as_ref(), vk, false) {
+                Some(Input::Toggle(_)) => true,
+                Some(Input::Key(key)) => self.allows_key(key),
+                None => false,
+            };
+            if !wants {
+                self.modifier_input(pic.as_ref(), vk, true);
+            }
+            Ok(BOOL(wants as i32))
+        })
     }
 
     fn OnKeyDown(&self, pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
         crate::guard(|| {
             let vk = wparam.0 as u32;
-            crate::debug_log!("key down 0x{vk:02X}");
-            let key = match self.translate(vk, lparam.0) {
-                None => return Ok(BOOL(0)),
-                Some(Input::Toggle(t)) => {
-                    self.handle_toggle(pic.as_ref(), t);
-                    return Ok(BOOL(1));
-                }
-                Some(Input::Key(k)) => k,
-            };
-            if !self.allows_key(key) {
+            let lp = lparam.0;
+            crate::key_log!("key down 0x{vk:02X}");
+            let cached = self
+                .st
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut st| st.tested_key.take())
+                .filter(|&(cvk, clp, _)| cvk == vk && clp == lp)
+                .map(|(_, _, input)| input);
+            if self.note_key_press(pic.as_ref(), vk, lp) {
                 return Ok(BOOL(0));
             }
-            let Some(conv) = crate::converter() else { return Ok(BOOL(0)) };
-            let ctx = pic.ok()?.clone();
-            self.track_context(&ctx);
-            let cloud_reading = self.st.borrow().session.simeji_conversion_reading(key);
-            let consumed = self.st.borrow_mut().session.handle(conv, key);
-            let report = self.st.borrow_mut().session.take_report();
-            if let Some(report) = report {
-                self.save_report(report);
-                return Ok(BOOL(1));
+            match cached.or_else(|| self.translate(vk, lp)) {
+                Some(input) => self.handle_input(pic, input),
+                None => Ok(BOOL(0)),
             }
-            if consumed {
-                if let Some(i) = &self.st.borrow().indicator {
-                    i.hide();
-                }
-                self.update(&ctx, cloud_reading)?;
-                self.request_live_refinement();
-            }
-            Ok(BOOL(consumed as i32))
         })
     }
 
-    fn OnKeyUp(&self, _pic: Ref<ITfContext>, _wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
-        Ok(BOOL(0))
+    fn OnKeyUp(&self, pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
+        crate::guard(|| {
+            let Some(vk) = keys::modifier_vk(wparam.0 as u32, lparam.0) else {
+                return Ok(BOOL(0));
+            };
+            match self.modifier_input(pic.as_ref(), vk, true) {
+                Some(input) => self.handle_input(pic, input),
+                None => Ok(BOOL(0)),
+            }
+        })
     }
 
     fn OnPreservedKey(&self, pic: Ref<ITfContext>, rguid: *const GUID) -> Result<BOOL> {
@@ -762,8 +1094,9 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                 return Ok(BOOL(0));
             }
             let g = unsafe { *rguid };
-            crate::debug_log!("preserved key {g:?}");
-            let st = self.st.borrow();
+            crate::key_log!("preserved key {g:?}");
+            let mut st = self.st.borrow_mut();
+            st.modifier_tap.press(0, false);
             let t = st.preserved.iter().find(|(x, _, _)| *x == g).filter(|_| !st.app_off).map(|(_, _, t)| *t);
             drop(st);
             let Some(t) = t else { return Ok(BOOL(0)) };
@@ -823,7 +1156,7 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
             if let Ok(mut st) = self.st.try_borrow_mut() {
                 st.thread_focused = true;
             }
-            self.reload_settings_if_changed();
+            self.reload_settings_if_changed(true);
             Ok(())
         });
         Ok(())
@@ -833,6 +1166,8 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
         let _ = crate::guard(|| {
             if let Ok(mut st) = self.st.try_borrow_mut() {
                 st.thread_focused = false;
+                st.modifier_tap = ModifierTap::default();
+                st.modifier_context = None;
                 st.session.cancel_simeji();
                 if let Some(w) = &st.window {
                     w.hide();
@@ -856,8 +1191,10 @@ impl ITfFunction_Impl for TextService_Impl {
 
 impl ITfFnConfigure_Impl for TextService_Impl {
     fn Show(&self, _parent: HWND, _langid: u16, _profile: *const GUID) -> Result<()> {
-        crate::launch_settings();
-        Ok(())
+        crate::guard(|| {
+            crate::launch_settings();
+            Ok(())
+        })
     }
 }
 

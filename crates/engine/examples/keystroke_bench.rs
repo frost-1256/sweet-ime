@@ -4,7 +4,19 @@ use sweet_engine::{Converter, Dictionary, Key, Options, Session};
 
 fn main() {
     let dict = std::env::args().nth(1).unwrap_or("data/system.dict".into());
-    let c = Converter::new(Dictionary::open(&dict).unwrap());
+    let mut c = Converter::new(Dictionary::open(&dict).unwrap());
+    // With SWEET_USER_DATA set, read this user's learning history and user
+    // dictionary as the input method does.
+    if std::env::var_os("SWEET_USER_DATA").is_some() {
+        // The stored history and dictionary are encrypted with the user's key.
+        sweet_engine::user_file::enable_key_store();
+        if let Some(h) = sweet_engine::paths::user_history() {
+            c = c.with_history(h);
+        }
+        if let Some(path) = sweet_engine::paths::user_dict_file() {
+            c = c.with_user_dict(sweet_engine::UserDictionary::with_file(path));
+        }
+    }
     for (live, sugg) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut s = Session::new();
         s.options = Options { live_conversion: live, suggestions: sugg, ..Options::default() };

@@ -1,15 +1,55 @@
 //! GPT-2 byte-level BPE tokenizer (vocab.json + merges.txt).
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io;
 use std::path::Path;
 
+const MISSING_ID: u32 = u32::MAX;
+
+/// Fast non-cryptographic hasher for internal `(u32, u32)` BPE merge keys.
+#[derive(Default)]
+pub(crate) struct PairHasher(u64);
+
+impl Hasher for PairHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517cc1b727220a95);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517cc1b727220a95);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+pub(crate) type PairMap<K, V> = HashMap<K, V, BuildHasherDefault<PairHasher>>;
+
+#[inline]
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h = PairHasher::default();
+    h.write(bytes);
+    h.finish()
+}
+
 pub struct Tokenizer {
-    encoder: HashMap<String, u32>,
-    decoder: Vec<String>,
-    ranks: HashMap<(String, String), u32>,
-    byte_to_char: [char; 256],
-    char_to_byte: HashMap<char, u8>,
+    decoder_bytes: Box<[u8]>,
+    decoder_offs: Box<[u32]>,
+    /// Merge table keyed by `(left_id, right_id) -> (rank, merged_id)`.
+    merges: PairMap<(u32, u32), (u32, u32)>,
+    /// Flat open-addressed table of verified single-token pieces, storing token IDs
+    /// that index directly into `decoder_bytes` via `decoder_offs` (zero heap
+    /// allocations per piece).
+    piece_table: Box<[u32]>,
+    piece_mask: usize,
+    byte_to_id: [u32; 256],
     pub bos: u32,
     pub eos: u32,
 }
@@ -58,47 +98,47 @@ fn class(c: char) -> Class {
 /// GPT-2 pre-tokenization, equivalent to
 /// `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`.
 pub fn pre_tokenize(text: &str) -> Vec<&str> {
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    let byte_at = |i: usize| if i < chars.len() { chars[i].0 } else { text.len() };
     let mut out = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i].1;
-        if c == '\'' {
-            let rest = &text[chars[i].0..];
-            if let Some(l) = ["'s", "'t", "'re", "'ve", "'m", "'ll", "'d"]
-                .iter()
-                .find(|p| rest.starts_with(**p))
-                .map(|p| p.chars().count())
-            {
-                out.push(&text[chars[i].0..byte_at(i + l)]);
-                i += l;
-                continue;
-            }
-        }
-        let mut j = i;
-        let cls = if c == ' ' && i + 1 < chars.len() && class(chars[i + 1].1) != Class::Space {
-            j += 1;
-            class(chars[i + 1].1)
-        } else {
-            class(c)
-        };
-        if cls == Class::Space {
-            while j < chars.len() && class(chars[j].1) == Class::Space {
-                j += 1;
-            }
-            if j < chars.len() && j - i > 1 {
-                j -= 1; // leave the last whitespace for the next token
-            }
-        } else {
-            while j < chars.len() && class(chars[j].1) == cls {
-                j += 1;
-            }
-        }
-        out.push(&text[chars[i].0..byte_at(j)]);
-        i = j;
-    }
+    for_each_piece(text, |piece| out.push(piece));
     out
+}
+
+fn for_each_piece<'a>(mut text: &'a str, mut emit: impl FnMut(&'a str)) {
+    while !text.is_empty() {
+        let mut chars = text.char_indices().peekable();
+        let (_, first) = chars.next().expect("non-empty token input");
+        if first == '\''
+            && let Some(contraction) = ["'s", "'t", "'re", "'ve", "'m", "'ll", "'d"]
+                .into_iter()
+                .find(|&prefix| text.starts_with(prefix))
+        {
+            emit(&text[..contraction.len()]);
+            text = &text[contraction.len()..];
+            continue;
+        }
+        let mut group = class(first);
+        if first == ' '
+            && let Some(&(_, following)) = chars.peek()
+        {
+            group = class(following);
+        }
+        let mut end = text.len();
+        let mut last = 0;
+        for (offset, ch) in chars {
+            if class(ch) != group {
+                // Reserve the final whitespace before a non-space group.
+                end = if group == Class::Space && last > 0 {
+                    last
+                } else {
+                    offset
+                };
+                break;
+            }
+            last = offset;
+        }
+        emit(&text[..end]);
+        text = &text[end..];
+    }
 }
 
 impl Tokenizer {
@@ -110,80 +150,245 @@ impl Tokenizer {
         )
     }
 
-    pub fn from_strings(vocab_json: &str, merges: &str) -> io::Result<Self> {
+    pub fn from_strings(vocab_json: &str, merges_text: &str) -> io::Result<Self> {
+        Self::from_strings_with_limit(vocab_json, merges_text, usize::MAX)
+    }
+
+    pub(crate) fn from_strings_with_limit(
+        vocab_json: &str,
+        merges_text: &str,
+        limit: usize,
+    ) -> io::Result<Self> {
         let vocab: HashMap<String, u32> =
             serde_json::from_str(vocab_json).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let mut ranks = HashMap::new();
-        for (r, line) in merges.lines().filter(|l| !l.starts_with("#version")).enumerate() {
-            if let Some((a, b)) = line.split_once(' ') {
-                ranks.insert((a.to_string(), b.to_string()), r as u32);
-            }
-        }
-        let mut decoder = vec![String::new(); vocab.values().max().map_or(0, |m| *m as usize + 1)];
-        for (k, v) in &vocab {
-            decoder[*v as usize] = k.clone();
-        }
-        let byte_to_char = bytes_to_unicode();
-        let char_to_byte = byte_to_char.iter().enumerate().map(|(b, c)| (*c, b as u8)).collect();
+        let decoder_len = vocab.values().max().map_or(Some(0), |&id| (id as usize).checked_add(1));
         let bos = *vocab.get("<s>").unwrap_or(&1);
         let eos = *vocab.get("</s>").unwrap_or(&2);
-        Ok(Self { encoder: vocab, decoder, ranks, byte_to_char, char_to_byte, bos, eos })
+        let decoder_len = decoder_len
+            .filter(|&len| len <= limit && (bos as usize) < limit && (eos as usize) < limit)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "token ID out of range"))?;
+        let merge_cap = merges_text.bytes().filter(|&b| b == b'\n').count() + 1;
+        let mut merges = PairMap::with_capacity_and_hasher(merge_cap, Default::default());
+        let mut merged_buf = String::new();
+        for (r, line) in merges_text.lines().filter(|l| !l.starts_with("#version")).enumerate() {
+            if let Some((a, b)) = line.split_once(' ') {
+                if let (Some(&la), Some(&rb)) = (vocab.get(a), vocab.get(b)) {
+                    merged_buf.clear();
+                    merged_buf.push_str(a);
+                    merged_buf.push_str(b);
+                    if let Some(&merged_id) = vocab.get(&merged_buf) {
+                        merges.insert((la, rb), (r as u32, merged_id));
+                    }
+                }
+            }
+        }
+        let byte_to_char = bytes_to_unicode();
+        let mut byte_to_id = [MISSING_ID; 256];
+        let mut ch_buf = [0u8; 4];
+        for (b, &ch) in byte_to_char.iter().enumerate() {
+            let s = ch.encode_utf8(&mut ch_buf);
+            if let Some(&id) = vocab.get(s) {
+                byte_to_id[b] = id;
+            }
+        }
+        let mut char_to_byte = [0u8; 512];
+        let mut char_has_byte = [false; 512];
+        for (b, &c) in byte_to_char.iter().enumerate() {
+            let code = c as usize;
+            if code < char_to_byte.len() {
+                char_to_byte[code] = b as u8;
+                char_has_byte[code] = true;
+            }
+        }
+        let mut raw_tokens: Vec<Option<&str>> = vec![None; decoder_len];
+        for (k, &v) in &vocab {
+            raw_tokens[v as usize] = Some(k.as_str());
+        }
+        let mut decoder_bytes = Vec::with_capacity(decoder_len * 4);
+        let mut decoder_offs = Vec::with_capacity(decoder_len + 1);
+        for entry in &raw_tokens {
+            decoder_offs.push(decoder_bytes.len() as u32);
+            if let Some(tok) = entry {
+                for c in tok.chars() {
+                    let code = c as usize;
+                    if code < char_has_byte.len() && char_has_byte[code] {
+                        decoder_bytes.push(char_to_byte[code]);
+                    }
+                }
+            }
+        }
+        decoder_offs.push(decoder_bytes.len() as u32);
+        let table_len = (decoder_len * 2).max(16).next_power_of_two();
+        let mut tok = Self {
+            decoder_bytes: decoder_bytes.into_boxed_slice(),
+            decoder_offs: decoder_offs.into_boxed_slice(),
+            merges,
+            piece_table: vec![MISSING_ID; table_len].into_boxed_slice(),
+            piece_mask: table_len - 1,
+            byte_to_id,
+            bos,
+            eos,
+        };
+        let mut parts = Vec::with_capacity(32);
+        let mut check = Vec::with_capacity(8);
+        let mut verified = Vec::with_capacity(decoder_len);
+        for id in 0..decoder_len {
+            let s = tok.decoder_offs[id] as usize;
+            let e = tok.decoder_offs[id + 1] as usize;
+            let bytes = &tok.decoder_bytes[s..e];
+            if bytes.len() >= 2 && bytes.len() <= 24 {
+                check.clear();
+                tok.bpe_bytes_slow(bytes, &mut parts, &mut check);
+                if check.as_slice() == [id as u32] {
+                    verified.push(id as u32);
+                }
+            }
+        }
+        for id in verified {
+            let s = tok.decoder_offs[id as usize] as usize;
+            let e = tok.decoder_offs[id as usize + 1] as usize;
+            let bytes = &tok.decoder_bytes[s..e];
+            let mut slot = (hash_bytes(bytes) as usize) & tok.piece_mask;
+            while tok.piece_table[slot] != MISSING_ID {
+                slot = (slot + 1) & tok.piece_mask;
+            }
+            tok.piece_table[slot] = id;
+        }
+        Ok(tok)
     }
 
     pub fn vocab_size(&self) -> usize {
-        self.decoder.len()
+        self.decoder_offs.len().saturating_sub(1)
     }
 
-    fn bpe(&self, word: &str, out: &mut Vec<u32>) {
-        let mut parts: Vec<String> = word.chars().map(|c| c.to_string()).collect();
+    fn bpe_bytes_slow(&self, bytes: &[u8], parts: &mut Vec<u32>, out: &mut Vec<u32>) {
+        parts.clear();
+        parts.extend(bytes.iter().map(|&b| self.byte_to_id[b as usize]));
+        let n = parts.len();
+        if n <= 1 {
+            out.extend(parts.iter().map(|&id| if id == MISSING_ID { 0 } else { id }));
+            return;
+        }
+        // Intrusive doubly-linked list + cached adjacent pair ranks: each merge
+        // updates at most two neighbor pairs instead of rescanning the whole
+        // piece in O(L) HashMap lookups and shifting the Vec.
+        let mut prev: Vec<usize> = (0..n).map(|i| i.wrapping_sub(1)).collect();
+        let mut next: Vec<usize> = (0..n).map(|i| if i + 1 < n { i + 1 } else { usize::MAX }).collect();
+        let lookup = |l: u32, r: u32| -> (u32, u32) {
+            if l == MISSING_ID || r == MISSING_ID {
+                return (u32::MAX, 0);
+            }
+            self.merges.get(&(l, r)).copied().unwrap_or((u32::MAX, 0))
+        };
+        let mut pairs: Vec<(u32, u32)> = (0..n)
+            .map(|i| {
+                let nx = next[i];
+                if nx == usize::MAX {
+                    (u32::MAX, 0)
+                } else {
+                    lookup(parts[i], parts[nx])
+                }
+            })
+            .collect();
         loop {
-            let mut best: Option<(u32, usize)> = None;
-            for i in 0..parts.len().saturating_sub(1) {
-                if let Some(&r) = self.ranks.get(&(parts[i].clone(), parts[i + 1].clone())) {
-                    if best.is_none_or(|(br, _)| r < br) {
-                        best = Some((r, i));
-                    }
+            let mut best_rank = u32::MAX;
+            let mut best_idx = usize::MAX;
+            let mut best_merged = 0u32;
+            let mut cur = 0usize;
+            while cur != usize::MAX {
+                let (rank, merged) = pairs[cur];
+                if rank < best_rank {
+                    best_rank = rank;
+                    best_idx = cur;
+                    best_merged = merged;
                 }
+                cur = next[cur];
             }
-            let Some((_, i)) = best else { break };
-            let merged = format!("{}{}", parts[i], parts[i + 1]);
-            parts[i] = merged;
-            parts.remove(i + 1);
-        }
-        for p in parts {
-            match self.encoder.get(&p) {
-                Some(&id) => out.push(id),
-                None => {
-                    // Fall back to single byte-chars; unknown -> [UNK] (0).
-                    for c in p.chars() {
-                        out.push(*self.encoder.get(&c.to_string()).unwrap_or(&0));
-                    }
-                }
+            if best_rank == u32::MAX {
+                break;
+            }
+            let r_idx = next[best_idx];
+            let rr_idx = next[r_idx];
+            parts[best_idx] = best_merged;
+            next[best_idx] = rr_idx;
+            if rr_idx != usize::MAX {
+                prev[rr_idx] = best_idx;
+                pairs[best_idx] = lookup(best_merged, parts[rr_idx]);
+            } else {
+                pairs[best_idx] = (u32::MAX, 0);
+            }
+            let l_idx = prev[best_idx];
+            if l_idx != usize::MAX {
+                pairs[l_idx] = lookup(parts[l_idx], best_merged);
             }
         }
+        let mut cur = 0usize;
+        while cur != usize::MAX {
+            let id = parts[cur];
+            out.push(if id == MISSING_ID { 0 } else { id });
+            cur = next[cur];
+        }
+    }
+
+    #[inline]
+    fn lookup_piece(&self, bytes: &[u8]) -> Option<u32> {
+        let mut slot = (hash_bytes(bytes) as usize) & self.piece_mask;
+        loop {
+            let id = self.piece_table[slot];
+            if id == MISSING_ID {
+                return None;
+            }
+            let s = self.decoder_offs[id as usize] as usize;
+            let e = self.decoder_offs[id as usize + 1] as usize;
+            if &self.decoder_bytes[s..e] == bytes {
+                return Some(id);
+            }
+            slot = (slot + 1) & self.piece_mask;
+        }
+    }
+
+    #[inline]
+    fn bpe_bytes(&self, bytes: &[u8], parts: &mut Vec<u32>, out: &mut Vec<u32>) {
+        if bytes.len() == 1 {
+            let id = self.byte_to_id[bytes[0] as usize];
+            out.push(if id == MISSING_ID { 0 } else { id });
+            return;
+        }
+        if bytes.len() <= 24
+            && let Some(id) = self.lookup_piece(bytes)
+        {
+            out.push(id);
+            return;
+        }
+        self.bpe_bytes_slow(bytes, parts, out);
     }
 
     pub fn encode(&self, text: &str) -> Vec<u32> {
-        let mut out = Vec::new();
-        for piece in pre_tokenize(text) {
-            let mapped: String = piece.bytes().map(|b| self.byte_to_char[b as usize]).collect();
-            self.bpe(&mapped, &mut out);
-        }
+        let mut out = Vec::with_capacity(text.len() / 2 + 4);
+        let mut parts = Vec::new();
+        self.encode_into(text, &mut out, &mut parts);
         out
     }
 
+    pub(crate) fn encode_into(&self, text: &str, out: &mut Vec<u32>, parts: &mut Vec<u32>) {
+        for_each_piece(text, |piece| {
+            self.bpe_bytes(piece.as_bytes(), parts, out);
+        });
+    }
+
     pub fn decode(&self, ids: &[u32]) -> String {
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(ids.len() * 4);
+        let max_id = self.vocab_size();
         for &id in ids {
-            if let Some(tok) = self.decoder.get(id as usize) {
-                for c in tok.chars() {
-                    if let Some(&b) = self.char_to_byte.get(&c) {
-                        bytes.push(b);
-                    }
-                }
+            let idx = id as usize;
+            if idx < max_id {
+                let s = self.decoder_offs[idx] as usize;
+                let e = self.decoder_offs[idx + 1] as usize;
+                bytes.extend_from_slice(&self.decoder_bytes[s..e]);
             }
         }
-        String::from_utf8_lossy(&bytes).into_owned()
+        String::from_utf8(bytes)
+            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
     }
 }
 
@@ -192,10 +397,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rejects_token_ids_outside_the_model_vocabulary() {
+        let vocab = r#"{"a": 3}"#;
+        assert!(matches!(
+            Tokenizer::from_strings_with_limit(vocab, "", 3),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData
+        ));
+        assert!(Tokenizer::from_strings_with_limit(vocab, "", 4).is_ok());
+    }
+
+    #[test]
     fn pretokenize() {
         assert_eq!(pre_tokenize("hello world"), vec!["hello", " world"]);
         assert_eq!(pre_tokenize("今日は\u{3000}晴れ"), vec!["今日は", "\u{3000}", "晴れ"]);
         assert_eq!(pre_tokenize("a  b"), vec!["a", " ", " b"]);
+        assert_eq!(
+            pre_tokenize("日\t\u{3000} b  "),
+            vec!["日", "\t\u{3000}", " b", "  "]
+        );
+        assert_eq!(
+            pre_tokenize("can't 12 'd"),
+            vec!["can", "'t", " 12", " '", "d"]
+        );
         assert_eq!(pre_tokenize("\u{EE00}カタ\u{EE01}"), vec!["\u{EE00}", "カタ", "\u{EE01}"]);
     }
 }

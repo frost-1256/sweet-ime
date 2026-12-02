@@ -1,17 +1,24 @@
 package io.github.sweetime;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.res.ColorStateList;
 import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Insets;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.InsetDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.graphics.drawable.ShapeDrawable;
+import android.graphics.drawable.StateListDrawable;
+import android.graphics.drawable.shapes.RectShape;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -53,12 +60,15 @@ import java.nio.file.Files;
 public final class SettingsActivity extends Activity {
     private static final String HOME = "";
     private static final String CONVERSION = "conversion";
+    private static final String USER_DICTIONARY = "user_dictionary";
     private static final String AI = "ai";
     private static final String LEARNING = "learning";
     private static final String KEYBOARD = "keyboard";
     private static final String THEME = "theme";
     private static final String ABOUT = "about";
     private static final int PICK_FONT = 1;
+    /** The largest zenz download (the small model is about 380 MB). */
+    private static final long MAX_MODEL_BYTES = 500L * 1024 * 1024;
 
     /** The page shown: HOME or one of the categories. */
     private String page = HOME;
@@ -76,6 +86,108 @@ public final class SettingsActivity extends Activity {
     /** Handles back on a category page (Android 13 and later). */
     private Object backCallback;
     private boolean fontImporting;
+
+    /**
+     * Process-wide update state so in-flight checks, downloads, and
+     * PackageInstaller confirmation sessions survive Activity recreation
+     * (rotation, theme switch, etc.). The session ID and random token are also
+     * saved in SharedPreferences to survive process death while the system
+     * installer dialog is open.
+     */
+    private static final class UpdateState {
+        private static final String PREF_SESSION = "update_installing_session";
+        private static final String PREF_TOKEN = "update_install_token";
+        final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
+        Updater.Release release;
+        boolean checking;
+        boolean updating;
+        boolean restoredInstall;
+        String progress;
+        String error;
+        volatile int installingSession = -1;
+        volatile String installToken;
+        SettingsActivity active;
+
+        /**
+         * Restores an install that a previous process started. The token and
+         * id are restored whenever they were saved, so a result that arrives
+         * after the installer has dropped the session is still accepted. The
+         * busy state is restored only for a committed session the installer
+         * still holds. The user can cancel a restored session if the system
+         * confirmation was lost.
+         * A session that was never committed belongs to a process that died
+         * while staging; nothing will report its result, so it is abandoned.
+         */
+        void loadPendingSession(Context ctx) {
+            // This process is staging or already tracks an install.
+            if (updating || (installingSession != -1 && installToken != null)) return;
+            android.content.SharedPreferences p = Prefs.keyboard(ctx);
+            int savedSession = p.getInt(PREF_SESSION, -1);
+            String savedToken = p.getString(PREF_TOKEN, null);
+            if (savedToken == null || savedToken.isEmpty()) return;
+            android.content.pm.PackageInstaller.SessionInfo info = null;
+            if (savedSession != -1) {
+                try {
+                    info = ctx.getPackageManager().getPackageInstaller().getSessionInfo(savedSession);
+                } catch (RuntimeException e) {
+                    info = null;
+                }
+            }
+            if (savedSession == -1 || (info != null && !info.isCommitted())) {
+                if (info != null) {
+                    try {
+                        ctx.getPackageManager().getPackageInstaller().abandonSession(savedSession);
+                    } catch (RuntimeException e) {
+                        // Already gone.
+                    }
+                }
+                clearInstallSession(ctx);
+                return;
+            }
+            installingSession = savedSession;
+            installToken = savedToken;
+            if (info != null) {
+                updating = true;
+                restoredInstall = true;
+                progress = "インストールの確認を待っています…";
+            }
+        }
+
+        String beginInstallSession(Context ctx) {
+            String token = java.util.UUID.randomUUID().toString();
+            installToken = token;
+            installingSession = -1;
+            Prefs.keyboard(ctx).edit()
+                    .putString(PREF_TOKEN, token)
+                    .putInt(PREF_SESSION, -1)
+                    .apply();
+            return token;
+        }
+
+        void setInstallingSession(Context ctx, int id) {
+            installingSession = id;
+            Prefs.keyboard(ctx).edit().putInt(PREF_SESSION, id).apply();
+        }
+
+        void clearInstallSession(Context ctx) {
+            restoredInstall = false;
+            installingSession = -1;
+            installToken = null;
+            Prefs.keyboard(ctx).edit()
+                    .remove(PREF_SESSION)
+                    .remove(PREF_TOKEN)
+                    .apply();
+        }
+
+        void notifyUi() {
+            SettingsActivity a = active;
+            if (a != null && !a.isFinishing() && !a.isDestroyed()) {
+                a.updateUpdate();
+            }
+        }
+    }
+
+    private static final UpdateState updateState = new UpdateState();
 
     @Override
     protected void onCreate(Bundle saved) {
@@ -113,15 +225,23 @@ public final class SettingsActivity extends Activity {
         getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN
                 | android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         setContentView(scroll);
+        updateState.active = this;
+        updateState.loadPendingSession(this);
         // The update notification opens the about page.
         String start = saved != null ? saved.getString("page", HOME) : getIntent().getStringExtra("page");
         show(start != null ? start : HOME);
         Updater.schedule(this);
+        handleInstallStatus(getIntent());
         if (saved == null) {
-            handleInstallStatus(getIntent());
             askNotificationsOnce();
             if (Updater.autoCheck(this) && Updater.due(this)) checkUpdate(true);
         }
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (updateState.active == this) updateState.active = null;
+        super.onDestroy();
     }
 
     @Override
@@ -194,6 +314,9 @@ public final class SettingsActivity extends Activity {
             case CONVERSION:
                 conversionPage();
                 break;
+            case USER_DICTIONARY:
+                userDictionaryPage();
+                break;
             case AI:
                 aiPage();
                 break;
@@ -247,9 +370,6 @@ public final class SettingsActivity extends Activity {
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setPadding(dp(4), dp(24), 0, 0);
         box.addView(title);
-        TextView sub = text("Rust で書いた日本語入力", 14, theme.subText);
-        sub.setPadding(dp(4), 0, 0, 0);
-        box.addView(sub);
 
         // Filled in once a check finds a new release.
         homeBanner = card(null);
@@ -291,6 +411,7 @@ public final class SettingsActivity extends Activity {
         LinearLayout list = card("設定");
         list.setPadding(0, dp(6), 0, dp(6));
         entry(list, Icons.CONVERT, "変換", "ライブ変換・予測・英単語・絵文字など", CONVERSION);
+        entry(list, Icons.CONVERT, "ユーザー辞書", "変換候補に出す単語を登録", USER_DICTIONARY);
         aiSummary = entry(list, Icons.SPARKLE, "AI 変換", "", AI);
         learningSummary = entry(list, Icons.HISTORY, "学習とプライバシー", "", LEARNING);
         entry(list, Icons.KEYBOARD, "キーボード", "かな・英数フリック、キーの高さ、振動と音", KEYBOARD);
@@ -308,6 +429,7 @@ public final class SettingsActivity extends Activity {
         LinearLayout input = card("入力中");
         engineToggle(input, "live_conversion");
         engineToggle(input, "suggestions");
+        engineToggle(input, "halfwidth_space");
         LinearLayout english = card("英単語");
         engineToggle(english, "english_words");
         engineToggle(english, "english_katakana");
@@ -321,6 +443,91 @@ public final class SettingsActivity extends Activity {
                 Prefs.SIMEJI_CLOUD, false));
     }
 
+    private void userDictionaryPage() {
+        header("ユーザー辞書");
+        String path = new File(new File(getFilesDir(), "sweet-ime"), "user_dict.tsv").getAbsolutePath();
+        LinearLayout actions = card(null);
+        LinearLayout words = card("登録した単語");
+        Button add = button("単語を登録");
+        add.setOnClickListener(v -> editUserWord(words, path, "", ""));
+        actions.addView(add);
+        refreshUserWords(words, path);
+    }
+
+    private void refreshUserWords(LinearLayout list, String path) {
+        list.removeAllViews();
+        String words = Native.userWords(path);
+        if (words == null || words.isEmpty()) {
+            list.addView(text(words == null ? "ユーザー辞書を読み込めませんでした" : "登録した単語はありません",
+                    14, theme.subText));
+            return;
+        }
+        for (String row : words.split("\n")) {
+            String[] fields = row.split("\t", 2);
+            if (fields.length != 2) continue;
+            LinearLayout entry = new LinearLayout(this);
+            entry.setOrientation(LinearLayout.HORIZONTAL);
+            entry.setGravity(Gravity.CENTER_VERTICAL);
+            entry.setPadding(dp(8), dp(10), dp(8), dp(10));
+            entry.setBackground(ripple());
+            entry.setFocusable(true);
+            LinearLayout labels = new LinearLayout(this);
+            labels.setOrientation(LinearLayout.VERTICAL);
+            labels.setPadding(0, 0, dp(8), 0);
+            labels.addView(text(fields[1], 16, theme.text));
+            labels.addView(text(fields[0], 13, theme.subText));
+            entry.addView(labels, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            entry.addView(icon(Icons.RIGHT, theme.subText, 20), new LinearLayout.LayoutParams(dp(24), dp(24)));
+            entry.setOnClickListener(v -> editUserWord(list, path, fields[0], fields[1]));
+            list.addView(entry);
+        }
+    }
+
+    private void editUserWord(LinearLayout list, String path, String oldReading, String oldSurface) {
+        boolean editing = !oldReading.isEmpty();
+        LinearLayout fields = new LinearLayout(this);
+        fields.setOrientation(LinearLayout.VERTICAL);
+        fields.setPadding(dp(24), 0, dp(24), 0);
+        EditText reading = new EditText(this);
+        reading.setSingleLine(true);
+        reading.setHint("読み");
+        reading.setText(oldReading);
+        fields.addView(reading);
+        EditText surface = new EditText(this);
+        surface.setSingleLine(true);
+        surface.setHint("単語");
+        surface.setText(oldSurface);
+        fields.addView(surface);
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle(editing ? "単語を編集" : "単語を登録")
+                .setView(fields)
+                .setPositiveButton(editing ? "保存" : "登録", null)
+                .setNegativeButton("キャンセル", null);
+        if (editing) {
+            builder.setNeutralButton("削除", (dialog, which) -> new AlertDialog.Builder(this)
+                    .setTitle("登録した単語を削除しますか？")
+                    .setMessage(oldSurface)
+                    .setPositiveButton("削除", (confirm, button) -> {
+                        String error = Native.updateUserWord(path, oldReading, oldSurface, "", "", true);
+                        if (error != null) Toast.makeText(this, error, Toast.LENGTH_SHORT).show();
+                        refreshUserWords(list, path);
+                    })
+                    .setNegativeButton("キャンセル", null)
+                    .show());
+        }
+        AlertDialog dialog = builder.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String error = Native.updateUserWord(path, oldReading, oldSurface,
+                    reading.getText().toString(), surface.getText().toString(), false);
+            if (error != null) {
+                Toast.makeText(this, error, Toast.LENGTH_SHORT).show();
+                return;
+            }
+            dialog.dismiss();
+            refreshUserWords(list, path);
+        });
+    }
+
     private void aiPage() {
         header("AI 変換");
         aiSection();
@@ -328,11 +535,14 @@ public final class SettingsActivity extends Activity {
 
     private void learningPage() {
         header("学習とプライバシー");
+        LinearLayout privacy = card("プライバシー");
+        engineToggle(privacy, "private_mode", false);
         LinearLayout learn = card("学習");
         engineToggle(learn, "learning");
         engineToggle(learn, "private_fields");
         learningSection();
         reportsSection();
+        alphaFeedbackSection();
     }
 
     private void keyboardPage() {
@@ -355,7 +565,7 @@ public final class SettingsActivity extends Activity {
         LinearLayout help = card("使い方");
         for (String tip : new String[] {
             "Shift で始めた英字は英単語になり、日本語が続くと日本語入力に戻ります。",
-            "QWERTYの地球儀キーや12キーの英数／かなキーで、日本語と英字入力を切り替えます。",
+            "地球儀または英数／かなキーで、日本語と英字入力を切り替えます。",
             "かなフリックでは、あのキーをタップすると「あ」、左・上・右・下にはじくと「い・う・え・お」が入力できます。",
             "英数フリックでは、abc のキーをタップすると「a」、左・上・下にはじくと「b・c・2」が入力できます。",
             "小゛゜キーで、カーソルの直前のかなを小文字・濁音・半濁音に切り替えます。",
@@ -547,7 +757,7 @@ public final class SettingsActivity extends Activity {
             {"プログラム", "MIT License"},
             {"変換辞書", "Mozc OSS 辞書(IPAdic・沖縄辞書を含む)と SudachiDict (Works Applications Co., Ltd.、Apache License 2.0) から作成。"},
             {"英単語リスト", "SCOWL / ESDB(Kevin Atkinson)から作成。"},
-            {"AI モデル(別途ダウンロード)", "zenz(作者: Miwa Keita)、CC BY-SA 4.0。アプリには含まれていません。"},
+            {"AI モデル(別途ダウンロード)", "zenz(作者: Miwa Keita)と、zenz を追加学習した sweet-zenz。どちらも CC BY-SA 4.0。アプリには含まれていません。"},
         }) {
             TextView h = text(l[0], 15, theme.text);
             h.setPadding(0, dp(8), 0, 0);
@@ -608,6 +818,8 @@ public final class SettingsActivity extends Activity {
     private String modelName() {
         try {
             String n = new String(Files.readAllBytes(zenzNameFile().toPath()), StandardCharsets.UTF_8).trim();
+            // Models downloaded before sweet-zenz left alpha recorded the label.
+            n = n.replace(" (アルファ版)", "");
             return n.isEmpty() ? "モデルあり" : n.substring(n.indexOf('/') + 1);
         } catch (IOException e) {
             return "モデルあり";
@@ -616,13 +828,6 @@ public final class SettingsActivity extends Activity {
 
     // ---- Updates ----
 
-    /** The latest release found by a check, or null. */
-    private Updater.Release release;
-    private boolean checking;
-    /** Downloading or installing; cleared by the installer's status. */
-    private boolean updating;
-    private String updateProgress;
-    private String updateError;
     private TextView updateText;
     private TextView updateNotes;
     private Button updateButton;
@@ -650,81 +855,108 @@ public final class SettingsActivity extends Activity {
                     Prefs.keyboard(this).edit().putBoolean(Updater.AUTO_CHECK, on).apply();
                     Updater.schedule(this);
                     if (on) askNotifications();
+                    return true;
                 }));
+        c.addView(choice("受け取るバージョン", new String[] {"正式版", "ベータ版", "アルファ版"},
+                Updater.UPDATE_CHANNEL, Updater.channel(this), () -> checkUpdate(true)));
+        TextView channelNote = text("ベータ版を選ぶと、正式版より前に公開するベータ版も知らせます。"
+                + "アルファ版を選ぶと、さらに早い試験版も知らせます。早い版ほど不具合が残っていることがあります。",
+                13, theme.subText);
+        c.addView(channelNote);
     }
 
     private boolean newer() {
-        return release != null && release.apkUrl != null
-                && Updater.isNewer(release.version, Updater.current(this));
+        return updateState.release != null && updateState.release.apkUrl != null
+                && Updater.isNewer(updateState.release.version, Updater.current(this));
     }
 
     /** Shows the update state on the about card and the home banner. */
     private void updateUpdate() {
         String current = Updater.current(this);
         boolean newer = newer();
+        Updater.Release rel = updateState.release;
         if (updateText != null) {
-            updateText.setText(updating ? updateProgress
-                    : checking ? "確認しています…"
-                    : updateError != null ? updateError
-                    : newer ? "新しいバージョン " + release.version + " があります(今は " + current + ")"
-                    : release != null ? "最新版です(" + current + ")"
+            updateText.setText(updateState.updating ? updateState.progress
+                    : updateState.checking ? "確認しています…"
+                    : updateState.error != null ? updateState.error
+                    : newer ? "新しいバージョン " + rel.version + " があります(今は " + current + ")"
+                    : rel != null ? "最新版です(" + current + ")"
                     : "今のバージョン: " + current);
-            String notes = newer && !updating ? release.notes : "";
+            String notes = newer && !updateState.updating ? rel.notes : "";
             if (notes.length() > 800) notes = notes.substring(0, 800) + "…";
             updateNotes.setText(notes);
             updateNotes.setVisibility(notes.isEmpty() ? View.GONE : View.VISIBLE);
-            updateButton.setText(newer ? "ダウンロードして更新" : "アップデートを確認");
-            updateButton.setEnabled(!checking && !updating);
-            updateButton.setAlpha(checking || updating ? 0.5f : 1f);
+            updateButton.setText(updateState.restoredInstall ? "保留中の更新を取り消す"
+                    : newer ? "ダウンロードして更新" : "アップデートを確認");
+            boolean canAct = !updateState.checking && (!updateState.updating || updateState.restoredInstall);
+            updateButton.setEnabled(canAct);
+            updateButton.setAlpha(canAct ? 1f : 0.5f);
             updateButton.setOnClickListener(v -> {
-                if (newer()) startUpdate();
+                if (updateState.restoredInstall) cancelRestoredInstall();
+                else if (newer()) startUpdate();
                 else checkUpdate(false);
             });
-            updateSkip.setVisibility(newer && !updating && !release.version.equals(Updater.skipped(this))
+            updateSkip.setVisibility(newer && !updateState.updating && !rel.version.equals(Updater.skipped(this))
                     ? View.VISIBLE : View.GONE);
         }
         if (homeBanner != null) {
-            boolean offer = release != null && Updater.offer(this, release) && !updating;
+            boolean offer = rel != null && Updater.offer(this, rel) && !updateState.updating;
             homeBanner.setVisibility(offer ? View.VISIBLE : View.GONE);
-            if (offer) homeBannerText.setText("Sweet IME " + release.version + " が出ています");
+            if (offer) homeBannerText.setText("Sweet IME " + rel.version + " が出ています");
         }
+    }
+
+    private void cancelRestoredInstall() {
+        android.content.pm.PackageInstaller installer = getPackageManager().getPackageInstaller();
+        int id = updateState.installingSession;
+        try {
+            if (installer.getSessionInfo(id) != null) installer.abandonSession(id);
+        } catch (RuntimeException e) {
+            Toast.makeText(this, "保留中の更新を取り消せませんでした", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        updateState.updating = false;
+        updateState.clearInstallSession(this);
+        updateState.error = null;
+        updateUpdate();
     }
 
     /** Asks GitHub for the latest release; `quiet` keeps failures to itself. */
     private void checkUpdate(boolean quiet) {
-        if (checking || updating) return;
-        checking = true;
-        if (!quiet) updateError = null;
+        if (updateState.checking || updateState.updating) return;
+        updateState.checking = true;
+        if (!quiet) updateState.error = null;
         updateUpdate();
+        Context app = getApplicationContext();
         new Thread(() -> {
             Updater.Release found = null;
             String error = null;
             try {
-                found = Updater.fetchLatest();
-                Updater.checked(this);
+                found = Updater.fetchLatest(Updater.channel(app));
+                Updater.checked(app);
             } catch (Exception e) {
                 error = Updater.describe(e);
             }
             final Updater.Release r = found;
             final String failed = error;
-            runOnUiThread(() -> {
-                checking = false;
-                if (r != null) release = r;
-                if (!quiet && failed != null) updateError = "確認できませんでした: " + failed;
-                updateUpdate();
+            updateState.main.post(() -> {
+                updateState.checking = false;
+                if (r != null) updateState.release = r;
+                if (!quiet && failed != null) updateState.error = "確認できませんでした: " + failed;
+                updateState.notifyUi();
             });
         }, "sweet-ime-update-check").start();
     }
 
     private void skipRelease() {
-        if (release == null) return;
-        Updater.skip(this, release.version);
+        if (updateState.release == null) return;
+        Updater.skip(this, updateState.release.version);
         updateUpdate();
     }
 
     /** Downloads the new APK and hands it to the system installer. */
     private void startUpdate() {
-        if (release == null || release.apkUrl == null || updating) return;
+        if (updateState.release == null || updateState.release.apkUrl == null || updateState.updating) return;
         if (!getPackageManager().canRequestPackageInstalls()) {
             new android.app.AlertDialog.Builder(this)
                     .setTitle("インストールの許可が必要です")
@@ -736,40 +968,45 @@ public final class SettingsActivity extends Activity {
                     .show();
             return;
         }
-        Updater.Release r = release;
-        updating = true;
-        updateError = null;
-        updateProgress = "ダウンロードを準備しています…";
+        Updater.Release r = updateState.release;
+        updateState.updating = true;
+        updateState.error = null;
+        updateState.progress = "ダウンロードを準備しています…";
         updateUpdate();
+        Context app = getApplicationContext();
+        String token = updateState.beginInstallSession(app);
         new Thread(() -> {
             String error = null;
             try {
                 long[] shownMb = {-1};
-                File apk = Updater.download(this, r, (done, total) -> {
+                File apk = Updater.download(app, r, (done, total) -> {
                     long mb = done >> 20;
                     if (mb == shownMb[0]) return;
                     shownMb[0] = mb;
                     String t = "ダウンロード中… " + mb + (total > 0 ? " / " + (total >> 20) : "") + " MB";
-                    runOnUiThread(() -> {
-                        updateProgress = t;
-                        updateUpdate();
+                    updateState.main.post(() -> {
+                        updateState.progress = t;
+                        updateState.notifyUi();
                     });
                 });
-                runOnUiThread(() -> {
-                    updateProgress = "インストールしています…";
-                    updateUpdate();
+                updateState.main.post(() -> {
+                    updateState.progress = "インストールしています…";
+                    updateState.notifyUi();
                 });
-                Updater.install(this, apk);
+                // The id is recorded before commit. Writing it again here could
+                // follow a result that already cleared the record.
+                Updater.install(app, apk, token, id -> updateState.setInstallingSession(app, id));
             } catch (Exception e) {
                 error = Updater.describe(e);
             }
             final String failed = error;
-            runOnUiThread(() -> {
+            updateState.main.post(() -> {
                 if (failed != null) {
-                    updating = false;
-                    updateError = "更新できませんでした: " + failed;
+                    updateState.updating = false;
+                    updateState.clearInstallSession(app);
+                    updateState.error = "更新できませんでした: " + failed;
                 }
-                updateUpdate();
+                updateState.notifyUi();
             });
         }, "sweet-ime-update").start();
     }
@@ -778,37 +1015,59 @@ public final class SettingsActivity extends Activity {
     @SuppressWarnings("deprecation")
     private boolean handleInstallStatus(Intent intent) {
         if (intent == null || !Updater.ACTION_INSTALL_STATUS.equals(intent.getAction())) return false;
+        updateState.loadPendingSession(this);
+        // The activity is exported for the launcher, so any app can send this
+        // action. The random token is only in the PendingIntent this app gave
+        // the installer; the session id alone is predictable.
+        String expectedToken = updateState.installToken;
+        if (expectedToken == null || !expectedToken.equals(intent.getStringExtra(Updater.EXTRA_INSTALL_TOKEN))) {
+            return false;
+        }
+        // Only accept the result of a session this app started.
+        int session = intent.getIntExtra(android.content.pm.PackageInstaller.EXTRA_SESSION_ID, -1);
+        if (updateState.installingSession == -1 || session != updateState.installingSession) return false;
         // Not again when the activity is recreated.
         setIntent(new Intent(this, SettingsActivity.class));
         int s = intent.getIntExtra(android.content.pm.PackageInstaller.EXTRA_STATUS,
                 android.content.pm.PackageInstaller.STATUS_FAILURE);
         if (s == android.content.pm.PackageInstaller.STATUS_PENDING_USER_ACTION) {
             Intent confirm = intent.getParcelableExtra(Intent.EXTRA_INTENT);
-            if (confirm != null) {
-                updating = true;
-                updateProgress = "インストールの確認を待っています…";
-                startActivity(confirm);
+            if (confirm == null) {
+                updateState.updating = false;
+                updateState.clearInstallSession(this);
+                updateState.error = "インストールの確認を開けませんでした";
+            } else {
+                updateState.updating = true;
+                updateState.progress = "インストールの確認を待っています…";
+                try {
+                    startActivity(confirm);
+                } catch (RuntimeException e) {
+                    updateState.updating = false;
+                    updateState.clearInstallSession(this);
+                    updateState.error = "インストールの確認を開けませんでした: " + e.getMessage();
+                }
             }
             updateUpdate();
             return true;
         }
-        updating = false;
+        updateState.updating = false;
+        updateState.clearInstallSession(this);
         String msg = intent.getStringExtra(android.content.pm.PackageInstaller.EXTRA_STATUS_MESSAGE);
         switch (s) {
             case android.content.pm.PackageInstaller.STATUS_SUCCESS:
-                updateError = null;
+                updateState.error = null;
                 Toast.makeText(this, "更新しました", Toast.LENGTH_SHORT).show();
                 break;
             case android.content.pm.PackageInstaller.STATUS_FAILURE_ABORTED:
-                updateError = "更新をキャンセルしました";
+                updateState.error = "更新をキャンセルしました";
                 break;
             case android.content.pm.PackageInstaller.STATUS_FAILURE_CONFLICT:
             case android.content.pm.PackageInstaller.STATUS_FAILURE_INCOMPATIBLE:
-                updateError = "インストール済みのアプリと署名が違うため、更新できませんでした。"
+                updateState.error = "インストール済みのアプリと署名が違うため、更新できませんでした。"
                         + "GitHub のリリースから入れ直してください。";
                 break;
             default:
-                updateError = "更新できませんでした" + (msg != null ? ": " + msg : "");
+                updateState.error = "更新できませんでした" + (msg != null ? ": " + msg : "");
                 break;
         }
         if (!page.equals(ABOUT)) show(ABOUT);
@@ -935,6 +1194,102 @@ public final class SettingsActivity extends Activity {
         refreshReports();
     }
 
+    // ---- Alpha feedback ----
+
+    /** Read by the engine as config_dir()/alpha-feedback-consent.txt. */
+    private String feedbackConsentFile() {
+        return new File(new File(getFilesDir(), "sweet-ime"), "alpha-feedback-consent.txt").getAbsolutePath();
+    }
+
+    /** Opt-in sending of confirmed conversions; only Alpha builds with a destination show it. */
+    private void alphaFeedbackSection() {
+        String endpoint = Native.feedbackEndpoint();
+        if (endpoint == null) return;
+        LinearLayout c = card("Alpha 版の変換データ提供");
+        for (String line : new String[] {
+                "同意すると、確定した日本語の読みと変換結果、候補を選び直した場合は最初の候補を、自動でまとめて開発者に送ります。",
+                "パスワード欄、メールアドレスや URL、氏名などの入力欄、学習しないよう求める欄(シークレットタブなど)は対象外です。ブラウザの Web ページの入力欄は対象になり、サイトが種類を指定していない氏名・住所欄も含まれることがあります。送信対象には日本語の氏名や内容が含まれることがあります。",
+                "送信先では報告を非公開で保存し、30日で削除対象になります。同意を取り消すと以後の収集と送信が止まります。送信中・送信済みのデータは取り消せません。"}) {
+            TextView t = text(line, 13, theme.subText);
+            t.setPadding(0, 0, 0, dp(6));
+            c.addView(t);
+        }
+        c.addView(text(endpoint, 12, theme.subText));
+        TextView status = text("", 15, theme.text);
+        status.setPadding(0, dp(8), 0, dp(4));
+        c.addView(status);
+        EditText invite = reportField("招待コード");
+        invite.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        invite.setFilters(new android.text.InputFilter[] {new android.text.InputFilter.LengthFilter(128)});
+        c.addView(invite);
+        Button enable = button("同意して提供を開始");
+        Button disable = tonalButton("同意を取り消す");
+        c.addView(enable);
+        c.addView(disable);
+        Runnable refresh = () -> {
+            boolean on = Native.feedbackConsented(feedbackConsentFile());
+            status.setText(on ? "データ提供に同意済み" : "データ提供はオフです");
+            invite.setVisibility(on ? View.GONE : View.VISIBLE);
+            enable.setVisibility(on ? View.GONE : View.VISIBLE);
+            disable.setVisibility(on ? View.VISIBLE : View.GONE);
+        };
+        enable.setOnClickListener(v -> {
+            String code = invite.getText().toString().trim();
+            if (code.isEmpty() || !Native.feedbackEnable(feedbackConsentFile(), code)) {
+                Toast.makeText(this, "招待コードを確認してください。設定を保存できませんでした。", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            invite.setText("");
+            Toast.makeText(this, "データ提供を開始しました。", Toast.LENGTH_SHORT).show();
+            refresh.run();
+        });
+        disable.setOnClickListener(v -> {
+            boolean ok = Native.feedbackDisable(feedbackConsentFile());
+            Toast.makeText(this, ok ? "データ提供を停止しました。" : "データ提供を停止できませんでした。",
+                    Toast.LENGTH_SHORT).show();
+            refresh.run();
+        });
+        refresh.run();
+        feedbackDebugMenu(c);
+    }
+
+    /** Alpha only: what the keyboard has queued and sent in this process. */
+    private void feedbackDebugMenu(LinearLayout c) {
+        TextView title = text("送信のデバッグ", 15, theme.text);
+        title.setPadding(0, dp(16), 0, dp(4));
+        c.addView(title);
+        TextView report = text("", 13, theme.subText);
+        report.setTextIsSelectable(true);
+        c.addView(report);
+        Runnable update = () -> {
+            String s = Native.feedbackDebug(feedbackConsentFile());
+            report.setText(s == null ? "状態を取得できませんでした" : s);
+        };
+        Button reload = tonalButton("状態を更新");
+        reload.setOnClickListener(v -> update.run());
+        c.addView(reload);
+        Button flush = tonalButton("今すぐ送信");
+        flush.setOnClickListener(v -> {
+            Native.feedbackFlush();
+            Toast.makeText(this, "送信待ちのデータを送ります。数秒後に「状態を更新」を押してください。",
+                    Toast.LENGTH_SHORT).show();
+            report.postDelayed(update, 3000);
+        });
+        c.addView(flush);
+        Button test = tonalButton("テスト値を送信");
+        test.setOnClickListener(v -> {
+            if (!Native.feedbackSendTest(feedbackConsentFile())) {
+                Toast.makeText(this, "先にデータ提供に同意してください", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            Toast.makeText(this, "「そうしんてすと → 送信テスト」を送ります", Toast.LENGTH_SHORT).show();
+            report.postDelayed(update, 3000);
+        });
+        c.addView(test);
+        update.run();
+    }
+
     private EditText reportField(String hint) {
         EditText field = new EditText(this);
         field.setHint(hint);
@@ -1051,11 +1406,36 @@ public final class SettingsActivity extends Activity {
 
     // ---- AI conversion ----
 
-    /** zenz models offered for download: Hugging Face id and label. */
+    /**
+     * zenz models offered for download: Hugging Face id, label, the .gguf file
+     * to convert (empty for the safetensors model), the name to show, and the
+     * pinned commit revision.
+     */
     private static final String[][] MODELS = {
-        {"Miwa-Keita/zenz-v3.1-xsmall", "xsmall(約 100 MB・速い)"},
-        {"Miwa-Keita/zenz-v3.1-small", "small(約 380 MB・高精度・遅い)"},
+        {"Miwa-Keita/zenz-v3.1-xsmall", "xsmall(約 100 MB・速い)", "", "Miwa-Keita/zenz-v3.1-xsmall",
+                "a728931c8b4867a53ca33d1ff3fe7360b0f15cd5"},
+        {"haruuuuu-1256/sweet-zenz-v1.2-small-gguf",
+                "sweet-zenz v1.2 small(約 380 MB・高精度・zenz v3.1 small を追加学習・同音異義語や VRChat・技術用語に強い)",
+                "ggml-model-Q8_0.gguf", "haruuuuu-1256/sweet-zenz-v1.2-small",
+                "a95969b5333420bde1fc2d4a2a4afe4494575ad1"},
     };
+
+    private static String pinnedModelSha256(String model, String file) {
+        switch (model + ":" + file) {
+            case "Miwa-Keita/zenz-v3.1-xsmall:config.json":
+                return "f793a49ae5da26a64d24c832e63fa0418181e91e4e3df8f5586a0156a70b93dc";
+            case "Miwa-Keita/zenz-v3.1-xsmall:vocab.json":
+                return "67fd752abb091e649a9bb08bcb2b52b27cd6e3893ff5ee6e391e5555c0a90e0f";
+            case "Miwa-Keita/zenz-v3.1-xsmall:merges.txt":
+                return "dde8cf4cc72f4d6eb7461a1c7dde6847916f0ad405395238aaf67501e2803ca7";
+            case "Miwa-Keita/zenz-v3.1-xsmall:model.safetensors":
+                return "83d614498cd4cffead7c030539e37e802559db25843e8caf7a551e8549653210";
+            case "haruuuuu-1256/sweet-zenz-v1.2-small-gguf:ggml-model-Q8_0.gguf":
+                return "1d2c4ce15ef2d097e7ede009457164d2173b74b4646c5141c1c48e720fe1776f";
+            default:
+                return null;
+        }
+    }
     private TextView aiStatus;
     private Button aiDownload;
     private Button aiRemove;
@@ -1096,7 +1476,7 @@ public final class SettingsActivity extends Activity {
         }
         model.addView(group);
         aiDownload = button("モデルをダウンロード");
-        aiDownload.setOnClickListener(v -> startDownload(MODELS[aiModel][0]));
+        aiDownload.setOnClickListener(v -> startDownload(MODELS[aiModel]));
         LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) aiDownload.getLayoutParams();
         lp.topMargin = dp(8);
         model.addView(aiDownload);
@@ -1106,10 +1486,18 @@ public final class SettingsActivity extends Activity {
                 Toast.makeText(this, "削除できませんでした", Toast.LENGTH_LONG).show();
             }
             zenzNameFile().delete();
+            // The model's quantized weights (XDG_CACHE_HOME set by the engine).
+            File[] caches = new File(new File(getFilesDir(), "cache"), "sweet-ime").listFiles();
+            if (caches != null) {
+                for (File f : caches) {
+                    if (f.getName().endsWith(".q8")) f.delete();
+                }
+            }
             updateAi(null);
         });
         model.addView(aiRemove);
-        model.addView(text("zenz モデル(作者: Miwa Keita、ライセンス: CC BY-SA 4.0)を Hugging Face から"
+        model.addView(text("zenz モデル(作者: Miwa Keita、ライセンス: CC BY-SA 4.0)、または zenz を追加学習した"
+                + " sweet-zenz モデル(ライセンス: CC BY-SA 4.0)を Hugging Face から"
                 + "ダウンロードして、この端末の中で変換します。モデルはアプリに含まれていません。"
                 + "変換が正確になる代わりに、電池と処理時間を使います。", 13, theme.subText));
         updateAi(null);
@@ -1132,8 +1520,11 @@ public final class SettingsActivity extends Activity {
         aiRemove.setVisibility(f.exists() && !downloading ? View.VISIBLE : View.GONE);
     }
 
-    /** Downloads `model` from Hugging Face and converts it on a background thread. */
-    private void startDownload(String model) {
+    /** Downloads `spec` (a MODELS row) from Hugging Face and converts it on a background thread. */
+    private void startDownload(String[] spec) {
+        String model = spec[0];
+        String gguf = spec[2];
+        String rev = spec[4];
         if (downloading) return;
         downloading = true;
         updateAi("ダウンロードを準備しています…");
@@ -1142,12 +1533,19 @@ public final class SettingsActivity extends Activity {
             String error = null;
             try {
                 if (!dir.exists() && !dir.mkdirs()) throw new IOException("mkdir " + dir);
-                for (String name : new String[] {"config.json", "vocab.json", "merges.txt", "model.safetensors"}) {
-                    download("https://huggingface.co/" + model + "/resolve/main/" + name, new File(dir, name), name);
+                String[] names = gguf.isEmpty()
+                        ? new String[] {"config.json", "vocab.json", "merges.txt", "model.safetensors"}
+                        : new String[] {gguf};
+                for (String name : names) {
+                    String expectedSha256 = pinnedModelSha256(model, name);
+                    download("https://huggingface.co/" + model + "/resolve/" + rev + "/" + name,
+                            new File(dir, name), name, expectedSha256);
                 }
                 runOnUiThread(() -> updateAi("モデルを変換しています…"));
-                error = Native.packZenz(dir.getAbsolutePath(), zenzFile().getAbsolutePath());
-                if (error == null) Files.write(zenzNameFile().toPath(), model.getBytes(StandardCharsets.UTF_8));
+                // A .gguf file is converted directly; otherwise the whole directory.
+                File source = gguf.isEmpty() ? dir : new File(dir, gguf);
+                error = Native.packZenz(source.getAbsolutePath(), zenzFile().getAbsolutePath());
+                if (error == null) Files.write(zenzNameFile().toPath(), spec[3].getBytes(StandardCharsets.UTF_8));
             } catch (java.net.UnknownHostException e) {
                 error = "サーバーに接続できません。インターネット接続と、このアプリのネットワークアクセスが"
                         + "許可されているかを確認してください。";
@@ -1172,7 +1570,9 @@ public final class SettingsActivity extends Activity {
         }, "sweet-ime-zenz-download").start();
     }
 
-    private void download(String url, File out, String label) throws IOException {
+    private void download(String url, File out, String label, String expectedSha256) throws IOException {
+        // Every model file must have a pinned digest; refuse anything else.
+        if (expectedSha256 == null) throw new IOException("No pinned SHA-256 for " + label);
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setInstanceFollowRedirects(true);
         c.setConnectTimeout(20000);
@@ -1181,6 +1581,15 @@ public final class SettingsActivity extends Activity {
             int code = c.getResponseCode();
             if (code != 200) throw new IOException("HTTP " + code + " (" + label + ")");
             long total = c.getContentLengthLong();
+            if (total > MAX_MODEL_BYTES) throw new IOException("モデルが大きすぎます");
+            java.security.MessageDigest sha = null;
+            if (expectedSha256 != null) {
+                try {
+                    sha = java.security.MessageDigest.getInstance("SHA-256");
+                } catch (java.security.NoSuchAlgorithmException e) {
+                    throw new IOException(e);
+                }
+            }
             long done = 0;
             long shownMb = -1;
             try (InputStream in = c.getInputStream(); OutputStream o = new FileOutputStream(out)) {
@@ -1188,7 +1597,9 @@ public final class SettingsActivity extends Activity {
                 int n;
                 while ((n = in.read(buf)) > 0) {
                     o.write(buf, 0, n);
+                    if (sha != null) sha.update(buf, 0, n);
                     done += n;
+                    if (done > MAX_MODEL_BYTES) throw new IOException("モデルが大きすぎます");
                     long mb = done >> 20;
                     if (mb != shownMb) {
                         shownMb = mb;
@@ -1196,6 +1607,15 @@ public final class SettingsActivity extends Activity {
                                 + (total > 0 ? " / " + (total >> 20) : "") + " MB";
                         runOnUiThread(() -> updateAi(text));
                     }
+                }
+            }
+            if (sha != null) {
+                byte[] digest = sha.digest();
+                StringBuilder hex = new StringBuilder(digest.length * 2);
+                for (byte b : digest) hex.append(String.format(java.util.Locale.ROOT, "%02x", b));
+                if (!expectedSha256.equals(hex.toString())) {
+                    out.delete();
+                    throw new IOException("ダウンロードしたモデルのハッシュが一致しません(" + label + ")");
                 }
             }
         } finally {
@@ -1311,8 +1731,15 @@ public final class SettingsActivity extends Activity {
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(dp(16), dp(10), dp(12), dp(10));
         row.setBackground(ripple());
-        View ic = icon(iconId, theme.accent, 22);
-        ic.setBackground(roundRect(theme.specialKey, 14));
+        // A tonal container: a tint of the accent on the card, with the icon
+        // drawn in the accent and darkened or lightened until it stays legible.
+        int iconBackground = blend(theme.key, theme.accent, theme.dark ? 0.24f : 0.16f);
+        int iconInk = theme.accent;
+        for (int i = 1; i <= 10 && contrast(iconInk, iconBackground) < 3f; i++) {
+            iconInk = blend(theme.accent, theme.text, i / 10f);
+        }
+        View ic = icon(iconId, iconInk, 24);
+        ic.setBackground(roundRect(iconBackground, 14));
         row.addView(ic, new LinearLayout.LayoutParams(dp(44), dp(44)));
         LinearLayout texts = new LinearLayout(this);
         texts.setOrientation(LinearLayout.VERTICAL);
@@ -1354,25 +1781,36 @@ public final class SettingsActivity extends Activity {
     }
 
     private interface OnToggle {
-        void changed(boolean on);
+        /** Applies the change, returning false to put the switch back. */
+        boolean changed(boolean on);
     }
 
     /** A switch for engine option `key`, described in Prefs.Engine.SWITCHES. */
     private void engineToggle(LinearLayout parent, String key) {
+        engineToggle(parent, key, true);
+    }
+
+    /** As above, for a switch whose default is off (private mode). */
+    private void engineToggle(LinearLayout parent, String key, boolean fallback) {
         for (String[] sw : Prefs.Engine.SWITCHES) {
             if (!sw[0].equals(key)) continue;
-            parent.addView(toggle(sw[1], sw[2], engine.get(key), on -> saveEngine(key, on)));
+            parent.addView(toggle(sw[1], sw[2], engine.get(key, fallback), on -> saveEngine(key, on)));
             return;
         }
         throw new IllegalArgumentException("no engine switch " + key);
     }
 
-    private void saveEngine(String key, boolean on) {
+    /** Saves an engine switch, keeping the old value if the file cannot be written. */
+    private boolean saveEngine(String key, boolean on) {
         engine.set(key, on);
         try {
             engine.save();
+            return true;
         } catch (IOException e) {
+            // The keyboard reads the file, so keep showing what it will use.
+            engine.set(key, !on);
             Toast.makeText(this, "保存できませんでした: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            return false;
         }
     }
 
@@ -1389,21 +1827,35 @@ public final class SettingsActivity extends Activity {
         row.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         Switch sw = new Switch(this);
         sw.setChecked(on);
+        sw.setContentDescription(title);
+        sw.setSwitchMinWidth(dp(52));
+        sw.setSplitTrack(false);
         int[][] states = {{android.R.attr.state_checked}, {}};
-        // Material 3 style: a solid pill track and a round thumb.
         GradientDrawable track = new GradientDrawable();
         track.setCornerRadius(dp(16));
         track.setSize(dp(52), dp(32));
+        track.setPadding(dp(4), 0, dp(4), 0);
         track.setColor(new ColorStateList(states, new int[] {theme.accent, theme.specialKey}));
-        GradientDrawable knob = new GradientDrawable();
-        knob.setShape(GradientDrawable.OVAL);
-        knob.setSize(dp(22), dp(22));
-        knob.setColor(new ColorStateList(states, new int[] {theme.onAccent, theme.subText}));
+        track.setStroke(dp(2), new ColorStateList(states, new int[] {theme.accent, theme.subText}));
+        StateListDrawable knob = new StateListDrawable();
+        knob.addState(states[0], switchThumb(true, readableInk(theme.accent, theme.onAccent), theme.accent));
+        knob.addState(states[1], switchThumb(false, theme.subText, readableInk(theme.subText, theme.specialKey)));
         sw.setTrackDrawable(track);
-        sw.setThumbDrawable(new android.graphics.drawable.InsetDrawable(knob, dp(5)));
+        sw.setThumbDrawable(new InsetDrawable(knob, dp(4)) {
+            @Override public Insets getOpticalInsets() {
+                // Keep the track at full size around the inset thumb.
+                return Insets.NONE;
+            }
+        });
         sw.setShowText(false);
+        boolean[] reverting = {false};
         sw.setOnCheckedChangeListener((b, checked) -> {
-            onToggle.changed(checked);
+            if (reverting[0]) return;
+            if (!onToggle.changed(checked)) {
+                reverting[0] = true;
+                b.setChecked(!checked);
+                reverting[0] = false;
+            }
             updateSummaries();
         });
         row.addView(sw);
@@ -1411,12 +1863,70 @@ public final class SettingsActivity extends Activity {
         return row;
     }
 
+    private Drawable switchThumb(boolean checked, int fill, int ink) {
+        ShapeDrawable thumb = new ShapeDrawable(new RectShape() {
+            @Override public void draw(Canvas canvas, Paint paint) {
+                RectF bounds = rect();
+                float x = bounds.centerX();
+                float y = bounds.centerY();
+                float unit = bounds.height() / 24f;
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(fill);
+                canvas.drawCircle(x, y, bounds.height() / 2f, paint);
+                paint.setColor(ink);
+                paint.setStrokeWidth(1.8f * unit);
+                paint.setStrokeCap(Paint.Cap.ROUND);
+                if (checked) {
+                    canvas.drawLine(x - 4.5f * unit, y, x - 1.5f * unit, y + 3 * unit, paint);
+                    canvas.drawLine(x - 1.5f * unit, y + 3 * unit, x + 5 * unit, y - 4 * unit, paint);
+                } else {
+                    canvas.drawLine(x - 4 * unit, y - 4 * unit, x + 4 * unit, y + 4 * unit, paint);
+                    canvas.drawLine(x + 4 * unit, y - 4 * unit, x - 4 * unit, y + 4 * unit, paint);
+                }
+            }
+        });
+        thumb.setIntrinsicWidth(dp(24));
+        thumb.setIntrinsicHeight(dp(24));
+        thumb.getPaint().setAntiAlias(true);
+        return thumb;
+    }
+
+    private static int contrastingInk(int background) {
+        // At this luminance the contrast ratios of black and white are equal.
+        return Color.luminance(background) >= 0.179f ? Color.BLACK : Color.WHITE;
+    }
+
+    private static int readableInk(int background, int ink) {
+        return contrast(ink, background) >= 3f ? ink : contrastingInk(background);
+    }
+
+    private static float contrast(int x, int y) {
+        float a = Color.luminance(x);
+        float b = Color.luminance(y);
+        return (Math.max(a, b) + 0.05f) / (Math.min(a, b) + 0.05f);
+    }
+
+    /** `from` moved toward `to` by `amount` (0 to 1), ignoring alpha. */
+    private static int blend(int from, int to, float amount) {
+        return Color.rgb(
+                Math.round(Color.red(from) + (Color.red(to) - Color.red(from)) * amount),
+                Math.round(Color.green(from) + (Color.green(to) - Color.green(from)) * amount),
+                Math.round(Color.blue(from) + (Color.blue(to) - Color.blue(from)) * amount));
+    }
+
     private View prefToggle(String title, String desc, String key, boolean def) {
         return toggle(title, desc, Prefs.flag(this, key, def),
-                on -> Prefs.keyboard(this).edit().putBoolean(key, on).apply());
+                on -> {
+                    Prefs.keyboard(this).edit().putBoolean(key, on).apply();
+                    return true;
+                });
     }
 
     private View choice(String title, String[] labels, String key, int def) {
+        return choice(title, labels, key, def, null);
+    }
+
+    private View choice(String title, String[] labels, String key, int def, Runnable onChange) {
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
         col.setPadding(0, dp(10), 0, dp(6));
@@ -1434,7 +1944,9 @@ public final class SettingsActivity extends Activity {
             group.addView(rb, new RadioGroup.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
             if (i == current) rb.setChecked(true);
             rb.setOnCheckedChangeListener((b, checked) -> {
-                if (checked) Prefs.keyboard(this).edit().putInt(key, value).apply();
+                if (!checked) return;
+                Prefs.keyboard(this).edit().putInt(key, value).apply();
+                if (onChange != null) onChange.run();
             });
         }
         col.addView(group);

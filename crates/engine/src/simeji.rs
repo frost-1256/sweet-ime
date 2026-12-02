@@ -104,6 +104,18 @@ fn lookup(reading: &str) -> Option<Vec<String>> {
     }
 }
 
+/// Format-control characters that can hide or reorder the visible candidate.
+fn invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{2028}' | '\u{2029}' | '\u{FEFF}'
+        )
+}
+
 fn parse(reading: &str, body: &[u8]) -> Vec<String> {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
         return Vec::new();
@@ -122,7 +134,7 @@ fn parse(reading: &str, body: &[u8]) -> Vec<String> {
             };
             if word.trim().is_empty()
                 || word.encode_utf16().count() > 160
-                || word.chars().any(char::is_control)
+                || word.chars().any(invisible)
                 || items.iter().any(|item| item == word)
             {
                 continue;

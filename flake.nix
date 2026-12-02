@@ -22,24 +22,35 @@
         sweet-ime = final.callPackage ./nix/package.nix { };
       };
 
-      devShells = forAllSystems (pkgs: {
-        default = pkgs.mkShell {
-          inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.sweet-ime ];
-          packages = [
-            pkgs.rust-analyzer
-            pkgs.clippy
-            pkgs.rustfmt
-            pkgs.dbus
-            (pkgs.python3.withPackages (p: [
-              p.dbus-python
-              p.pygobject3
-            ]))
-          ];
-          LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (import ./nix/gui-libs.nix pkgs);
-          SWEET_TEST_DBUS_CONFIG = "${pkgs.dbus}/share/dbus-1/session.conf";
-          FCITX_ADDON_DIRS = "${pkgs.fcitx5}/lib/fcitx5";
-          XDG_DATA_DIRS = "${pkgs.fcitx5}/share:/usr/local/share:/usr/share";
-        };
-      });
+      devShells = forAllSystems (
+        pkgs:
+        let
+          harness = {
+            packages = [
+              pkgs.fcitx5
+              pkgs.dbus
+              (pkgs.python3.withPackages (p: [
+                p.dbus-python
+                p.pygobject3
+              ]))
+            ];
+            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (import ./nix/gui-libs.nix pkgs);
+            SWEET_TEST_DBUS_CONFIG = "${pkgs.dbus}/share/dbus-1/session.conf";
+            FCITX_ADDON_DIRS = "${pkgs.fcitx5}/lib/fcitx5";
+            XDG_DATA_DIRS = "${pkgs.fcitx5}/share:/usr/local/share:/usr/share";
+          };
+        in
+        {
+          fcitx5-test = pkgs.mkShellNoCC harness;
+          default = pkgs.mkShell (harness // {
+            inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.sweet-ime ];
+            packages = harness.packages ++ [
+              pkgs.rust-analyzer
+              pkgs.clippy
+              pkgs.rustfmt
+            ];
+          });
+        }
+      );
     };
 }

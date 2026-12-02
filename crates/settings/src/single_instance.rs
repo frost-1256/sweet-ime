@@ -120,6 +120,7 @@ fn activate_existing(message: u32, page: usize) -> bool {
 struct Request {
     message: u32,
     page: Cell<Option<Page>>,
+    activated: Cell<bool>,
     context: egui::Context,
 }
 
@@ -137,6 +138,7 @@ impl Activation {
         let request = Box::new(Request {
             message: activation_message()?,
             page: Cell::new(None),
+            activated: Cell::new(false),
             context: cc.egui_ctx.clone(),
         });
         unsafe {
@@ -154,6 +156,11 @@ impl Activation {
 
     pub(super) fn take_page(&self) -> Option<Page> {
         self.request.page.take()
+    }
+
+    /// Whether another launch asked this window to come forward.
+    pub(super) fn take_activation(&self) -> bool {
+        self.request.activated.take()
     }
 }
 
@@ -181,6 +188,7 @@ unsafe extern "system" fn window_proc(
         } else {
             let request = &*(data as *const Request);
             if message == request.message {
+                request.activated.set(true);
                 if let Some(&page) = wparam.0.checked_sub(1).and_then(|i| Page::ALL.get(i)) {
                     request.page.set(Some(page));
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -205,3 +213,4 @@ unsafe extern "system" fn window_proc(
         DefSubclassProc(hwnd, message, wparam, lparam)
     }
 }
+

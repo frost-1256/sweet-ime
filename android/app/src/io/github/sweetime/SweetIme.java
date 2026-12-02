@@ -52,6 +52,12 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
     private KeyboardView keyboard;
     private LinearLayout candidateRow;
     private HorizontalScrollView candidateScroll;
+    private LinearLayout hwCandidateRoot;
+    private View hwCandidateDivider;
+    private HorizontalScrollView hwCandidateScroll;
+    private LinearLayout hwCandidateRow;
+    private boolean hardwareCandidates;
+    private final java.util.HashSet<Integer> consumedKeys = new java.util.HashSet<>();
     private ScrollView expandedScroll;
     private CandidateFlow expandedCandidates;
     private ClipboardPanel clipboardPanel;
@@ -66,13 +72,21 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
     private long cloudRequestId;
     private UndoTarget undoTarget;
     private TextView panelTitle;
+    private View settingsGearButton;
+    private boolean optionsReloadedInStartInput;
     private String[] candidateItems = new String[0];
     private Typeface displayFont = Typeface.DEFAULT;
     private boolean candidatesExpanded;
+    /** The input view is finishing; candidate UI updates wait for the next start. */
+    private boolean hidingInput;
     private boolean clipboardOpen;
     private EmojiPanel emojiPanel;
     private boolean emojiOpen;
     private boolean privateField;
+    /** The field is plain text that may contribute Alpha feedback (see feedbackField). */
+    private boolean feedbackField;
+    /** The current field's input type, shown in the feedback debug menu. */
+    private int fieldInputType;
     /** Direct English input (the あ/A key) or a field that wants no conversion. */
     private boolean english;
     /** The globe key's choice for ordinary text fields, kept across fields. */
@@ -97,9 +111,16 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
     @Override
     public void onCreate() {
         super.onCreate();
+        theme = Theme.of(this);
+        displayFont = ImeFont.selected(this);
         refineThread.start();
         refiner = new Handler(refineThread.getLooper());
         loadEngine();
+    }
+
+    private Theme currentTheme() {
+        if (theme == null) theme = Theme.of(this);
+        return theme;
     }
 
     /** Runs the zenz model for live conversion off the main thread. */
@@ -140,6 +161,8 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
 
     private void cancelLive() {
         if (liveJob != null && refiner != null) refiner.removeCallbacks(liveJob);
+        // A newer reading replaces the running job: stop the model early.
+        if (liveJob != null && liveJob.started.get() && !liveJob.finished) Native.cancelRefine();
         liveJob = null;
         pendingEnter = null;
         main.removeCallbacks(enterTimeout);
@@ -214,6 +237,7 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
 
     @Override
     public void onDestroy() {
+        main.removeCallbacksAndMessages(null);
         cancelLive();
         cancelCloud();
         cloudWorker.shutdownNow();
@@ -264,9 +288,12 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
         if (!ready) return false;
         if (ctx == 0) {
             ctx = Native.create();
-            if (ctx != 0) Native.setPrivate(ctx, privateField);
-            String before = textBeforeCursor();
-            if (before != null) Native.setLeftContext(ctx, before);
+            if (ctx != 0) {
+                Native.setPrivate(ctx, privateField);
+                Native.setFeedbackField(ctx, feedbackField, fieldInputType);
+                String before = textBeforeCursor();
+                if (before != null) Native.setLeftContext(ctx, before);
+            }
         }
         return ctx != 0;
     }
@@ -390,27 +417,114 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
             v.setPadding(0, 0, 0, bottom);
             return insets;
         });
-        showCandidates(new String[0], -1, false);
+        FrameLayout host = new FrameLayout(this);
+        host.setClipChildren(false);
+        host.addView(root, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        host.addView(createHardwareCandidates(), new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        setInputLayout();
+        if (!hardwareCandidates) showCandidates(candidateItems, selectedCandidate, false);
+        return host;
+    }
+
+    private View createHardwareCandidates() {
+        Theme t = currentTheme();
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(t.background);
+
+        View divider = new View(this);
+        divider.setBackgroundColor(t.specialKey);
+        root.addView(divider, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1))));
+
+        HorizontalScrollView scroll = new HorizontalScrollView(this);
+        scroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        scroll.addView(row);
+        root.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            int bottom = android.os.Build.VERSION.SDK_INT >= 30
+                    ? insets.getInsets(android.view.WindowInsets.Type.systemBars()
+                            | android.view.WindowInsets.Type.tappableElement()).bottom
+                    : insets.getSystemWindowInsetBottom();
+            v.setPadding(0, 0, 0, bottom);
+            return insets;
+        });
+
+        hwCandidateRoot = root;
+        hwCandidateDivider = divider;
+        hwCandidateScroll = scroll;
+        hwCandidateRow = row;
+        if (candidateItems.length > 0) {
+            populateCandidateRow(hwCandidateRow, hwCandidateScroll, candidateItems, selectedCandidate,
+                    false, true, -1);
+        }
         return root;
     }
 
+    private void setInputLayout() {
+        if (inputRoot != null) inputRoot.setVisibility(hardwareCandidates ? View.GONE : View.VISIBLE);
+        if (hwCandidateRoot != null) {
+            hwCandidateRoot.setVisibility(hardwareCandidates ? View.VISIBLE : View.GONE);
+        }
+    }
+
+    @Override
+    public boolean onEvaluateInputViewShown() {
+        return super.onEvaluateInputViewShown() || hardwareCandidates;
+    }
+
+    @Override
+    public boolean onEvaluateFullscreenMode() {
+        // The candidate row for a hardware keyboard must not open the
+        // landscape extract editor.
+        return !hardwareCandidates && super.onEvaluateFullscreenMode();
+    }
+
+    @Override
+    public void onWindowHidden() {
+        super.onWindowHidden();
+        // The candidate-only window stays across a change of editor and ends
+        // only when the window closes.
+        hardwareCandidates = false;
+    }
+
     private void refreshTheme() {
-        theme = Theme.of(this);
-        inputRoot.setBackgroundColor(theme.background);
-        panelTitle.setTextColor(theme.text);
-        cloudButton.invalidate();
-        undoButton.invalidate();
-        clipboardButton.invalidate();
-        expandButton.invalidate();
-        for (int i = 0; i < candidateRow.getChildCount(); i++) {
-            View child = candidateRow.getChildAt(i);
+        Theme t = Theme.of(this);
+        theme = t;
+        if (inputRoot != null) {
+            inputRoot.setBackgroundColor(t.background);
+            panelTitle.setTextColor(t.text);
+            cloudButton.invalidate();
+            undoButton.invalidate();
+            clipboardButton.invalidate();
+            expandButton.invalidate();
+            refreshCandidateRowTheme(candidateRow);
+        }
+        if (hwCandidateRoot != null) {
+            hwCandidateRoot.setBackgroundColor(t.background);
+            if (hwCandidateDivider != null) hwCandidateDivider.setBackgroundColor(t.specialKey);
+            refreshCandidateRowTheme(hwCandidateRow);
+        }
+    }
+
+    private void refreshCandidateRowTheme(LinearLayout row) {
+        if (row == null) return;
+        Theme t = currentTheme();
+        for (int i = 0; i < row.getChildCount(); i++) {
+            View child = row.getChildAt(i);
             if (child instanceof TextView) {
-                ((TextView) child).setTextColor(theme.text);
+                ((TextView) child).setTextColor(t.text);
                 if (selectedCandidate >= 0 && i == selectedCandidate * 2) {
-                    child.setBackgroundColor(theme.focus);
+                    child.setBackgroundColor(t.focus);
                 }
             } else if (i % 2 == 1) {
-                child.setBackgroundColor(theme.specialKey);
+                child.setBackgroundColor(t.specialKey);
             } else {
                 child.invalidate(); // Settings icon
             }
@@ -438,13 +552,42 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
         return (int) (v * getResources().getDisplayMetrics().density);
     }
 
+    /**
+     * Alpha feedback is collected only from plain text fields: not from
+     * passwords, addresses, names, URLs, filters or any other variation.
+     * Web editors (WEB_EDIT_TEXT, used by browsers such as Firefox) and mail
+     * subjects count as plain text.
+     */
+    private static boolean feedbackField(int inputType) {
+        if ((inputType & EditorInfo.TYPE_MASK_CLASS) != EditorInfo.TYPE_CLASS_TEXT) return false;
+        int variation = inputType & EditorInfo.TYPE_MASK_VARIATION;
+        return variation == EditorInfo.TYPE_TEXT_VARIATION_NORMAL
+                || variation == EditorInfo.TYPE_TEXT_VARIATION_SHORT_MESSAGE
+                || variation == EditorInfo.TYPE_TEXT_VARIATION_LONG_MESSAGE
+                || variation == EditorInfo.TYPE_TEXT_VARIATION_EMAIL_SUBJECT
+                || variation == EditorInfo.TYPE_TEXT_VARIATION_WEB_EDIT_TEXT;
+    }
+
     @Override
     public void onStartInput(EditorInfo attr, boolean restarting) {
         super.onStartInput(attr, restarting);
+        hidingInput = false;
+        consumedKeys.clear();
         cancelLive();
         cancelCloud();
         clearUndo();
-        if (ctx != 0) Native.reset(ctx);
+        theme = Theme.of(this);
+        displayFont = ImeFont.selected(this);
+        cloudEnabled = Prefs.flag(this, Prefs.SIMEJI_CLOUD, false);
+        if (hwCandidateRoot != null) {
+            hwCandidateRoot.setBackgroundColor(theme.background);
+            if (hwCandidateDivider != null) hwCandidateDivider.setBackgroundColor(theme.specialKey);
+        }
+        if (ctx != 0) {
+            Native.reloadOptions(ctx);
+            Native.reset(ctx);
+            optionsReloadedInStartInput = true;
+        }
         composing = false;
         composingLength = 0;
         int cls = attr.inputType & EditorInfo.TYPE_MASK_CLASS;
@@ -456,7 +599,12 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
                 || (cls == EditorInfo.TYPE_CLASS_NUMBER
                     && variation == EditorInfo.TYPE_NUMBER_VARIATION_PASSWORD);
         privateField = fieldPassword || (attr.imeOptions & EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0;
-        if (ctx != 0) Native.setPrivate(ctx, privateField);
+        fieldInputType = attr.inputType;
+        feedbackField = !privateField && feedbackField(attr.inputType);
+        if (ctx != 0) {
+            Native.setPrivate(ctx, privateField);
+            Native.setFeedbackField(ctx, feedbackField, fieldInputType);
+        }
         if (clipboardPanel != null) clipboardPanel.setInputActive(false, privateField);
         clipboardOpen = false;
         emojiOpen = false;
@@ -479,6 +627,16 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
     @Override
     public void onStartInputView(EditorInfo attr, boolean restarting) {
         super.onStartInputView(attr, restarting);
+        hidingInput = false;
+        setInputLayout();
+        if (hardwareCandidates) {
+            populateCandidateRow(hwCandidateRow, hwCandidateScroll, candidateItems, selectedCandidate,
+                    false, true, -1);
+            // A new editor starts with no candidates: close the row without
+            // showing the soft keys.
+            if (candidateItems.length == 0) requestHideSelf(0);
+            return;
+        }
         cloudEnabled = Prefs.flag(this, Prefs.SIMEJI_CLOUD, false);
         // Keep the attached view and its navigation-bar insets when changing themes.
         if (keyboard != null) {
@@ -486,15 +644,25 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
             boolean fontChanged = configureKeyboard();
             clipboardPanel.setInputActive(true, privateField);
             if (fontChanged && candidateItems.length > 0) {
-                showCandidates(candidateItems, selectedCandidate, false);
+                if (candidatesExpanded) renderExpandedCandidates();
+                populateCandidateRow(candidateRow, candidateScroll, candidateItems, selectedCandidate,
+                        true, true, -1);
             } else if (candidatesExpanded) {
                 renderExpandedCandidates();
             }
             if (clipboardOpen) clipboardPanel.open(theme);
         }
-        if (ctx != 0) Native.reloadOptions(ctx);
+        if (ctx != 0) {
+            if (optionsReloadedInStartInput) {
+                optionsReloadedInStartInput = false;
+            } else {
+                Native.reloadOptions(ctx);
+            }
+        }
         if (keyboard != null) {
             keyboard.setEnglish(english);
+            // A Shift tapped in the previous editor must not carry over.
+            if (!restarting) keyboard.clearShift();
             keyboard.showLetters();
         }
         updateKeys();
@@ -502,6 +670,13 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
 
     @Override
     public void onFinishInputView(boolean finishingInput) {
+        if (hardwareCandidates) {
+            // The candidate row can close independently of the editor and
+            // its composition. onFinishInput handles a change of editor, and
+            // onWindowHidden ends the candidate-only mode.
+            return;
+        }
+        hidingInput = true;
         cancelLive();
         cancelCloud();
         clearUndo();
@@ -513,14 +688,20 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
         // Hiding the keyboard keeps the text being typed, as it is shown.
         if (composing && ctx != 0) apply(Native.commitAll(ctx));
         super.onFinishInputView(finishingInput);
+        // Closing the soft keyboard leaves the editor available to hardware
+        // keys. Those keys can open the candidates-only view.
+        hidingInput = finishingInput;
     }
 
     @Override
     public void onFinishInput() {
+        hidingInput = true;
+        consumedKeys.clear();
         cancelLive();
         cancelCloud();
         clearUndo();
         if (composing && ctx != 0) apply(Native.commitAll(ctx));
+        if (ready) Native.feedbackFlush();
         super.onFinishInput();
     }
 
@@ -554,7 +735,7 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
                 || newSelStart > candidatesEnd)) {
             cancelLive();
             cancelCloud();
-            Native.reset(ctx);
+            if (ctx != 0) Native.reset(ctx);
             composing = false;
             InputConnection ic = getCurrentInputConnection();
             if (ic != null) ic.finishComposingText();
@@ -572,14 +753,186 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
 
     @Override
     public void onToggleMode() {
+        setJapaneseMode(english);
+    }
+
+    private void setJapaneseMode(boolean japanese) {
         if (fieldPassword) return;
+        boolean wantEnglish = !japanese;
+        if (english == wantEnglish) return;
         cancelCloud();
         clearUndo();
         if (composing && ctx != 0) apply(Native.commitAll(ctx));
-        english = !english;
+        english = wantEnglish;
         if (!fieldEnglish) chosenEnglish = english;
-        keyboard.setEnglish(english);
+        if (keyboard != null) keyboard.setEnglish(english);
         updateKeys();
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (getCurrentInputConnection() == null || getCurrentInputEditorInfo() == null) {
+            return super.onKeyDown(keyCode, event);
+        }
+        if (KeyEvent.isModifierKey(keyCode)
+                || keyCode == KeyEvent.KEYCODE_CAPS_LOCK
+                || keyCode == KeyEvent.KEYCODE_NUM_LOCK
+                || keyCode == KeyEvent.KEYCODE_SCROLL_LOCK
+                || keyCode == KeyEvent.KEYCODE_FUNCTION) {
+            return super.onKeyDown(keyCode, event);
+        }
+        if (handleHardwareModeKey(keyCode, event)) {
+            consumedKeys.add(keyCode);
+            return true;
+        }
+        if (english) {
+            return super.onKeyDown(keyCode, event);
+        }
+        if (keyCode == KeyEvent.KEYCODE_DEL
+                && event.isCtrlPressed()
+                && !event.isAltPressed()
+                && !event.isMetaPressed()
+                && !event.isShiftPressed()) {
+            if (!composing && undoTarget != null) {
+                onUndo();
+                consumedKeys.add(keyCode);
+                return true;
+            }
+            return super.onKeyDown(keyCode, event);
+        }
+        if (event.isCtrlPressed() || event.isAltPressed() || event.isMetaPressed()) {
+            return super.onKeyDown(keyCode, event);
+        }
+        int code = hardwareKeyCode(keyCode, event);
+        if (code != 0 && handleHardwareEngineKey(code)) {
+            consumedKeys.add(keyCode);
+            return true;
+        }
+        return super.onKeyDown(keyCode, event);
+    }
+
+    @Override
+    public boolean onKeyUp(int keyCode, KeyEvent event) {
+        if (consumedKeys.remove(keyCode)) return true;
+        return super.onKeyUp(keyCode, event);
+    }
+
+    private boolean handleHardwareModeKey(int keyCode, KeyEvent event) {
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_ZENKAKU_HANKAKU:
+                if (event.getRepeatCount() == 0) onToggleMode();
+                return true;
+            case KeyEvent.KEYCODE_GRAVE:
+                if (event.isAltPressed() && !event.isCtrlPressed() && !event.isMetaPressed()) {
+                    if (event.getRepeatCount() == 0) onToggleMode();
+                    return true;
+                }
+                return false;
+            case KeyEvent.KEYCODE_KATAKANA_HIRAGANA:
+            case KeyEvent.KEYCODE_KANA:
+                setJapaneseMode(true);
+                return true;
+            case KeyEvent.KEYCODE_EISU:
+                setJapaneseMode(false);
+                return true;
+            case KeyEvent.KEYCODE_HENKAN:
+                if (!english && composing) {
+                    return handleHardwareEngineKey(Native.KEY_SPACE);
+                }
+                setJapaneseMode(true);
+                return true;
+            case KeyEvent.KEYCODE_MUHENKAN:
+                if (!english && composing) {
+                    return handleHardwareEngineKey(Native.KEY_TO_HIRAGANA);
+                }
+                setJapaneseMode(false);
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private int hardwareKeyCode(int keyCode, KeyEvent event) {
+        if (keyCode == KeyEvent.KEYCODE_SPACE) {
+            return event.isShiftPressed() ? Native.KEY_HALF_SPACE : Native.KEY_SPACE;
+        }
+        if (composing) {
+            switch (keyCode) {
+                case KeyEvent.KEYCODE_ENTER:
+                case KeyEvent.KEYCODE_NUMPAD_ENTER:
+                    return Native.KEY_ENTER;
+                case KeyEvent.KEYCODE_DEL:
+                    return Native.KEY_BACKSPACE;
+                case KeyEvent.KEYCODE_FORWARD_DEL:
+                    return Native.KEY_DELETE;
+                case KeyEvent.KEYCODE_ESCAPE:
+                    return Native.KEY_ESCAPE;
+                case KeyEvent.KEYCODE_TAB:
+                    return Native.KEY_TAB;
+                case KeyEvent.KEYCODE_DPAD_LEFT:
+                    return event.isShiftPressed() ? Native.KEY_SHRINK_SEGMENT : Native.KEY_LEFT;
+                case KeyEvent.KEYCODE_DPAD_RIGHT:
+                    return event.isShiftPressed() ? Native.KEY_EXTEND_SEGMENT : Native.KEY_RIGHT;
+                case KeyEvent.KEYCODE_DPAD_UP:
+                    return Native.KEY_UP;
+                case KeyEvent.KEYCODE_DPAD_DOWN:
+                    return Native.KEY_DOWN;
+                case KeyEvent.KEYCODE_MOVE_HOME:
+                    return Native.KEY_HOME;
+                case KeyEvent.KEYCODE_MOVE_END:
+                    return Native.KEY_END;
+                case KeyEvent.KEYCODE_PAGE_UP:
+                    return Native.KEY_PAGE_UP;
+                case KeyEvent.KEYCODE_PAGE_DOWN:
+                    return Native.KEY_PAGE_DOWN;
+                case KeyEvent.KEYCODE_F6:
+                    return Native.KEY_TO_HIRAGANA;
+                case KeyEvent.KEYCODE_F7:
+                    return Native.KEY_TO_KATAKANA;
+                case KeyEvent.KEYCODE_F8:
+                    return Native.KEY_TO_HALF_KATAKANA;
+                case KeyEvent.KEYCODE_F9:
+                    return Native.KEY_TO_FULL_ASCII;
+                case KeyEvent.KEYCODE_F10:
+                    return Native.KEY_TO_HALF_ASCII;
+                default:
+                    break;
+            }
+        }
+        int ch = event.getUnicodeChar();
+        if (ch == 0) {
+            if (keyCode == KeyEvent.KEYCODE_RO) {
+                ch = event.isShiftPressed() ? '_' : '\\';
+            } else if (keyCode == KeyEvent.KEYCODE_YEN) {
+                ch = event.isShiftPressed() ? '|' : '¥';
+            }
+        }
+        if (ch < 0x20 || ch == 0x7F
+                || (ch & android.view.KeyCharacterMap.COMBINING_ACCENT) != 0) {
+            return 0;
+        }
+        if (event.isShiftPressed() && ch >= 'A' && ch <= 'Z') {
+            return ch | Native.SHIFTED;
+        }
+        return ch;
+    }
+
+    private boolean handleHardwareEngineKey(int code) {
+        if (code != Native.KEY_SPACE) cancelCloud();
+        finishEnter(pendingEnter, null);
+        clearUndo();
+        if (!engine()) return false;
+        if (!composing) {
+            String before = textBeforeCursor();
+            Native.setLeftContext(ctx, before != null ? before : "");
+        }
+        if (code == Native.KEY_ENTER && deferEnter()) return true;
+        String s = Native.key(ctx, code);
+        if (s != null) {
+            apply(s);
+            return true;
+        }
+        return false;
     }
 
     @Override
@@ -774,6 +1127,10 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
                     sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER);
                 }
                 break;
+            case Native.KEY_HALF_SPACE:
+                ic.commitText(" ", 1);
+                lastSpace = 0;
+                break;
             case Native.KEY_SPACE: {
                 // English: a second space right after a word ends the
                 // sentence (". "), as on common keyboards.
@@ -835,6 +1192,7 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
 
     /** Shows a snapshot from the engine. */
     private void apply(String snapshot) {
+        if (snapshot == null) return;
         InputConnection ic = getCurrentInputConnection();
         if (ic != null) apply(Native.State.parse(snapshot), ic, null);
     }
@@ -859,7 +1217,7 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
                 if (a == b) continue;
                 text.setSpan(new UnderlineSpan(), a, b, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                 if (span[2] == 2) {
-                    text.setSpan(new BackgroundColorSpan(theme.focus), a, b,
+                    text.setSpan(new BackgroundColorSpan(currentTheme().focus), a, b,
                             Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                 }
             }
@@ -1030,6 +1388,14 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
         clipboardButton.invalidate();
     }
 
+    private final View.OnClickListener candidateClickListener = v -> {
+        Object tag = v.getTag();
+        if (tag instanceof Integer) {
+            cancelCloud();
+            if (ctx != 0) apply(Native.select(ctx, (Integer) tag));
+        }
+    };
+
     private void renderExpandedCandidates() {
         expandedCandidates.removeAllViews();
         for (int i = 0; i < candidateItems.length; i++) {
@@ -1037,77 +1403,157 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
         }
     }
 
-    private TextView candidateView(int index, boolean expanded) {
-        TextView view = new TextView(this);
+    private void styleStripCandidate(TextView view, int index, boolean isSelected, Theme t) {
+        view.setTag(index);
         view.setText(candidateItems[index]);
+        view.setTextColor(t.text);
+        if (isSelected) {
+            view.setBackgroundColor(t.focus);
+        } else {
+            view.setBackground(null);
+        }
+        view.setTypeface(displayFont, isSelected ? Typeface.BOLD : Typeface.NORMAL);
+    }
+
+    private TextView candidateView(int index, boolean expanded) {
+        Theme t = currentTheme();
+        TextView view = new TextView(this);
         view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
-        view.setTextColor(theme.text);
         view.setGravity(Gravity.CENTER);
         view.setMinWidth(dp(44));
         view.setPadding(dp(12), 0, dp(12), 0);
+        view.setOnClickListener(candidateClickListener);
         if (expanded) {
+            view.setTag(index);
+            view.setText(candidateItems[index]);
+            view.setTextColor(t.text);
             view.setMinHeight(dp(44));
             view.setMaxLines(2);
             view.setEllipsize(android.text.TextUtils.TruncateAt.END);
             GradientDrawable background = new GradientDrawable();
             background.setCornerRadius(dp(8));
-            background.setColor(index == selectedCandidate ? theme.focus : theme.key);
+            background.setColor(index == selectedCandidate ? t.focus : t.key);
             view.setBackground(background);
-        } else if (index == selectedCandidate) {
-            view.setBackgroundColor(theme.focus);
+            view.setTypeface(displayFont, index == selectedCandidate ? Typeface.BOLD : Typeface.NORMAL);
+        } else {
+            styleStripCandidate(view, index, index == selectedCandidate, t);
         }
-        view.setTypeface(displayFont, index == selectedCandidate ? Typeface.BOLD : Typeface.NORMAL);
-        view.setOnClickListener(v -> {
-            cancelCloud();
-            if (ctx != 0) apply(Native.select(ctx, index));
-        });
         return view;
     }
 
-    private void showCandidates(String[] items, int selected, boolean suggestions) {
-        if (candidateRow == null) return;
-        boolean newItems = !java.util.Arrays.equals(candidateItems, items);
-        candidateItems = items;
-        selectedCandidate = selected;
-        if (items.length <= 1) candidatesExpanded = false;
-        updatePanelVisibility();
-        if (candidatesExpanded) {
-            renderExpandedCandidates();
-            if (newItems) expandedScroll.scrollTo(0, 0);
-        }
-        candidateRow.removeAllViews();
+    private void populateCandidateRow(LinearLayout row, HorizontalScrollView scroll,
+                                      String[] items, int selected, boolean showSettingsWhenEmpty,
+                                      boolean newItems, int prevSelected) {
+        if (row == null || scroll == null) return;
+        Theme t = currentTheme();
         if (items.length == 0) {
-            View gear = iconButton(() -> Icons.SETTINGS, "設定", () -> {
-                android.content.Intent i = new android.content.Intent(this, SettingsActivity.class);
-                i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
-                startActivity(i);
-            });
-            candidateRow.addView(gear, new LinearLayout.LayoutParams(
-                    dp(52), ViewGroup.LayoutParams.MATCH_PARENT));
-            candidateScroll.scrollTo(0, 0);
+            if (showSettingsWhenEmpty) {
+                if (settingsGearButton == null) {
+                    settingsGearButton = iconButton(() -> Icons.SETTINGS, "設定", () -> {
+                        android.content.Intent i = new android.content.Intent(this, SettingsActivity.class);
+                        i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(i);
+                    });
+                }
+                if (row.getChildCount() != 1 || row.getChildAt(0) != settingsGearButton) {
+                    row.removeAllViews();
+                    if (settingsGearButton.getParent() instanceof ViewGroup) {
+                        ((ViewGroup) settingsGearButton.getParent()).removeView(settingsGearButton);
+                    }
+                    row.addView(settingsGearButton, new LinearLayout.LayoutParams(
+                            dp(52), ViewGroup.LayoutParams.MATCH_PARENT));
+                }
+            } else if (row.getChildCount() > 0) {
+                row.removeAllViews();
+            }
+            scroll.scrollTo(0, 0);
             return;
         }
-        for (int i = 0; i < items.length; i++) {
-            candidateRow.addView(candidateView(i, false), new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
-            if (i + 1 < items.length) {
-                View sep = new View(this);
-                sep.setBackgroundColor(theme.specialKey);
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(1), dp(20));
-                lp.gravity = Gravity.CENTER_VERTICAL;
-                candidateRow.addView(sep, lp);
+        int wantedChildren = items.length * 2 - 1;
+        if (!newItems && row.getChildCount() == wantedChildren) {
+            if (prevSelected >= 0 && prevSelected < items.length && prevSelected != selected) {
+                View prevView = row.getChildAt(prevSelected * 2);
+                if (prevView instanceof TextView) {
+                    prevView.setBackground(null);
+                    ((TextView) prevView).setTypeface(displayFont, Typeface.NORMAL);
+                }
+            }
+            if (selected >= 0 && selected < items.length && selected != prevSelected) {
+                View selView = row.getChildAt(selected * 2);
+                if (selView instanceof TextView) {
+                    selView.setBackgroundColor(t.focus);
+                    ((TextView) selView).setTypeface(displayFont, Typeface.BOLD);
+                }
+            }
+        } else {
+            if (row.getChildCount() == 1 && row.getChildAt(0) == settingsGearButton) {
+                row.removeViewAt(0);
+            }
+            int currentCount = row.getChildCount();
+            if (currentCount > wantedChildren) {
+                row.removeViews(wantedChildren, currentCount - wantedChildren);
+            }
+            for (int i = 0; i < items.length; i++) {
+                int viewIdx = i * 2;
+                if (viewIdx < row.getChildCount() && row.getChildAt(viewIdx) instanceof TextView) {
+                    styleStripCandidate((TextView) row.getChildAt(viewIdx), i, i == selected, t);
+                } else {
+                    row.addView(candidateView(i, false), new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                }
+                if (i + 1 < items.length) {
+                    int sepIdx = viewIdx + 1;
+                    if (sepIdx < row.getChildCount()) {
+                        row.getChildAt(sepIdx).setBackgroundColor(t.specialKey);
+                    } else {
+                        View sep = new View(this);
+                        sep.setBackgroundColor(t.specialKey);
+                        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(1), dp(20));
+                        lp.gravity = Gravity.CENTER_VERTICAL;
+                        row.addView(sep, lp);
+                    }
+                }
             }
         }
         if (selected >= 0) {
             final int target = selected * 2;
             main.post(() -> {
-                if (target < candidateRow.getChildCount()) {
-                    View v = candidateRow.getChildAt(target);
-                    candidateScroll.smoothScrollTo(Math.max(0, v.getLeft() - dp(40)), 0);
+                if (target < row.getChildCount()) {
+                    View v = row.getChildAt(target);
+                    scroll.smoothScrollTo(Math.max(0, v.getLeft() - dp(40)), 0);
                 }
             });
         } else {
-            candidateScroll.scrollTo(0, 0);
+            scroll.scrollTo(0, 0);
+        }
+    }
+
+    private void showCandidates(String[] items, int selected, boolean suggestions) {
+        boolean newItems = !java.util.Arrays.equals(candidateItems, items);
+        int prevSelected = selectedCandidate;
+        candidateItems = items;
+        selectedCandidate = selected;
+        if (hidingInput) return;
+        if (items.length <= 1) candidatesExpanded = false;
+        if (candidateRow != null) {
+            updatePanelVisibility();
+            if (candidatesExpanded) {
+                renderExpandedCandidates();
+                if (newItems) expandedScroll.scrollTo(0, 0);
+            }
+            populateCandidateRow(candidateRow, candidateScroll, items, selected, true, newItems, prevSelected);
+        }
+        if (hardwareCandidates) {
+            if (hwCandidateRow != null) {
+                populateCandidateRow(hwCandidateRow, hwCandidateScroll, items, selected,
+                        false, newItems, prevSelected);
+            }
+            if (items.length == 0) requestHideSelf(0);
+        } else if (!isShowInputRequested() && items.length > 0) {
+            // Use the input window for this row so Android's IME insets
+            // controller shows its surface even with no soft keys.
+            hardwareCandidates = true;
+            requestShowSelf(0);
         }
     }
 }

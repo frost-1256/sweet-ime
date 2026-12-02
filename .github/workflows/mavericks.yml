@@ -3,7 +3,7 @@ name: Build Mavericks backport
 on:
   push:
     branches: [backport/macos-10.9]
-    tags: [backport/macos-10.9]
+    tags: ['mavericks-v[0-9]*']
   workflow_dispatch:
 
 permissions:
@@ -11,7 +11,9 @@ permissions:
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/backport/macos-10.9' || github.ref == 'refs/tags/backport/macos-10.9'
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+    if: github.ref == 'refs/heads/backport/macos-10.9' || startsWith(github.ref, 'refs/tags/mavericks-v')
     runs-on: macos-15-intel
     timeout-minutes: 25
     env:
@@ -54,21 +56,35 @@ jobs:
         run: tar -czf target/mavericks/SweetIME-Mavericks-x86_64.tar.gz -C target/mavericks SweetIME
 
       - name: Package and smoke-test the Mavericks input method
+        id: package
         run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.name == "sweet-macos") | .version')
+          if [[ $GITHUB_REF == refs/tags/* && $GITHUB_REF_NAME != "mavericks-v$version" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match version $version" >&2
+            exit 1
+          fi
           work=$(mktemp -d)
+          # The dictionary, icon and licenses come from the regular release
+          # of the same version.
           curl --fail --location --retry 3 -o "$work/base.zip" \
-            "https://github.com/$GITHUB_REPOSITORY/releases/download/v0.5.4/SweetIME-macOS.zip"
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/v$version/SweetIME-macOS.zip"
           ditto -x -k "$work/base.zip" "$work/base"
+          base="$work/base/Sweet IME.app/Contents/Resources"
           app="$work/payload/Sweet IME.app"
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
           install -m 755 target/mavericks/SweetIME "$app/Contents/MacOS/SweetIME"
           cp macos/Info.plist "$app/Contents/Info.plist"
           plist="$app/Contents/Info.plist"
           /usr/libexec/PlistBuddy -c 'Set :LSMinimumSystemVersion 10.9' "$plist"
-          /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 0.5.4' "$plist"
-          /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 0.5.4' "$plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $version" "$plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$plist"
           plutil -lint "$plist"
-          cp "$work/base/Sweet IME.app/Contents/Resources/"{system.dict,SweetIME.icns} "$app/Contents/Resources/"
+          cp "$base/"{system.dict,SweetIME.icns} "$app/Contents/Resources/"
+          # The Settings app is left out, so keep its licenses in the bundle.
+          ditto "$base/Sweet IME Settings.app/Contents/Resources/licenses" "$app/Contents/Resources/licenses"
+          test -s "$app/Contents/Resources/licenses/dictionary-oss.txt"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           install -m 755 macos/install-mavericks.sh "$work/payload/Install Sweet IME.command"
           codesign --force --sign - "$app"
           codesign --verify --strict "$app"
@@ -88,7 +104,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.ref == 'refs/tags/backport/macos-10.9'
+    if: startsWith(github.ref, 'refs/tags/mavericks-v')
     needs: build
     runs-on: ubuntu-24.04
     permissions:
@@ -100,11 +116,10 @@ jobs:
       - name: Publish the Mavericks prerelease
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
-          gh release create "$GITHUB_REF_NAME" SweetIME-Mavericks.zip \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --latest=false \
-            --title 'Sweet IME v0.5.4 – OS X 10.9 Mavericks (Preview)' --notes-file - <<'NOTES'
-          v0.5.4 をベースにした Intel Mac 向けの Mavericks バックポートです。
+          sed "s/@VERSION@/$VERSION/g" > notes.md <<'NOTES'
+          v@VERSION@ をベースにした Intel Mac 向けの Mavericks バックポートです。設定アプリは含まれません。
 
           1. `SweetIME-Mavericks.zip` を展開します。
           2. `Install Sweet IME.command` を実行します。
@@ -112,3 +127,6 @@ jobs:
 
           OS X 10.9 SDK でリンクし、Intel CI で基本変換を確認しました。Mavericks 実機での動作は未確認です。
           NOTES
+          gh release create "$GITHUB_REF_NAME" SweetIME-Mavericks.zip \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --latest=false \
+            --title "Sweet IME v$VERSION – OS X 10.9 Mavericks (Preview)" --notes-file notes.md

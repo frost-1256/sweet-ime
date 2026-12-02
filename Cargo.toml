@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/engine", "crates/dictc", "crates/cli", "crates/tsf", "crates/tsf-shim", "crates/zenz", "crates/settings", "crates/ui", "crates/installer", "crates/fcitx5", "crates/android", "crates/macos"]
 
 [workspace.package]
-version = "0.5.4"
+version = "1.1.2"
 edition = "2024"
 license = "MIT"
 
@@ -12,6 +12,10 @@ fst = "0.4"
 memmap2 = "0.9"
 regex = "1"
 anyhow = "1"
+
+# Dictionary loading verifies the FST checksum, including in debug builds.
+[profile.dev.package.fst]
+opt-level = 2
 
 [profile.release]
 lto = "thin"

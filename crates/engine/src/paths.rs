@@ -40,9 +40,240 @@ pub fn data_dir() -> Option<PathBuf> {
     return xdg_dir("XDG_DATA_HOME", ".local/share");
 }
 
+#[cfg(windows)]
+fn in_app_container() -> bool {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::TOKEN_QUERY;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenIsAppContainer};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    static APP_CONTAINER: OnceLock<bool> = OnceLock::new();
+    *APP_CONTAINER.get_or_init(|| {
+        let mut value = 0u32;
+        let mut size = 0;
+        unsafe {
+            let mut token = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return false;
+            }
+            let ok = GetTokenInformation(
+                token,
+                TokenIsAppContainer,
+                (&mut value as *mut u32).cast(),
+                std::mem::size_of_val(&value) as u32,
+                &mut size,
+            ) != 0;
+            CloseHandle(token);
+            ok && value != 0
+        }
+    })
+}
+
+fn settings_read_path(name: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    if in_app_container() {
+        return Some(
+            PathBuf::from(std::env::var_os("USERPROFILE")?)
+                .join(r"AppData\Local\SweetIME\app-container-settings")
+                .join(name),
+        );
+    }
+    config_dir().map(|dir| dir.join(name))
+}
+
+/// The size limit for the small settings files.
+const MAX_SETTING_BYTES: u64 = 256 * 1024;
+
+/// Reads a regular file without ever holding more than `limit` bytes.
+fn read_limited(path: &std::path::Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let file = crate::user_file::open_regular(path)?;
+    if file.metadata()?.len() > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the settings file is too large",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the settings file is too large",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Reads a settings file with a size limit. Settings are small; anything
+/// larger is treated as unreadable so a planted file cannot exhaust memory.
+fn read_setting(path: &std::path::Path) -> std::io::Result<String> {
+    read_setting_text(path, MAX_SETTING_BYTES)
+}
+
+fn read_setting_text(path: &std::path::Path, limit: u64) -> std::io::Result<String> {
+    let bytes = read_limited(path, limit)?;
+    String::from_utf8(bytes)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "the file is not UTF-8"))
+}
+
+#[cfg(windows)]
+const SHARED_SETTINGS: [&str; 6] = [
+    "config.txt",
+    "keymap.txt",
+    "apps.txt",
+    "candidate-font.txt",
+    "user_theme.txt",
+    "romaji.tsv",
+];
+
+#[cfg(windows)]
+pub fn windows_settings_stamp() -> [Option<std::time::SystemTime>; 6] {
+    SHARED_SETTINGS.map(|name| modified(settings_read_path(name)))
+}
+
+/// Publishes only the settings read by the Windows text service.
+#[cfg(windows)]
+pub fn sync_app_container_settings() -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::os::windows::process::CommandExt;
+    use std::sync::Mutex;
+
+    static PREPARED: Mutex<bool> = Mutex::new(false);
+    let mut prepared = PREPARED.lock().unwrap();
+    let source = config_dir().ok_or_else(|| Error::other("no settings directory"))?;
+    let shared = data_dir()
+        .ok_or_else(|| Error::other("no local data directory"))?
+        .join("app-container-settings");
+    if !*prepared || !shared.is_dir() {
+        std::fs::create_dir_all(&shared)?;
+        let icacls = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join(r"System32\icacls.exe");
+        let status = std::process::Command::new(icacls)
+            .arg(&shared)
+            .args(["/grant:r", "*S-1-15-2-1:(OI)(CI)RX", "/Q"])
+            .creation_flags(0x0800_0000)
+            .status()?;
+        if !status.success() {
+            return Err(Error::other(format!("settings permissions: {status}")));
+        }
+        *prepared = true;
+    }
+
+    for name in SHARED_SETTINGS {
+        let dest = shared.join(name);
+        // A romaji table may grow to 1 MiB; the other settings stop at 256 KiB.
+        let limit = if name == "romaji.tsv" {
+            1024 * 1024
+        } else {
+            MAX_SETTING_BYTES
+        };
+        match read_limited(&source.join(name), limit) {
+            Ok(bytes) => {
+                if read_limited(&dest, limit).is_ok_and(|existing| existing == bytes) {
+                    continue;
+                }
+                let temp = shared.join(format!("{name}.{}.tmp", std::process::id()));
+                let result =
+                    std::fs::write(&temp, bytes).and_then(|()| std::fs::rename(&temp, &dest));
+                if result.is_err() {
+                    let _ = std::fs::remove_file(&temp);
+                }
+                result?;
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => match std::fs::remove_file(dest) {
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+                _ => {}
+            },
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn settings_saved() -> std::io::Result<()> {
+    #[cfg(windows)]
+    sync_app_container_settings()?;
+    Ok(())
+}
+
+/// Folder of the Windows text service's diagnostic log. The settings app
+/// lets app containers (UWP apps such as Sticky Notes) write to it, since
+/// they cannot reach the rest of the data folder.
+pub fn tsf_debug_dir() -> Option<PathBuf> {
+    data_dir().map(|d| d.join("logs"))
+}
+
+/// The same folder seen from inside an app container, where
+/// `%LOCALAPPDATA%` names the app's own container folder instead.
+#[cfg(windows)]
+pub fn tsf_debug_dir_from_profile() -> Option<PathBuf> {
+    let profile = PathBuf::from(std::env::var_os("USERPROFILE")?);
+    Some(profile.join(r"AppData\Local\SweetIME\logs"))
+}
+
+/// Flag file in [`tsf_debug_dir`] that turns on the diagnostic log while it
+/// exists. The settings app creates and removes it.
+pub const TSF_DEBUG_FLAG: &str = "tsf-debug";
+
+/// The diagnostic log in [`tsf_debug_dir`].
+pub const TSF_DEBUG_LOG: &str = "tsf-debug.log";
+
 /// Settings file (`key = value` lines, see `Options`).
 pub fn config_file() -> Option<PathBuf> {
     config_dir().map(|d| d.join("config.txt"))
+}
+
+/// User-defined theme colors and opacity (`user_theme.txt`).
+pub fn user_theme_file() -> Option<PathBuf> {
+    config_dir().map(|d| d.join("user_theme.txt"))
+}
+
+pub fn load_user_theme() -> crate::UserTheme {
+    settings_read_path("user_theme.txt")
+        .and_then(|p| read_setting(&p).ok())
+        .map(|t| crate::UserTheme::parse(&t))
+        .unwrap_or_default()
+}
+
+pub fn save_user_theme(theme: &crate::UserTheme) -> std::io::Result<()> {
+    let p = user_theme_file().ok_or_else(|| std::io::Error::other("no settings directory"))?;
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    std::fs::write(p, theme.to_text())?;
+    // The local file is the source of truth. A failed shared-copy sync must
+    // not make the caller treat the color change as failed and skip saving
+    // the selected theme.
+    let _ = settings_saved();
+    Ok(())
+}
+
+/// Named user-theme presets (`user_themes.txt`).
+pub fn saved_user_themes_file() -> Option<PathBuf> {
+    config_dir().map(|d| d.join("user_themes.txt"))
+}
+
+pub fn load_saved_user_themes() -> std::io::Result<Vec<crate::theme::SavedUserTheme>> {
+    let Some(p) = saved_user_themes_file() else {
+        return Ok(Vec::new());
+    };
+    // Match the 8 MiB write limit in user_file, so a saved preset file is
+    // always readable again.
+    match read_setting_text(&p, 8 * 1024 * 1024) {
+        Ok(text) => Ok(crate::theme::parse_saved_user_themes(&text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn save_saved_user_themes(themes: &[crate::theme::SavedUserTheme]) -> std::io::Result<()> {
+    let p =
+        saved_user_themes_file().ok_or_else(|| std::io::Error::other("no settings directory"))?;
+    crate::user_file::write(&p, &crate::theme::format_saved_user_themes(themes))
 }
 
 /// The Windows candidate window's font family, one name per file.
@@ -53,8 +284,8 @@ pub fn candidate_font_file() -> Option<PathBuf> {
 
 #[cfg(windows)]
 pub fn load_candidate_font() -> String {
-    candidate_font_file()
-        .and_then(|p| std::fs::read_to_string(p).ok())
+    settings_read_path("candidate-font.txt")
+        .and_then(|p| read_setting(&p).ok())
         .and_then(|text| text.lines().next().map(str::trim).map(str::to_owned))
         .unwrap_or_default()
 }
@@ -66,12 +297,28 @@ pub fn save_candidate_font(family: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, family)
+    std::fs::write(path, family)?;
+    settings_saved()
 }
 
 /// Learning history.
 pub fn history_file() -> Option<PathBuf> {
     config_dir().map(|d| d.join("history.tsv"))
+}
+
+/// The encrypted learning history that v1.0.0-beta.8 wrote instead of
+/// [`history_file`], and that apps still running it may write again.
+pub fn legacy_history_file() -> Option<PathBuf> {
+    config_dir().map(|d| d.join("history.dat"))
+}
+
+/// The learning history, with the legacy file merged in.
+pub fn user_history() -> Option<crate::UserHistory> {
+    let history = crate::UserHistory::with_file(history_file()?);
+    Some(match legacy_history_file() {
+        Some(legacy) => history.with_legacy_file(legacy),
+        None => history,
+    })
 }
 
 /// Conversions the user reported (see [`crate::reports`]).
@@ -84,10 +331,23 @@ pub fn user_dict_file() -> Option<PathBuf> {
     config_dir().map(|d| d.join("user_dict.tsv"))
 }
 
-/// Attaches the learning history and user dictionary in the settings directory.
+/// Turns the user files that v1.0.0-beta.8 encrypted back into plain text
+/// (see [`crate::user_file`]). Frontends call it through [`with_user_data`];
+/// the settings app calls it at startup.
+pub fn unprotect_user_files() {
+    crate::user_file::enable_key_store();
+    for path in [user_dict_file(), reports_file()].into_iter().flatten() {
+        // Best effort: a file that cannot be decrypted yet stays as it is.
+        let _ = crate::user_file::unprotect_existing(&path);
+    }
+}
+
+/// Attaches the learning history and user dictionary in the settings
+/// directory.
 pub fn with_user_data(mut converter: crate::Converter) -> crate::Converter {
-    if let Some(path) = history_file() {
-        converter = converter.with_history(crate::UserHistory::with_file(path));
+    unprotect_user_files();
+    if let Some(history) = user_history() {
+        converter = converter.with_history(history);
     }
     if let Some(path) = user_dict_file() {
         converter = converter.with_user_dict(crate::UserDictionary::with_file(path));
@@ -100,6 +360,30 @@ pub fn modified(path: Option<PathBuf>) -> Option<std::time::SystemTime> {
     std::fs::metadata(path?).ok()?.modified().ok()
 }
 
+/// Cache of the neural model's quantized weights, which every process using
+/// the model maps: `cache` in [`data_dir`] on Windows and macOS,
+/// `$XDG_CACHE_HOME/sweet-ime` elsewhere.
+pub fn zenz_cache_dir() -> Option<PathBuf> {
+    #[cfg(any(windows, target_os = "macos"))]
+    return data_dir().map(|d| d.join("cache"));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    return xdg_dir("XDG_CACHE_HOME", ".cache");
+}
+
+/// Removes the cached quantized weights (`*.q8` in [`zenz_cache_dir`]), for
+/// when the model is gone. Processes that still map a cache keep reading it.
+pub fn remove_zenz_cache() {
+    let Some(entries) = zenz_cache_dir().and_then(|d| std::fs::read_dir(d).ok()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e == "q8") {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// User-installed neural model (`zenz.swz` in [`data_dir`]).
 pub fn zenz_file() -> Option<PathBuf> {
     data_dir().map(|d| d.join("zenz.swz"))
@@ -107,8 +391,8 @@ pub fn zenz_file() -> Option<PathBuf> {
 
 /// Reads the settings file; defaults when missing or unreadable.
 pub fn load_options() -> crate::Options {
-    config_file()
-        .and_then(|p| std::fs::read_to_string(p).ok())
+    settings_read_path("config.txt")
+        .and_then(|p| read_setting(&p).ok())
         .map(|t| crate::Options::parse(&t))
         .unwrap_or_default()
 }
@@ -119,7 +403,34 @@ pub fn save_options(o: &crate::Options) -> std::io::Result<()> {
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d)?;
     }
-    std::fs::write(p, o.to_text())
+    std::fs::write(p, o.to_text())?;
+    settings_saved()
+}
+
+/// Turns private mode on or off in the settings file, keeping the other
+/// settings as they are on disk. A settings file that exists but cannot be
+/// read is left as it is rather than replaced with the defaults.
+pub fn save_private_mode(on: bool) -> std::io::Result<()> {
+    let path = settings_read_path("config.txt")
+        .ok_or_else(|| std::io::Error::other("no settings directory"))?;
+    let mut options = match read_setting(&path) {
+        Ok(text) => crate::Options::parse(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => crate::Options::default(),
+        Err(e) => return Err(e),
+    };
+    options.private_mode = on;
+    save_options(&options)
+}
+
+/// Asks the settings app to open `page` (for example `about`), whether it
+/// starts now or is already running and gets focus.
+pub fn request_settings_page(page: &str) -> std::io::Result<()> {
+    let path =
+        settings_page_file().ok_or_else(|| std::io::Error::other("no settings directory"))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, page)
 }
 
 /// Per-application modes (see [`crate::app_modes`]).
@@ -127,10 +438,16 @@ pub fn apps_file() -> Option<PathBuf> {
     config_dir().map(|d| d.join("apps.txt"))
 }
 
+/// A settings page the IME asks the next settings launch to open (for example
+/// `about` from the taskbar menu). The settings app removes the file.
+pub fn settings_page_file() -> Option<PathBuf> {
+    config_dir().map(|d| d.join("settings-page.txt"))
+}
+
 /// Reads the per-application modes; none when the file is missing.
 pub fn load_app_modes() -> crate::app_modes::AppModes {
-    apps_file()
-        .and_then(|p| std::fs::read_to_string(p).ok())
+    settings_read_path("apps.txt")
+        .and_then(|p| read_setting(&p).ok())
         .map(|t| crate::app_modes::AppModes::parse(&t))
         .unwrap_or_default()
 }
@@ -141,7 +458,8 @@ pub fn save_app_modes(m: &crate::app_modes::AppModes) -> std::io::Result<()> {
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d)?;
     }
-    std::fs::write(p, m.to_text())
+    std::fs::write(p, m.to_text())?;
+    settings_saved()
 }
 
 /// Key bindings (see [`crate::keymap`]).
@@ -151,8 +469,8 @@ pub fn keymap_file() -> Option<PathBuf> {
 
 /// Reads the key bindings; the built-in layout when the file is missing.
 pub fn load_keymap() -> crate::Keymap {
-    keymap_file()
-        .and_then(|p| std::fs::read_to_string(p).ok())
+    settings_read_path("keymap.txt")
+        .and_then(|p| read_setting(&p).ok())
         .map(|t| crate::Keymap::parse(&t))
         .unwrap_or_default()
 }
@@ -163,13 +481,92 @@ pub fn save_keymap(k: &crate::Keymap) -> std::io::Result<()> {
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d)?;
     }
-    std::fs::write(p, k.to_text())
+    std::fs::write(p, k.to_text())?;
+    settings_saved()
+}
+
+/// The user's romaji table (see [`crate::romaji::parse_rules`]).
+pub fn romaji_table_file() -> Option<PathBuf> {
+    config_dir().map(|d| d.join("romaji.tsv"))
+}
+
+/// Reads a romaji table file (UTF-8 or UTF-16): its rows and how many rows
+/// were skipped (see [`crate::romaji::parse_rules_counted`]). `Ok(None)` when
+/// it is missing; an error when it cannot be read or decoded (see
+/// [`crate::text_file::decode_text`]) or is larger than
+/// [`crate::romaji::MAX_TABLE_BYTES`].
+pub fn read_romaji_table(
+    path: &std::path::Path,
+) -> std::io::Result<Option<(Vec<crate::romaji::Rule>, usize)>> {
+    use std::io::Read;
+
+    let file = match std::fs::File::open(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        file => file?,
+    };
+    // Read one byte past the limit to tell a full-size table from a larger one,
+    // even if the file grows while it is read.
+    let mut bytes = Vec::new();
+    file.take(crate::romaji::MAX_TABLE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > crate::romaji::MAX_TABLE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the table is larger than 1 MiB",
+        ));
+    }
+    let text = crate::text_file::decode_text(&bytes)?;
+    Ok(Some(crate::romaji::parse_rules_counted(&text)))
+}
+
+/// Reads the user's romaji table; `Ok(None)` when there is none or it has no
+/// rows (the built-in table applies).
+pub fn load_romaji_rules() -> std::io::Result<Option<Vec<crate::romaji::Rule>>> {
+    let Some(path) = settings_read_path("romaji.tsv") else {
+        return Ok(None);
+    };
+    Ok(read_romaji_table(&path)?
+        .map(|(rules, _)| rules)
+        .filter(|rules| !rules.is_empty()))
+}
+
+/// Reads the user's romaji table and makes it the one composers use. A table
+/// that cannot be read leaves the current one in place.
+pub fn apply_romaji_table() {
+    if let Ok(rules) = load_romaji_rules() {
+        crate::romaji::set_rules(rules.as_deref());
+    }
+}
+
+/// Writes the user's romaji table. The new file replaces the old one in a
+/// single rename, so readers never see a partly written table.
+pub fn save_romaji_rules(rules: &[crate::romaji::Rule]) -> std::io::Result<()> {
+    let p = romaji_table_file().ok_or_else(|| std::io::Error::other("no settings directory"))?;
+    // A table read from UTF-16 can grow in UTF-8. Keep the old file rather
+    // than save one that would not load.
+    let text = crate::romaji::format_rules(rules);
+    if text.len() as u64 > crate::romaji::MAX_TABLE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the table is larger than 1 MiB",
+        ));
+    }
+    crate::user_file::write(&p, &text)?;
+    settings_saved()
+}
+
+/// Removes the user's romaji table (back to the built-in table).
+pub fn reset_romaji_rules() -> std::io::Result<()> {
+    match romaji_table_file().map(std::fs::remove_file) {
+        Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => settings_saved(),
+    }
 }
 
 /// Removes the key bindings file (back to the built-in layout).
 pub fn reset_keymap() -> std::io::Result<()> {
     match keymap_file().map(std::fs::remove_file) {
         Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
+        _ => settings_saved(),
     }
 }

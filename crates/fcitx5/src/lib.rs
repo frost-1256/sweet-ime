@@ -16,10 +16,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
-use sweet_engine::keymap::{Action, Chord, Keymap};
+use sweet_engine::keymap::{Action, Chord, Keymap, ModifierTap, is_modifier_key};
 use sweet_engine::live::LiveConversionWorker;
 use sweet_engine::simeji;
-use sweet_engine::{Converter, Dictionary, Key, ListKind, Session, SpanAttr, paths};
+use sweet_engine::{Converter, Dictionary, Key, ListKind, Session, SpanAttr, alpha_feedback, paths};
 
 mod ffi;
 mod keysym;
@@ -31,6 +31,8 @@ static LIVE: LiveConversionWorker = LiveConversionWorker::new();
 pub const MOD_SHIFT: u32 = 1;
 pub const MOD_CTRL: u32 = 2;
 pub const MOD_ALT: u32 = 4;
+pub const MOD_RELEASE: u32 = 8;
+pub const MOD_SUPER: u32 = 16;
 
 pub const RESULT_CONSUMED: u32 = 1;
 /// The IME was switched on or off.
@@ -80,15 +82,20 @@ fn load_zenz() -> Option<sweet_zenz::ZenzReranker> {
         v.push(PathBuf::from(p));
     }
     v.extend(paths::zenz_file());
+    let cache = paths::zenz_cache_dir();
     v.into_iter()
-        .find_map(|p| sweet_zenz::Zenz::load(&p).ok())
+        .find_map(|p| match &cache {
+            Some(c) => sweet_zenz::Zenz::load_cached(&p, c).ok(),
+            None => sweet_zenz::Zenz::load(&p).ok(),
+        })
         .map(sweet_zenz::ZenzReranker::new)
 }
 
-fn settings_stamp() -> [Option<SystemTime>; 2] {
+fn settings_stamp() -> [Option<SystemTime>; 3] {
     [
         paths::modified(paths::config_file()),
         paths::modified(paths::keymap_file()),
+        paths::modified(paths::romaji_table_file()),
     ]
 }
 
@@ -103,7 +110,8 @@ struct Notify {
 /// the frontend.
 #[derive(Default)]
 struct LiveShared {
-    result: Mutex<Option<(String, String)>>,
+    /// Reading, left context, and refined surface of the latest result.
+    result: Mutex<Option<(String, String, String)>>,
     cloud: Mutex<Option<simeji::Response>>,
     notify: Mutex<Option<Notify>>,
 }
@@ -124,10 +132,15 @@ struct Snapshot {
 pub struct SweetContext {
     session: Session,
     keymap: Keymap,
+    modifier_tap: ModifierTap,
     open: bool,
-    stamp: [Option<SystemTime>; 2],
+    stamp: [Option<SystemTime>; 3],
+    stamp_checked_at: Option<std::time::Instant>,
     live: Arc<LiveShared>,
     snap: Snapshot,
+    /// The Alpha feedback consent in effect for the current composition,
+    /// set when it starts in a field that may contribute.
+    feedback: Option<alpha_feedback::Consent>,
 }
 
 /// The frontend's view of a key event.
@@ -148,24 +161,36 @@ impl SweetContext {
         Self {
             session: Session::new(),
             keymap: Keymap::default(),
+            modifier_tap: ModifierTap::default(),
             open: true,
-            stamp: [None, None],
+            stamp: [None; 3],
+            stamp_checked_at: None,
             live: Arc::default(),
             snap: Snapshot::default(),
+            feedback: None,
         }
     }
 
     fn reload_settings(&mut self) {
         self.stamp = settings_stamp();
+        self.stamp_checked_at = Some(std::time::Instant::now());
         let o = paths::load_options();
         if let Some(c) = converter() {
             c.apply_options(&o);
         }
         self.session.options = o;
         self.keymap = paths::load_keymap();
+        paths::apply_romaji_table();
     }
 
     fn reload_settings_if_changed(&mut self) {
+        let now = std::time::Instant::now();
+        if self.stamp_checked_at.is_some_and(|t| {
+            now.saturating_duration_since(t) < std::time::Duration::from_millis(500)
+        }) {
+            return;
+        }
+        self.stamp_checked_at = Some(now);
         if settings_stamp() != self.stamp {
             self.reload_settings();
         }
@@ -212,17 +237,44 @@ impl SweetContext {
         if converter().is_none() || !self.open {
             return false;
         }
-        self.session.is_active() || matches!(key, Key::Char(_) | Key::ShiftedLetter(_) | Key::Space)
+        self.session.is_active()
+            || matches!(key, Key::Char(_) | Key::ShiftedLetter(_) | Key::Space | Key::HalfSpace)
     }
 
     fn process_key(&mut self, sym: u32, unicode: u32, mods: u32, allow_cloud: bool) -> u32 {
+        let vk = keysym::to_vk(sym).unwrap_or_default();
+        let release = mods & MOD_RELEASE != 0;
+        let mods = mods & !MOD_RELEASE;
+        let modifier = is_modifier_key(vk);
+        let own = match vk {
+            0xA0 | 0xA1 => MOD_SHIFT,
+            0xA2 | 0xA3 => MOD_CTRL,
+            0xA4 | 0xA5 => MOD_ALT,
+            _ => 0,
+        };
+        let alone = mods & !own == 0;
+        if release {
+            if !self.modifier_tap.release(vk) || !alone {
+                return 0;
+            }
+        } else {
+            self.modifier_tap.press(vk, alone);
+            if modifier || mods & MOD_SUPER != 0 {
+                return 0;
+            }
+        }
         self.reload_settings_if_changed();
-        let key = match self.translate(sym, unicode, mods) {
+        let input = if release {
+            self.translate(sym, 0, 0)
+        } else {
+            self.translate(sym, unicode, mods)
+        };
+        let key = match input {
             None => return 0,
             Some(Input::Toggle(t)) => {
                 let new = t.unwrap_or(!self.open);
                 if !new && self.session.is_active() {
-                    self.session.commit_all();
+                    self.session.commit_all(converter());
                 }
                 let changed = new != self.open;
                 self.open = new;
@@ -267,16 +319,23 @@ impl SweetContext {
             return;
         };
         let shared = Arc::downgrade(&self.live);
-        LIVE.submit(conv, reading, left_context, move |reading, surface| {
+        let debounce = std::time::Duration::from_millis(self.session.options.live_debounce_ms.into());
+        // Keep the left context with the result, so a late result from an
+        // earlier composition with the same reading is not applied after the
+        // cursor moved.
+        let requested_context = left_context.clone();
+        LIVE.submit_with_debounce(conv, reading, left_context, debounce, move |reading, surface| {
             let Some(shared) = shared.upgrade() else {
                 return;
             };
-            *shared.result.lock().unwrap_or_else(|e| e.into_inner()) = Some((reading, surface));
+            *shared.result.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((reading, requested_context, surface));
             shared.notify_ready();
         });
     }
 
     fn apply_live(&mut self, allow_cloud: bool) -> bool {
+        let mut changed = false;
         let cloud = self.live.cloud.lock().unwrap_or_else(|e| e.into_inner()).take();
         if !allow_cloud {
             self.session.cancel_simeji();
@@ -284,8 +343,7 @@ impl SweetContext {
         if let (Some(response), Some(conv)) = (cloud, converter())
             && self.session.apply_simeji(conv, response)
         {
-            self.snapshot();
-            return true;
+            changed = true;
         }
         let r = self
             .live
@@ -293,37 +351,111 @@ impl SweetContext {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        let Some((reading, surface)) = r else {
-            return false;
-        };
-        if !self.session.apply_live(&reading, &surface) {
-            return false;
+        if let Some((reading, left_context, surface)) = r
+            && self
+                .session
+                .apply_live_for(&reading, &left_context, &surface)
+        {
+            changed = true;
         }
-        self.snapshot();
-        true
+        if changed {
+            self.snapshot();
+        }
+        changed
+    }
+
+    /// Whether the focused field may contribute Alpha feedback, as the
+    /// frontend judged from its capability flags. The consent file is read
+    /// when a composition starts; a field that stops qualifying mid-way (its
+    /// flags changed) drops the composition from collection.
+    fn set_feedback_field(&mut self, eligible: bool) {
+        if !self.session.is_active() {
+            let consent = alpha_feedback::consent();
+            if consent.is_some() {
+                alpha_feedback::note_field(if eligible {
+                    "対象"
+                } else {
+                    "対象外(パスワード・機密・メールアドレス・URL・氏名などの入力欄)"
+                });
+            }
+            self.feedback = consent.filter(|_| eligible);
+        } else if !eligible {
+            self.feedback = None;
+        }
+        self.session.capture_feedback = self.feedback.is_some();
+    }
+
+    /// Marks a password or otherwise private field, so the session never
+    /// learns from it.
+    fn set_private(&mut self, private: bool) {
+        self.session.private = private;
+    }
+
+    /// Turns the private mode setting on or off from the status area menu.
+    /// Returns whether the setting was saved; when it was not, private mode
+    /// still applies to this input context.
+    fn set_private_mode(&mut self, on: bool) -> bool {
+        let saved = paths::save_private_mode(on).is_ok();
+        self.reload_settings();
+        if !saved {
+            self.session.options.private_mode = on;
+            if let Some(c) = converter() {
+                c.apply_options(&self.session.options);
+            }
+        }
+        saved
+    }
+
+    /// Queues the conversion just committed, if its composition qualified and
+    /// the consent has not changed since it started.
+    fn report_feedback(&mut self, commit: &str) {
+        let Some(consent) = self.feedback.take() else {
+            return;
+        };
+        if alpha_feedback::consent().as_ref() != Some(&consent) {
+            self.session.capture_feedback = false;
+            alpha_feedback::note_skip("入力を始めた後に同意が変わったため記録しませんでした");
+            return;
+        }
+        // `conversion_feedback` reads the capture flag, so clear it only after
+        // the eligible commit has been extracted.
+        if let Some((reading, text, original)) = self.session.conversion_feedback(commit) {
+            alpha_feedback::enqueue(consent, reading, text, original);
+        } else {
+            alpha_feedback::note_skip(
+                "変換を伴わない確定(ひらがなのまま・予測候補など)のため記録しませんでした",
+            );
+        }
+        self.session.capture_feedback = false;
     }
 
     /// Captures the session state for the getters (takes the commit text).
     fn snapshot(&mut self) {
-        let cs = |s: &str| CString::new(s.replace('\0', "")).unwrap_or_default();
-        let s = &mut self.snap;
+        let cs = |s: &str| {
+            if !s.as_bytes().contains(&0) {
+                CString::new(s).unwrap_or_default()
+            } else {
+                CString::new(s.replace('\0', "")).unwrap_or_default()
+            }
+        };
         let commit = self.session.take_commit();
+        if !commit.is_empty() {
+            self.report_feedback(&commit);
+        }
+        let s = &mut self.snap;
         s.commit = cs(&commit);
         let p = self.session.preedit();
         s.preedit = cs(&p.text);
         s.caret = p.caret as u32;
-        s.spans = p
-            .spans
-            .iter()
-            .map(|&(a, b, attr)| {
-                let attr = match attr {
-                    SpanAttr::Input => 0,
-                    SpanAttr::Converted => 1,
-                    SpanAttr::Focused => 2,
-                };
-                (a as u32, b as u32, attr)
-            })
-            .collect();
+        s.spans.clear();
+        s.spans.extend(p.spans.iter().map(|&(a, b, attr)| {
+            let attr = match attr {
+                SpanAttr::Input => 0,
+                SpanAttr::Converted => 1,
+                SpanAttr::Focused => 2,
+            };
+            (a as u32, b as u32, attr)
+        }));
         s.candidates.clear();
         s.cursor = -1;
         s.page_start = 0;
@@ -332,7 +464,8 @@ impl SweetContext {
         if let Some(list) = self.session.candidates() {
             let start = list.page_start();
             let end = (start + list.page_size).min(list.items.len());
-            s.candidates = list.items[start..end].iter().map(|t| cs(t)).collect();
+            s.candidates
+                .extend(list.items[start..end].iter().map(|t| cs(t)));
             s.page_start = start as u32;
             s.total = list.items.len() as u32;
             match list.kind {
@@ -356,6 +489,64 @@ impl LiveShared {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Points the shared converter and the settings at a temporary directory.
+    /// The converter opens the user's files and may rewrite them, so it must
+    /// stay off the real settings directory whichever test creates it first.
+    fn use_test_dirs() -> Option<&'static str> {
+        let dict = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/system.dict");
+        let home =
+            std::env::temp_dir().join(format!("sweet-ime-fcitx5-test-{}", std::process::id()));
+        unsafe {
+            std::env::set_var("SWEET_IME_DICT", dict);
+            // macOS keeps the settings under HOME.
+            std::env::set_var("HOME", &home);
+            std::env::set_var("XDG_CONFIG_HOME", &home);
+            std::env::set_var("XDG_DATA_HOME", &home);
+            std::env::set_var("APPDATA", &home);
+            std::env::set_var("LOCALAPPDATA", &home);
+        }
+        std::path::Path::new(dict).exists().then_some(dict)
+    }
+
+    #[test]
+    fn mode_indicator_can_be_hidden() {
+        unsafe {
+            let p = Box::into_raw(Box::new(SweetContext::bare()));
+            (*p).stamp_checked_at = Some(std::time::Instant::now());
+            assert!(sweet_mode_indicator(p));
+            (*p).session.options.mode_indicator = false;
+            assert!(!sweet_mode_indicator(p));
+            sweet_context_free(p);
+        }
+    }
+
+    #[test]
+    fn private_mode_is_saved_from_the_menu() {
+        use_test_dirs();
+        let mut c = SweetContext::bare();
+        assert!(c.set_private_mode(true));
+        assert!(c.session.options.private_mode);
+        assert!(paths::load_options().private_mode);
+        assert!(c.set_private_mode(false));
+        assert!(!c.session.options.private_mode);
+        assert!(!paths::load_options().private_mode);
+    }
+
+    #[test]
+    fn private_mode_keeps_a_settings_file_it_cannot_read() {
+        use_test_dirs();
+        let config = paths::config_file().unwrap();
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let unreadable = b"neural = off\n\xff\n";
+        std::fs::write(&config, unreadable).unwrap();
+        let mut c = SweetContext::bare();
+        // Not saved, but this context still uses private mode.
+        assert!(!c.set_private_mode(true));
+        assert!(c.session.options.private_mode);
+        assert_eq!(std::fs::read(&config).unwrap(), unreadable);
+        std::fs::remove_file(&config).unwrap();
+    }
 
     #[test]
     fn keysyms_go_through_the_keymap() {
@@ -398,11 +589,9 @@ mod tests {
 
     #[test]
     fn types_and_commits_with_the_dictionary() {
-        let dict = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/system.dict");
-        if !std::path::Path::new(dict).exists() {
+        if use_test_dirs().is_none() {
             return;
         }
-        unsafe { std::env::set_var("SWEET_IME_DICT", dict) };
         let mut c = SweetContext::new();
         c.session.options.live_conversion = false;
         c.session.options.suggestions = false;

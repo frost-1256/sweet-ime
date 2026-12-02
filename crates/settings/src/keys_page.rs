@@ -1,9 +1,12 @@
 //! "キー" page: edits `%APPDATA%\SweetIME\keymap.txt`.
 
 use eframe::egui::{self, Align, Layout, RichText, Vec2};
-use sweet_engine::keymap::{ACTIONS, Action, Binding, Chord, KEYS, WHENS, When, action_label, key_label, when_label};
+use sweet_engine::keymap::{
+    ACTIONS, Action, Binding, Chord, KEYS, WHENS, When, action_label, is_modifier_key, key_label,
+    when_label,
+};
 use sweet_engine::{Keymap, paths};
-use sweet_ui::{card_frame, eframe};
+use sweet_ui::{card_frame, eframe, keycap, pill_chip, setting_divider};
 
 pub struct KeysPage {
     map: Keymap,
@@ -14,12 +17,19 @@ pub struct KeysPage {
 
 impl KeysPage {
     pub fn new() -> Self {
-        Self { map: paths::load_keymap(), editing: None, filter: String::new() }
+        Self {
+            map: paths::load_keymap(),
+            editing: None,
+            filter: String::new(),
+        }
     }
 
     fn save(&self) -> (String, bool) {
         match paths::save_keymap(&self.map) {
-            Ok(()) => ("保存しました。アプリを切り替えると反映されます。".into(), true),
+            Ok(()) => (
+                "保存しました。アプリを切り替えると反映されます。".into(),
+                true,
+            ),
             Err(e) => (format!("保存できませんでした: {e}"), false),
         }
     }
@@ -35,11 +45,19 @@ impl KeysPage {
         ui.add_space(4.0);
         let mut changed = false;
         ui.horizontal(|ui| {
-            if ui.add(sweet_ui::primary_button("割り当てを追加")).clicked() {
+            if ui
+                .add(sweet_ui::primary_button(ui, "割り当てを追加"))
+                .clicked()
+            {
                 self.map.bindings.insert(
                     0,
                     Binding {
-                        chord: Chord { vk: 0x20, ctrl: true, shift: false, alt: false },
+                        chord: Chord {
+                            vk: 0x20,
+                            ctrl: true,
+                            shift: false,
+                            alt: false,
+                        },
                         action: Action::ImeToggle,
                         when: When::Always,
                     },
@@ -48,7 +66,10 @@ impl KeysPage {
                 self.filter.clear();
                 changed = true;
             }
-            if ui.add(egui::Button::new("初期設定に戻す").min_size(Vec2::new(0.0, 34.0))).clicked() {
+            if ui
+                .add(egui::Button::new("初期設定に戻す").min_size(Vec2::new(0.0, 34.0)))
+                .clicked()
+            {
                 *status = Some(match paths::reset_keymap() {
                     Ok(()) => ("初期設定に戻しました。".into(), true),
                     Err(e) => (format!("戻せませんでした: {e}"), false),
@@ -57,7 +78,11 @@ impl KeysPage {
                 self.editing = None;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("検索").desired_width(160.0));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.filter)
+                        .hint_text("検索")
+                        .desired_width(160.0),
+                );
             });
         });
         ui.add_space(4.0);
@@ -79,20 +104,39 @@ impl KeysPage {
                     continue;
                 }
                 if !first {
-                    ui.separator();
+                    setting_divider(ui);
                 }
                 first = false;
-                let duplicate = self.map.bindings.iter().filter(|x| x.chord == b.chord && x.when == b.when).count() > 1;
+                let duplicate = self
+                    .map
+                    .bindings
+                    .iter()
+                    .filter(|x| x.chord == b.chord && x.when == b.when)
+                    .count()
+                    > 1;
                 ui.horizontal(|ui| {
-                    // Fixed-width key column.
-                    let w = ui.label(RichText::new(chord_text).strong()).rect.width();
-                    ui.add_space((170.0 - w).max(8.0));
+                    // As tall as the buttons, so the labels center beside them.
+                    ui.set_min_height(30.0);
+                    // Fixed-width keycap column.
+                    let w = ui
+                        .horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            chord_keycaps(ui, b.chord);
+                        })
+                        .response
+                        .rect
+                        .width();
+                    ui.add_space((176.0 - w).max(8.0));
                     ui.label(action_text);
                     if b.when != When::Always {
-                        ui.label(RichText::new(format!("({})", when_label(b.when))).small().weak());
+                        pill_chip(ui, when_label(b.when), true);
                     }
                     if duplicate {
-                        ui.label(RichText::new("重複").small().color(ui.visuals().warn_fg_color));
+                        ui.label(
+                            RichText::new("重複")
+                                .small()
+                                .color(ui.visuals().warn_fg_color),
+                        );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let small = |t: &str| egui::Button::new(RichText::new(t).size(13.5));
@@ -100,7 +144,10 @@ impl KeysPage {
                             remove = Some(i);
                         }
                         let open = self.editing == Some(i);
-                        if ui.add(small(if open { "閉じる" } else { "変更" })).clicked() {
+                        if ui
+                            .add(small(if open { "閉じる" } else { "変更" }))
+                            .clicked()
+                        {
                             self.editing = if open { None } else { Some(i) };
                         }
                     });
@@ -128,57 +175,87 @@ impl KeysPage {
     }
 }
 
+/// Renders a key chord as distinct keycap chips without splitting key names on `'+'`.
+fn chord_keycaps(ui: &mut egui::Ui, chord: Chord) {
+    for (on, name) in [
+        (chord.ctrl, "Ctrl"),
+        (chord.alt, "Alt"),
+        (chord.shift, "Shift"),
+    ] {
+        if on {
+            keycap(ui, name);
+            ui.label(RichText::new("+").small().weak());
+        }
+    }
+    keycap(ui, &key_label(chord.vk));
+}
+
 /// Inline editor for one binding. Returns whether it changed.
 fn editor(ui: &mut egui::Ui, i: usize, b: &mut Binding) -> bool {
     let before = *b;
     egui::Frame::new()
         .fill(ui.visuals().extreme_bg_color)
-        .corner_radius(6)
-        .inner_margin(egui::Margin::symmetric(12, 10))
+        .corner_radius(sweet_ui::metrics::RADIUS_CONTROL)
+        .inner_margin(sweet_ui::margin(sweet_ui::metrics::M, sweet_ui::metrics::M))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            egui::Grid::new(("binding-editor", i)).num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-                ui.label("キー");
-                ui.horizontal(|ui| {
-                    for (on, name) in [(&mut b.chord.ctrl, "Ctrl"), (&mut b.chord.shift, "Shift"), (&mut b.chord.alt, "Alt")] {
-                        if ui.add(egui::Button::new(name).selected(*on).min_size(Vec2::new(56.0, 30.0))).clicked() {
-                            *on = !*on;
+            egui::Grid::new(("binding-editor", i))
+                .num_columns(2)
+                .spacing([12.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label("キー");
+                    ui.horizontal(|ui| {
+                        if !is_modifier_key(b.chord.vk) {
+                            for (on, name) in [
+                                (&mut b.chord.ctrl, "Ctrl"),
+                                (&mut b.chord.shift, "Shift"),
+                                (&mut b.chord.alt, "Alt"),
+                            ] {
+                                let button = if *on {
+                                    sweet_ui::accent_button(ui, name)
+                                } else {
+                                    egui::Button::new(name)
+                                };
+                                if ui.add(button.min_size(Vec2::new(56.0, 30.0))).clicked() {
+                                    *on = !*on;
+                                }
+                            }
+                            ui.label("+");
                         }
-                    }
-                    ui.label("+");
-                    egui::ComboBox::from_id_salt(("key", i))
-                        .selected_text(key_label(b.chord.vk))
-                        .width(140.0)
+                        sweet_ui::dropdown(ui, ("key", i), key_label(b.chord.vk))
+                            .width(140.0)
+                            .height(360.0)
+                            .show_ui(ui, |ui| {
+                                for (_, label, vk) in KEYS {
+                                    ui.selectable_value(&mut b.chord.vk, *vk, *label);
+                                }
+                            });
+                        if is_modifier_key(b.chord.vk) {
+                            b.chord = Chord::key(b.chord.vk);
+                            ui.label(RichText::new("単独で離したとき").small().weak());
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("動作");
+                    sweet_ui::dropdown(ui, ("action", i), action_label(b.action))
+                        .width(220.0)
                         .height(360.0)
                         .show_ui(ui, |ui| {
-                            for (_, label, vk) in KEYS {
-                                ui.selectable_value(&mut b.chord.vk, *vk, *label);
+                            for (_, label, a) in ACTIONS {
+                                ui.selectable_value(&mut b.action, *a, *label);
                             }
                         });
+                    ui.end_row();
+                    ui.label("条件");
+                    sweet_ui::dropdown(ui, ("when", i), when_label(b.when))
+                        .width(220.0)
+                        .show_ui(ui, |ui| {
+                            for (_, label, w) in WHENS {
+                                ui.selectable_value(&mut b.when, *w, *label);
+                            }
+                        });
+                    ui.end_row();
                 });
-                ui.end_row();
-                ui.label("動作");
-                egui::ComboBox::from_id_salt(("action", i))
-                    .selected_text(action_label(b.action))
-                    .width(220.0)
-                    .height(360.0)
-                    .show_ui(ui, |ui| {
-                        for (_, label, a) in ACTIONS {
-                            ui.selectable_value(&mut b.action, *a, *label);
-                        }
-                    });
-                ui.end_row();
-                ui.label("条件");
-                egui::ComboBox::from_id_salt(("when", i))
-                    .selected_text(when_label(b.when))
-                    .width(220.0)
-                    .show_ui(ui, |ui| {
-                        for (_, label, w) in WHENS {
-                            ui.selectable_value(&mut b.when, *w, *label);
-                        }
-                    });
-                ui.end_row();
-            });
         });
     *b != before
 }

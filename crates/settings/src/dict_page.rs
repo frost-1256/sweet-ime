@@ -1,7 +1,8 @@
 //! The user dictionary page: add, edit, delete, import and export words.
 
 use eframe::egui::{self, RichText};
-use sweet_engine::user_dict::{DEFAULT_POS, POS};
+use sweet_engine::text_file::decode_text;
+use sweet_engine::user_dict::{DEFAULT_POS, POS, UserWord};
 use sweet_engine::{UserDictionary, paths};
 use sweet_ui::{card_frame, eframe};
 
@@ -11,8 +12,8 @@ pub struct DictPage {
     surface: String,
     pos: String,
     comment: String,
-    /// Index of the word being edited, if any.
-    editing: Option<usize>,
+    /// Snapshot of the selected word before editing.
+    editing: Option<UserWord>,
     filter: String,
     /// Path typed for import or export.
     file: String,
@@ -40,12 +41,17 @@ impl DictPage {
         self.editing = None;
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, status: &mut Option<(String, bool)>) {
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        status: &mut Option<(String, bool)>,
+        private_mode: bool,
+    ) {
         let Some(mut dict) = self.dict.take() else {
             ui.label("辞書の保存場所がわかりません。");
             return;
         };
-        self.body(ui, &mut dict, status);
+        self.body(ui, &mut dict, status, private_mode);
         self.dict = Some(dict);
     }
 
@@ -54,8 +60,18 @@ impl DictPage {
         ui: &mut egui::Ui,
         dict: &mut UserDictionary,
         status: &mut Option<(String, bool)>,
+        private_mode: bool,
     ) {
         dict.reload_if_changed();
+        if private_mode {
+            ui.label(
+                RichText::new(
+                    "プライベートモード中は、この辞書の単語は変換や予測に使われません。",
+                )
+                .small()
+                .weak(),
+            );
+        }
         ui.label(
             RichText::new("登録した単語は変換候補の上位に出ます。保存するとすぐに使われます。")
                 .small()
@@ -87,8 +103,7 @@ impl DictPage {
                     ui.add(egui::TextEdit::singleline(&mut self.surface).desired_width(260.0));
                     ui.end_row();
                     ui.label("品詞");
-                    egui::ComboBox::from_id_salt("dict_pos")
-                        .selected_text(self.pos.as_str())
+                    sweet_ui::dropdown(ui, "dict_pos", self.pos.as_str())
                         .width(160.0)
                         .show_ui(ui, |ui| {
                             for (label, _) in POS {
@@ -103,33 +118,44 @@ impl DictPage {
                             .desired_width(260.0),
                     );
                     ui.end_row();
-                });
-            ui.horizontal(|ui| {
-                let label = if self.editing.is_some() {
-                    "保存"
-                } else {
-                    "登録"
-                };
-                if ui.add(sweet_ui::primary_button(label)).clicked() {
-                    let r = match self.editing {
-                        Some(i) => {
-                            dict.replace(i, &self.reading, &self.surface, &self.pos, &self.comment)
+                    // Under the fields, not the labels.
+                    ui.label("");
+                    ui.horizontal(|ui| {
+                        let label = if self.editing.is_some() {
+                            "保存"
+                        } else {
+                            "登録"
+                        };
+                        if ui.add(sweet_ui::primary_button(ui, label)).clicked() {
+                            let r = match &self.editing {
+                                Some(original) => dict.replace_word(
+                                    original,
+                                    &self.reading,
+                                    &self.surface,
+                                    &self.pos,
+                                    &self.comment,
+                                ),
+                                None => {
+                                    dict.add(&self.reading, &self.surface, &self.pos, &self.comment)
+                                }
+                            };
+                            let ok = r.is_ok();
+                            *status = Some(match r {
+                                Ok(()) => {
+                                    (format!("「{}」を登録しました。", self.surface.trim()), true)
+                                }
+                                Err(e) => (e.to_string(), false),
+                            });
+                            if ok {
+                                self.clear_form();
+                            }
                         }
-                        None => dict.add(&self.reading, &self.surface, &self.pos, &self.comment),
-                    };
-                    let ok = r.is_ok();
-                    *status = Some(match r {
-                        Ok(()) => (format!("「{}」を登録しました。", self.surface.trim()), true),
-                        Err(e) => (e.to_string(), false),
+                        if self.editing.is_some() && ui.button("取り消し").clicked() {
+                            self.clear_form();
+                        }
                     });
-                    if ok {
-                        self.clear_form();
-                    }
-                }
-                if self.editing.is_some() && ui.button("取り消し").clicked() {
-                    self.clear_form();
-                }
-            });
+                    ui.end_row();
+                });
         });
 
         card_frame(ui).show(ui, |ui| {
@@ -151,11 +177,17 @@ impl DictPage {
                 })
                 .collect();
             if rows.is_empty() {
-                ui.label(RichText::new("まだありません。").weak());
+                let message = if dict.is_empty() {
+                    "まだありません。"
+                } else {
+                    "読みや単語、コメントに一致する登録はありません。"
+                };
+                ui.label(RichText::new(message).weak());
             }
             let (mut remove, mut edit) = (None, None);
             let row_h = 30.0;
             egui::ScrollArea::vertical()
+                .id_salt("user_dict_words")
                 .max_height(300.0)
                 .auto_shrink([false, true])
                 .show_rows(ui, row_h, rows.len(), |ui, range| {
@@ -172,6 +204,7 @@ impl DictPage {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
+                                    ui.add_space(sweet_ui::metrics::S);
                                     if ui.small_button("削除").clicked() {
                                         remove = Some(i);
                                     }
@@ -185,11 +218,11 @@ impl DictPage {
                 });
             if let Some(i) = edit {
                 let w = dict.words()[i].clone();
-                self.reading = w.reading;
-                self.surface = w.surface;
-                self.pos = w.pos;
-                self.comment = w.comment;
-                self.editing = Some(i);
+                self.reading.clone_from(&w.reading);
+                self.surface.clone_from(&w.surface);
+                self.pos.clone_from(&w.pos);
+                self.comment.clone_from(&w.comment);
+                self.editing = Some(w);
             }
             if let Some(i) = remove {
                 let surface = dict.words()[i].surface.clone();
@@ -216,7 +249,7 @@ impl DictPage {
             ui.horizontal(|ui| {
                 let path = self.file.trim().trim_matches('"').to_string();
                 if ui.add_enabled(!path.is_empty(), egui::Button::new("インポート")).clicked() {
-                    *status = Some(match std::fs::read(&path).map(|b| decode_text(&b)) {
+                    *status = Some(match std::fs::read(&path).and_then(|b| decode_text(&b)) {
                         Ok(text) => match dict.import(&text) {
                             Ok(n) => (format!("{n} 件の単語を追加しました。"), true),
                             Err(e) => (format!("保存できませんでした: {e}"), false),
@@ -232,28 +265,5 @@ impl DictPage {
                 }
             });
         });
-    }
-}
-
-/// Text from a file: UTF-16 with a byte order mark (Microsoft IME exports)
-/// or UTF-8.
-fn decode_text(bytes: &[u8]) -> String {
-    let utf16 = |b: &[u8], le: bool| {
-        let units: Vec<u16> = b
-            .chunks_exact(2)
-            .map(|c| {
-                if le {
-                    u16::from_le_bytes([c[0], c[1]])
-                } else {
-                    u16::from_be_bytes([c[0], c[1]])
-                }
-            })
-            .collect();
-        String::from_utf16_lossy(&units)
-    };
-    match bytes {
-        [0xFF, 0xFE, rest @ ..] => utf16(rest, true),
-        [0xFE, 0xFF, rest @ ..] => utf16(rest, false),
-        _ => String::from_utf8_lossy(bytes).into_owned(),
     }
 }

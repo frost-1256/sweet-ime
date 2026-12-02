@@ -207,7 +207,7 @@ impl Setup {
 
 fn step_row(ui: &mut egui::Ui, label: &str, state: StepState) {
     ui.horizontal(|ui| {
-        ui.add_space(4.0);
+        ui.add_space(sweet_ui::metrics::XS);
         // Icons are painted: the UI font (Yu Gothic) has no check-mark glyphs.
         let (rect, _) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), egui::Sense::hover());
         if state == StepState::Running {
@@ -266,10 +266,10 @@ impl eframe::App for Setup {
             self.start(&ctx);
         }
         egui::Panel::bottom("buttons").show_separator_line(false).show(ui, |ui| {
-            ui.add_space(10.0);
+            ui.add_space(sweet_ui::metrics::M);
             let row = Vec2::new(ui.available_width(), 36.0);
             ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(8.0);
+                ui.add_space(sweet_ui::metrics::S);
                 match &self.page {
                     Page::Welcome => {
                         let label = match (self.uninstall, self.upgrade) {
@@ -277,7 +277,7 @@ impl eframe::App for Setup {
                             (false, true) => "更新",
                             (false, false) => "インストール",
                         };
-                        if ui.add(sweet_ui::primary_button(label)).clicked() {
+                        if ui.add(sweet_ui::primary_button(ui, label)).clicked() {
                             self.start(&ctx);
                         }
                         if ui.add(egui::Button::new("キャンセル").min_size(Vec2::new(100.0, 34.0))).clicked() {
@@ -288,7 +288,7 @@ impl eframe::App for Setup {
                         ui.add_enabled(false, egui::Button::new("お待ちください…").min_size(Vec2::new(120.0, 34.0)));
                     }
                     Page::Finished(r) => {
-                        if ui.add(sweet_ui::primary_button("閉じる")).clicked() {
+                        if ui.add(sweet_ui::primary_button(ui, "閉じる")).clicked() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                         if !self.uninstall
@@ -301,11 +301,11 @@ impl eframe::App for Setup {
                     }
                 }
             });
-            ui.add_space(10.0);
+            ui.add_space(sweet_ui::metrics::M);
         });
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                egui::Frame::new().inner_margin(egui::Margin::symmetric(20, 16)).show(ui, |ui| match &self.page {
+                egui::Frame::new().inner_margin(sweet_ui::margin(sweet_ui::metrics::XL, sweet_ui::metrics::L)).show(ui, |ui| match &self.page {
                     Page::Welcome if self.uninstall => self.uninstall_welcome(ui),
                     Page::Welcome => self.install_welcome(ui),
                     Page::Progress => self.progress(ui),
@@ -328,7 +328,7 @@ impl Setup {
         }
         sweet_ui::title(ui, if self.upgrade { "Sweet IME を更新" } else { "Sweet IME へようこそ" });
         ui.label(RichText::new("高精度で高速な日本語入力システムです。").weak());
-        ui.add_space(6.0);
+        ui.add_space(sweet_ui::metrics::S);
         card(ui, "日本語キーボードに追加", "Windows のキーボードの一覧に Sweet IME を追加します。", |ui| {
             toggle(ui, &mut self.add_keyboard);
         });
@@ -343,7 +343,7 @@ impl Setup {
                 toggle(ui, &mut self.model);
             },
         );
-        ui.add_space(4.0);
+        ui.add_space(sweet_ui::metrics::XS);
         ui.label(RichText::new(format!("インストール先: {}", self.target.display())).small().weak());
         ui.label(
             RichText::new("Sweet IME は MIT ライセンスです。同梱の辞書は Mozc OSS 辞書(IPAdic などを含む)と SudachiDict (Apache License 2.0) のライセンスに従います。")
@@ -355,7 +355,7 @@ impl Setup {
     fn uninstall_welcome(&mut self, ui: &mut egui::Ui) {
         sweet_ui::title(ui, "Sweet IME をアンインストール");
         ui.label(RichText::new("Sweet IME をこのパソコンから削除します。").weak());
-        ui.add_space(6.0);
+        ui.add_space(sweet_ui::metrics::S);
         card(ui, "学習データと設定も削除", "覚えた単語、設定、ダウンロードした AI 変換モデルを削除します。", |ui| {
             toggle(ui, &mut self.remove_data);
         });
@@ -368,7 +368,7 @@ impl Setup {
             (false, false) => "インストールしています…",
         };
         sweet_ui::title(ui, title);
-        ui.add_space(6.0);
+        ui.add_space(sweet_ui::metrics::S);
         card_frame(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             for (label, state) in &self.steps {
@@ -384,7 +384,7 @@ impl Setup {
         match r {
             Ok(clean) => {
                 sweet_ui::title(ui, if self.uninstall { "アンインストールしました" } else { "準備ができました" });
-                ui.add_space(6.0);
+                ui.add_space(sweet_ui::metrics::S);
                 card_frame(ui).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     if self.uninstall {
@@ -406,7 +406,7 @@ impl Setup {
             }
             Err(e) => {
                 sweet_ui::title(ui, if self.uninstall { "アンインストールできませんでした" } else { "問題が発生しました" });
-                ui.add_space(6.0);
+                ui.add_space(sweet_ui::metrics::S);
                 card_frame(ui).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     for (label, state) in &self.steps {

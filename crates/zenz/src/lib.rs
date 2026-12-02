@@ -8,10 +8,11 @@ pub mod kernels;
 pub mod model;
 pub mod tokenizer;
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use sweet_engine::dict::{TECH_TERMS, VRCHAT_TERMS};
 
@@ -24,77 +25,324 @@ const CONTEXT_TAG: char = '\u{EE02}';
 /// Left context is limited to its last N characters.
 pub const MAX_CONTEXT_CHARS: usize = 40;
 
+struct PrefixCache {
+    tokens: Vec<u32>,
+    kv: KvCache,
+}
+
 pub struct Zenz {
     pub tokenizer: Tokenizer,
     pub model: Model,
     /// Prepend BOS to prompts.
     pub add_bos: bool,
+    /// Single-slot KV cache for the prompt prefix so incremental live
+    /// conversions reuse K/V states for the unchanged left context & reading.
+    prefix_cache: Mutex<Option<PrefixCache>>,
 }
 
-fn normalize(s: &str) -> String {
-    s.replace(' ', "\u{3000}").replace(['\n', '\r'], "")
+fn normalize(s: &str) -> Cow<'_, str> {
+    if s.contains([' ', '\n', '\r']) {
+        Cow::Owned(s.replace(' ', "\u{3000}").replace(['\n', '\r'], ""))
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
+/// The model sometimes mixes digit widths (`３年９月15日`). One conversion
+/// keeps a single width: full width when it already uses any full-width digit.
+fn unify_digit_width(s: &str) -> Cow<'_, str> {
+    if s.chars().any(|c| ('０'..='９').contains(&c)) && s.bytes().any(|b| b.is_ascii_digit()) {
+        Cow::Owned(
+            s.chars()
+                .map(|c| {
+                    if c.is_ascii_digit() {
+                        char::from_u32(u32::from(c) + 0xFEE0).unwrap_or(c)
+                    } else {
+                        c
+                    }
+                })
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(s)
+    }
 }
 
 impl Zenz {
     /// Loads either a packed `.swz` file or a Hugging Face model directory.
     pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
-        let path = path.as_ref();
-        if path.is_file() {
-            let (model, vocab, merges) = Model::load_packed(path)?;
-            return Ok(Self { tokenizer: Tokenizer::from_strings(&vocab, &merges)?, model, add_bos: false });
-        }
-        let dir = path;
-        Ok(Self { tokenizer: Tokenizer::load(dir)?, model: Model::load(dir)?, add_bos: false })
+        Self::load_with_cache(path, None)
     }
 
-    /// Packs a Hugging Face model directory into a single `.swz` file.
-    pub fn pack(hf_dir: &Path, out: &Path) -> io::Result<()> {
-        let model = Model::load(hf_dir)?;
-        let vocab = std::fs::read_to_string(hf_dir.join("vocab.json"))?;
-        let merges = std::fs::read_to_string(hf_dir.join("merges.txt"))?;
+    /// Like [`Zenz::load`], but maps the quantized weights of a packed `.swz`
+    /// model from a cache file in `cache`, so processes share one copy.
+    pub fn load_cached(path: impl AsRef<Path>, cache: impl AsRef<Path>) -> io::Result<Self> {
+        Self::load_with_cache(path, Some(cache.as_ref()))
+    }
+
+    fn load_with_cache(path: impl AsRef<Path>, cache: Option<&Path>) -> io::Result<Self> {
+        let path = path.as_ref();
+        let (model, vocab, merges) = if path.is_file() {
+            Model::load_packed(path, cache)?
+        } else {
+            (
+                Model::load(path)?,
+                std::fs::read_to_string(path.join("vocab.json"))?,
+                std::fs::read_to_string(path.join("merges.txt"))?,
+            )
+        };
+        Ok(Self {
+            tokenizer: Tokenizer::from_strings_with_limit(&vocab, &merges, model.cfg.vocab_size)?,
+            model,
+            add_bos: false,
+            prefix_cache: Mutex::new(None),
+        })
+    }
+
+    /// Packs either a Hugging Face model directory or a GPT-2 `.gguf` file
+    /// into a single `.swz` file.
+    pub fn pack(src: &Path, out: &Path) -> io::Result<()> {
+        if src.is_file() {
+            let (model, vocab, merges) = Model::load_gguf(src)?;
+            return model.pack(&vocab, &merges, out);
+        }
+        let model = Model::load(src)?;
+        let vocab = std::fs::read_to_string(src.join("vocab.json"))?;
+        let merges = std::fs::read_to_string(src.join("merges.txt"))?;
         model.pack(&vocab, &merges, out)
     }
 
     /// Builds the v3 conversion prompt (up to and including the output tag).
     pub fn prompt(reading: &str, left_context: &str) -> String {
-        let mut p = String::new();
-        let ctx = normalize(left_context);
-        let n = ctx.chars().count();
-        let ctx: String = ctx.chars().skip(n.saturating_sub(MAX_CONTEXT_CHARS)).collect();
-        if !ctx.is_empty() {
-            p.push(CONTEXT_TAG);
-            p.push_str(&ctx);
+        let mut p = String::with_capacity(reading.len() + left_context.len().min(MAX_CONTEXT_CHARS * 3) + 12);
+        if !left_context.is_empty() {
+            let ctx = normalize(left_context);
+            let start = ctx
+                .char_indices()
+                .rev()
+                .nth(MAX_CONTEXT_CHARS - 1)
+                .map_or(0, |(i, _)| i);
+            let tail = &ctx[start..];
+            if !tail.is_empty() {
+                p.push(CONTEXT_TAG);
+                p.push_str(tail);
+            }
         }
         p.push(INPUT_TAG);
-        p.push_str(&sweet_engine::romaji::to_katakana(&normalize(reading)));
+        for c in reading.chars() {
+            match c {
+                ' ' => p.push('\u{3000}'),
+                '\n' | '\r' => {}
+                'ぁ'..='ゖ' => p.push(char::from_u32(c as u32 + 0x60).unwrap_or(c)),
+                _ => p.push(c),
+            }
+        }
         p.push(OUTPUT_TAG);
         p
     }
 
     pub fn encode_prompt(&self, prompt: &str) -> Vec<u32> {
-        let mut ids = Vec::new();
+        let mut ids = self.tokenizer.encode(prompt);
         if self.add_bos {
-            ids.push(self.tokenizer.bos);
+            ids.insert(0, self.tokenizer.bos);
         }
-        ids.extend(self.tokenizer.encode(prompt));
         ids
     }
 
-    /// Greedy decoding until EOS (for diagnostics and free generation).
+    /// Greedy decoding until EOS, reusing the prompt prefix KV cache when
+    /// available so uncertain sentences can generate a fallback candidate fast.
     pub fn generate(&self, prompt: &str, max_tokens: usize) -> String {
+        self.generate_with_draft(prompt, max_tokens, "")
+    }
+
+    /// Greedy decoding that checks `draft` (usually the best lattice
+    /// candidate) in batches. Whenever the next greedy token starts the rest
+    /// of the draft, one pass scores the following draft tokens and keeps
+    /// those the model would have picked anyway, so the output stays the
+    /// greedy output while the tokens shared with the draft cost one pass.
+    pub fn generate_with_draft(&self, prompt: &str, max_tokens: usize, draft: &str) -> String {
+        if max_tokens == 0 {
+            return String::new();
+        }
         let ids = self.encode_prompt(prompt);
-        let mut cache = self.model.new_cache();
-        let mut logits = self.model.forward(&ids, &mut cache, false);
+        if ids.is_empty() {
+            return String::new();
+        }
+        // EOS is decided from the preceding token's logits. It never needs
+        // its own forward row because decoding stops as soon as it wins.
+        let draft_ids = if draft.is_empty() {
+            Vec::new()
+        } else {
+            self.tokenizer.encode(&normalize(draft))
+        };
+        // Keep all decode steps on the same pool as the matrix kernels.
+        self.decode_with_draft_tokens(&ids, max_tokens, &draft_ids)
+    }
+
+    fn decode_with_draft_tokens(
+        &self,
+        ids: &[u32],
+        max_tokens: usize,
+        draft_ids: &[u32],
+    ) -> String {
+        let cancel = sweet_engine::cancel::current();
+        let (out, _) = kernels::pool().install(|| {
+            model::in_pool_with(cancel, || {
+                self.generate_tokens_scored(ids, max_tokens, draft_ids, false)
+            })
+        });
+        self.tokenizer.decode(&out)
+    }
+
+    fn decode_with_draft_tokens_scored(
+        &self,
+        ids: &[u32],
+        max_tokens: usize,
+        draft_ids: &[u32],
+    ) -> (Vec<u32>, Option<f32>, String) {
+        let cancel = sweet_engine::cancel::current();
+        let (out, score) = kernels::pool().install(|| {
+            model::in_pool_with(cancel, || {
+                self.generate_tokens_scored(ids, max_tokens, draft_ids, true)
+            })
+        });
+        let text = self.tokenizer.decode(&out);
+        (out, score, text)
+    }
+
+    fn generate_tokens_scored(
+        &self,
+        ids: &[u32],
+        max_tokens: usize,
+        draft_ids: &[u32],
+        track_score: bool,
+    ) -> (Vec<u32>, Option<f32>) {
+        let eos = self.tokenizer.eos;
+        let cached = self
+            .prefix_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let (mut cache, reuse) = match cached {
+            Some(mut entry) => {
+                let common = entry
+                    .tokens
+                    .iter()
+                    .zip(&ids[..ids.len().saturating_sub(1)])
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                if common > 0 {
+                    entry.kv.truncate(common);
+                    (entry.kv, common)
+                } else {
+                    (self.model.new_cache(), 0)
+                }
+            }
+            None => (self.model.new_cache(), 0),
+        };
+        let v = self.model.cfg.vocab_size;
+        let greedy = |logits: &[f32]| -> (u32, f32) {
+            let tok = model::argmax(logits);
+            let lp = if track_score {
+                model::log_prob(logits, tok)
+            } else {
+                0.0
+            };
+            (tok as u32, lp)
+        };
+        let (mut next, mut next_lp) =
+            self.model.forward_with(&ids[reuse..], &mut cache, false, greedy);
+        let prompt_cache_len = ids.len().saturating_sub(1);
         let mut out = Vec::new();
-        for _ in 0..max_tokens {
-            let next = model::argmax(&logits) as u32;
-            if next == self.tokenizer.eos {
+        let mut total_score = 0.0f32;
+        let mut hit_eos = false;
+        // Position in `draft_ids` that the output is expected to continue with.
+        let mut at = 0;
+        let cancelled = sweet_engine::cancel::is_cancelled;
+        while out.len() < max_tokens {
+            if next == eos {
+                total_score += next_lp;
+                hit_eos = true;
                 break;
             }
-            out.push(next);
-            logits = self.model.forward(&[next], &mut cache, false);
+            if cancelled() {
+                break;
+            }
+            if max_tokens - out.len() == 1 {
+                out.push(next);
+                total_score += next_lp;
+                break;
+            }
+            if draft_ids.get(at) != Some(&next) {
+                out.push(next);
+                total_score += next_lp;
+                // Resynchronize after a replaced word: the draft usually
+                // continues after the next occurrence of this token.
+                if let Some(i) = draft_ids[at.min(draft_ids.len())..]
+                    .iter()
+                    .position(|&t| t == next)
+                {
+                    at += i + 1;
+                }
+                let (t, lp) = self.model.forward_with(&[next], &mut cache, false, greedy);
+                next = t;
+                next_lp = lp;
+                continue;
+            }
+            let spec = &draft_ids[at..draft_ids.len().min(at + max_tokens - out.len())];
+            let base = cache.len;
+            let (kept, spec_score, spec_eos, continuation, cont_lp) =
+                self.model.forward_with(spec, &mut cache, true, |rows| {
+                    // The first token was already selected by the previous pass.
+                    let mut sc = next_lp;
+                    for (i, &token) in spec.iter().enumerate().skip(1) {
+                        let (predicted, lp) = greedy(&rows[(i - 1) * v..i * v]);
+                        if predicted != token {
+                            return (i, sc, false, predicted, lp);
+                        }
+                        sc += lp;
+                        if token == eos {
+                            return (i + 1, sc, true, eos, 0.0);
+                        }
+                    }
+                    let n = spec.len();
+                    if spec[n - 1] == eos {
+                        (n, sc, true, eos, 0.0)
+                    } else if out.len() + n == max_tokens {
+                        (n, sc, false, eos, 0.0)
+                    } else {
+                        let (predicted, lp) = greedy(&rows[(n - 1) * v..n * v]);
+                        (n, sc, false, predicted, lp)
+                    }
+                });
+            total_score += spec_score;
+            let done = spec_eos || spec[..kept].contains(&eos);
+            if spec_eos {
+                hit_eos = true;
+            }
+            out.extend(spec[..kept].iter().copied().filter(|&t| t != eos));
+            cache.truncate(base + kept);
+            next = continuation;
+            next_lp = cont_lp;
+            at += kept;
+            if done {
+                break;
+            }
         }
-        self.tokenizer.decode(&out)
+        // A cancelled pass leaves the cache incomplete; under memory pressure,
+        // release the KV cache instead of keeping it resident.
+        if sweet_engine::system_load::state().high_memory {
+            *self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        } else if prompt_cache_len > 0 && cache.len >= prompt_cache_len && !cancelled() {
+            cache.truncate(prompt_cache_len);
+            cache.trim_to(64 * self.model.cfg.n_embd);
+            *self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(PrefixCache {
+                tokens: ids[..prompt_cache_len].to_vec(),
+                kv: cache,
+            });
+        }
+        let score = (track_score && hit_eos && !cancelled()).then_some(total_score);
+        (out, score)
     }
 
     /// Log-probability of each candidate (plus the end-of-sequence token)
@@ -105,13 +353,31 @@ impl Zenz {
     }
 
     fn score_candidates(&self, prompt: &str, candidates: &[String], relative: bool) -> Vec<f32> {
-        let mut ids = self.encode_prompt(prompt);
-        let mut cache = self.model.new_cache();
-        let toks: Vec<Vec<u32>> = candidates.iter().map(|c| self.tokenizer.encode(&normalize(c))).collect();
+        let mut parts = Vec::new();
+        let mut ids = Vec::with_capacity(prompt.len() / 2 + 4);
+        if self.add_bos {
+            ids.push(self.tokenizer.bos);
+        }
+        self.tokenizer.encode_into(prompt, &mut ids, &mut parts);
+        let toks: Vec<_> = candidates
+            .iter()
+            .map(|c| {
+                let norm = normalize(c);
+                let mut v = Vec::with_capacity(norm.len() / 2 + 2);
+                self.tokenizer.encode_into(&norm, &mut v, &mut parts);
+                v
+            })
+            .collect();
+        self.score_tokens(ids, &toks, relative)
+    }
+
+    fn score_tokens(&self, mut ids: Vec<u32>, toks: &[Vec<u32>], relative: bool) -> Vec<f32> {
+        let prompt_len = ids.len();
         // Shared prefix tokens contribute the same log-probability to every
         // candidate. Keep them in the prompt and skip their vocabulary projections.
         let mut shared = 0;
         if relative
+            && toks.len() > 1
             && !ids.is_empty()
             && let Some(first) = toks.first()
         {
@@ -126,17 +392,50 @@ impl Zenz {
                 .count();
             ids.extend_from_slice(&first[..shared]);
         }
-        // Trie: node -> (token, parent). The prompt is a chain at the front;
-        // candidates hang off its last token.
         let p = ids.len();
-        let mut nodes: Vec<u32> = ids.clone();
-        let mut parents: Vec<Option<usize>> = (0..p).map(|i| i.checked_sub(1)).collect();
-        let mut children: std::collections::HashMap<(Option<usize>, u32), usize> = Default::default();
+        if p == 0 {
+            return vec![f32::NEG_INFINITY; toks.len()];
+        }
+        // Cache up to `prompt_len - 1` (everything before the output tag, which
+        // stays identical as the user types additional characters or re-scores).
+        let cacheable_len = prompt_len.saturating_sub(1);
+        let cached = self
+            .prefix_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let (mut cache, reuse) = match cached {
+            Some(mut entry) => {
+                let common = entry
+                    .tokens
+                    .iter()
+                    .zip(&ids[..p - 1])
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                if common > 0 {
+                    entry.kv.truncate(common);
+                    (entry.kv, common)
+                } else {
+                    (self.model.new_cache(), 0)
+                }
+            }
+            None => (self.model.new_cache(), 0),
+        };
+        // Suffix of the prompt+shared chain that is not in `cache` yet.
+        let tail_p = p - reuse;
+        let cand_cap: usize = toks.iter().map(|t| t.len().saturating_sub(shared)).sum();
+        let mut nodes: Vec<u32> = Vec::with_capacity(tail_p + cand_cap);
+        nodes.extend_from_slice(&ids[reuse..]);
+        let mut parents: Vec<Option<usize>> = Vec::with_capacity(tail_p + cand_cap);
+        parents.extend((0..tail_p).map(|i| i.checked_sub(1)));
+        let mut children: tokenizer::PairMap<(u32, u32), usize> =
+            tokenizer::PairMap::with_capacity_and_hasher(cand_cap, Default::default());
         let mut ends: Vec<Option<usize>> = Vec::with_capacity(toks.len());
-        for t in &toks {
-            let mut cur: Option<usize> = p.checked_sub(1);
+        for t in toks {
+            let mut cur: Option<usize> = tail_p.checked_sub(1);
             for &tok in &t[shared..] {
-                let next = *children.entry((cur, tok)).or_insert_with(|| {
+                let key = (cur.map_or(u32::MAX, |c| c as u32), tok);
+                let next = *children.entry(key).or_insert_with(|| {
                     nodes.push(tok);
                     parents.push(cur);
                     nodes.len() - 1
@@ -145,43 +444,58 @@ impl Zenz {
             }
             ends.push(cur);
         }
+        let save_kv_prefix = cacheable_len.saturating_sub(reuse);
         let v = self.model.cfg.vocab_size;
         let eos = self.tokenizer.eos as usize;
-        if p == 0 {
-            return vec![f32::NEG_INFINITY; toks.len()];
-        }
         // Logits are only needed from the last prompt token on.
-        let from = p - 1;
-        let logits = self.model.forward_tree(&nodes, &parents, &mut cache, from);
-        let row = |i: usize| -> &[f32] { &logits[(i - from) * v..(i - from + 1) * v] };
-        // A branch can score several child tokens and EOS from the same logits.
-        let normalizers: Vec<_> = if logits.len() >= 4 * v {
-            use rayon::prelude::*;
-            kernels::pool().install(|| {
-                logits
-                    .par_chunks_exact(v)
-                    .map(model::log_normalizer)
+        let from = tail_p - 1;
+        let scores = self.model.forward_tree_caching_with(
+            &nodes,
+            &parents,
+            &mut cache,
+            save_kv_prefix,
+            from,
+            |logits| {
+                let row = |i: usize| -> &[f32] { &logits[(i - from) * v..(i - from + 1) * v] };
+                // A branch can score several child tokens and EOS from the same logits.
+                let normalizers: Vec<_> = if logits.len() >= 4 * v {
+                    use rayon::prelude::*;
+                    logits
+                        .par_chunks_exact(v)
+                        .map(model::log_normalizer)
+                        .collect()
+                } else {
+                    logits.chunks_exact(v).map(model::log_normalizer).collect()
+                };
+                let log_prob = |i, token| {
+                    let (mx, log_sum) = normalizers[i - from];
+                    row(i)[token] - mx - log_sum
+                };
+                // Cumulative log-prob of the candidate part of the path to each node.
+                let mut cum = vec![0f32; nodes.len()];
+                for i in tail_p..nodes.len() {
+                    let par = parents[i].expect("candidate nodes have a parent");
+                    cum[i] = cum[par] + log_prob(par, nodes[i] as usize);
+                }
+                ends.iter()
+                    .map(|&end| {
+                        let end = end.expect("non-empty prompt");
+                        cum[end] + log_prob(end, eos)
+                    })
                     .collect()
-            })
-        } else {
-            logits.chunks_exact(v).map(model::log_normalizer).collect()
-        };
-        let log_prob = |i, token| {
-            let (mx, log_sum) = normalizers[i - from];
-            row(i)[token] - mx - log_sum
-        };
-        // Cumulative log-prob of the candidate part of the path to each node.
-        let mut cum = vec![0f32; nodes.len()];
-        for i in p..nodes.len() {
-            let par = parents[i].expect("candidate nodes have a parent");
-            cum[i] = cum[par] + log_prob(par, nodes[i] as usize);
+            },
+        );
+        if sweet_engine::system_load::state().high_memory {
+            *self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        } else if cache.len > 0 && !sweet_engine::cancel::is_cancelled() {
+            let cached_len = cache.len.min(ids.len());
+            cache.trim_to(64 * self.model.cfg.n_embd);
+            *self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(PrefixCache {
+                tokens: ids[..cached_len].to_vec(),
+                kv: cache,
+            });
         }
-        ends.iter()
-            .map(|&end| {
-                let end = end.expect("non-empty prompt");
-                cum[end] + log_prob(end, eos)
-            })
-            .collect()
+        scores
     }
 }
 
@@ -193,20 +507,136 @@ pub struct ZenzReranker {
     pub n: usize,
     /// Number of lattice candidates to offer for a long reading without context.
     pub n_without_context: usize,
+    /// Number of lattice candidates to offer for a very long reading without
+    /// context, where several spans can be ambiguous at once.
+    pub n_very_long: usize,
     /// Weight of the lattice cost (in nats, cost / 500) relative to the
     /// model log-probability.
     pub mix: f32,
+    /// Shortest reading (in characters) for which the model generates its
+    /// own conversion.
+    pub generate_min_chars: usize,
+    /// How much higher (in nats) the model must score its own conversion
+    /// than the best lattice candidate to use it.
+    pub generate_margin: f32,
+    /// The same margin for readings long enough to combine several ambiguous
+    /// spans, where a model generation can beat every lattice candidate.
+    pub generate_margin_long: f32,
+    /// How much better (in nats) a reranked candidate must score than the
+    /// best lattice candidate before it replaces it. Near-ties keep the
+    /// lattice order, which carries the dictionary's own preferences.
+    pub override_margin: f32,
+    /// Extra margin for a reranked candidate that only writes kana of the
+    /// lattice best in the other script (やばい for ヤバい). The model leans to
+    /// general orthography; the dictionary and the user's history carry the
+    /// spelling the user prefers.
+    pub script_margin: f32,
+    /// The least the model must prefer its own conversion when dictionary
+    /// words spell it, on top of the lattice cost difference.
+    pub generate_spelled_margin: f32,
+    /// Longest reading (in characters) for which the model generates.
+    pub generate_max_chars: usize,
 }
 
 impl ZenzReranker {
     pub fn new(zenz: Zenz) -> Self {
+        // Both model sizes rank best when the model carries more weight than
+        // the lattice cost, but only when it clearly prefers its choice: see
+        // `override_margin`. Xsmall still needs stronger evidence before its
+        // own generation replaces a ranked candidate.
+        let cfg = &zenz.model.cfg;
+        let (mix, generate_margin, generate_margin_long, generate_spelled_margin) =
+            match (cfg.n_layer, cfg.n_embd, cfg.vocab_size) {
+                (12, 768, 6000) => (0.70, 1.0, 0.8, 0.8),
+                (6, 512, 6000) => (0.70, 3.0, 3.0, 2.0),
+                _ => (0.70, 1.0, 0.8, 0.8),
+            };
         Self {
             zenz,
-            n: 5,
-            n_without_context: 7,
-            mix: 0.12,
+            n: 8,
+            n_without_context: 10,
+            n_very_long: 20,
+            mix,
+            override_margin: 0.35,
+            script_margin: 1.0,
+            generate_min_chars: 10,
+            generate_margin,
+            generate_margin_long,
+            generate_spelled_margin,
+            generate_max_chars: 120,
         }
     }
+}
+
+fn protected_spellings() -> &'static HashSet<(&'static str, &'static str)> {
+    static SPELLINGS: OnceLock<HashSet<(&str, &str)>> = OnceLock::new();
+    SPELLINGS.get_or_init(|| {
+        VRCHAT_TERMS
+            .lines()
+            .chain(TECH_TERMS.lines())
+            .filter(|line| !line.starts_with('#'))
+            .filter_map(|line| {
+                let mut fields = line.split('\t');
+                Some((fields.next()?, fields.next()?))
+            })
+            .collect()
+    })
+}
+
+/// Detects intentional homophone-repetition patterns (e.g. `きしゃのきしゃ…`)
+/// while ignoring natural noun repetition in long sentences (> 24 chars) where
+/// the same noun legitimately appears twice.
+fn repeated_homophone_in<'a>(
+    reading: &str,
+    conv: &'a sweet_engine::Conversion,
+) -> Option<(&'a str, usize)> {
+    const MAX_PAIR_REPETITION_CHARS: usize = 24;
+    let (r, count) = conv.repeated_kanji_reading()?;
+    if count >= 3 || reading.chars().count() <= MAX_PAIR_REPETITION_CHARS {
+        Some((r, count))
+    } else {
+        None
+    }
+}
+
+/// Whether `other` differs from `lattice` only by writing some kana in the
+/// other script (ヤバい and やばい, ホント and ほんと).
+fn respells(lattice: &str, other: &str) -> bool {
+    let hiragana = |c: char| match c {
+        'ァ'..='ヶ' => char::from_u32(u32::from(c) - 0x60).unwrap_or(c),
+        c => c,
+    };
+    lattice != other
+        && lattice.chars().count() == other.chars().count()
+        && lattice
+            .chars()
+            .map(hiragana)
+            .eq(other.chars().map(hiragana))
+}
+
+/// Readings shorter than this, in characters, rarely hold more than one
+/// ambiguous span.
+const SHORT_READING_CHARS: usize = 16;
+
+/// Whether `generated` writes kanji where it departs from `best`.
+fn changes_kanji(best: &str, generated: &str) -> bool {
+    let a: Vec<char> = best.chars().collect();
+    let b: Vec<char> = generated.chars().collect();
+    let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let suffix = a[prefix..]
+        .iter()
+        .rev()
+        .zip(b[prefix..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    b[prefix..b.len() - suffix]
+        .iter()
+        .any(|&c| matches!(c, '一'..='鿿' | '々'))
+}
+
+fn is_protected_word(w: &sweet_engine::Word) -> bool {
+    protected_spellings().contains(&(w.reading.as_str(), w.surface.as_str()))
+        || sweet_engine::english::is_spelling(&w.reading, &w.surface)
 }
 
 impl sweet_engine::Reranker for ZenzReranker {
@@ -217,7 +647,13 @@ impl sweet_engine::Reranker for ZenzReranker {
     fn candidates_for(&self, reading: &str, left_context: &str) -> usize {
         // Longer readings can have several independent ambiguous spans.
         const LONG_READING_CHARS: usize = 16;
-        if left_context.trim().is_empty() && reading.chars().nth(LONG_READING_CHARS - 1).is_some() {
+        const VERY_LONG_READING_CHARS: usize = 24;
+        if !left_context.trim().is_empty() {
+            return self.n;
+        }
+        if reading.chars().nth(VERY_LONG_READING_CHARS - 1).is_some() {
+            self.n_very_long
+        } else if reading.chars().nth(LONG_READING_CHARS - 1).is_some() {
             self.n_without_context
         } else {
             self.n
@@ -229,33 +665,27 @@ impl sweet_engine::Reranker for ZenzReranker {
     }
 
     fn choose(&self, reading: &str, left_context: &str, cands: &[sweet_engine::Conversion]) -> Option<usize> {
-        static SPELLINGS: OnceLock<HashSet<(&str, &str)>> = OnceLock::new();
-        let spellings = SPELLINGS.get_or_init(|| {
-            VRCHAT_TERMS.lines().chain(TECH_TERMS.lines()).filter(|line| !line.starts_with('#')).filter_map(|line| {
-                let mut fields = line.split('\t');
-                Some((fields.next()?, fields.next()?))
-            })
-            .collect()
-        });
         // Preserve dictionary spellings such as IME and UdonSharp when the model
         // prefers spelling them phonetically. Still rerank the surrounding text.
-        let coverage: Vec<usize> = cands.iter().map(|c| {
-            c.segments.iter().flat_map(|s| &s.words)
-                .filter(|w| {
-                    spellings.contains(&(w.reading.as_str(), w.surface.as_str()))
-                        // English words typed by their spelling (ぎてゅb -> GitHub, てst -> test).
-                        || sweet_engine::english::is_spelling(&w.reading, &w.surface)
-                })
+        let coverage = |c: &sweet_engine::Conversion| -> usize {
+            c.segments
+                .iter()
+                .flat_map(|s| &s.words)
+                .filter(|w| is_protected_word(w))
                 .map(|w| w.reading.len())
                 .sum()
-        }).collect();
-        let best_coverage = *coverage.iter().max()?;
-        let mut eligible: Vec<usize> = (0..cands.len()).filter(|&i| coverage[i] == best_coverage).collect();
+        };
+        // Keep the lattice best's coverage without forcing spellings from other
+        // candidates (しょっぴんぐ -> しょっPNG).
+        let first = cands.first()?;
+        let lattice_coverage = coverage(first);
+        let mut eligible: Vec<usize> = (0..cands.len())
+            .filter(|&i| lattice_coverage == 0 || i == 0 || coverage(&cands[i]) >= lattice_coverage)
+            .collect();
         // Distant lattice paths are usually poor homophones. Left context
         // gives the model more evidence, so keep a wider window in that case.
         let best_cost = eligible.iter().map(|&i| cands[i].cost).min()?;
-        let first = cands.first()?;
-        let repeated = first.repeated_kanji_reading().map(|(reading, count)| {
+        let repeated = repeated_homophone_in(reading, first).map(|(reading, count)| {
             (
                 reading,
                 count,
@@ -291,31 +721,318 @@ impl sweet_engine::Reranker for ZenzReranker {
         let prompt = Zenz::prompt(reading, left_context);
         let surfaces: Vec<String> = eligible.iter().map(|&i| cands[i].surface()).collect();
         let scores = self.zenz.score_candidates(&prompt, &surfaces, true);
+        if sweet_engine::cancel::is_cancelled() {
+            return None;
+        }
         // Repeated readings can make the model copy the first spelling even
-        // where another word is plausible. Keep the original as an option.
-        let repetition_weight = if repeated.is_some_and(|(_, count, _)| count >= 3) {
-            3.2
-        } else {
-            2.7
+        // where another word is plausible. Keep the original as an option, and
+        // reduce lattice cost weight so the lattice's repetition bias does not
+        // override distinct homophones.
+        let mid_sentence = !left_context.trim_end().is_empty()
+            && !left_context
+                .trim_end()
+                .ends_with(['。', '！', '？', '.', '!', '?']);
+        let (repetition_weight, effective_mix) = match repeated {
+            Some((_, count, _)) if count >= 3 => (3.2, self.mix.min(0.12)),
+            Some(_) => (2.7, self.mix.min(0.12)),
+            // When preceding left context continues the same sentence, the
+            // lattice is blind to it while zenz sees it directly, so let zenz
+            // carry more weight.
+            None if mid_sentence => (2.7, self.mix.min(0.20)),
+            None => (2.7, self.mix),
         };
-        (0..eligible.len())
-            .max_by(|&a, &b| {
-                let s = |i: usize| {
-                    let candidate = &cands[eligible[i]];
-                    scores[i]
-                        - self.mix * candidate.cost as f32 / 500.0
-                        - repetition_weight * repetitions(candidate) as f32
+        let rank = |i: usize| {
+            let candidate = &cands[eligible[i]];
+            scores[i]
+                - effective_mix * candidate.cost as f32 / 500.0
+                - repetition_weight * repetitions(candidate) as f32
+        };
+        let best = (0..eligible.len()).max_by(|&a, &b| rank(a).total_cmp(&rank(b)))?;
+        // When continuing mid-sentence, the lattice cannot see `left_context`,
+        // so let zenz break ties without requiring an extra override margin.
+        let mut effective_override = if mid_sentence {
+            0.0
+        } else {
+            self.override_margin
+        };
+        // When the model's favorite only respells the lattice result, the
+        // lattice's words are right. Keep them rather than falling back to a
+        // lower candidate that changes other words.
+        if best != 0 && respells(&surfaces[0], &surfaces[best]) {
+            effective_override += self.script_margin;
+        }
+        if best != 0 && rank(best) < rank(0) + effective_override {
+            return Some(eligible[0]);
+        }
+        Some(eligible[best])
+    }
+
+    fn generate(
+        &self,
+        reading: &str,
+        left_context: &str,
+        best: &sweet_engine::Conversion,
+    ) -> Option<String> {
+        self.generate_spelled(reading, left_context, best, &|_| None)
+    }
+
+    fn generate_spelled(
+        &self,
+        reading: &str,
+        left_context: &str,
+        best: &sweet_engine::Conversion,
+        spelled_cost: &dyn Fn(&str) -> Option<i32>,
+    ) -> Option<String> {
+        const LONG_READING_CHARS: usize = 24;
+        let reading_chars = reading.chars().count();
+        // Long readings combine several ambiguous spans, so the model's own
+        // conversion often beats every lattice candidate. On short readings
+        // it mostly replaces correct dictionary words.
+        if !(self.generate_min_chars..=self.generate_max_chars).contains(&reading_chars)
+            || reading.bytes().any(|b| b.is_ascii_alphabetic() || b.is_ascii_digit())
+            || repeated_homophone_in(reading, best).is_some()
+            || best
+                .segments
+                .iter()
+                .flat_map(|s| &s.words)
+                .any(is_protected_word)
+        {
+            return None;
+        }
+        let best_surface = best.surface();
+        let prompt = Zenz::prompt(reading, left_context);
+        let max_tokens = (reading_chars * 2).clamp(16, 80.max(reading_chars + 16));
+        let prompt_ids = self.zenz.encode_prompt(&prompt);
+        if prompt_ids.is_empty() {
+            return None;
+        }
+        let draft_ids = self.zenz.tokenizer.encode(&normalize(&best_surface));
+        let (raw_ids, raw_score, decoded) = self
+            .zenz
+            .decode_with_draft_tokens_scored(&prompt_ids, max_tokens, &draft_ids);
+        let generated = unify_digit_width(decoded.trim());
+        if sweet_engine::cancel::is_cancelled() {
+            return None;
+        }
+        if generated.is_empty()
+            || generated == best_surface
+            || generated.chars().any(|c| c.is_control() || matches!(c, '\u{EE00}'..='\u{EE02}'))
+        {
+            return None;
+        }
+        let gen_chars = generated.chars().count();
+        if gen_chars < (reading_chars / 3).max(2) || gen_chars > reading_chars + 2 {
+            return None;
+        }
+        // Guard against hallucination: every hiragana character in the
+        // generated text must appear in `reading` in order.
+        let mut r_iter = reading.chars();
+        for ch in generated.chars() {
+            if ('ぁ'..='ゖ').contains(&ch) && !r_iter.any(|rc| rc == ch) {
+                return None;
+            }
+        }
+        let generated_ids = self.zenz.tokenizer.encode(&normalize(&generated));
+        let (best_score, generated_score) = if generated_ids == raw_ids
+            && let Some(gen_score) = raw_score
+        {
+            let scores = self.zenz.score_tokens(prompt_ids, &[draft_ids], false);
+            if sweet_engine::cancel::is_cancelled() {
+                return None;
+            }
+            let [best_score] = scores.as_slice() else {
+                return None;
+            };
+            (*best_score, gen_score)
+        } else {
+            let scores = self
+                .zenz
+                .score_tokens(prompt_ids, &[draft_ids, generated_ids], true);
+            if sweet_engine::cancel::is_cancelled() {
+                return None;
+            }
+            let [best_score, generated_score] = scores.as_slice() else {
+                return None;
+            };
+            (*best_score, *generated_score)
+        };
+        let (best_score, generated_score) = (&best_score, &generated_score);
+        // Skip the lattice search if neither margin could accept this score.
+        // Long readings have several ambiguous spans and rarely a dictionary
+        // candidate that spells the intended sentence, so a model generation is
+        // worth accepting on weaker evidence; short readings keep the stronger
+        // margin that protects correct dictionary words.
+        let generate_margin = if reading_chars >= LONG_READING_CHARS {
+            self.generate_margin_long
+        } else {
+            self.generate_margin
+        };
+        let min_margin = generate_margin.min(self.generate_spelled_margin);
+        if *generated_score <= *best_score + min_margin {
+            return None;
+        }
+        // When dictionary words spell the generated text, weigh it like a
+        // lattice candidate against the best one. Otherwise accept it only
+        // when the model strongly prefers it.
+        let margin = match spelled_cost(&generated) {
+            Some(cost) => {
+                let mix = if left_context.is_empty() {
+                    self.mix
+                } else {
+                    self.mix.min(0.20)
                 };
-                s(a).total_cmp(&s(b))
-            })
-            .map(|i| eligible[i])
+                (mix * (cost - best.cost) as f32 / 500.0).max(self.generate_spelled_margin)
+            }
+            // A short reading has few ambiguous spans, and the dictionary
+            // knows the readings of the kanji a correct conversion uses. Kanji
+            // that no dictionary words spell, where the generation departs from
+            // the best candidate, were read wrongly (忍娘 for おしむすめ).
+            None if reading_chars < SHORT_READING_CHARS
+                && changes_kanji(&best_surface, &generated) =>
+            {
+                return None;
+            }
+            None => generate_margin,
+        };
+        if *generated_score > *best_score + margin {
+            Some(generated.into_owned())
+        } else {
+            None
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Zenz, ZenzReranker};
+    use super::{Zenz, ZenzReranker, changes_kanji, respells};
     use sweet_engine::{Converter, Dictionary, Reranker};
+
+    #[test]
+    fn changed_kanji_are_found_only_where_the_generation_departs() {
+        assert!(changes_kanji("ポルティチの唖娘", "ポルティチの忍娘"));
+        assert!(changes_kanji("今日給料日！", "供給良備！"));
+        // Kanji shared with the best candidate are not a change.
+        assert!(!changes_kanji(
+            "ワイファイに繋がらない",
+            "Wi-Fiにつながらない"
+        ));
+        assert!(!changes_kanji("%に換算すると", "％に換算すると"));
+    }
+
+    #[test]
+    fn respelling_kana_in_the_other_script_is_not_another_word() {
+        assert!(respells("それはヤバい", "それはやばい"));
+        assert!(respells("ほんとだね", "ホントだね"));
+        // Another word, another kanji, or kana for kanji is a real choice.
+        assert!(!respells("それはヤバい", "それはヤバい"));
+        assert!(!respells("透過", "投下"));
+        assert!(!respells("バカだね", "馬鹿だね"));
+        assert!(!respells("バレた", "晴れた"));
+        assert!(!respells("ないしは", "ない子は"));
+    }
+
+    #[test]
+    fn prefix_kv_cache_matches_uncached_scores() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../data/zenz-v3.1-xsmall.swz"
+        );
+        let Ok(cached) = Zenz::load(path) else { return };
+        let Ok(fresh) = Zenz::load(path) else { return };
+        // Warm cache with a shorter prefix (simulating incremental live typing).
+        let p1 = Zenz::prompt("きょうははしを", "先ほどから");
+        let c1 = ["今日は橋を", "今日は箸を"].map(str::to_owned);
+        let _ = cached.score_candidates(&p1, &c1, true);
+
+        // Extend the reading with the same left context — must reuse prefix KV.
+        let p2 = Zenz::prompt("きょうははしをわたる", "先ほどから");
+        let c2 = ["今日は橋を渡る", "今日は箸を渡る"].map(str::to_owned);
+        let got = cached.score_candidates(&p2, &c2, true);
+        let want = fresh.score_candidates(&p2, &c2, true);
+        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert!((g - w).abs() < 1e-3, "cand {i}: cached={g} vs fresh={w}");
+        }
+    }
+
+    #[test]
+    fn cancelled_scoring_does_not_fill_the_prefix_cache() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../data/zenz-v3.1-xsmall.swz"
+        );
+        let Ok(zenz) = Zenz::load(path) else { return };
+        let Ok(fresh) = Zenz::load(path) else { return };
+        let prompt = Zenz::prompt("きょうははしをわたる", "先ほどから");
+        let candidates = ["今日は橋を渡る", "今日は箸を渡る"].map(str::to_owned);
+        let cancelled = Arc::new(AtomicBool::new(true));
+        sweet_engine::cancel::with_flag(&cancelled, || {
+            let _ = zenz.score_candidates(&prompt, &candidates, true);
+        });
+        let got = zenz.score_candidates(&prompt, &candidates, true);
+        let want = fresh.score_candidates(&prompt, &candidates, true);
+        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert!((g - w).abs() < 1e-3, "cand {i}: after cancel={g} vs fresh={w}");
+        }
+    }
+
+    #[test]
+    fn skipping_unused_final_rows_preserves_logits_and_cache() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../data/zenz-v3.1-xsmall.swz"
+        );
+        let Ok(zenz) = Zenz::load(path) else { return };
+        let prompt = Zenz::prompt(
+            "きょうはいいてんきなのでさんぽにいきます",
+            "昨日は朝から雨が降っていました。",
+        );
+        let tokens = zenz.encode_prompt(&prompt);
+        let model = &zenz.model;
+        let mut full_cache = model.new_cache();
+        let mut tail_cache = model.new_cache();
+        let full = model.forward(&tokens, &mut full_cache, true);
+        let tail = model.forward(&tokens, &mut tail_cache, false);
+        let bits = |row: &[f32]| row.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&full[full.len() - tail.len()..]), bits(&tail));
+        let next_full = model.forward(&tokens[..1], &mut full_cache, false);
+        let next_tail = model.forward(&tokens[..1], &mut tail_cache, false);
+        assert_eq!(bits(&next_full), bits(&next_tail));
+    }
+
+    #[test]
+    fn drafts_do_not_change_the_greedy_output() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../data/zenz-v3.1-xsmall.swz"
+        );
+        let Ok(zenz) = Zenz::load(path) else { return };
+        let prompt = Zenz::prompt("きょうはいいてんきなのでさんぽにいきます", "");
+        let greedy = zenz.generate(&prompt, 40);
+        assert!(!greedy.is_empty());
+        let replaced = greedy.replacen("今日", "京", 1);
+        for draft in [
+            greedy.as_str(),
+            "今日葉良い天気なので散歩に行きます",
+            &replaced,
+            "全然違う文章",
+        ] {
+            assert_eq!(
+                zenz.generate_with_draft(&prompt, 40, draft),
+                greedy,
+                "draft {draft}"
+            );
+        }
+        // Check both the single-token fast path and truncation within a batch.
+        for limit in [0, 1, 3] {
+            assert_eq!(
+                zenz.generate_with_draft(&prompt, limit, &greedy),
+                zenz.generate(&prompt, limit)
+            );
+        }
+    }
 
     #[test]
     fn relative_scores_drop_only_the_shared_prefix_probability() {
@@ -346,9 +1063,10 @@ mod tests {
         };
         let reranker = ZenzReranker::new(model);
         let long = "きしゃのきしゃがきしゃできしゃした";
-        assert_eq!(reranker.candidates_for(long, "　"), 7);
-        assert_eq!(reranker.candidates_for(long, "先ほど、"), 5);
-        assert_eq!(reranker.candidates_for("へんしんまち", ""), 5);
+        assert_eq!(reranker.candidates_for(long, "　"), 10);
+        assert_eq!(reranker.candidates_for(&format!("{long}{long}"), "　"), 20);
+        assert_eq!(reranker.candidates_for(long, "先ほど、"), 8);
+        assert_eq!(reranker.candidates_for("へんしんまち", ""), 8);
         let conv = Converter::new(dict).with_reranker(Box::new(reranker));
         for (reading, expected) in [
             (
@@ -369,4 +1087,47 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn prefers_kanji_feeling_after_sentence_boundary_and_in_common_phrases() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/");
+        let Ok(model) = Zenz::load(format!("{root}zenz-v3.1-small.swz")) else {
+            return;
+        };
+        let Ok(dict) = Dictionary::open(format!("{root}system.dict")) else {
+            return;
+        };
+        let conv = Converter::new(dict).with_reranker(Box::new(ZenzReranker::new(model)));
+        for (ctx, reading, expected) in [
+            ("", "かんじ", "感じ"),
+            ("今日はいい天気です。", "かんじ", "感じ"),
+            ("今日はいい天気です。", "かんじにする", "感じにする"),
+            ("今日はいい天気です。", "かんじにした", "感じにした"),
+            ("日本語の", "かんじ", "漢字"),
+            ("ひらがなを", "かんじにする", "漢字にする"),
+        ] {
+            assert_eq!(
+                conv.convert_best(reading, &[], ctx)[0].surface(),
+                expected,
+                "ctx={ctx:?} reading={reading:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn single_candidate_relative_score_matches_absolute_score() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../data/zenz-v3.1-xsmall.swz"
+        );
+        let Ok(zenz) = Zenz::load(path) else { return };
+        let prompt = Zenz::prompt("きょうはいいてんきですね", "");
+        let cand = ["今日はいい天気ですね".to_string()];
+        let abs = zenz.score(&prompt, &cand);
+        let rel = zenz.score_candidates(&prompt, &cand, true);
+        assert!((abs[0] - rel[0]).abs() < 1e-4, "abs={abs:?} rel={rel:?}");
+    }
 }
+
+
+

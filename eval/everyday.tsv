@@ -173,3 +173,44 @@ OK:	せんぱいのこえがきこえる		Conversion Expected	先輩の声が聞
 OK:	さるのなきごえをきいた		Conversion Expected	猿の鳴き声を聞いた
 OK:	くつをはいてでかける		Conversion Expected	靴を履いて出かける
 OK:	わいんをはいてしまった		Conversion Expected	ワインを吐いてしまった
+
+# Reported conversion issues
+OK:	じょうら		Conversion Expected	上裸
+OK:	でかくしてくれ		Conversion Expected	デカくしてくれ
+OK:	あとさいずでかくしてくれ		Conversion Expected	あとサイズデカくしてくれ
+OK:	ありか？		Conversion Expected	ありか？
+OK:	がくしゅう、どう？		Conversion Expected	学習、どう？
+OK:	ほせいご		Conversion Expected	補正後
+
+# Related contextual readings and competing homophones
+OK:	こんかいはなしか？		Conversion Expected	今回はなしか？
+OK:	それはまじか？		Conversion Match	それは(まじ|マジ)か？
+OK:	よてい、どう？		Conversion Expected	予定、どう？
+OK:	かぎのありかをさがす		Conversion Match	鍵の(ありか|在り処|在りか|在処)を探す
+OK:	ほせいごのがぞう		Conversion Expected	補正後の画像
+OK:	ここでかくしてくれ		Conversion Expected	ここで隠してくれ
+OK:	むしをたいじしておく		Conversion Expected	虫を退治しておく
+OK:	あいてとたいじする		Conversion Expected	相手と対峙する
+OK:	せいどがひくいからやりなおす		Conversion Expected	精度が低いからやり直す
+OK:	いまのせいどをみなおす		Conversion Expected	今の制度を見直す
+OK:	ともだちといっしょにかえろう		Conversion Expected	友達と一緒に帰ろう
+OK:	おおきなみちをわたった		Conversion Expected	大きな道を渡った
+OK:	しばくでくるー		Conversion Expected	しばくでクルー
+OK:	しばく		Conversion Expected 10	芝区
+OK:	くるじゃん		Conversion Expected	来るじゃん
+OK:	おくね		Conversion Expected	置くね
+OK:	たまにする		Conversion Expected	たまにする
+OK:	たごうらのこうわん		Conversion Expected	田子浦の港湾
+OK:	ほうていのぎむをはたす		Conversion Expected	法定の義務を果たす
+OK:	ほうていのはんけつをきく		Conversion Expected	法廷の判決を聞く
+OK:	ほうていでしんりする		Conversion Expected	法廷で審理する
+OK:	ぎゃらりーのかいかんじかん		Conversion Expected	ギャラリーの開館時間
+OK:	ぶんかかいかんにあつまる		Conversion Expected	文化会館に集まる
+OK:	このもんだいのふくごうせいをしらべる		Conversion Expected	この問題の複合性を調べる
+OK:	てすとあああ		Conversion Expected	テストあああ
+OK:	てすといいい		Conversion Expected	テストいいい
+OK:	せんもんいにそうだん		Conversion Expected	専門医に相談
+OK:	よみやすいじをかいてください		Conversion Expected	読みやすい字を書いてください
+OK:	おんどをさげる		Conversion Expected	温度を下げる
+OK:	しんせいをだす		Conversion Expected	申請を出す
+OK:	やくしょにしんせいをだした		Conversion Expected	役所に申請を出した

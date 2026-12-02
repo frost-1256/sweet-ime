@@ -51,7 +51,10 @@ final class Prefs {
         static final String[][] SWITCHES = {
             {"live_conversion", "ライブ変換", "打ちながら変換結果を表示します。確定は Enter。"},
             {"suggestions", "予測変換", "入力中に続きの候補を表示します。タップで確定。"},
+            {"halfwidth_space", "常に半角スペースを入力", "空白を入力するときに半角にします。変換キーとしての動作は変わりません。"},
             {"learning", "学習", "選んだ候補を覚えて、次から優先します。"},
+            {"private_mode", "プライベートモード",
+                "学習・ユーザー辞書・クラウド候補・レポートを使わず、入力内容を保存しません。"},
             {"private_fields", "シークレット入力では学習しない",
                 "パスワード欄やブラウザのシークレットタブでは、何も覚えません。"},
             {"english_words", "英単語の認識", "github や test のようにつづりで打った英単語を変換します。"},
@@ -85,8 +88,13 @@ final class Prefs {
         }
 
         boolean get(String key) {
+            return get(key, true);
+        }
+
+        /** Switches default to on unless the caller asks otherwise. */
+        boolean get(String key, boolean fallback) {
             String v = values.get(key);
-            if (v == null) return true; // every switch above defaults to on
+            if (v == null) return fallback;
             v = v.toLowerCase();
             return v.equals("on") || v.equals("1") || v.equals("true") || v.equals("yes");
         }
@@ -105,3 +113,4 @@ final class Prefs {
         }
     }
 }
+

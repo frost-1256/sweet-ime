@@ -208,7 +208,9 @@ final class KeyboardView extends View {
         this.sound = sound;
         this.keyPreview = keyPreview;
         // Gboard-sized by default; low and high step about 8% each way.
-        rowHeightDp = keyHeight == 0 ? 53 : keyHeight == 2 ? 64 : 58;
+        int newRowHeightDp = keyHeight == 0 ? 53 : keyHeight == 2 ? 64 : 58;
+        boolean layoutChanged = newRowHeightDp != rowHeightDp;
+        rowHeightDp = newRowHeightDp;
         float width = symbolWidth == 0 ? 0.85f : symbolWidth == 2 ? 1.35f : 1f;
         if (kanaFlick != this.kanaFlick || englishFlick != this.englishFlick
                 || numberRow != this.numberRow || punctuationWidth != width) {
@@ -217,8 +219,11 @@ final class KeyboardView extends View {
             this.numberRow = numberRow;
             punctuationWidth = width;
             build();
+            layoutChanged = true;
         }
-        requestLayout();
+        if (layoutChanged) {
+            requestLayout();
+        }
         invalidate();
     }
 
@@ -260,6 +265,9 @@ final class KeyboardView extends View {
             for (char c : "zxcvbnm".toCharArray()) r3.add(new KeyDef(String.valueOf(c), c, 1));
             r3.add(new KeyDef("⌫", Native.KEY_BACKSPACE, 1.5f));
             rows.add(r3);
+            if (!passwordField && kanaFlick) {
+                bottom.add(new KeyDef(english ? "かな" : "英数", MODE, 1.5f).fn());
+            }
             bottom.add(new KeyDef("?123", SYMBOLS, 1.5f));
             // As on Gboard: the comma key carries the emoji key and its
             // color, and the row adds up to ten keys like the ones above.
@@ -268,12 +276,13 @@ final class KeyboardView extends View {
             } else {
                 bottom.add(new KeyDef("、", ',', punctuationWidth).hint(EMOJI_HINT).fn());
             }
-            if (!passwordField) bottom.add(new KeyDef("", MODE, 1));
+            if (!passwordField && !kanaFlick) bottom.add(new KeyDef("", MODE, 1));
             if (english) {
-                bottom.add(new KeyDef("", Native.KEY_SPACE, (passwordField ? 7 : 6) - 2 * punctuationWidth));
+                bottom.add(new KeyDef("", Native.KEY_SPACE,
+                        (passwordField ? 7 : kanaFlick ? 5.5f : 6) - 2 * punctuationWidth));
                 bottom.add(new KeyDef("。", '.', punctuationWidth).fn());
             } else {
-                bottom.add(new KeyDef("", Native.KEY_SPACE, 4 - 2 * punctuationWidth));
+                bottom.add(new KeyDef("", Native.KEY_SPACE, (kanaFlick ? 3.5f : 4) - 2 * punctuationWidth));
                 bottom.add(new KeyDef("。", '.', punctuationWidth));
                 bottom.add(new KeyDef("◀", Native.KEY_LEFT, 1).fn());
                 bottom.add(new KeyDef("▶", Native.KEY_RIGHT, 1).fn());
@@ -375,6 +384,9 @@ final class KeyboardView extends View {
     /** Shift for the next letter (English at the start of a sentence). */
     void setAutoShift(boolean on) {
         if (capsLock) return;
+        // Japanese: only the Shift key changes shift; a selection update
+        // must not clear it before Shift+Space or Shift+letter.
+        if (!on && !english) return;
         if (shift != on) {
             shift = on;
             invalidate();
@@ -383,6 +395,11 @@ final class KeyboardView extends View {
 
     /** What Space and Enter do now, for their labels. */
     void setState(boolean composing, boolean converting, int enterAction) {
+        if (this.composing == composing
+                && this.converting == converting
+                && this.enterAction == enterAction) {
+            return;
+        }
         this.composing = composing;
         this.converting = converting;
         this.enterAction = enterAction;
@@ -393,6 +410,14 @@ final class KeyboardView extends View {
         if (undoAvailable == available) return;
         undoAvailable = available;
         invalidate();
+    }
+
+    /** Drops a pending one-shot Shift (a new editor); Caps Lock stays. */
+    void clearShift() {
+        if (!capsLock && shift) {
+            shift = false;
+            invalidate();
+        }
     }
 
     /** Back to the letters (after typing a symbol). */
@@ -439,12 +464,9 @@ final class KeyboardView extends View {
         return shift || capsLock;
     }
 
-    /**
-     * While a Japanese reading is being typed, the language key types ？
-     * into it instead (as on Gboard); switching languages mid-word is rare.
-     */
+    /** On the original QWERTY layout, this key types a question mark while composing. */
     private boolean questionKey() {
-        return composing && !english && page == 0 && !isFlickPage();
+        return !kanaFlick && composing && !english && page == 0 && !isFlickPage();
     }
 
     private boolean isFlickPage() {
@@ -562,7 +584,8 @@ final class KeyboardView extends View {
             float w = r.width() * 1.3f;
             float h = r.height() * 1.15f;
             float cx = Math.max(w / 2, Math.min(getWidth() - w / 2, r.centerX()));
-            RectF p = new RectF(cx - w / 2, r.top - h - 4 * density, cx + w / 2, r.top - 4 * density);
+            flickRect.set(cx - w / 2, r.top - h - 4 * density, cx + w / 2, r.top - 4 * density);
+            RectF p = flickRect;
             if (theme.shadow != 0) {
                 keyPaint.setColor(theme.shadow);
                 canvas.drawRoundRect(p.left, p.top + 2 * density, p.right, p.bottom + 2 * density,
@@ -932,6 +955,14 @@ final class KeyboardView extends View {
                 return;
             default:
                 break;
+        }
+        // Japanese only: English spaces are already ASCII, and English Shift
+        // may come from automatic capitalization rather than the Shift key.
+        if (k.code == Native.KEY_SPACE && shift && !english) {
+            shift = false;
+            listener.onKey(Native.KEY_HALF_SPACE);
+            invalidate();
+            return;
         }
         if (k.isLetter() && upper()) {
             int upperCode = Character.toUpperCase(k.code);

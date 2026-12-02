@@ -280,6 +280,17 @@ struct Harness {
 }
 
 impl Harness {
+    fn key_up(&self, vk: u16) -> bool {
+        unsafe {
+            let wp = windows::Win32::Foundation::WPARAM(vk as usize);
+            let lp = windows::Win32::Foundation::LPARAM(0);
+            let offered = self.sink.OnTestKeyUp(&self.ctx, wp, lp).unwrap().as_bool();
+            let eaten = offered && self.sink.OnKeyUp(&self.ctx, wp, lp).unwrap().as_bool();
+            pump();
+            eaten
+        }
+    }
+
     fn key(&self, vk: u16) -> bool {
         unsafe {
             let scan = MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC);
@@ -425,7 +436,7 @@ unsafe fn hot_swap(tm: &ITfThreadMgr, tid: u32, core: &str, appdata: &std::path:
     let td = appdata.join("swap");
     std::fs::create_dir_all(&td).unwrap();
     std::fs::copy(&shim, td.join("sweet_tsf.dll")).unwrap();
-    for name in ["sweet_tsf_core-a.dll", "sweet_tsf_core-b.dll"] {
+    for name in ["sweet_tsf_core-a.dll", "sweet_tsf_core-b.dll", "sweet_tsf_core-c.dll"] {
         std::fs::copy(core, td.join(name)).unwrap();
     }
     std::fs::write(td.join("core.txt"), "sweet_tsf_core-a.dll\n").unwrap();
@@ -458,7 +469,17 @@ unsafe fn hot_swap(tm: &ITfThreadMgr, tid: u32, core: &str, appdata: &std::path:
         }
         check("focus switches to the new core", name(), "sweet_tsf_core-b.dll", fails);
         check("new core answers", tip.cast::<ITfFunction>()?.GetDisplayName()?.to_string(), "Sweet IME の設定", fails);
+        std::fs::write(td.join("core.txt"), "sweet_tsf_core-c.dll\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        tip.cast::<ITfThreadFocusSink>()?.OnSetThreadFocus()?;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        pump();
+        check("third core waits for host restart", name(), "sweet_tsf_core-b.dll", fails);
         tip.Deactivate()?;
+        let next_tip: ITfTextInputProcessor = factory.CreateInstance(None)?;
+        next_tip.Activate(tm, tid)?;
+        check("new service reuses a loaded core", name(), "sweet_tsf_core-b.dll", fails);
+        next_tip.Deactivate()?;
     }
     Ok(())
 }
@@ -467,9 +488,12 @@ fn main() -> Result<()> {
     let dll = std::env::args().nth(1).unwrap_or_else(|| {
         concat!(env!("CARGO_MANIFEST_DIR"), "\\..\\..\\target\\release\\sweet_tsf_core.dll").to_string()
     });
-    // Keep learning history out of the real profile.
+    // Keep learning history and the AppContainer settings copy out of the real profile.
     let appdata = std::env::temp_dir().join(format!("sweet-ime-harness-{}", std::process::id()));
-    unsafe { std::env::set_var("APPDATA", &appdata) };
+    unsafe {
+        std::env::set_var("APPDATA", &appdata);
+        std::env::set_var("LOCALAPPDATA", &appdata);
+    }
     // Optional appearance for screenshots.
     let mut options = sweet_engine::Options::default();
     if let Ok(theme) = std::env::var("SWEET_HARNESS_THEME") {
@@ -487,7 +511,21 @@ fn main() -> Result<()> {
             action: Action::ImeToggle,
             when: When::Always,
         });
-        km.bindings.push(Binding { chord: Chord::key(0x1C), action: Action::Key(sweet_engine::Key::Space), when: When::Composing });
+        km.bindings.push(Binding {
+            chord: Chord::key(0x1C),
+            action: Action::Key(sweet_engine::Key::Space),
+            when: When::Composing,
+        });
+        km.bindings.push(Binding {
+            chord: Chord::key(0xA4),
+            action: Action::ImeOff,
+            when: When::Always,
+        });
+        km.bindings.push(Binding {
+            chord: Chord::key(0xA5),
+            action: Action::ImeOn,
+            when: When::Always,
+        });
         std::fs::create_dir_all(appdata.join("SweetIME")).unwrap();
         std::fs::write(appdata.join("SweetIME").join("keymap.txt"), km.to_text()).unwrap();
         sweet_engine::keymap::preserved_toggles(&km)
@@ -573,7 +611,15 @@ fn main() -> Result<()> {
             let visible = || {
                 own_candidate_window().is_some_and(|hwnd| IsWindowVisible(hwnd).as_bool())
             };
+            let wait_hidden = || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+                while visible() && std::time::Instant::now() < deadline {
+                    pump();
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            };
             h.clear();
+            wait_hidden();
             h.type_str("k"); // A pending consonant has no prediction list.
             check(
                 "typed input visibility without candidates",
@@ -582,6 +628,7 @@ fn main() -> Result<()> {
                 &mut fails,
             );
             h.key(0x08);
+            wait_hidden();
             check("typed input hidden when cleared", visible().to_string(), "false", &mut fails);
             if options.show_typed_input {
                 h.type_str("konnnitiha");
@@ -593,13 +640,16 @@ fn main() -> Result<()> {
                     screenshot(&path);
                 }
                 h.key(0x0D);
+                wait_hidden();
                 check("typed input hidden after commit", visible().to_string(), "false", &mut fails);
                 check("typed input is not committed", h.text(), "こんにちは", &mut fails);
                 h.clear();
+                wait_hidden();
                 h.store.input_scope.set(IS_PASSWORD);
                 h.type_str("k");
                 check("typed input hidden in password field", visible().to_string(), "false", &mut fails);
                 h.key(0x1B);
+                wait_hidden();
                 h.store.input_scope.set(IS_DEFAULT);
             } else {
                 use windows::Win32::UI::TextServices::ITfThreadFocusSink;
@@ -799,6 +849,16 @@ fn main() -> Result<()> {
 
         // Some editors publish text geometry only after the edit completes.
         h.clear();
+        {
+            use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            while own_candidate_window().is_some_and(|hwnd| IsWindowVisible(hwnd).as_bool())
+                && std::time::Instant::now() < deadline
+            {
+                pump();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
         h.store.layout_missing.set(true);
         h.type_str("kisha");
         h.key(0x20);
@@ -813,7 +873,8 @@ fn main() -> Result<()> {
         pump();
         let mut rect = RECT::default();
         GetWindowRect(hwnd, &mut rect)?;
-        let placed = IsWindowVisible(hwnd).as_bool() && (150..=205).contains(&rect.left) && rect.top == 228;
+        // Two converted characters: the left edge sits at the caret after them.
+        let placed = IsWindowVisible(hwnd).as_bool() && rect.left == 232 && rect.top == 228;
         check("candidate follows delayed layout", placed.to_string(), "true", &mut fails);
         h.key(0x0D);
 
@@ -830,7 +891,8 @@ fn main() -> Result<()> {
             pump();
         }
         GetWindowRect(hwnd, &mut rect)?;
-        let placed = IsWindowVisible(hwnd).as_bool() && (150..=205).contains(&rect.left) && rect.top == 228;
+        // Two converted characters: the left edge sits at the caret after them.
+        let placed = IsWindowVisible(hwnd).as_bool() && rect.left == 232 && rect.top == 228;
         check("candidate shows after a silent layout", placed.to_string(), "true", &mut fails);
         h.key(0x0D);
 
@@ -992,8 +1054,66 @@ fn main() -> Result<()> {
         with_ctrl(false);
         check("ctrl+f12 without a commit", format!("{eaten}"), "false", &mut fails);
 
+        h.type_str("tesuto");
+        // Some hosts change the input scope without changing the TSF context.
+        h.store.input_scope.set(IS_NUMERIC_PIN);
+        h.key(0x0D);
+        h.store.input_scope.set(IS_DEFAULT);
+        with_ctrl(true);
+        let eaten = h.key(0x7B);
+        with_ctrl(false);
+        check("PIN commit cannot later be reported", eaten.to_string(), "false", &mut fails);
+
         // 7. Hotkeys delivered as preserved keys.
         h.clear();
+        check(
+            "left Alt press passes through",
+            h.key(0xA4).to_string(),
+            "false",
+            &mut fails,
+        );
+        check(
+            "left Alt tap turns off",
+            h.key_up(0xA4).to_string(),
+            "true",
+            &mut fails,
+        );
+        check(
+            "left Alt turned the IME off",
+            h.key(0x41).to_string(),
+            "false",
+            &mut fails,
+        );
+        h.key(0xA5);
+        h.key(0x1B);
+        check(
+            "right Alt chord does not switch mode",
+            h.key_up(0xA5).to_string(),
+            "false",
+            &mut fails,
+        );
+        check(
+            "IME stays off after the chord",
+            h.key(0x41).to_string(),
+            "false",
+            &mut fails,
+        );
+        h.key(0xA5);
+        check(
+            "right Alt tap turns on",
+            h.key_up(0xA5).to_string(),
+            "true",
+            &mut fails,
+        );
+        check(
+            "right Alt turned the IME on",
+            h.key(0x41).to_string(),
+            "true",
+            &mut fails,
+        );
+        h.key(0x1B);
+        h.key(0x1B);
+
         let key_guid = |wanted| {
             let index = preserved.iter().position(|(chord, _)| *chord == wanted).unwrap();
             GUID::from_u128(0x7e1d3c2a_5b8f_4c1e_9a3d_2f6b8c4e1b00 + index as u128)
@@ -1096,6 +1216,85 @@ fn main() -> Result<()> {
                 Some(b) => check("mode indicator", b.GetText()?.to_string(), "あ", &mut fails),
                 None => println!("skip mode indicator (TIP not registered)"),
             }
+        }
+
+        // 7. user romaji table (romaji.tsv) applies on focus and goes away with the file
+        {
+            use sweet_engine::romaji::{Rule, default_rules};
+            use windows::Win32::UI::TextServices::ITfThreadFocusSink;
+
+            let focus: ITfThreadFocusSink = tip.cast()?;
+            let reading = |keys: &str| -> String {
+                h.clear();
+                h.type_str(keys);
+                h.key(0x1B); // Esc shows the reading under live conversion
+                let text = h.text();
+                h.key(0x1B);
+                h.key(0x1B);
+                text
+            };
+            let mut rules = default_rules();
+            rules.push(Rule::new("ca", "か", ""));
+            rules.push(Rule::new("cq", "ち", "y"));
+            sweet_engine::paths::save_romaji_rules(&rules).expect("write romaji.tsv");
+            focus.OnKillThreadFocus()?;
+            focus.OnSetThreadFocus()?;
+            check("romaji table row", reading("camera"), "かめら", &mut fails);
+            check("romaji table next input", reading("cqa"), "ちや", &mut fails);
+            check("romaji table keeps built-in rows", reading("kyouha"), "きょうは", &mut fails);
+            // A UTF-16 table (Google Japanese Input exports) copied into place.
+            let path = sweet_engine::paths::romaji_table_file().expect("romaji.tsv path");
+            let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+            let mut utf16 = vec![0xFF, 0xFE];
+            let tsv = sweet_engine::romaji::format_rules(&[Rule::new("ca", "こ", "")]);
+            utf16.extend(tsv.encode_utf16().flat_map(u16::to_le_bytes));
+            std::fs::write(&path, utf16).unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(modified + std::time::Duration::from_secs(2))
+                .expect("set romaji.tsv timestamp");
+            focus.OnKillThreadFocus()?;
+            focus.OnSetThreadFocus()?;
+            check("romaji table in UTF-16", reading("ca"), "こ", &mut fails);
+            // A table over the size limit is not read; the current one stays.
+            let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+            std::fs::write(&path, "ca\tか\n".repeat(sweet_engine::romaji::MAX_TABLE_BYTES as usize / 4)).unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(modified + std::time::Duration::from_secs(2))
+                .expect("set romaji.tsv timestamp");
+            let meta = std::fs::metadata(&path).unwrap();
+            check(
+                "oversized romaji table is in place",
+                (meta.len() > sweet_engine::romaji::MAX_TABLE_BYTES && meta.modified().unwrap() != modified).to_string(),
+                "true",
+                &mut fails,
+            );
+            focus.OnKillThreadFocus()?;
+            focus.OnSetThreadFocus()?;
+            check("oversized romaji table keeps the current one", reading("ca"), "こ", &mut fails);
+            // The same rows under the limit do load, so the reload above ran
+            // and only the size kept them out.
+            let modified = meta.modified().unwrap();
+            std::fs::write(&path, "ca\tか\n").unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(modified + std::time::Duration::from_secs(2))
+                .expect("set romaji.tsv timestamp");
+            focus.OnKillThreadFocus()?;
+            focus.OnSetThreadFocus()?;
+            check("romaji table under the limit loads", reading("ca"), "か", &mut fails);
+            sweet_engine::paths::reset_romaji_rules().expect("remove romaji.tsv");
+            focus.OnKillThreadFocus()?;
+            focus.OnSetThreadFocus()?;
+            check("romaji table reset", reading("camera"), "cあめら", &mut fails);
+            h.clear();
         }
 
         tip.Deactivate()?;

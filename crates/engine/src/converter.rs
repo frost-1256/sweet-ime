@@ -1,6 +1,5 @@
 //! Kana-to-kanji conversion, predictions, and user vocabulary.
 
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
 
@@ -10,6 +9,7 @@ use crate::user_dict::UserDictionary;
 
 mod extras;
 mod lattice;
+mod negative_adverb;
 mod release_phrase;
 mod rerank;
 
@@ -36,7 +36,7 @@ pub struct Segment {
     pub words: Vec<Word>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Conversion {
     pub segments: Vec<Segment>,
     pub cost: i32,
@@ -117,9 +117,19 @@ pub struct Converter {
     /// POS ids for numbers in kanji and in Arabic digits, when the
     /// dictionary records POS features.
     number_pos: Option<(u16, u16)>,
+    /// Cached POS id for `名詞,一般,*,*,*,*,*` (falls back to `unknown_id`).
+    noun_pos: u16,
+    /// Cached POS ids for the release-announcement phrase (`でたね`).
+    release_phrase_pos: Option<(u16, u16)>,
+    /// Cached POS ids for `(family_name, given_name)` to filter full-name predictions.
+    full_name_pos: Option<(u16, u16)>,
+    /// Cached POS ids for user dictionary POS features (avoids linear `pos_id` scans).
+    user_pos_ids: Vec<(&'static str, u16)>,
     /// Runtime switches (see [`Converter::configure`]).
     rerank_on: AtomicBool,
     learning_on: AtomicBool,
+    /// Private mode: no learned words and no user dictionary entries.
+    private_mode_on: AtomicBool,
     english_on: AtomicBool,
     katakana_on: AtomicBool,
     /// Recent reranker decisions: (reading, left context, candidates) -> index.
@@ -137,14 +147,36 @@ impl Converter {
         let number_pos = dict
             .pos_id("名詞,数,*,*,*,*,*")
             .zip(dict.pos_id("名詞,数,アラビア数字,*,*,*,*"));
+        let noun_pos = dict
+            .pos_id("名詞,一般,*,*,*,*,*")
+            .unwrap_or_else(|| dict.unknown_id());
+        let release_phrase_pos = dict
+            .pos_id("動詞,自立,*,*,一段,連用形,出る")
+            .zip(dict.pos_id("助詞,終助詞,*,*,*,*,ね"));
+        let full_name_pos = dict
+            .pos_id("名詞,固有名詞,人名,姓,*,*,*")
+            .zip(dict.pos_id("名詞,固有名詞,人名,名,*,*,*"));
+        let unknown = dict.unknown_id();
+        let mut user_pos_ids: Vec<(&'static str, u16)> = Vec::new();
+        for &(_, feature) in crate::user_dict::POS {
+            if !feature.is_empty() && !user_pos_ids.iter().any(|&(f, _)| f == feature) {
+                let id = dict.pos_id(feature).unwrap_or(unknown);
+                user_pos_ids.push((feature, id));
+            }
+        }
         Self {
             dict,
             reranker: None,
             history: Mutex::new(UserHistory::new()),
             user_dict: Mutex::new(UserDictionary::new()),
             number_pos,
+            noun_pos,
+            release_phrase_pos,
+            full_name_pos,
+            user_pos_ids,
             rerank_on: AtomicBool::new(true),
             learning_on: AtomicBool::new(true),
+            private_mode_on: AtomicBool::new(false),
             english_on: AtomicBool::new(true),
             katakana_on: AtomicBool::new(true),
             rerank: RerankState::default(),
@@ -178,10 +210,11 @@ impl Converter {
         self
     }
 
-    /// The user dictionary, re-read if its file changed.
+    /// The user dictionary, re-read if its file changed (checked at most
+    /// every [`crate::user_file::RECHECK_AFTER`]).
     fn user_dict(&self) -> std::sync::MutexGuard<'_, UserDictionary> {
         let mut d = self.user_dict.lock().unwrap_or_else(|e| e.into_inner());
-        d.reload_if_changed();
+        d.reload_if_stale();
         d
     }
 
@@ -206,12 +239,20 @@ impl Converter {
 
     /// Applies the conversion settings used by all input frontends.
     pub fn apply_options(&self, options: &crate::Options) {
-        self.configure(options.neural, options.learning);
+        self.private_mode_on.store(options.private_mode, Relaxed);
+        self.configure(options.neural, options.learning && !options.private_mode);
         self.set_english_words(options.english_words, options.english_katakana);
+        crate::system_load::set_enabled(options.auto_low_load);
+    }
+
+    /// Whether learned words and the user dictionary are ignored. Set by
+    /// [`Converter::apply_options`] from [`crate::Options::private_mode`].
+    pub fn private_mode(&self) -> bool {
+        self.private_mode_on.load(Relaxed)
     }
 
     fn learning_enabled(&self) -> bool {
-        self.learning_on.load(Relaxed)
+        self.learning_on.load(Relaxed) && !self.private_mode()
     }
 
     pub fn dictionary(&self) -> &Dictionary {
@@ -226,56 +267,88 @@ impl Converter {
     }
 
     fn predict_after(&self, prefix: &str, n: usize, previous: Option<u16>) -> Vec<String> {
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(n);
+        let push_unique = |s: &str, out: &mut Vec<String>| {
+            if !out.iter().any(|existing| existing == s) {
+                out.push(s.to_owned());
+            }
+        };
         if self.learning_enabled() {
             let h = self.history();
             for (_, e) in h.predictive(prefix) {
                 if out.len() >= n {
                     break;
                 }
-                if seen.insert(e.surface.clone()) {
-                    out.push(e.surface.clone());
-                }
+                push_unique(&e.surface, &mut out);
             }
         }
         // Then user dictionary words, including an exact reading (words
         // registered as suggestion-only appear nowhere else).
-        if !prefix.is_empty() {
+        if !prefix.is_empty() && !self.private_mode() && out.len() < n {
             for w in self.user_dict().predictive(prefix) {
                 if out.len() >= n {
                     break;
                 }
-                if seen.insert(w.surface.clone()) {
-                    out.push(w.surface.clone());
-                }
+                push_unique(&w.surface, &mut out);
             }
         }
         if out.len() >= n {
             return out;
         }
+        let need = n - out.len();
         // Full names (a family name joined to a given name) are seldom what
         // a prefix means and read like other words: ほしいな would suggest
         // 星井七瀬. Learned and user words above still predict them.
-        let family = self.dict.pos_id("名詞,固有名詞,人名,姓,*,*,*");
-        let given = self.dict.pos_id("名詞,固有名詞,人名,名,*,*,*");
-        let mut scored: Vec<(i32, &str)> = Vec::new();
-        self.dict.for_each_prediction(prefix, 3000, |reading, e| {
-            let extra = reading[prefix.len()..].chars().count();
-            let full_name = family == Some(e.lid) && given == Some(e.rid);
-            if extra != 0 && !full_name {
-                let connection = previous.map_or(0, |rid| self.dict.connection(rid, e.lid));
-                scored.push((e.cost as i32 + 700 * extra as i32 + connection, e.surface));
+        let full_name_pos = self.full_name_pos;
+        let conn_row = previous.and_then(|rid| self.dict.connection_row_le(rid));
+        let mut top: Vec<(i32, usize, &str)> = Vec::with_capacity(need + 1);
+        let mut order = 0usize;
+        self.dict.for_each_completion_lazy(prefix, 3000, |extra_chars, e| {
+            let extra_penalty = 700 * extra_chars as i32;
+            if extra_penalty == 0 {
+                return false;
             }
+            let base_score = i32::from(e.cost) + extra_penalty;
+            if full_name_pos == Some((e.lid, e.rid)) {
+                return true;
+            }
+            let connection = match (conn_row, previous) {
+                (Some(row), _) => i32::from(row[e.lid as usize]),
+                (None, Some(rid)) => self.dict.connection(rid, e.lid),
+                (None, None) => 0,
+            };
+            let score = base_score + connection;
+            if top.len() == need && score >= top[need - 1].0 {
+                // Entries per reading are sorted by cost ascending; with no
+                // connection cost, no later homophone can beat `top[need - 1]`.
+                return previous.is_some();
+            }
+            let Some(surface) = e.surface() else {
+                return true;
+            };
+            if out.iter().any(|existing| existing == surface) {
+                return true;
+            }
+            let cur_order = order;
+            order += 1;
+            if let Some(existing) = top.iter_mut().find(|x| x.2 == surface) {
+                if (score, cur_order) < (existing.0, existing.1) {
+                    existing.0 = score;
+                    existing.1 = cur_order;
+                    top.sort_unstable_by_key(|&(s, o, _)| (s, o));
+                }
+            } else {
+                top.push((score, cur_order, surface));
+                top.sort_unstable_by_key(|&(s, o, _)| (s, o));
+                top.truncate(need);
+            }
+            true
         });
-        scored.sort_by_key(|x| x.0);
-        for (_, surface) in scored {
-            if out.len() >= n {
-                break;
-            }
-            if seen.insert(surface.to_string()) {
-                out.push(surface.to_string());
-            }
+        for (_, _, surface) in top {
+            out.push(surface.to_owned());
         }
         out
     }
@@ -284,7 +357,7 @@ impl Converter {
     /// then completions at the end of the best conversion. The unfinished
     /// word can span a boundary in the provisional conversion.
     pub fn predict_sentence(&self, text: &str, n: usize) -> Vec<String> {
-        self.predict_with_conversion(text, n, None)
+        self.predict_with_conversion(text, n, None, 2)
     }
 
     pub(crate) fn predict_with_conversion(
@@ -292,6 +365,7 @@ impl Converter {
         text: &str,
         n: usize,
         best: Option<&Conversion>,
+        min_tail_chars: usize,
     ) -> Vec<String> {
         let mut out = self.predict(text, n);
         if out.len() >= n {
@@ -331,7 +405,8 @@ impl Converter {
                 );
             }
         }
-        if !head.is_empty() && out.len() < n && last.reading.chars().count() >= 2 {
+        let min_tail = min_tail_chars.max(1);
+        if !head.is_empty() && out.len() < n && last.reading.chars().count() >= min_tail {
             Self::append_predictions(
                 &mut out,
                 self.predict_after(&last.reading, n, previous),
@@ -340,15 +415,24 @@ impl Converter {
             );
         }
         // If no completion fits the bunsetsu, a noun in it may already
-        // be complete (お返事 | あり). Leave verb inflections intact.
+        // be complete (お返事 | あり). Leave verb inflections intact: a noun
+        // followed by する (作成 | した, 連絡 | します) is a verb, and the rest
+        // is its inflection rather than the start of another word.
         let mut tail = last.reading.as_str();
-        for word in &last.words {
+        for (i, word) in last.words.iter().enumerate() {
             if !out.is_empty() {
                 break;
             }
             tail = &tail[word.reading.len()..];
             surface.push_str(&word.surface);
-            if tail.chars().count() < 2 {
+            if tail.chars().count() < min_tail {
+                break;
+            }
+            if last
+                .words
+                .get(i + 1)
+                .is_some_and(|next| is_suru_form(&next.surface))
+            {
                 break;
             }
             if self.dict.pos_class(word.rid) == PosClass::Noun {
@@ -374,4 +458,13 @@ impl Converter {
             }
         }
     }
+}
+
+/// Whether `surface` is a form of する written in kana, which turns the noun
+/// before it into a verb.
+fn is_suru_form(surface: &str) -> bool {
+    matches!(
+        surface,
+        "し" | "さ" | "す" | "せ" | "する" | "すれ" | "しろ" | "せよ"
+    )
 }

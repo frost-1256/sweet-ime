@@ -1,6 +1,9 @@
 //! sweet-ime conversion engine.
 
+#[cfg(any(windows, target_os = "android", target_os = "linux"))]
+pub mod alpha_feedback;
 pub mod app_modes;
+pub mod cancel;
 pub mod converter;
 pub mod dict;
 pub mod english;
@@ -15,9 +18,12 @@ mod word_keys;
 pub mod session;
 pub mod simeji;
 pub mod special;
+pub mod system_load;
+pub mod text_file;
 pub mod theme;
 pub mod typo;
 pub mod user_dict;
+pub mod user_file;
 pub mod width;
 
 pub use converter::{Conversion, Converter, Reranker, Segment, Word};
@@ -25,5 +31,5 @@ pub use dict::Dictionary;
 pub use keymap::Keymap;
 pub use learning::UserHistory;
 pub use user_dict::UserDictionary;
-pub use theme::Theme;
-pub use session::{CandidateList, Key, ListKind, Options, Preedit, Session, SpanAttr};
+pub use theme::{Theme, UserTheme};
+pub use session::{AnimationSpeed, CandidateList, Key, ListKind, Options, Preedit, Session, SpanAttr};

@@ -1,1 +1,5 @@
 blank_issues_enabled: false
+contact_links:
+  - name: Issue を作る前に読んでください
+    url: https://github.com/frost-1256/sweet-ime/blob/main/CONTRIBUTING.ja.md#issue-を作る
+    about: 1 つの Issue には 1 つの問題だけを書いてください。別の問題を既存の Issue に追記しないでください。テンプレートに合わない Issue は閉じることがあります。

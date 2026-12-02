@@ -8,6 +8,7 @@ use crate::{Conversion, Converter, english, special, typo};
 use super::{KANA_TYPO_MARGIN, MIN_KANA_TYPO_KEYS, Session, explicit_spelling_overrides};
 
 const SUGGESTION_LIMIT: usize = 5;
+const SYMBOL_SUGGESTIONS: usize = 2;
 const TYPO_SUGGESTION_BUDGET: Duration = Duration::from_millis(4);
 const TYPO_REPLACEMENT_MARGIN: i32 = 1000;
 
@@ -42,6 +43,9 @@ impl Session {
     /// The reading and left context of the live conversion shown now, for
     /// refining it in the background (e.g. with a neural reranker).
     pub fn live_request(&self) -> Option<(String, String)> {
+        if self.options.auto_low_load && crate::system_load::state().is_low_load() {
+            return None;
+        }
         let live = self
             .comp
             .live
@@ -86,14 +90,28 @@ impl Session {
         true
     }
 
+    /// Like [`apply_live`], but also requires the current left context to match
+    /// `left_context` so a delayed background result from an earlier
+    /// composition with the same reading cannot overwrite a new context.
+    pub fn apply_live_for(&mut self, reading: &str, left_context: &str, surface: &str) -> bool {
+        if self.left_context != left_context {
+            return false;
+        }
+        self.apply_live(reading, surface)
+    }
+
     /// Recomputes live conversion and suggestions after a composing edit.
     pub(super) fn refresh(&mut self, conv: &Converter) {
+        let restricted = self.is_restricted();
         let c = &mut self.comp;
         let previous_typo = c.live_typo.take();
-        c.live = None;
+        let prev_live = c.live.take();
+        let prev_english = c.live_english;
+        let prev_pending = c.live_pending;
+        let prev_typo_suggestion = c.typo_suggestion.is_some();
+        let prev_suggestions = std::mem::take(&mut c.suggestions);
         c.live_english = false;
         c.live_pending = false;
-        c.suggestions.clear();
         // Tab opens the current suggestions as a conversion list. Keep the
         // corrected reading until that list is confirmed or dismissed.
         if self.conv.is_none() {
@@ -112,11 +130,14 @@ impl Session {
             && c.after.is_empty()
             && !settled.is_empty()
             && !is_plain_interjection(&settled);
-        let suggest =
-            self.options.suggestions && c.after.is_empty() && settled.chars().count() >= 2;
+        let min_suggest_chars = if self.options.always_show_suggestions { 1 } else { 2 };
+        let suggest = self.options.suggestions
+            && c.after.is_empty()
+            && settled.chars().count() >= min_suggest_chars;
         let unresolved = typo::has_unresolved_romaji(&settled);
         let mut correction = None;
         let mut confident = false;
+        let mut preconverted_settled: Option<Conversion> = None;
         let listed = self.options.english_words && conv.english_words_enabled();
         let words = english::covers_letters(&settled, listed);
         if !c.live_off
@@ -125,12 +146,32 @@ impl Session {
             && !words
             && let Some(raw) = c.typo_input(&settled)
             && (suggest || unresolved || raw.len() >= MIN_KANA_TYPO_KEYS)
-            && let Some((fix, gain)) =
-                typo::correct_with_gain(conv, raw, 1000, TYPO_SUGGESTION_BUDGET)
         {
-            confident = unresolved
-                || (raw.len() >= MIN_KANA_TYPO_KEYS && gain > i64::from(KANA_TYPO_MARGIN));
-            correction = Some(fix);
+            let outcome = if live && !unresolved && !typo::has_unnatural_kana(&settled) {
+                let min_step_cost = if raw.len() <= 16 { 3800 } else { 4800 };
+                let (converted, spans) =
+                    conv.convert_with_suspicious_spans(&settled, min_step_cost);
+                preconverted_settled = converted;
+                if spans.is_empty() {
+                    None
+                } else {
+                    typo::correct_with_spans(
+                        conv,
+                        raw,
+                        &settled,
+                        &spans,
+                        1000,
+                        TYPO_SUGGESTION_BUDGET,
+                    )
+                }
+            } else {
+                typo::correct_with_gain(conv, raw, 1000, TYPO_SUGGESTION_BUDGET)
+            };
+            if let Some((fix, gain)) = outcome {
+                confident = unresolved
+                    || (raw.len() >= MIN_KANA_TYPO_KEYS && gain > i64::from(KANA_TYPO_MARGIN));
+                correction = Some(fix);
+            }
         }
         // Keys that are not romaji ("github", "discord") show as typed. While
         // a typo fix is still possible (few stray letters, more keys to come)
@@ -144,6 +185,7 @@ impl Session {
             english::covers_letters(&kana, listed)
         };
         if self.options.english_words
+            && !restricted
             && c.before.is_empty()
             && c.after.is_empty()
             && !all_letters_known
@@ -204,6 +246,7 @@ impl Session {
             }
             return;
         }
+        let mut reused_live_and_suggestions = false;
         if live {
             // Lattice only: this runs on every keystroke.
             let (live_settled, live_kana) = match &c.live_typo {
@@ -212,7 +255,8 @@ impl Session {
             };
             // Pending keys that end an English word ("linux" keeps
             // its x pending) convert with it.
-            let with_pending = (live_kana != live_settled)
+            let with_pending = (live_kana != live_settled
+                && english::has_spelling_suffix(&live_kana, listed))
                 .then(|| conv.convert(&live_kana, &[], 1).into_iter().next())
                 .flatten()
                 .filter(|r| {
@@ -225,17 +269,50 @@ impl Session {
                         })
                 });
             c.live_pending = with_pending.is_some();
-            live_best =
-                with_pending.or_else(|| conv.convert(live_settled, &[], 1).into_iter().next());
-            let reading = if c.live_pending {
-                live_kana
+            // When a pending consonant did not change `live_settled` (and no
+            // new typo/pending spelling intervened), reuse the previous settled
+            // live conversion and suggestions directly.
+            // Private mode may have been turned on since the cached result was made.
+            let can_reuse = with_pending.is_none()
+                && !restricted
+                && !c.composer.pending().is_empty()
+                && !prev_english
+                && !prev_pending
+                && !prev_typo_suggestion
+                && c.live_typo.is_none()
+                && correction.is_none()
+                && prev_live
+                    .as_ref()
+                    .is_some_and(|prev| prev.reading == live_settled);
+            if can_reuse {
+                c.live = prev_live;
+                if suggest && !prev_suggestions.is_empty() {
+                    c.suggestions = prev_suggestions;
+                    reused_live_and_suggestions = true;
+                }
             } else {
-                live_settled.to_owned()
-            };
-            c.live = live_best.as_ref().map(|r| LiveConversion {
-                surface: stable_live(c.refined.as_ref(), &reading, r),
-                reading,
-            });
+                let used_preconverted = c.live_typo.is_none() && !c.live_pending;
+                live_best = with_pending.or_else(|| {
+                    if used_preconverted && let Some(conv_settled) = preconverted_settled.take() {
+                        Some(conv_settled)
+                    } else {
+                        conv.convert(live_settled, &[], 1).into_iter().next()
+                    }
+                });
+                let reading = if c.live_pending {
+                    live_kana
+                } else {
+                    live_settled.to_owned()
+                };
+                c.live = live_best.as_ref().map(|r| LiveConversion {
+                    // A refinement made before private mode may hold learned words.
+                    surface: stable_live(c.refined.as_ref().filter(|_| !restricted), &reading, r),
+                    reading,
+                });
+            }
+        }
+        if reused_live_and_suggestions {
+            return;
         }
         if suggest && self.options.calculator {
             if let Some(value) = special::calculator_candidates(&settled).into_iter().next() {
@@ -247,7 +324,31 @@ impl Session {
                 .live
                 .as_ref()
                 .map_or(settled.as_str(), |live| live.surface.as_str());
-            if let Some(fix) = correction.filter(|fix| fix.surface != shown) {
+            let symbols = special::symbol_candidates(&settled);
+            // Without live conversion the plain conversion (シグマ for しぐま)
+            // would otherwise lose its slot to the symbols and predictions.
+            if c.live.is_none() && !symbols.is_empty() {
+                if let Some(best) = conv.convert(&settled, &[], 1).into_iter().next() {
+                    let surface = best.surface();
+                    if surface != shown && c.suggestions.len() < SUGGESTION_LIMIT {
+                        c.suggestions.push(surface);
+                    }
+                    live_best = Some(best);
+                }
+            }
+            c.suggestions.extend(
+                symbols
+                    .iter()
+                    .copied()
+                    .filter(|&symbol| symbol != shown)
+                    // Symbol readings include common words (かける, ばつ), so
+                    // leave room for predictions; conversion lists all symbols.
+                    .take(SYMBOL_SUGGESTIONS.min(SUGGESTION_LIMIT - c.suggestions.len()))
+                    .map(str::to_owned),
+            );
+            if let Some(fix) = correction.filter(|fix| fix.surface != shown)
+                && c.suggestions.len() < SUGGESTION_LIMIT
+            {
                 c.suggestions.push(fix.surface.clone());
                 c.typo_suggestion = Some(fix);
             }
@@ -255,15 +356,49 @@ impl Session {
                 .live
                 .as_ref()
                 .map_or(settled.as_str(), |live| live.reading.as_str());
-            for suggestion in
-                conv.predict_with_conversion(reading, SUGGESTION_LIMIT, live_best.as_ref())
-            {
+            for suggestion in conv.predict_with_conversion(
+                reading,
+                SUGGESTION_LIMIT,
+                live_best.as_ref(),
+                min_suggest_chars,
+            ) {
+                if c.suggestions.len() == SUGGESTION_LIMIT {
+                    break;
+                }
                 if suggestion != shown && !c.suggestions.contains(&suggestion) {
                     c.suggestions.push(suggestion);
-                    if c.suggestions.len() == SUGGESTION_LIMIT {
-                        break;
+                }
+            }
+            // When always_show_suggestions is enabled, fall back to lattice
+            // conversion alternatives if prefix predictions are sparse or empty,
+            // so the suggestion list stays visible for any settled reading.
+            if self.options.always_show_suggestions
+                && !reading.is_empty()
+                && c.suggestions.len() < SUGGESTION_LIMIT
+            {
+                for candidate in conv.convert(reading, &[], SUGGESTION_LIMIT) {
+                    let surface = candidate.surface();
+                    if surface != shown && !c.suggestions.contains(&surface) {
+                        c.suggestions.push(surface);
+                        if c.suggestions.len() == SUGGESTION_LIMIT {
+                            break;
+                        }
                     }
                 }
+                if c.suggestions.is_empty() {
+                    c.suggestions.push(shown.to_string());
+                }
+            }
+            // When live conversion turns hiragana into kanji, keep the plain
+            // hiragana reading available in suggestions so users can pick it directly.
+            if !reading.is_empty()
+                && shown != reading
+                && !c.suggestions.iter().any(|s| s == reading)
+            {
+                if c.suggestions.len() >= SUGGESTION_LIMIT {
+                    c.suggestions.pop();
+                }
+                c.suggestions.push(reading.to_string());
             }
         }
     }

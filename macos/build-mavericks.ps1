@@ -41,7 +41,8 @@ try {
     & $linker -arch x86_64 -platform_version macos 10.9 10.9 -syslibroot $sdk -dead_strip `
         -o $binary "$output/main.o" "$output/candidate_panel.o" "$output/compat.o" `
         "$output/x86_64-apple-darwin/release/libsweet_macos.a" `
-        -framework AppKit -framework Carbon -framework InputMethodKit -framework QuartzCore -lSystem -liconv
+        -framework AppKit -framework Carbon -framework CoreFoundation -framework InputMethodKit `
+        -framework QuartzCore -framework Security -lSystem -liconv
     if ($LASTEXITCODE -ne 0) { throw 'Mavericks SDK link failed' }
     $commands = & $objdump --macho --private-headers $binary
     if ($LASTEXITCODE -ne 0 -or ($commands -join "`n") -notmatch 'LC_VERSION_MIN_MACOSX\s+cmdsize\s+\d+\s+version\s+10\.9\s') {

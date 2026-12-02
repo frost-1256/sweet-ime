@@ -22,6 +22,235 @@ fn type_str(s: &mut Session, c: &Converter, text: &str) {
 }
 
 #[test]
+fn rejects_truncated_dictionary_sections_and_skips_invalid_pos_entries() {
+    use sweet_engine::dict::{self, SourceEntry};
+
+    let path = std::env::temp_dir().join(format!(
+        "sweet-ime-invalid-dict-{}.dict",
+        std::process::id()
+    ));
+    let mut bytes = Vec::new();
+    let entry = SourceEntry {
+        reading: "ほん".into(),
+        lid: 1,
+        rid: 1,
+        cost: 0,
+        surface: "本".into(),
+    };
+    dict::build(&mut bytes, vec![entry], &["名詞,一般,*,*,*,*,*".into()], &[0]).unwrap();
+    std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+    assert!(matches!(Dictionary::open(&path), Err(error) if error.kind() == std::io::ErrorKind::InvalidData));
+    std::fs::write(&path, &bytes).unwrap();
+    let dictionary = Dictionary::open(&path).unwrap();
+    assert!(dictionary.lookup("ほん").is_empty());
+    assert!(!Converter::new(dictionary).convert("ほん", &[], 1).is_empty());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn learned_words_survive_a_dictionary_with_fewer_pos_ids() {
+    use sweet_engine::dict;
+    use sweet_engine::learning::UserHistory;
+
+    let path = std::env::temp_dir().join(format!(
+        "sweet-ime-smaller-dict-{}.dict",
+        std::process::id()
+    ));
+    let mut data = Vec::new();
+    dict::build(&mut data, Vec::new(), &["名詞,一般,*,*,*,*,*".into()], &[0]).unwrap();
+    std::fs::write(&path, data).unwrap();
+    let mut history = UserHistory::new();
+    history.learn("ほん", "本", 100, 101);
+    let converter = Converter::new(Dictionary::open(&path).unwrap()).with_history(history);
+    let conversions = converter.convert("ほん", &[], 1);
+    assert_eq!(conversions[0].surface(), "本");
+    assert_eq!(conversions[0].learned_words(), 1);
+    drop(converter);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn symbol_readings_offer_symbols_when_typing_and_converting() {
+    let Some(c) = converter() else { return };
+    for (reading, symbols) in [
+        ("なかぐろ", &["・", "･"][..]),
+        ("なかてん", &["・", "･"]),
+        ("てん", &["・", "･"]),
+        ("さんてんりーだー", &["…"]),
+        ("さんてん", &["…"]),
+        ("てんてんてん", &["…"]),
+        ("かっこ", &["()", "（）", "「」"]),
+        ("おどりじ", &["々"]),
+        ("くりかえし", &["々"]),
+        ("おなじ", &["々"]),
+        ("のま", &["々"]),
+        ("まる", &["○", "●"]),
+        ("さんかく", &["△", "▲", "▽", "▼"]),
+        ("しかく", &["□", "■", "◇", "◆"]),
+        ("やじるし", &["→", "←"]),
+        ("きごう", &["※", "☆"]),
+        ("けいせん", &["─", "│"]),
+        ("にじゅうけいせん", &["═", "║"]),
+        ("ちぇっく", &["✓", "☑"]),
+        ("かいてんやじるし", &["↻", "⟲"]),
+        ("せきぶん", &["∫", "∬"]),
+        ("ふとうごう", &["<", "≤", "≥"]),
+        ("ぶんすう", &["½", "⅔"]),
+        ("まるつきすうじ", &["①", "③"]),
+        ("えんまーく", &["¥", "￥"]),
+        ("ゆーろ", &["€"]),
+        ("こぴーらいと", &["©", "℗"]),
+        ("おんぷ", &["♪", "♬"]),
+        ("とおんきごう", &["𝄞"]),
+        ("とらんぷ", &["♠", "♣"]),
+        ("あるふぁ", &["α", "Α"]),
+        ("arufa", &["α", "Α"]),
+        ("アルファ", &["α", "Α"]),
+        ("べーた", &["β", "Β"]),
+        ("がんま", &["γ", "Γ"]),
+        ("しぐま", &["σ", "Σ", "ς"]),
+        ("shiguma", &["σ", "Σ", "ς"]),
+        ("シグマ", &["σ", "Σ", "ς"]),
+        ("おめが", &["ω", "Ω"]),
+    ] {
+        for convert in [false, true] {
+            let mut s = if convert { plain() } else { Session::new() };
+            type_str(&mut s, &c, reading);
+            if convert {
+                assert!(s.handle(&c, Key::Space));
+                assert!(s.handle(&c, Key::Space));
+            }
+            let list = s
+                .candidates()
+                .unwrap_or_else(|| panic!("{reading} did not offer any candidates"));
+            if !convert {
+                assert!(
+                    list.items.len() <= 5,
+                    "{reading} exceeded the suggestion limit"
+                );
+            }
+            // Typing shows only the first symbols; conversion lists them all.
+            let expected = if convert { &symbols[..] } else { &symbols[..1] };
+            for symbol in expected {
+                assert!(
+                    list.items.iter().any(|item| item == symbol)
+                        || !convert && s.preedit().text == *symbol,
+                    "{reading} -> {symbol} missing from {:?}",
+                    list.items
+                );
+            }
+            if let Some(index) = list.items.iter().position(|item| item == symbols[0]) {
+                assert!(s.select_candidate(&c, index));
+            } else {
+                assert!(s.handle(&c, Key::Enter));
+            }
+            assert_eq!(s.take_commit(), symbols[0]);
+        }
+    }
+}
+
+#[test]
+fn symbol_suggestions_keep_the_plain_conversion_without_live_conversion() {
+    let Some(c) = converter() else { return };
+    for (keys, plain, symbol) in [
+        ("shiguma", "シグマ", "σ"),
+        ("arufa", "アルファ", "α"),
+        ("maru", "丸", "○"),
+        ("yajirusi", "矢印", "→"),
+    ] {
+        let mut s = Session::new();
+        s.options.live_conversion = false;
+        type_str(&mut s, &c, keys);
+        let list = s.candidates().unwrap();
+        assert_eq!(list.items[0], plain, "{keys}: {:?}", list.items);
+        assert!(
+            list.items.iter().any(|item| item == symbol),
+            "{keys}: {:?}",
+            list.items
+        );
+        assert!(s.select_candidate(&c, 0));
+        assert_eq!(s.take_commit(), plain);
+    }
+}
+
+#[test]
+fn symbol_suggestions_leave_room_for_predictions() {
+    let Some(c) = converter() else { return };
+    for keys in ["kakeru", "batu", "kakudo", "kigou", "yajirusi"] {
+        let mut s = Session::new();
+        type_str(&mut s, &c, keys);
+        let list = s.candidates().unwrap();
+        let symbols = list
+            .items
+            .iter()
+            .filter(|item| {
+                !item
+                    .chars()
+                    .any(|ch| ('ぁ'..='ヶ').contains(&ch) || ('一'..='鿿').contains(&ch))
+            })
+            .count();
+        assert!(symbols <= 2, "{keys}: {:?}", list.items);
+    }
+}
+
+#[test]
+fn symbol_conversion_keeps_candidates_beyond_the_first_page() {
+    let Some(c) = converter() else { return };
+    let mut s = plain();
+    type_str(&mut s, &c, "まるつきすうじ");
+    assert!(s.handle(&c, Key::Space));
+    assert!(s.handle(&c, Key::Space));
+    let list = s.candidates().unwrap();
+    let index = list.items.iter().position(|item| item == "⑳").unwrap();
+    assert!(index >= list.page_size);
+    assert!(s.select_candidate(&c, index));
+    assert_eq!(s.take_commit(), "⑳");
+}
+
+#[test]
+fn question_conversion_keeps_punctuation_and_colloquial_kana() {
+    let Some(c) = converter() else { return };
+    for (keys, expected) in [
+        ("gakusyuu,dou?", "学習、どう？"),
+        ("arika?", "ありか？"),
+        ("konkaihanasika?", "今回はなしか？"),
+    ] {
+        let mut s = plain();
+        type_str(&mut s, &c, keys);
+        assert!(s.handle(&c, Key::Space));
+        assert_eq!(s.preedit().text, expected);
+        assert!(s.handle(&c, Key::Enter));
+        assert_eq!(s.take_commit(), expected);
+    }
+}
+
+#[test]
+fn halfwidth_space_option_changes_inserted_spaces_without_disabling_conversion() {
+    let Some(c) = converter() else { return };
+    let mut s = plain();
+    s.options.halfwidth_space = false;
+    assert!(s.handle(&c, Key::Space));
+    assert_eq!(s.take_commit(), "\u{3000}");
+    assert!(s.handle(&c, Key::HalfSpace));
+    assert_eq!(s.take_commit(), " ");
+
+    type_str(&mut s, &c, "nihonn");
+    assert!(s.handle(&c, Key::HalfSpace));
+    assert_eq!(s.take_commit(), "にほん ");
+
+    s.options.halfwidth_space = true;
+    assert!(s.handle(&c, Key::Space));
+    assert_eq!(s.take_commit(), " ");
+    type_str(&mut s, &c, "nihongo");
+    assert!(s.handle(&c, Key::Space));
+    assert_eq!(s.preedit().text, "日本語");
+    assert_eq!(s.take_commit(), "");
+    assert!(s.handle(&c, Key::HalfSpace));
+    assert_eq!(s.take_commit(), "日本語 ");
+    assert!(!s.is_active());
+}
+
+#[test]
 fn typed_input_stays_original_until_committed() {
     let Some(c) = converter() else { return };
     let mut s = plain();
@@ -612,6 +841,48 @@ fn candidate_window_and_selection() {
 }
 
 #[test]
+fn motion_compounds_split_into_editable_segments() {
+    let Some(c) = converter() else { return };
+    for (reading, expected) in [
+        ("えいがをみにいく", vec!["映画を", "見に", "行く"]),
+        ("たべにくる", vec!["食べに", "来る"]),
+        ("あそびにいった", vec!["遊びに", "行った"]),
+        ("てつだってくれる", vec!["手伝ってくれる"]),
+        ("みにくい", vec!["醜い"]),
+    ] {
+        let results = c.convert_best(reading, &[], "");
+        let actual: Vec<_> = results[0].segments.iter().map(|s| s.surface.as_str()).collect();
+        assert_eq!(actual, expected, "{reading}");
+    }
+    let mut session = plain();
+    type_str(&mut session, &c, "miniiku");
+    session.handle(&c, Key::Space);
+    let preedit = session.preedit();
+    assert_eq!(preedit.text, "見に行く");
+    assert_eq!(preedit.spans.len(), 2);
+    session.handle(&c, Key::Right);
+    assert_eq!(session.preedit().spans[1].2, SpanAttr::Focused);
+    session.handle(&c, Key::Space);
+    let candidates = session.candidates().expect("second clause candidates");
+    assert!(candidates.items.iter().any(|item| item == "行く"));
+}
+
+#[test]
+fn return_to_original_form_keeps_editable_bunsetsu() {
+    let Some(c) = converter() else { return };
+    for (reading, expected) in [
+        ("もとにもどして", ["元に", "戻して"]),
+        ("もとにもどした", ["元に", "戻した"]),
+        ("はこにもどして", ["箱に", "戻して"]),
+        ("ほんにもどして", ["本に", "戻して"]),
+    ] {
+        let results = c.convert_best(reading, &[], "");
+        let actual: Vec<_> = results[0].segments.iter().map(|s| s.surface.as_str()).collect();
+        assert_eq!(actual, expected, "{reading}");
+    }
+}
+
+#[test]
 fn resize_segment() {
     let Some(c) = converter() else { return };
     let mut s = plain();
@@ -672,6 +943,23 @@ fn transliterate_keys() {
     assert_eq!(s.preedit().text, "ko-hi-");
     s.handle(&c, Key::Enter);
     assert_eq!(s.take_commit(), "ko-hi-");
+}
+
+#[test]
+fn expanding_the_list_keeps_a_transliteration_selected() {
+    let Some(c) = converter() else { return };
+    let mut s = plain();
+    type_str(&mut s, &c, "egao");
+    assert!(s.handle(&c, Key::Space));
+    assert!(s.handle(&c, Key::ToKatakana));
+    assert_eq!(s.preedit().text, "エガオ");
+    // Space inserts 😊 and other specials after the first candidate, then
+    // moves on by one; Up returns to the katakana.
+    assert!(s.handle(&c, Key::Space));
+    assert!(s.handle(&c, Key::Up));
+    assert_eq!(s.preedit().text, "エガオ");
+    assert!(s.handle(&c, Key::Enter));
+    assert_eq!(s.take_commit(), "エガオ");
 }
 
 #[test]
@@ -870,6 +1158,18 @@ fn bare_domains_keep_their_typed_spelling() {
     assert!(!s.handle_symbol(&c, '/'));
     s.handle(&c, Key::Enter);
     assert_eq!(s.take_commit(), "ありがとう。");
+    // A sentence typed on past a period passes through "desu.me" and the like,
+    // which spell a domain only in romaji. It stays Japanese.
+    for (typed, kana) in [
+        ("desu.mezurashii", "です。めずらしい"),
+        ("sou.aisatsu", "そう。あいさつ"),
+        ("ii.netto", "いい。ねっと"),
+    ] {
+        type_str(&mut s, &c, typed);
+        assert_eq!(s.preedit().text, kana);
+        s.handle(&c, Key::Enter);
+        assert_eq!(s.take_commit(), kana);
+    }
 }
 
 #[test]
@@ -988,7 +1288,7 @@ fn editing_or_dismissing_a_live_typo_preserves_the_original_keys() {
 
     s.reset();
     type_str(&mut s, &c, "saisiylono,");
-    assert!(s.handle(&c, Key::Space));
+    assert!(s.handle(&c, Key::Escape));
     assert_eq!(s.preedit().text, "さいしyぉの、");
     assert!(!s.is_converting());
     assert_eq!(s.typed_input(), "saisiylono,");
@@ -1018,6 +1318,20 @@ fn explicit_spellings_only_block_repairs_that_change_them() {
     assert!(s.handle(&c, Key::Enter));
     assert_eq!(s.take_commit(), "最初、zigbee");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn predicted_typo_is_not_feedback() {
+    let Some(c) = converter() else { return };
+    let mut s = Session::new();
+    s.options.live_conversion = false;
+    s.capture_feedback = true;
+    type_str(&mut s, &c, "konyaku");
+    assert!(s.handle(&c, Key::Tab));
+    assert!(s.handle(&c, Key::Enter));
+    let text = s.take_commit();
+    assert_eq!(text, "婚約");
+    assert!(s.conversion_feedback(&text).is_none());
 }
 
 #[test]
@@ -1075,7 +1389,7 @@ fn space_applies_confident_typos_that_produce_valid_kana() {
 }
 
 #[test]
-fn confident_kana_typo_is_applied_live_and_space_restores_the_typed_reading() {
+fn explicit_conversion_keeps_the_live_typo_fix_until_cancelled() {
     let Some(c) = converter() else { return };
     let keys = "raigatougozaimasu";
     let mut s = Session::new();
@@ -1089,10 +1403,13 @@ fn confident_kana_typo_is_applied_live_and_space_restores_the_typed_reading() {
     type_str(&mut s, &c, keys);
     assert_eq!(s.simeji_conversion_reading(Key::Space), None);
     assert!(s.handle(&c, Key::Space));
+    assert!(s.is_converting());
+    assert_eq!(s.preedit().text, "ありがとうございます");
+    assert!(!s.apply_live("ありがとうございます", "ありがとうございます"));
+    assert!(s.handle(&c, Key::Escape));
     let reading = sweet_engine::romaji::to_hiragana(keys);
     assert_eq!(s.preedit().text, reading);
     assert_eq!(s.typed_input(), keys);
-    assert!(!s.apply_live("ありがとうございます", "ありがとうございます"));
     assert!(!s.is_converting());
     assert_eq!(
         s.simeji_conversion_reading(Key::Space).as_deref(),
@@ -1134,6 +1451,106 @@ impl sweet_engine::Reranker for PickLast {
     }
 }
 
+/// Prefers the first candidate containing `surface`, like a model that
+/// knows と大して変わらない better than と対して.
+struct Prefers(&'static str);
+
+impl sweet_engine::Reranker for Prefers {
+    fn choose(&self, _r: &str, _l: &str, c: &[sweet_engine::Conversion]) -> Option<usize> {
+        c.iter().position(|c| c.surface().contains(self.0))
+    }
+
+    fn generate(
+        &self,
+        reading: &str,
+        _left_context: &str,
+        _best: &sweet_engine::Conversion,
+    ) -> Option<String> {
+        (reading == "たいしてぜんたいてきなきょうかがされている")
+            .then(|| "大して全体的な強化がサレている".into())
+    }
+}
+
+#[test]
+fn reranking_keeps_taishite_without_a_negative_ending() {
+    let Some(c) = converter() else { return };
+    let c = c.with_reranker(Box::new(Prefers("大して")));
+    let best = |reading| c.convert_best(reading, &[], "前作")[0].surface();
+    assert_eq!(
+        best("とたいしてぜんたいてきなきょうかがされている"),
+        "と対して全体的な強化がされている"
+    );
+    assert_eq!(best("とたいして"), "と対して");
+    assert_eq!(best("とたいしてかわらない"), "と大して変わらない");
+    assert_eq!(best("とたいしてかわってないね"), "と大して変わってないね");
+    // Nor does a generated conversion switch to it.
+    assert_eq!(
+        best("たいしてぜんたいてきなきょうかがされている"),
+        "対して全体的な強化がされている"
+    );
+}
+
+/// Generates `surface` and records the lattice cost offered for it and for
+/// a spelling no dictionary path produces.
+struct Generates {
+    surface: &'static str,
+    costs: std::sync::Arc<std::sync::Mutex<Vec<Option<i32>>>>,
+}
+
+impl sweet_engine::Reranker for Generates {
+    fn choose(&self, _r: &str, _l: &str, _c: &[sweet_engine::Conversion]) -> Option<usize> {
+        None
+    }
+
+    fn generate_spelled(
+        &self,
+        _reading: &str,
+        _left_context: &str,
+        _best: &sweet_engine::Conversion,
+        spelled_cost: &dyn Fn(&str) -> Option<i32>,
+    ) -> Option<String> {
+        let mut costs = self.costs.lock().unwrap();
+        costs.push(spelled_cost(self.surface));
+        costs.push(spelled_cost("今日はいい天気ｘ"));
+        Some(self.surface.into())
+    }
+}
+
+#[test]
+fn generated_conversions_spelled_by_dictionary_words_keep_their_words() {
+    let Some(c) = converter() else { return };
+    let reading = "きょうはいいてんき";
+    let lattice = c.convert(reading, &[], 1)[0].cost;
+    // An odd spelling, so it is not already a lattice candidate.
+    let surface = "今日葉良い天気";
+    assert!(
+        !c.convert(reading, &[], 10)
+            .iter()
+            .any(|c| c.surface() == surface)
+    );
+    let costs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let c = c.with_reranker(Box::new(Generates {
+        surface,
+        costs: costs.clone(),
+    }));
+    let best = &c.convert_best(reading, &[], "")[0];
+    assert_eq!(best.surface(), surface);
+    assert!(best.segments.len() > 1, "{best:?}");
+    assert!(
+        best.segments
+            .iter()
+            .flat_map(|s| &s.words)
+            .any(|w| w.surface == "葉"),
+        "{best:?}"
+    );
+    // Dictionary words spell the generated text at a lattice path's cost,
+    // which is no cheaper than the lattice best; nothing spells the other.
+    let costs = costs.lock().unwrap();
+    let spelled = costs[0].expect("spelled by dictionary words");
+    assert!(spelled >= lattice, "{spelled} < {lattice}");
+    assert_eq!(costs[1], None);
+}
+
 #[test]
 fn neural_reranking_keeps_learned_words_and_still_picks_other_words() {
     let Some(c) = converter() else { return };
@@ -1146,6 +1563,20 @@ fn neural_reranking_keeps_learned_words_and_still_picks_other_words() {
     let best = &c.convert_best(reading, &[], "")[0];
     assert!(best.surface().contains("汽車"), "{}", best.surface());
     assert_ne!(best.surface(), lattice);
+}
+
+#[test]
+fn learned_words_do_not_split_a_longer_adverb() {
+    let Some(c) = converter() else { return };
+    c.learn("たま", "多摩");
+    for (reading, expected) in [
+        ("たまにする", "たまにする"),
+        ("たまにされる", "たまにされる"),
+    ] {
+        assert_eq!(c.convert(reading, &[], 1)[0].surface(), expected);
+    }
+    c.learn("かみ", "紙");
+    assert_eq!(c.convert("かみにかく", &[], 1)[0].surface(), "紙に書く");
 }
 
 #[test]
@@ -1253,10 +1684,11 @@ fn user_dictionary_words_convert_and_connect() {
     assert!(c.predict("すいあ", 5).contains(&"Sweet IME の設定".to_string()));
     assert_ne!(best("すいあい"), "Sweet IME の設定");
 
-    // Edits from another process (the settings app) are picked up.
+    // Edits from another process (the settings app) are picked up once
+    // conversion checks the file again, at most half a second later.
     let mut d = sweet_engine::UserDictionary::with_file(&path);
     d.remove(0).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::thread::sleep(std::time::Duration::from_millis(600));
     let _ = std::fs::OpenOptions::new().append(true).open(&path).and_then(|f| f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)));
     assert_ne!(best("ぽむがきた"), "ぽむ太郎が来た");
     let _ = std::fs::remove_dir_all(&dir);
@@ -1546,6 +1978,34 @@ fn special_readings_offer_dates_emoji_and_arithmetic() {
 }
 
 #[test]
+fn commit_all_resolves_pending_romaji_like_enter() {
+    let Some(c) = converter() else { return };
+    let plain_options = Options {
+        live_conversion: false,
+        suggestions: false,
+        ..Options::default()
+    };
+    for options in [plain_options, Options::default()] {
+        let mut s = Session::new();
+        s.options = options;
+        type_str(&mut s, &c, "nihon");
+        assert!(s.handle(&c, Key::Enter));
+        let enter = s.take_commit();
+        assert!(!enter.ends_with('n'), "{enter}");
+
+        type_str(&mut s, &c, "nihon");
+        s.commit_all(Some(&c));
+        assert_eq!(s.take_commit(), enter);
+        assert!(!s.is_active());
+    }
+    // Without a converter, the reading still resolves.
+    let mut s = plain();
+    type_str(&mut s, &c, "nihon");
+    s.commit_all(None);
+    assert_eq!(s.take_commit(), "にほん");
+}
+
+#[test]
 fn undo_commit_restores_the_reading() {
     let Some(c) = converter() else { return };
     let mut s = plain();
@@ -1617,6 +2077,170 @@ fn report_commit_records_the_reading_and_the_text() {
     assert!(s.reportable_commit().is_none());
     assert!(!s.handle(&c, Key::ReportCommit));
     assert!(s.take_report().is_none());
+    s.private = false;
+    assert!(s.reportable_commit().is_none());
+    assert!(!s.handle(&c, Key::ReportCommit));
+}
+
+#[test]
+fn feedback_records_a_selected_alternative_only_after_consent() {
+    let Some(c) = converter() else { return };
+    let mut s = plain();
+    s.capture_feedback = true;
+    type_str(&mut s, &c, "kousya");
+    assert!(s.handle(&c, Key::Space));
+    let original = s.preedit().text;
+    assert!(s.handle(&c, Key::Space));
+    let alternate = s.preedit().text;
+    assert_ne!(original, alternate);
+    assert!(s.handle(&c, Key::Enter));
+    let text = s.take_commit();
+    assert_eq!(s.conversion_feedback(&text), Some(("こうしゃ", alternate.as_str(), Some(original.as_str()))));
+    s.suppress_commit_report();
+    assert!(s.conversion_feedback(&text).is_none());
+
+    let mut s = plain();
+    type_str(&mut s, &c, "kyou");
+    assert!(s.handle(&c, Key::Space));
+    assert!(s.handle(&c, Key::Enter));
+    let text = s.take_commit();
+    s.capture_feedback = true;
+    assert!(s.conversion_feedback(&text).is_none());
+}
+
+#[test]
+fn private_mode_ignores_learned_words_and_the_user_dictionary() {
+    let Some(c) = converter() else { return };
+    c.learn("じgべえ", "zigbee");
+    assert!(c.predict("じg", 5).iter().any(|w| w == "zigbee"));
+
+    let dir = std::env::temp_dir().join(format!("sweet-ime-private-{}", std::process::id()));
+    let path = dir.join("user_dict.tsv");
+    let mut d = sweet_engine::UserDictionary::with_file(&path);
+    d.add("ぽむぽむ", "PomPom", "名詞", "").unwrap();
+    let c = c.with_user_dict(d);
+    assert!(c.predict("ぽむ", 5).iter().any(|w| w == "PomPom"));
+
+    let private = sweet_engine::Options { private_mode: true, ..Default::default() };
+    c.apply_options(&private);
+    assert!(!c.predict("じg", 5).iter().any(|w| w == "zigbee"));
+    assert!(!c.predict("ぽむ", 5).iter().any(|w| w == "PomPom"));
+    // Nothing new is learned in private mode either.
+    c.learn("ずずずず", "ZZZZ");
+    c.apply_options(&sweet_engine::Options::default());
+    assert!(!c.predict("ずず", 5).iter().any(|w| w == "ZZZZ"));
+    assert!(c.predict("じg", 5).iter().any(|w| w == "zigbee"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn private_mode_stops_reports_and_feedback() {
+    let Some(c) = converter() else { return };
+    let mut s = plain();
+    s.options.private_mode = true;
+    s.capture_feedback = true;
+    type_str(&mut s, &c, "kyou");
+    assert!(s.handle(&c, Key::Space));
+    assert!(s.handle(&c, Key::Enter));
+    assert_eq!(s.take_commit(), "今日");
+    assert!(s.reportable_commit().is_none());
+    assert!(!s.handle(&c, Key::ReportCommit));
+    assert!(s.take_report().is_none());
+
+    let mut s = plain();
+    s.options.private_mode = true;
+    s.capture_feedback = true;
+    type_str(&mut s, &c, "kousya");
+    assert!(s.handle(&c, Key::Space));
+    assert!(s.handle(&c, Key::Space));
+    assert!(s.handle(&c, Key::Enter));
+    let text = s.take_commit();
+    assert!(s.conversion_feedback(&text).is_none());
+}
+
+#[test]
+fn text_typed_in_private_mode_stays_private_after_it_is_turned_off() {
+    let Some(c) = converter() else { return };
+    let mut s = plain();
+    s.options.private_mode = true;
+    s.capture_feedback = true;
+    type_str(&mut s, &c, "kousya");
+    s.options.private_mode = false;
+    assert!(s.handle(&c, Key::Space));
+    assert!(s.handle(&c, Key::Space));
+    assert!(s.handle(&c, Key::Enter));
+    let text = s.take_commit();
+    assert!(s.conversion_feedback(&text).is_none());
+    assert!(s.reportable_commit().is_none());
+
+    // The next composition, typed after private mode ended, is not restricted.
+    type_str(&mut s, &c, "kyou");
+    assert!(s.handle(&c, Key::Space));
+    assert!(s.handle(&c, Key::Enter));
+    assert_eq!(s.take_commit(), "今日");
+    assert!(s.reportable_commit().is_some());
+}
+
+#[test]
+fn private_text_stays_private_through_undo_and_implicit_commits() {
+    let Some(c) = converter() else { return };
+    // Undoing a private commit restores a private reading.
+    let mut s = plain();
+    s.options.private_mode = true;
+    type_str(&mut s, &c, "kyou");
+    assert!(s.handle(&c, Key::Space));
+    assert!(s.handle(&c, Key::Enter));
+    assert_eq!(s.take_commit(), "今日");
+    assert!(s.handle(&c, Key::UndoCommit));
+    s.options.private_mode = false;
+    assert!(s.handle(&c, Key::Space));
+    assert!(s.handle(&c, Key::Enter));
+    assert_eq!(s.take_commit(), "今日");
+    assert!(s.reportable_commit().is_none());
+
+    // A key typed during a private conversion commits it and starts a new,
+    // private composition.
+    let mut s = plain();
+    s.options.private_mode = true;
+    type_str(&mut s, &c, "kyou");
+    assert!(s.handle(&c, Key::Space));
+    type_str(&mut s, &c, "kyou");
+    assert_eq!(s.take_commit(), "今日");
+    s.options.private_mode = false;
+    assert!(s.handle(&c, Key::Space));
+    assert!(s.handle(&c, Key::Enter));
+    assert_eq!(s.take_commit(), "今日");
+    assert!(s.reportable_commit().is_none());
+}
+
+#[test]
+fn direct_suggestion_pick_is_not_feedback() {
+    let Some(c) = converter() else { return };
+    let mut s = Session::new();
+    s.options.live_conversion = false;
+    s.capture_feedback = true;
+    type_str(&mut s, &c, "konyaku");
+    assert_eq!(s.candidates().unwrap().items[0], "婚約");
+    assert!(s.select_candidate(&c, 0));
+    let text = s.take_commit();
+    assert_eq!(text, "婚約");
+    assert!(s.conversion_feedback(&text).is_none());
+}
+
+#[test]
+fn live_typo_feedback_uses_the_corrected_reading() {
+    let Some(c) = converter() else { return };
+    let mut s = Session::new();
+    s.capture_feedback = true;
+    type_str(&mut s, &c, "saisiylo");
+    assert_eq!(s.preedit().text, "最初");
+    assert!(s.handle(&c, Key::Enter));
+    let text = s.take_commit();
+    assert_eq!(text, "最初");
+    assert_eq!(
+        s.conversion_feedback(&text),
+        Some(("さいしょ", "最初", None))
+    );
 }
 
 /// Live text after typing `typed`.
@@ -1776,6 +2400,37 @@ fn predictions_use_the_preceding_words_and_an_unfinished_tail() {
 }
 
 #[test]
+fn predictions_do_not_split_a_suru_verb_into_new_words() {
+    let Some(c) = converter() else { return };
+    // 作成 | した is a verb; した must not complete as 下地 or 死体. Stopping
+    // at the verb can leave no prediction at all.
+    for (reading, verb) in [
+        ("しりょうをさくせいした", "作成し"),
+        ("あしたれんらくします", "連絡し"),
+        ("かいしゃにきしゃした", "帰社し"),
+    ] {
+        let predictions = c.predict_sentence(reading, 5);
+        assert!(
+            predictions.iter().all(|p| p.contains(verb)),
+            "{reading}: {predictions:?}"
+        );
+        assert!(
+            !predictions
+                .iter()
+                .any(|p| p.contains("下地") || p.contains("死体")),
+            "{reading}: {predictions:?}"
+        );
+    }
+    // Positive control: a word that is not する still completes, so the
+    // checks above are not passing only because predictions are broken.
+    let predictions = c.predict_sentence("おへんじあり", 5);
+    assert!(
+        predictions.iter().any(|p| p == "お返事ありがとう"),
+        "{predictions:?}"
+    );
+}
+
+#[test]
 fn full_names_do_not_lead_predictions() {
     let Some(c) = converter() else { return };
     let predictions = c.predict("ほしいな", 5);
@@ -1839,4 +2494,95 @@ fn casual_reactions_keep_their_hiragana_spelling() {
         c.convert("もうそろでうたう", &[], 1)[0].surface(),
         "もうソロで歌う"
     );
+}
+
+#[test]
+fn merged_particle_english_spellings_and_punctuation_typos_convert_cleanly() {
+    let Some(c) = converter() else { return };
+    for (keys, expected) in [
+        ("konopchaugokigaosoi.", "このPCは動きが遅い。"),
+        ("linuxnokernelwokoushinshita.", "Linuxのkernelを更新した。"),
+        ("sslnoshoumeishogakiresouda.", "SSLの証明書が切れそうだ。"),
+        ("sononewshahontoudesuka?", "そのnewsは本当ですか？"),
+        ("ashitnoasahaamerashiiyo.", "明日の朝は雨らしいよ。"),
+    ] {
+        let mut s = plain();
+        type_str(&mut s, &c, keys);
+        assert!(s.handle(&c, Key::Space));
+        assert!(s.handle(&c, Key::Enter));
+        assert_eq!(s.take_commit(), expected, "{keys}");
+    }
+}
+
+#[test]
+fn always_show_suggestions_offers_predictions_from_first_kana() {
+    let Some(c) = converter() else { return };
+
+    // Default behavior: 1-char settled kana does not open suggestions.
+    let mut default_session = plain();
+    type_str(&mut default_session, &c, "a");
+    assert!(default_session.candidates().is_none());
+
+    // With always_show_suggestions enabled: 1-char settled kana shows suggestions.
+    let mut always = Session::new();
+    always.options.suggestions = true;
+    always.options.always_show_suggestions = true;
+    type_str(&mut always, &c, "a");
+    let list = always
+        .candidates()
+        .expect("1-char reading should show suggestions when always_show_suggestions is on");
+    assert_eq!(list.kind, ListKind::Suggestion);
+    assert!(!list.items.is_empty());
+
+    // Even when a long reading has no prefix completions, suggestions stay visible.
+    type_str(&mut always, &c, "rigatougozaimashita.");
+    let list = always
+        .candidates()
+        .expect("completed reading should keep suggestions visible when always_show_suggestions is on");
+    assert_eq!(list.kind, ListKind::Suggestion);
+    assert!(!list.items.is_empty());
+}
+
+#[test]
+fn leading_particle_kana_does_not_split_words_like_haika() {
+    let Some(c) = converter() else { return };
+    assert_eq!(c.convert("はいか", &[], 1)[0].surface(), "配下");
+    assert_eq!(c.convert("はいかの", &[], 1)[0].surface(), "配下の");
+    assert_eq!(c.convert("はいかにある", &[], 1)[0].surface(), "配下にある");
+}
+
+#[test]
+fn learned_kanji_does_not_override_learned_kanji_feeling_in_noun_positions() {
+    let Some(c) = converter() else { return };
+    // Learning both standalone words must keep 感じ usable as a noun before particles,
+    // not only as the verb stem 連用形 that won standalone.
+    c.learn("かんじ", "感じ");
+    c.learn("かんじ", "漢字");
+    for (reading, expected) in [
+        ("かんじ", "感じ"),
+        ("かんじになる", "感じになる"),
+        ("かんじにした", "感じにした"),
+        ("かんじがする", "感じがする"),
+        ("そんなかんじ", "そんな感じ"),
+        ("ぺーじをひらくときにわんてんぽおくれるかんじになる", "ページを開くときにワンテンポ遅れる感じになる"),
+        ("かんじをかく", "漢字を書く"),
+        ("かんじのよみ", "漢字の読み"),
+    ] {
+        assert_eq!(c.convert(reading, &[], 1)[0].surface(), expected, "{reading}");
+    }
+}
+
+
+
+#[test]
+fn converting_typed_brackets_offers_lenticular_brackets() {
+    let Some(c) = converter() else { return };
+    for (input, bracket) in [("[]", "【】"), ("[", "【"), ("]", "】")] {
+        let mut s = Session::new();
+        type_str(&mut s, &c, input);
+        assert!(s.handle(&c, Key::Space));
+        assert!(s.handle(&c, Key::Space));
+        let items = s.candidates().map(|list| list.items).unwrap_or_default();
+        assert!(items.iter().any(|item| item == bracket), "{input}: {items:?}");
+    }
 }

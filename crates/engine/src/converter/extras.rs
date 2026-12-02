@@ -36,7 +36,7 @@ const USER_WORD_COST: i32 = 3000;
 const USER_WORD_BONUS: i32 = 1000;
 /// Cost of a number written in kanji (三千); the Arabic forms cost more.
 const NUMBER_COST: i32 = 2000;
-const NUMBER_ARABIC_EXTRA: i32 = 900;
+pub(super) const NUMBER_ARABIC_EXTRA: i32 = 900;
 /// Extra cost when the reading is also a dictionary word.
 const NUMBER_WORD_PENALTY: i32 = 800;
 /// Extra cost for a number ending in に, which is usually the particle.
@@ -100,9 +100,11 @@ fn spelled_out(reading: &str) -> Vec<String> {
     out
 }
 
-/// Casual readings that are usually written as typed on their own.
-pub(super) fn casual_phrase(text: &str) -> Option<(&'static str, &'static str)> {
-    [
+/// Casual readings that are usually written in hiragana.
+pub(super) fn casual_phrases(
+    text: &str,
+) -> impl Iterator<Item = (usize, &'static str, &'static str)> {
+    let opening = [
         ("もうそろ", "そろそろ"),
         ("あーね", "ああ"),
         ("りょ", "ああ"),
@@ -118,11 +120,27 @@ pub(super) fn casual_phrase(text: &str) -> Option<(&'static str, &'static str)> 
                         .any(|head| tail.starts_with(head)))
         })
     })
+    .map(|(reading, reference)| (0, reading, reference));
+
+    let question = text.strip_suffix(['？', '?']).and_then(|body| {
+        ["ありか", "なしか", "まだか", "まじか", "ほんとか"]
+            .into_iter()
+            .find_map(|reading| {
+                let before = body.strip_suffix(reading)?;
+                (before.is_empty()
+                    || before.ends_with(['は', '、', '。', '！', '？', ',', '!', '?']))
+                .then_some((before.len(), reading, "どうか"))
+            })
+    });
+    opening.into_iter().chain(question)
 }
 
 impl Converter {
     /// User dictionary words that occur in `text`, as lattice extras.
     pub(super) fn user_extras(&self, text: &str, out: &mut Vec<Extra>) {
+        if self.private_mode() {
+            return;
+        }
         let d = self.user_dict();
         if d.is_empty() {
             return;
@@ -132,11 +150,14 @@ impl Converter {
                 let Some(feature) = crate::user_dict::pos_feature(&w.pos) else {
                     return;
                 };
-                let id = self.dict.pos_id(feature).unwrap_or(self.dict.unknown_id());
+                let id = self
+                    .user_pos_ids
+                    .iter()
+                    .find_map(|&(f, id)| (f == feature).then_some(id))
+                    .unwrap_or_else(|| self.dict.pos_id(feature).unwrap_or(self.dict.unknown_id()));
                 let base = self
                     .dict
-                    .lookup(&text[pos..pos + l])
-                    .into_iter()
+                    .lookup_entries(&text[pos..pos + l])
                     .filter(|e| e.surface == w.surface)
                     .map(|e| e.cost as i32)
                     .min()
@@ -161,12 +182,30 @@ impl Converter {
         let Some((kanji_id, arabic_id)) = self.number_pos else {
             return;
         };
+        // Keep digit width consistent within one conversion: a reading that
+        // already carries full-width digits (３年９月) gets １５日, not 15日.
+        let wide = text.chars().any(|c| ('０'..='９').contains(&c));
+        let widen = |s: &str| -> String {
+            if !wide {
+                return s.to_owned();
+            }
+            s.chars()
+                .map(|c| {
+                    if c.is_ascii_digit() {
+                        char::from_u32(u32::from(c) + 0xFEE0).unwrap_or(c)
+                    } else {
+                        c
+                    }
+                })
+                .collect()
+        };
+        let digits = |value: u64| widen(&value.to_string());
         for (pos, _) in text.char_indices() {
             for n in crate::number::parse_prefixes(&text[pos..]) {
                 let (start, end) = (pos, pos + n.len);
                 // A reading that is also an ordinary word (さんじゅう 三重)
                 // is more often that word.
-                let word = self.dict.lookup(&text[start..end]).iter().any(|e| {
+                let word = self.dict.lookup_entries(&text[start..end]).any(|e| {
                     !e.surface.chars().all(|c| {
                         c.is_ascii_digit() || "〇一二三四五六七八九十百千万億兆".contains(c)
                     })
@@ -188,12 +227,95 @@ impl Converter {
                     });
                 };
                 push(kanji_id, cost, crate::number::to_kanji(n.value));
-                push(arabic_id, cost + NUMBER_ARABIC_EXTRA, n.value.to_string());
+                push(arabic_id, cost + NUMBER_ARABIC_EXTRA, digits(n.value));
                 if let Some(s) = crate::number::to_arabic_big(n.value) {
+                    let s = widen(&s);
                     push(arabic_id, cost + NUMBER_ARABIC_EXTRA - 100, s);
+                } else if (200..=900).contains(&n.value) && n.value % 100 == 0 {
+                    push(
+                        arabic_id,
+                        cost + NUMBER_ARABIC_EXTRA + 200,
+                        format!("{}百", digits(n.value / 100)),
+                    );
+                } else if (2000..=9000).contains(&n.value) && n.value % 1000 == 0 {
+                    push(
+                        arabic_id,
+                        cost + NUMBER_ARABIC_EXTRA + 200,
+                        format!("{}千", digits(n.value / 1000)),
+                    );
                 }
             }
         }
+    }
+
+    /// Returns an Arabic-digit variant (`"1人"`, `"2個"`, ...) when `surface`
+    /// consists of a single kanji digit (`一`..`九`) followed by a common counter.
+    /// Backed by a static table so lattice construction needs neither a second
+    /// FST walk nor per-node string allocations.
+    #[inline]
+    pub(super) fn arabic_counter_variant(surface: &str) -> Option<&'static str> {
+        // Every kanji digit is 3 UTF-8 bytes and every counter below is 3..=6 bytes.
+        let len = surface.len();
+        if !(6..=9).contains(&len) {
+            return None;
+        }
+        let mut chars = surface.chars();
+        let digit_idx = match chars.next()? {
+            '一' => 0,
+            '二' => 1,
+            '三' => 2,
+            '四' => 3,
+            '五' => 4,
+            '六' => 5,
+            '七' => 6,
+            '八' => 7,
+            '九' => 8,
+            _ => return None,
+        };
+        let rest = chars.as_str();
+        const COUNTERS: [&str; 59] = [
+            "人", "個", "本", "枚", "冊", "台", "回", "階", "年", "月", "日", "時", "分", "秒",
+            "円", "歳", "才", "票", "位", "番", "件", "名", "つ", "度", "軒", "匹", "頭", "羽",
+            "杯", "脚", "組", "点", "社", "校", "駅", "曲", "話", "章", "行", "列", "面", "勝",
+            "敗", "倍", "割", "歩", "泊", "巻", "着", "足", "丁", "粒", "袋", "箱", "缶", "瓶",
+            "皿", "玉", "つ目",
+        ];
+        let counter_idx = match rest {
+            "人" => 0, "個" => 1, "本" => 2, "枚" => 3, "冊" => 4, "台" => 5, "回" => 6,
+            "階" => 7, "年" => 8, "月" => 9, "日" => 10, "時" => 11, "分" => 12, "秒" => 13,
+            "円" => 14, "歳" => 15, "才" => 16, "票" => 17, "位" => 18, "番" => 19, "件" => 20,
+            "名" => 21, "つ" => 22, "度" => 23, "軒" => 24, "匹" => 25, "頭" => 26, "羽" => 27,
+            "杯" => 28, "脚" => 29, "組" => 30, "点" => 31, "社" => 32, "校" => 33, "駅" => 34,
+            "曲" => 35, "話" => 36, "章" => 37, "行" => 38, "列" => 39, "面" => 40, "勝" => 41,
+            "敗" => 42, "倍" => 43, "割" => 44, "歩" => 45, "泊" => 46, "巻" => 47, "着" => 48,
+            "足" => 49, "丁" => 50, "粒" => 51, "袋" => 52, "箱" => 53, "缶" => 54, "瓶" => 55,
+            "皿" => 56, "玉" => 57, "つ目" => 58,
+            _ => return None,
+        };
+        struct CounterTable {
+            arena: Box<str>,
+            offs: Box<[u16]>,
+        }
+        static TABLE: std::sync::OnceLock<CounterTable> = std::sync::OnceLock::new();
+        let table = TABLE.get_or_init(|| {
+            let count = 9 * COUNTERS.len();
+            let mut arena = String::with_capacity(count * 4);
+            let mut offs = Vec::with_capacity(count + 1);
+            for d in '1'..='9' {
+                for c in COUNTERS {
+                    offs.push(arena.len() as u16);
+                    arena.push(d);
+                    arena.push_str(c);
+                }
+            }
+            offs.push(arena.len() as u16);
+            CounterTable {
+                arena: arena.into_boxed_str(),
+                offs: offs.into_boxed_slice(),
+            }
+        });
+        let idx = digit_idx * COUNTERS.len() + counter_idx;
+        Some(&table.arena[table.offs[idx] as usize..table.offs[idx + 1] as usize])
     }
 
     /// Every extra lattice word for `text`: learned and user dictionary
@@ -206,34 +328,39 @@ impl Converter {
         self.long_vowel_extras(text, &mut out);
         self.release_phrase_extra(text, &mut out);
         self.greeting_extra(text, &mut out);
-        self.casual_phrase_extra(text, &mut out);
+        for (start, reading, reference) in casual_phrases(text) {
+            self.casual_phrase_extra(start, reading, reference, &mut out);
+        }
         out
     }
 
-    fn casual_phrase_extra(&self, text: &str, out: &mut Vec<Extra>) {
-        let Some((reading, reference)) = casual_phrase(text) else {
-            return;
-        };
+    fn casual_phrase_extra(
+        &self,
+        start: usize,
+        reading: &str,
+        reference: &str,
+        out: &mut Vec<Extra>,
+    ) {
+        let end = start + reading.len();
         // A registered or learned spelling can override the default.
         if out.iter().any(|entry| {
-            entry.start == 0
-                && entry.end == reading.len()
+            entry.start < end
+                && start < entry.end
                 && matches!(entry.origin, Origin::Learned | Origin::User)
         }) {
             return;
         }
         let Some(word) = self
             .dict
-            .lookup(reference)
-            .into_iter()
+            .lookup_entries(reference)
             .filter(|entry| entry.surface == reference)
             .min_by_key(|entry| entry.cost)
         else {
             return;
         };
         out.push(Extra {
-            start: 0,
-            end: reading.len(),
+            start,
+            end,
             lid: word.lid,
             rid: word.rid,
             cost: i32::from(word.cost).min(1500),
@@ -257,8 +384,7 @@ impl Converter {
         // the phonetic one. The original reading remains a candidate.
         let standard = self
             .dict
-            .lookup(surface)
-            .into_iter()
+            .lookup_entries(surface)
             .filter(|entry| entry.surface == surface)
             .min_by_key(|entry| entry.cost);
         if let Some(entry) = standard {
@@ -278,9 +404,7 @@ impl Converter {
         let Some((start, end)) = release_phrase::span(text) else {
             return;
         };
-        let lid = self.dict.pos_id("動詞,自立,*,*,一段,連用形,出る");
-        let rid = self.dict.pos_id("助詞,終助詞,*,*,*,*,ね");
-        if let (Some(lid), Some(rid)) = (lid, rid) {
+        if let Some((lid, rid)) = self.release_phrase_pos {
             out.push(Extra {
                 start,
                 end,
@@ -300,28 +424,38 @@ impl Converter {
     /// (ちょーだい), a little ahead of the katakana. Loanwords keep their
     /// katakana: ホール is more common than ほうる.
     pub(super) fn long_vowel_extras(&self, text: &str, out: &mut Vec<Extra>) {
-        if !text.contains('ー') {
+        let Some(last_mark) = text.rfind('ー') else {
             return;
-        }
-        for (pos, _) in text.char_indices() {
+        };
+        for (pos, _) in text[..last_mark + 'ー'.len_utf8()].char_indices() {
             // Katakana words with ー starting here, by length.
             let mut katakana: Vec<(usize, u16, u16, i32)> = Vec::new();
+            let mut checked_len = 0;
+            let mut expected = String::new();
             self.dict.common_prefix(&text[pos..], |l, e| {
-                let reading = &text[pos..pos + l];
-                if reading.contains('ー') && e.surface == crate::romaji::to_katakana(reading) {
+                if l != checked_len {
+                    checked_len = l;
+                    let reading = &text[pos..pos + l];
+                    expected = if reading.contains('ー') {
+                        crate::romaji::to_katakana(reading)
+                    } else {
+                        String::new()
+                    };
+                }
+                if !expected.is_empty() && e.surface == expected {
                     katakana.push((l, e.lid, e.rid, i32::from(e.cost)));
                 }
             });
-            let mut lengths: Vec<usize> = katakana.iter().map(|k| k.0).collect();
-            lengths.dedup();
-            for l in lengths {
+            for words in katakana.chunk_by(|a, b| a.0 == b.0) {
+                let l = words[0].0;
                 let reading = &text[pos..pos + l];
-                let words = katakana.iter().filter(|k| k.0 == l);
                 // Against the most common katakana word (シーン, not a rare
                 // シーン with another part of speech).
-                let Some(least) = words.clone().map(|k| k.3).min() else { continue };
+                let least = words.iter().map(|word| word.3).min().unwrap();
                 let hiragana = spelled_out(reading).iter().any(|r| {
-                    self.dict.lookup(r).iter().any(|h| h.surface == r && i32::from(h.cost) + LONG_VOWEL_MARGIN < least)
+                    self.dict
+                        .lookup_entries(r)
+                        .any(|h| h.surface == r && i32::from(h.cost) + LONG_VOWEL_MARGIN < least)
                 });
                 if !hiragana {
                     continue;
@@ -344,10 +478,7 @@ impl Converter {
     /// English words typed by their spelling in `text` (ぎてゅb), as
     /// lattice extras with that spelling (GitHub).
     pub(super) fn spelling_extras(&self, text: &str, out: &mut Vec<Extra>) {
-        let id = self
-            .dict
-            .pos_id("名詞,一般,*,*,*,*,*")
-            .unwrap_or(self.dict.unknown_id());
+        let id = self.noun_pos;
         for (start, end, spelling) in crate::english::marked_spelling_matches(text) {
             out.push(Extra {
                 start,
@@ -362,49 +493,129 @@ impl Converter {
         // Spellings typed as romaji (ime reads いめ), at the start only, or
         // anywhere when no Japanese word starts like them (nvidia reads
         // んゔぃぢあ).
-        for (reading, spelling) in crate::english::kana_spelled_readings() {
-            // The romaji spelling of issue reads いっすえ, even inside
-            // Japanese sentences. This reading is distinct from 一末.
-            let anywhere = *spelling == "issue"
-                || reading
-                    .starts_with(['ん', 'ぁ', 'ぃ', 'ぅ', 'ぇ', 'ぉ', 'っ', 'ゃ', 'ゅ', 'ょ']);
-            let starts: Vec<usize> = if anywhere {
-                text.match_indices(reading.as_str()).map(|(i, _)| i).collect()
-            } else if text.starts_with(reading.as_str()) {
-                vec![0]
-            } else {
-                Vec::new()
-            };
-            for start in starts {
-                let end = start + reading.len();
-                out.push(Extra {
-                    start,
-                    end,
-                    lid: id,
-                    rid: id,
-                    cost: SPELLING_COST,
-                    surface: (*spelling).to_string(),
-                    origin: Origin::Spelling,
-                });
-                self.n_row_after(spelling, reading, &text[end..], end, out);
+        let mut push_spelling = |start: usize, reading: &str, spelling: &str| {
+            let end = start + reading.len();
+            out.push(Extra {
+                start,
+                end,
+                lid: id,
+                rid: id,
+                cost: SPELLING_COST,
+                surface: spelling.to_string(),
+                origin: Origin::Spelling,
+            });
+            self.n_row_after(spelling, reading, &text[end..], end, out);
+        };
+        // Pre-partition kana-spelled readings once so each conversion only checks
+        // `anywhere` entries and `start_only` entries matching `text`'s first char.
+        struct KanaSpelledIndex {
+            anywhere: Vec<(&'static str, &'static str)>,
+            by_first_char: std::collections::HashMap<char, Vec<(&'static str, &'static str)>>,
+        }
+        static KANA_SPELLED: std::sync::OnceLock<KanaSpelledIndex> = std::sync::OnceLock::new();
+        let kana_index = KANA_SPELLED.get_or_init(|| {
+            let mut anywhere = Vec::new();
+            let mut by_first_char: std::collections::HashMap<char, Vec<(&'static str, &'static str)>> =
+                std::collections::HashMap::new();
+            for (reading, spelling) in crate::english::kana_spelled_readings() {
+                let is_anywhere = *spelling == "issue"
+                    || reading
+                        .starts_with(['ん', 'ぁ', 'ぃ', 'ぅ', 'ぇ', 'ぉ', 'っ', 'ゃ', 'ゅ', 'ょ']);
+                if is_anywhere {
+                    anywhere.push((reading.as_str(), *spelling));
+                } else if let Some(first) = reading.chars().next() {
+                    by_first_char
+                        .entry(first)
+                        .or_default()
+                        .push((reading.as_str(), *spelling));
+                }
+            }
+            KanaSpelledIndex {
+                anywhere,
+                by_first_char,
+            }
+        });
+        for &(reading, spelling) in &kana_index.anywhere {
+            for (start, _) in text.match_indices(reading) {
+                push_spelling(start, reading, spelling);
             }
         }
+        if let Some(first) = text.chars().next()
+            && let Some(entries) = kana_index.by_first_char.get(&first)
+        {
+            for &(reading, spelling) in entries {
+                if text.starts_with(reading) {
+                    push_spelling(0, reading, spelling);
+                }
+            }
+        }
+        // Unambiguous non-Japanese kana sequences produced by typing common
+        // English words in romaji mode (never occur in ordinary Japanese words).
+        for &(reading, spelling) in &[
+            ("ふぃぇ", "file"),
+            ("ぃね", "LINE"),
+            ("ぴっざ", "pizza"),
+            ("じゃゔぁ", "Java"),
+            ("うぃふぃ", "Wi-Fi"),
+        ] {
+            for (start, _) in text.match_indices(reading) {
+                push_spelling(start, reading, spelling);
+            }
+        }
+        // `iPad` + `で`/`だ`/`ど` reads `いぱっで`/`いぱっだ`/`いぱっど`.
+        if text.contains("いぱっ") {
+            for (start, _) in text.match_indices("いぱっ") {
+                let end = start + "いぱっ".len();
+                if text[end..].starts_with(['で', 'だ', 'ど']) {
+                    out.push(Extra {
+                        start,
+                        end,
+                        lid: id,
+                        rid: id,
+                        cost: SPELLING_COST,
+                        surface: "iPad".to_string(),
+                        origin: Origin::Spelling,
+                    });
+                }
+            }
+        }
+        // Handle English words whose final consonant merged into a following
+        // Japanese particle in romaji:
+        // - `s` + `ha` -> `しゃ` (newsha -> ねwしゃ -> news + は)
+        // - `c` + `ha` -> `ちゃ` (pcha -> pちゃ -> PC + は)
+        // - `x` + `n{a,i,u,e,o}` -> `ん{あ,い,う,え,お}` (linuxno -> ぃぬんお -> Linux + の)
+        self.merged_particle_spellings(text, id, out);
         if !text.bytes().any(|b| b.is_ascii_alphabetic()) {
             return;
         }
-        for (reading, spelling) in crate::english::romaji_readings() {
-            for (start, _) in text.match_indices(reading.as_str()) {
-                out.push(Extra {
-                    start,
-                    end: start + reading.len(),
-                    lid: id,
-                    rid: id,
-                    cost: SPELLING_COST,
-                    surface: (*spelling).to_string(),
-                    origin: Origin::Spelling,
-                });
-                let end = start + reading.len();
-                self.n_row_after(spelling, reading, &text[end..], end, out);
+        let bundled = crate::english::romaji_reading_index();
+        for (start, _) in text.char_indices() {
+            let rest = &text[start..];
+            let mut has_ascii = false;
+            for (i, c) in rest.char_indices() {
+                let len = i + c.len_utf8();
+                if len > bundled.max_len {
+                    break;
+                }
+                if c.is_ascii_alphabetic() {
+                    has_ascii = true;
+                }
+                if !has_ascii {
+                    continue;
+                }
+                for &(reading, spelling) in bundled.lookup_all(&rest[..len]) {
+                    let end = start + len;
+                    out.push(Extra {
+                        start,
+                        end,
+                        lid: id,
+                        rid: id,
+                        cost: SPELLING_COST,
+                        surface: spelling.to_string(),
+                        origin: Origin::Spelling,
+                    });
+                    self.n_row_after(spelling, reading, &text[end..], end, out);
+                }
             }
         }
         if !self.english_words_enabled() {
@@ -427,10 +638,17 @@ impl Converter {
         let index = crate::english::word_index();
         for (start, _) in text.char_indices() {
             let rest = &text[start..];
+            let mut has_ascii = false;
             for (i, c) in rest.char_indices() {
                 let end = i + c.len_utf8();
                 if end > index.max_len {
                     break;
+                }
+                if c.is_ascii_alphabetic() {
+                    has_ascii = true;
+                }
+                if !has_ascii {
+                    continue;
                 }
                 if let Some(word) = index.get(&rest[..end]) {
                     // The loanword first when there is one (ベスト, then best).
@@ -467,6 +685,112 @@ impl Converter {
         }
     }
 
+    /// Matches English spellings whose final `s`/`c`/`x` merged into the
+    /// following Japanese particle (`は` via `sha`/`cha`, or `な/に/ぬ/ね/の`
+    /// via `xn` -> `ん`).
+    fn merged_particle_spellings(&self, text: &str, noun_id: u16, out: &mut Vec<Extra>) {
+        if !text.contains(['し', 'ち', 'ん']) {
+            return;
+        }
+        let romaji = crate::english::romaji_reading_index();
+        let lookup_spelling = |cand: &str| -> Option<(&'static str, i32)> {
+            if let Some(spelling) = romaji.get(cand) {
+                return Some((spelling, SPELLING_COST));
+            }
+            if self.english_words_enabled()
+                && let Some(word) = crate::english::word_index().get(cand)
+            {
+                return Some((word, WORD_LIST_COST));
+            }
+            None
+        };
+        let push_particle = |at: usize, len: usize, kana: &str, out: &mut Vec<Extra>| {
+            for e in self.dict.lookup_entries(kana).filter(|e| e.surface == kana) {
+                out.push(Extra {
+                    start: at,
+                    end: at + len,
+                    lid: e.lid,
+                    rid: e.rid,
+                    cost: i32::from(e.cost),
+                    surface: kana.to_string(),
+                    origin: Origin::Spelling,
+                });
+            }
+        };
+        let max_stem = crate::english::word_index().max_len.max(32);
+
+        for (merged, suffix_ch) in [("しゃ", 's'), ("ちゃ", 'c')] {
+            if !text.contains(merged) {
+                continue;
+            }
+            for (pos, _) in text.match_indices(merged) {
+                if pos == 0 {
+                    continue;
+                }
+                let prefix = &text[..pos];
+                let mut probe = String::new();
+                for (start, _) in prefix.char_indices().rev() {
+                    if pos - start > max_stem {
+                        break;
+                    }
+                    probe.clear();
+                    probe.push_str(&prefix[start..]);
+                    probe.push(suffix_ch);
+                    if let Some((spelling, cost)) = lookup_spelling(&probe) {
+                        out.push(Extra {
+                            start,
+                            end: pos,
+                            lid: noun_id,
+                            rid: noun_id,
+                            cost,
+                            surface: spelling.to_string(),
+                            origin: Origin::Spelling,
+                        });
+                        push_particle(pos, merged.len(), "は", out);
+                    }
+                }
+            }
+        }
+
+        if text.contains('ん') {
+            for (pos, _) in text.match_indices('ん') {
+                if pos == 0 {
+                    continue;
+                }
+                let after = &text[pos + 'ん'.len_utf8()..];
+                let Some(vowel) = after.chars().next() else {
+                    continue;
+                };
+                let Some(vi) = "あいうえお".chars().position(|v| v == vowel) else {
+                    continue;
+                };
+                let particle = ["な", "に", "ぬ", "ね", "の"][vi];
+                let prefix = &text[..pos];
+                let mut probe = String::new();
+                for (start, _) in prefix.char_indices().rev() {
+                    if pos - start > max_stem {
+                        break;
+                    }
+                    probe.clear();
+                    probe.push_str(&prefix[start..]);
+                    probe.push('x');
+                    if let Some((spelling, cost)) = lookup_spelling(&probe) {
+                        out.push(Extra {
+                            start,
+                            end: pos,
+                            lid: noun_id,
+                            rid: noun_id,
+                            cost,
+                            surface: spelling.to_string(),
+                            origin: Origin::Spelling,
+                        });
+                        push_particle(pos, 'ん'.len_utf8() + vowel.len_utf8(), particle, out);
+                    }
+                }
+            }
+        }
+    }
+
     /// After a word ending in n, "nn" reads ん: "pythonno" is ぴyてょんお,
     /// not Python + の. Lets the vowel after such a word read as the n-row
     /// kana (お -> の) when it is a dictionary word spelled in kana.
@@ -483,8 +807,7 @@ impl Converter {
         let kana = "なにぬねの".chars().nth(i).unwrap_or('の').to_string();
         for e in self
             .dict
-            .lookup(&kana)
-            .into_iter()
+            .lookup_entries(&kana)
             .filter(|e| e.surface == kana)
         {
             out.push(Extra {
@@ -514,8 +837,7 @@ impl Converter {
             let kata = crate::romaji::to_katakana(&reading);
             let best = self
                 .dict
-                .lookup(&reading)
-                .into_iter()
+                .lookup_entries(&reading)
                 .filter(|e| e.surface == kata && i32::from(e.cost) <= LOANWORD_MAX_COST)
                 .min_by_key(|e| e.cost);
             if let Some(e) = best {
@@ -545,38 +867,118 @@ impl Converter {
             return Vec::new();
         }
         let mut h = self.history();
-        h.reload_if_changed();
+        h.reload_if_stale();
         self.learned_extras_from(text, &h)
     }
 
     pub(super) fn learned_extras_from(&self, text: &str, h: &UserHistory) -> Vec<Extra> {
-        if h.is_empty() {
-            return Vec::new();
-        }
         let mut out = Vec::new();
-        for (pos, _) in text.char_indices() {
-            h.common_prefix(&text[pos..], |l, e| {
-                let base = self
-                    .dict
-                    .lookup(&text[pos..pos + l])
-                    .into_iter()
-                    .filter(|d| d.surface == e.surface)
-                    .map(|d| d.cost as i32)
-                    .min()
-                    .unwrap_or(4000)
-                    .min(4000);
-                let bonus = 1500.0 + 300.0 * (1.0 + e.count as f32).ln();
-                out.push(Extra {
-                    start: pos,
-                    end: pos + l,
-                    lid: e.lid,
-                    rid: e.rid,
-                    cost: (base as f32 - bonus).max(0.0) as i32,
-                    surface: e.surface.clone(),
-                    origin: Origin::Learned,
-                });
-            });
-        }
+        let mut hits = Vec::new();
+        self.learned_extras_into(text, h, &mut out, &mut hits);
         out
+    }
+
+    pub(super) fn learned_extras_into<'a>(
+        &self,
+        text: &str,
+        h: &'a UserHistory,
+        out: &mut Vec<Extra>,
+        hits: &mut Vec<(usize, &'a crate::learning::Learned)>,
+    ) {
+        out.clear();
+        if h.is_empty() {
+            return;
+        }
+        let pos_count = self.dict.pos_count();
+        let current_pos = |id: u16| {
+            if usize::from(id) < pos_count {
+                id
+            } else {
+                self.noun_pos
+            }
+        };
+        let mut pos_costs: Vec<(u16, u16, i32)> = Vec::new();
+        for (pos, _) in text.char_indices() {
+            hits.clear();
+            h.common_prefix(&text[pos..], |l, e| hits.push((l, e)));
+            if hits.is_empty() {
+                continue;
+            }
+            // A learned word does not split a longer non-noun dictionary word
+            // typed at the same place: たま -> 多摩 must not turn たまにする
+            // into 多摩にする. Longer nouns (上二ケ, 京野) are mostly rare names.
+            let mut longest = 0;
+            self.dict
+                .common_prefix_costs_after(&text[pos..], 0, |l, lid, _, _| {
+                    // Dictionaries without POS features keep the old behavior.
+                    if self.dict.is_known_non_noun(lid) {
+                        longest = longest.max(l);
+                    }
+                });
+            for &(l, e) in hits.iter() {
+                let bonus = if l < longest {
+                    0.0
+                } else {
+                    1500.0 + 300.0 * (1.0 + e.count as f32).ln()
+                };
+                let learned_cost = |dict_cost: i32| {
+                    // Keep rare words competitive while preserving relative
+                    // dictionary frequency between learned homophones.
+                    let base = if dict_cost <= 4000 {
+                        dict_cost
+                    } else {
+                        4000 + (dict_cost - 4000) / 8
+                    };
+                    (base as f32 - bonus).max(0.0) as i32
+                };
+                pos_costs.clear();
+                for d in self
+                    .dict
+                    .lookup_entries(&text[pos..pos + l])
+                    .filter(|d| d.surface == e.surface)
+                {
+                    let c = i32::from(d.cost);
+                    if let Some(existing) = pos_costs
+                        .iter_mut()
+                        .find(|(lid, rid, _)| *lid == d.lid && *rid == d.rid)
+                    {
+                        existing.2 = existing.2.min(c);
+                    } else {
+                        pos_costs.push((d.lid, d.rid, c));
+                    }
+                }
+                if pos_costs.is_empty() {
+                    out.push(Extra {
+                        start: pos,
+                        end: pos + l,
+                        lid: current_pos(e.lid),
+                        rid: current_pos(e.rid),
+                        cost: learned_cost(4000),
+                        surface: e.surface.clone(),
+                        origin: Origin::Learned,
+                    });
+                } else {
+                    let stored = (current_pos(e.lid), current_pos(e.rid));
+                    let min_cost = pos_costs.iter().map(|&(_, _, c)| c).min().unwrap_or(4000);
+                    if !pos_costs
+                        .iter()
+                        .any(|&(lid, rid, _)| (lid, rid) == stored)
+                    {
+                        pos_costs.push((stored.0, stored.1, min_cost));
+                    }
+                    for &(lid, rid, dict_cost) in &pos_costs {
+                        out.push(Extra {
+                            start: pos,
+                            end: pos + l,
+                            lid,
+                            rid,
+                            cost: learned_cost(dict_cost),
+                            surface: e.surface.clone(),
+                            origin: Origin::Learned,
+                        });
+                    }
+                }
+            }
+        }
     }
 }

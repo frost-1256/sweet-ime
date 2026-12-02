@@ -35,7 +35,7 @@ impl Session {
             || self.is_converting()
             || self.comp.live_typo.is_some()
             || !self.options.simeji_cloud
-            || self.private
+            || self.is_restricted()
         {
             return None;
         }
@@ -52,7 +52,7 @@ impl Session {
             && cv.segs.len() == 1
             && cv.segs[0].reading == reading
             && self.options.simeji_cloud
-            && !self.private
+            && !self.is_restricted()
         {
             self.simeji_request = crate::simeji::submit(reading, ready);
             return self.simeji_request.is_some();
@@ -66,7 +66,7 @@ impl Session {
         }
         self.cancel_simeji();
         if !self.options.simeji_cloud
-            || self.private
+            || self.is_restricted()
             || response.items.is_empty()
             || self.conv.is_none()
         {
@@ -85,9 +85,12 @@ impl Session {
         cv.window && !segment.cloud.is_empty()
     }
 
-    /// Dates, emoji and kaomoji for a segment reading (see [`crate::special`]).
+    /// Symbols, dates, emoji and kaomoji for a segment reading.
     fn special_candidates(&self, reading: &str) -> Vec<String> {
-        let mut v = Vec::new();
+        let mut v = special::symbol_candidates(reading)
+            .iter()
+            .map(|&symbol| symbol.to_owned())
+            .collect::<Vec<_>>();
         if self.options.dates {
             v.extend(special::date_candidates(reading, special::DateTime::now()));
         }
@@ -232,6 +235,7 @@ impl Session {
             let cv = self.conv.as_ref().unwrap();
             self.special_candidates(&cv.segs[cv.focus].reading)
         };
+        let page_size = self.page_size.max(1);
         let cv = self.conv.as_mut().unwrap();
         let s = &mut cv.segs[cv.focus];
         if s.expanded {
@@ -241,6 +245,11 @@ impl Session {
         let mut at = 1.min(s.cands.len());
         for c in special {
             if !s.cands.contains(&c) {
+                // Keep the selection on the same candidate: F6-F10 can select
+                // an appended transliteration before the list is expanded.
+                if at > 0 && s.selected >= at {
+                    s.selected += 1;
+                }
                 s.cands.insert(at, c);
                 at += 1;
             }
@@ -256,6 +265,31 @@ impl Session {
             }
         }
         conv.append_exact_candidates(&s.reading, &mut s.cands);
+        // Keep the plain reading reachable on page 1 even when many homophones
+        // or special candidates precede it.
+        if !s.reading.is_empty() {
+            let target = (page_size - 1).min(6).min(s.cands.len());
+            match s.cands.iter().position(|c| c == &s.reading) {
+                Some(idx) if idx >= page_size => {
+                    let plain = s.cands.remove(idx);
+                    s.cands.insert(target, plain);
+                    s.selected = if s.selected == idx {
+                        target
+                    } else if (target..idx).contains(&s.selected) {
+                        s.selected + 1
+                    } else {
+                        s.selected
+                    };
+                }
+                None => {
+                    s.cands.insert(target, s.reading.clone());
+                    if s.selected >= target {
+                        s.selected += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     pub(super) fn commit_conversion(&mut self, conv: &Converter) {
@@ -271,7 +305,7 @@ impl Session {
                 if !s.cloud.contains(&s.selected) {
                     if s.predicted {
                         self.learn_selected_typo(conv, surface);
-                    } else if (s.selected != 0 || new_word) && !self.private {
+                    } else if (s.selected != 0 || new_word) && !self.is_restricted() {
                         conv.learn(&s.reading, surface);
                     }
                 }

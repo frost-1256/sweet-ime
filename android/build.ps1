@@ -11,7 +11,12 @@
 # cargo-ndk, the Android Rust targets and the Mozc sources under
 # third_party/mozc-data. The pinned SudachiDict sources are fetched as needed.
 
-param([switch]$Install)
+param(
+    [switch]$Install,
+    [string]$Dictionary = '',
+    [switch]$RequireReleaseKey,
+    [switch]$NoSign
+)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -37,18 +42,41 @@ function Invoke-Tool {
     if ($LASTEXITCODE -ne 0) { throw "$($args[0]) failed ($LASTEXITCODE)" }
 }
 
-if (Test-Path -LiteralPath $build) {
-    $staging = Get-Item -LiteralPath $build -Force
-    if ($staging.FullName -ne $build -or !$staging.PSIsContainer -or
-        ($staging.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        throw "Invalid staging directory: $build"
+$dictSource = $null
+$stagedDict = $null
+if ($Dictionary) {
+    if (-not (Test-Path -LiteralPath $Dictionary)) { throw "Dictionary not found: $Dictionary" }
+    $dictSource = (Resolve-Path -LiteralPath $Dictionary).Path
+    $buildPrefix = $build.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    if ($dictSource.StartsWith($buildPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        $stagedDict = Join-Path ([IO.Path]::GetTempPath()) ("sweet-ime-android-dict-" + [Guid]::NewGuid() + '.dict')
+        Copy-Item -LiteralPath $dictSource -Destination $stagedDict
+        $dictSource = $stagedDict
     }
-    Remove-Item -LiteralPath $build -Recurse -Force
 }
-New-Item -ItemType Directory -Force "$build\lib", "$build\assets\licenses", "$build\res\mipmap-xxxhdpi", "$build\gen", "$build\classes", "$build\dex" | Out-Null
 
-Write-Host '== System dictionary'
-& "$root\scripts\build-dictionary.ps1" -Output "$build\assets\system.dict"
+try {
+    if (Test-Path -LiteralPath $build) {
+        $staging = Get-Item -LiteralPath $build -Force
+        if ($staging.FullName -ne $build -or !$staging.PSIsContainer -or
+            ($staging.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Invalid staging directory: $build"
+        }
+        Remove-Item -LiteralPath $build -Recurse -Force
+    }
+    New-Item -ItemType Directory -Force "$build\lib", "$build\assets","$build\res\mipmap-xxxhdpi", "$build\gen", "$build\classes", "$build\dex" | Out-Null
+
+    Write-Host '== System dictionary'
+    if ($dictSource) {
+        Copy-Item -LiteralPath $dictSource "$build\assets\system.dict"
+    } else {
+        & "$root\scripts\build-dictionary.ps1" -Output "$build\assets\system.dict"
+    }
+} finally {
+    if ($stagedDict -and (Test-Path -LiteralPath $stagedDict)) {
+        Remove-Item -LiteralPath $stagedDict -Force -ErrorAction SilentlyContinue
+    }
+}
 
 Write-Host '== Rust library'
 $env:CARGO_PROFILE_RELEASE_DEBUG = '0'
@@ -58,7 +86,6 @@ try { Invoke-Tool cargo ndk -t arm64-v8a -t x86_64 -P 29 -o "$build\lib" build -
 finally { Pop-Location }
 
 Write-Host '== Resources'
-Copy-Item "$root\assets\licenses\sudachidict.txt" "$build\assets\licenses\"
 Copy-Item (Join-Path $root 'assets\icon\sweet-ime-256.png') "$build\res\mipmap-xxxhdpi\ic_launcher.png"
 $aapt2 = Join-Path $tools 'aapt2.exe'
 Invoke-Tool $aapt2 compile --dir (Join-Path $app 'res') -o "$build\res-app.zip"
@@ -86,6 +113,12 @@ try {
         $abi = $so.Directory.Name
         [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $so.FullName, "lib/$abi/$($so.Name)") | Out-Null
     }
+    # aapt2 on Windows names assets in subdirectories with a backslash
+    # (assets/licenses\x.txt), which AssetManager cannot open, so they are
+    # added here with explicit names.
+    [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, "$root\assets\licenses\sudachidict.txt", 'assets/licenses/sudachidict.txt') | Out-Null
+    $bad = @($zip.Entries | Where-Object { $_.FullName.Contains('\') } | ForEach-Object FullName)
+    if ($bad) { throw "APK entries with a backslash: $($bad -join ', ')" }
 } finally { $zip.Dispose() }
 
 Invoke-Tool (Join-Path $tools 'zipalign.exe') -f -p 4 "$build\base.apk" "$build\aligned.apk"
@@ -100,6 +133,14 @@ $localPass = Join-Path $env:USERPROFILE '.android\sweet-ime-release.pass'
 if (-not $env:SWEET_ANDROID_KEYSTORE -and (Test-Path $localKey) -and (Test-Path $localPass)) {
     $env:SWEET_ANDROID_KEYSTORE = $localKey
     $env:SWEET_ANDROID_KEYSTORE_PASS = (Get-Content -Raw $localPass).Trim()
+}
+if ($NoSign) {
+    Copy-Item "$build\aligned.apk" (Join-Path $out 'SweetIME-Android-unsigned.apk') -Force
+    Write-Host "APK (unsigned): $(Join-Path $out 'SweetIME-Android-unsigned.apk')"
+    return
+}
+if ($RequireReleaseKey -and -not ($env:SWEET_ANDROID_KEYSTORE -and $env:SWEET_ANDROID_KEYSTORE_PASS)) {
+    throw 'a release signing key is required (SWEET_ANDROID_KEYSTORE / SWEET_ANDROID_KEYSTORE_PASS)'
 }
 if ($env:SWEET_ANDROID_KEYSTORE -and $env:SWEET_ANDROID_KEYSTORE_PASS) {
     # The release key (CI secrets): updates keep the same signature.

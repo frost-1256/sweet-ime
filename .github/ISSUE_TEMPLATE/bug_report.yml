@@ -8,10 +8,13 @@ body:
       value: |
         報告ありがとうございます。先に、最新版でも再現するか、似た Issue が既に無いかを確認してください。
         ※ パスワードや個人の入力履歴など、プライベートな内容は貼らないでください。
+        ※ 1 つの Issue には 1 つの問題だけを書いてください。別の問題は既存の Issue に追記せず、新しい Issue にしてください（[Issue のルール](https://github.com/frost-1256/sweet-ime/blob/main/CONTRIBUTING.ja.md#issue-を作る)）。
   - type: dropdown
     id: platform
     attributes:
       label: プラットフォーム
+      description: 当てはまるものをすべて選んでください。
+      multiple: true
       options:
         - Windows
         - Linux (fcitx5)

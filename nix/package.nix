@@ -9,6 +9,11 @@
   pkg-config,
   makeWrapper,
   fcitx5,
+  cairo,
+  pango,
+  wayland,
+  wayland-scanner,
+  xorg,
   fetchFromGitHub,
   fetchurl,
   unzip,
@@ -16,6 +21,7 @@
   curl,
   dbus,
   xdg-utils,
+  libnotify,
 }:
 
 let
@@ -41,7 +47,7 @@ let
 in
 stdenv.mkDerivation (finalAttrs: {
   pname = "sweet-ime";
-  version = "0.5.4";
+  version = "1.1.2";
 
   src = lib.fileset.toSource {
     root = ../.;
@@ -66,24 +72,34 @@ stdenv.mkDerivation (finalAttrs: {
     rustPlatform.cargoSetupHook
     makeWrapper
     unzip
+    wayland-scanner
   ];
-  buildInputs = [ fcitx5 ];
+  buildInputs = [
+    fcitx5
+    cairo
+    pango
+    wayland
+    xorg.libxcb
+    xorg.xcbutilwm
+  ];
 
   cmakeDir = "../crates/fcitx5";
   cmakeFlags = [
     (lib.cmakeFeature "SWEET_DATADIR" "${placeholder "out"}/share/sweet-ime")
     (lib.cmakeFeature "SWEET_SETTINGS" "${placeholder "out"}/bin/sweet-settings")
+    (lib.cmakeFeature "SWEET_EXTRA_CARGO_PACKAGES" "sweet-dictc;sweet-settings;sweet-zenz")
   ];
 
   # One cargo target directory for the addon (built by CMake) and the tools.
   preConfigure = ''
     export CARGO_TARGET_DIR="$NIX_BUILD_TOP/cargo-target"
+    export CARGO_NET_OFFLINE=true
     export SWEET_IME_CURL="${curl}/bin/curl"
+    # The settings app leaves updates to Nix.
+    export SWEET_IME_PACKAGE=nix
   '';
 
   postBuild = ''
-    (cd .. && cargo build --release --locked --offline \
-      --bin sweet-dictc --bin sweet-settings --bin sweet-zenz-pack)
     sudachi_dir="$NIX_BUILD_TOP/sudachidict"
     mkdir -p "$sudachi_dir"
     for zip in ${lib.escapeShellArgs (map builtins.toString sudachiLexicons)}; do
@@ -104,10 +120,11 @@ stdenv.mkDerivation (finalAttrs: {
     install -Dm644 ../LICENSE "$out/share/sweet-ime/licenses/sweet-ime.txt"
     install -Dm644 ../assets/licenses/english-words.txt "$out/share/sweet-ime/licenses/english-words.txt"
     install -Dm644 ../assets/licenses/sudachidict.txt "$out/share/sweet-ime/licenses/sudachidict.txt"
+    install -Dm644 ../assets/licenses/wayland-protocols.txt "$out/share/sweet-ime/licenses/wayland-protocols.txt"
     install -Dm644 ${mozc}/src/data/dictionary_oss/README.txt "$out/share/sweet-ime/licenses/dictionary-oss.txt"
     wrapProgram "$out/bin/sweet-settings" \
       --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath guiLibs} \
-      --prefix PATH : ${lib.makeBinPath [ fontconfig curl dbus xdg-utils ]}
+      --prefix PATH : ${lib.makeBinPath [ fontconfig curl dbus xdg-utils libnotify ]}
   '';
 
   meta = {

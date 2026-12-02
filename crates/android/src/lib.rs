@@ -6,9 +6,12 @@
 //! updates the composing text and the candidate bar.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use sweet_engine::{Converter, Dictionary, Key, ListKind, Session, SpanAttr, paths};
+use sweet_engine::{
+    Converter, Dictionary, Key, ListKind, Session, SpanAttr, alpha_feedback, paths,
+};
 
 mod ffi;
 pub use ffi::*;
@@ -22,6 +25,22 @@ pub const KEY_RIGHT: i32 = -5;
 pub const KEY_ESCAPE: i32 = -6;
 pub const KEY_EXPAND: i32 = -7;
 pub const KEY_KANA_VARIANT: i32 = -8;
+pub const KEY_HALF_SPACE: i32 = -9;
+pub const KEY_UP: i32 = -10;
+pub const KEY_DOWN: i32 = -11;
+pub const KEY_DELETE: i32 = -12;
+pub const KEY_TAB: i32 = -13;
+pub const KEY_HOME: i32 = -14;
+pub const KEY_END: i32 = -15;
+pub const KEY_PAGE_UP: i32 = -16;
+pub const KEY_PAGE_DOWN: i32 = -17;
+pub const KEY_SHRINK_SEGMENT: i32 = -18;
+pub const KEY_EXTEND_SEGMENT: i32 = -19;
+pub const KEY_TO_HIRAGANA: i32 = -20;
+pub const KEY_TO_KATAKANA: i32 = -21;
+pub const KEY_TO_HALF_KATAKANA: i32 = -22;
+pub const KEY_TO_FULL_ASCII: i32 = -23;
+pub const KEY_TO_HALF_ASCII: i32 = -24;
 /// Added to a letter typed with Shift.
 pub const SHIFTED: i32 = 0x4000_0000;
 
@@ -30,6 +49,20 @@ const FIELD: char = '\u{1f}';
 const ITEM: char = '\u{1e}';
 
 static DICT_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+/// Whether the last field started may send Alpha feedback, for the debug menu.
+static FEEDBACK_FIELD: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// The Alpha feedback state for the settings screen's debug menu.
+pub fn feedback_debug(consent_file: &Path) -> String {
+    let field = FEEDBACK_FIELD.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let field = if field.is_empty() {
+        "まだ入力欄を開いていません".to_string()
+    } else {
+        field
+    };
+    format!("最後に開いた入力欄: {field}\n{}", alpha_feedback::debug_report(alpha_feedback::consent_at(consent_file).is_some()))
+}
 
 /// The converter shared by every keyboard in the process, rebuilt when the
 /// zenz model is installed or removed.
@@ -48,7 +81,12 @@ fn wanted_zenz(neural: bool) -> Option<PathBuf> {
 
 fn build(dict: &Path, zenz: Option<&Path>) -> Option<Converter> {
     let mut conv = paths::with_user_data(Converter::new(Dictionary::open(dict).ok()?));
-    if let Some(z) = zenz.and_then(|p| sweet_zenz::Zenz::load(p).ok()) {
+    // The cache saves quantizing the model each time the process starts.
+    let load = |p: &Path| match paths::zenz_cache_dir() {
+        Some(cache) => sweet_zenz::Zenz::load_cached(p, cache),
+        None => sweet_zenz::Zenz::load(p),
+    };
+    if let Some(z) = zenz.and_then(|p| load(p).ok()) {
         conv = conv.with_reranker(Box::new(sweet_zenz::ZenzReranker::new(z)));
     }
     let o = paths::load_options();
@@ -72,14 +110,19 @@ pub fn converter() -> Option<Arc<Converter>> {
 /// (downloaded, removed, or AI conversion turned on or off), and applies
 /// the settings.
 pub fn refresh_converter() {
-    let Some(dict) = DICT_PATH.get() else { return };
+    let _ = refresh_converter_with_options();
+}
+
+fn refresh_converter_with_options() -> Option<sweet_engine::Options> {
+    let dict = DICT_PATH.get()?;
+    paths::apply_romaji_table();
     let o = paths::load_options();
     let zenz = wanted_zenz(o.neural);
     let mut slot = CONV.write().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = slot.as_ref() {
         if s.zenz == zenz {
             s.conv.apply_options(&o);
-            return;
+            return Some(o);
         }
     }
     // A model that fails to load leaves the dictionary-only converter.
@@ -91,10 +134,11 @@ pub fn refresh_converter() {
             zenz: zenz.filter(|_| loaded),
         });
     }
+    Some(o)
 }
 
 /// Converts `hf_dir` (config.json, model.safetensors, vocab.json,
-/// merges.txt from Hugging Face) into the model file the IME loads, then
+/// merges.txt from Hugging Face) or a GPT-2 `.gguf` file into the model file the IME loads, then
 /// checks that it loads. Returns an error message on failure.
 pub fn pack_zenz(hf_dir: &Path, out: &Path) -> Result<(), String> {
     let tmp = out.with_extension("swz.new");
@@ -117,7 +161,28 @@ pub fn pack_zenz(hf_dir: &Path, out: &Path) -> Result<(), String> {
 /// a background thread for live conversion.
 pub fn refine(reading: &str, left_context: &str) -> Option<String> {
     let conv = converter()?;
-    conv.refine_live(reading, left_context)
+    let flag = Arc::new(AtomicBool::new(false));
+    *REFINING.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&flag));
+    let surface =
+        sweet_engine::cancel::with_flag(&flag, || conv.refine_live(reading, left_context));
+    let mut refining = REFINING.lock().unwrap_or_else(|e| e.into_inner());
+    if refining
+        .as_ref()
+        .is_some_and(|current| Arc::ptr_eq(current, &flag))
+    {
+        *refining = None;
+    }
+    surface.filter(|_| !flag.load(Ordering::Relaxed))
+}
+
+/// The cancellation flag of the running [`refine`].
+static REFINING: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+
+/// Stops the running [`refine`] between model layers; it then returns `None`.
+pub fn cancel_refine() {
+    if let Some(flag) = REFINING.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        flag.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Points the per-user files at `files_dir` (the app's private storage)
@@ -128,6 +193,15 @@ pub fn init(dict: PathBuf, files_dir: &str) -> bool {
         unsafe {
             std::env::set_var("XDG_CONFIG_HOME", files_dir);
             std::env::set_var("XDG_DATA_HOME", files_dir);
+            // The model's quantized weights (`paths::zenz_cache_dir`).
+            std::env::set_var("XDG_CACHE_HOME", Path::new(files_dir).join("cache"));
+            // Host tests on Windows, where `paths` reads these instead, so
+            // they never touch the user's own files.
+            #[cfg(windows)]
+            {
+                std::env::set_var("APPDATA", files_dir);
+                std::env::set_var("LOCALAPPDATA", files_dir);
+            }
         }
         let _ = DICT_PATH.set(dict);
     }
@@ -145,6 +219,13 @@ pub struct Context {
     /// The field is a password or asks not to be learned from (a private
     /// browser tab); the session learns nothing there if the option is on.
     private_field: bool,
+    /// The field may contribute Alpha feedback (an ordinary text field), as
+    /// the Java side judged from its input type.
+    feedback_field: bool,
+    /// The field's Android input type; 0 when no editor is focused.
+    input_type: i32,
+    /// The consent in effect for this field, read when the field started.
+    feedback: Option<alpha_feedback::Consent>,
 }
 
 impl Default for Context {
@@ -163,6 +244,9 @@ impl Context {
             cloud: Vec::new(),
             listed: Vec::new(),
             private_field: false,
+            feedback_field: false,
+            input_type: 0,
+            feedback: None,
         }
     }
 
@@ -171,6 +255,56 @@ impl Context {
         self.session.private = on && self.session.options.private_fields;
         if on {
             self.cloud.clear();
+        }
+        self.refresh_feedback();
+    }
+
+    /// Whether the new field is an ordinary text field that may send
+    /// feedback; the consent file is read again here.
+    pub fn set_feedback_field(&mut self, on: bool, input_type: i32) {
+        self.feedback_field = on;
+        self.input_type = input_type;
+        self.refresh_feedback();
+    }
+
+    fn refresh_feedback(&mut self) {
+        let consent = alpha_feedback::consent();
+        let status = if consent.is_none() {
+            "同意なし"
+        } else if self.private_field {
+            "対象外(パスワード欄か、学習しないよう求める欄)"
+        } else if !self.feedback_field {
+            "対象外(ふつうの文章以外の入力欄)"
+        } else {
+            "対象"
+        };
+        // A window without an editor (such as this settings screen) also
+        // starts input; keep the last real field's status for the debug menu.
+        if self.input_type != 0 {
+            *FEEDBACK_FIELD.lock().unwrap_or_else(|e| e.into_inner()) =
+                format!("{status} [inputType=0x{:x}]", self.input_type);
+        }
+        self.feedback = consent.filter(|_| self.feedback_field && !self.private_field);
+        self.session.capture_feedback = self.feedback.is_some();
+    }
+
+    /// Queues the conversion just committed, if this field takes part and
+    /// the consent has not been withdrawn since the field started.
+    fn report_feedback(&self, commit: &str) {
+        let Some(consent) = &self.feedback else {
+            return;
+        };
+        if alpha_feedback::consent().as_ref() != Some(consent) {
+            alpha_feedback::note_skip("入力欄を開いた後に同意が変わったため記録しませんでした");
+            return;
+        }
+        match self.session.conversion_feedback(commit) {
+            Some((reading, text, original)) => {
+                alpha_feedback::enqueue(consent.clone(), reading, text, original)
+            }
+            None => alpha_feedback::note_skip(
+                "変換を伴わない確定(ひらがなのまま・予測候補・クラウド候補など)のため記録しませんでした",
+            ),
         }
     }
 
@@ -183,6 +317,22 @@ impl Context {
             KEY_RIGHT => Key::Right,
             KEY_ESCAPE => Key::Escape,
             KEY_KANA_VARIANT => Key::KanaVariant,
+            KEY_HALF_SPACE => Key::HalfSpace,
+            KEY_UP => Key::Up,
+            KEY_DOWN => Key::Down,
+            KEY_DELETE => Key::Delete,
+            KEY_TAB => Key::Tab,
+            KEY_HOME => Key::Home,
+            KEY_END => Key::End,
+            KEY_PAGE_UP => Key::PageUp,
+            KEY_PAGE_DOWN => Key::PageDown,
+            KEY_SHRINK_SEGMENT => Key::ShrinkSegment,
+            KEY_EXTEND_SEGMENT => Key::ExtendSegment,
+            KEY_TO_HIRAGANA => Key::ToHiragana,
+            KEY_TO_KATAKANA => Key::ToKatakana,
+            KEY_TO_HALF_KATAKANA => Key::ToHalfKatakana,
+            KEY_TO_FULL_ASCII => Key::ToFullAscii,
+            KEY_TO_HALF_ASCII => Key::ToHalfAscii,
             c if c >= 0 && c & SHIFTED != 0 => {
                 Key::ShiftedLetter(char::from_u32((c & !SHIFTED) as u32)?)
             }
@@ -200,18 +350,15 @@ impl Context {
         }
         let key = Self::key_of(code)?;
         let typing = matches!(key, Key::Char(_) | Key::ShiftedLetter(_));
-        if !self.session.is_active() && !typing {
+        if !self.session.is_active() && !typing && !matches!(key, Key::Space | Key::HalfSpace) {
             return None;
         }
         // With the list open, digits pick candidates on the desktop; on the
         // number row they type digits.
-        let listed = self
-            .session
-            .candidates()
-            .is_some_and(|l| l.kind == ListKind::Conversion);
+        let listed = self.session.candidate_list_kind() == Some(ListKind::Conversion);
         if listed && matches!(key, Key::Char(c) if c.is_ascii_digit()) {
             // The commit text stays queued for the snapshot.
-            self.session.commit_all();
+            self.session.commit_all(Some(conv));
             self.session.handle(conv, key);
             return Some(self.snapshot());
         }
@@ -278,7 +425,8 @@ impl Context {
     }
 
     pub fn commit_all(&mut self) -> String {
-        self.session.commit_all();
+        let conv = converter();
+        self.session.commit_all(conv.as_deref());
         self.snapshot()
     }
 
@@ -305,8 +453,8 @@ impl Context {
 
     /// Reads the settings file again (the settings screen wrote it).
     pub fn reload_options(&mut self) {
-        refresh_converter();
-        self.session.options = paths::load_options();
+        self.session.options =
+            refresh_converter_with_options().unwrap_or_else(paths::load_options);
         self.set_private(self.private_field);
     }
 
@@ -318,7 +466,7 @@ impl Context {
     }
 
     pub fn cloud_reading(&self) -> Option<String> {
-        if self.private_field {
+        if self.private_field || self.session.options.private_mode {
             return None;
         }
         self.session.simeji_reading()
@@ -370,9 +518,7 @@ impl Context {
 
     /// Whether a conversion is shown (Space picks the next candidate).
     pub fn converting(&self) -> bool {
-        self.session
-            .candidates()
-            .is_some_and(|l| l.kind == ListKind::Conversion)
+        self.session.candidate_list_kind() == Some(ListKind::Conversion)
     }
 
     pub fn set_left_context(&mut self, text: &str) {
@@ -389,6 +535,9 @@ impl Context {
     /// selected candidate is -1 for predictions.
     pub fn snapshot(&mut self) -> String {
         let commit = self.session.take_commit();
+        if !commit.is_empty() {
+            self.report_feedback(&commit);
+        }
         let undoable =
             !self.private_field && self.session.undoable_commit() == Some(commit.as_str());
         if !self.cloud.is_empty() && (!commit.is_empty() || self.cloud_reading().is_none()) {
@@ -397,30 +546,17 @@ impl Context {
         self.typed = self.typed_items();
         let p = self.session.preedit();
         let u16_at = |byte: usize| p.text[..byte.min(p.text.len())].encode_utf16().count();
-        let spans: Vec<String> = p
-            .spans
-            .iter()
-            .map(|&(a, b, attr)| {
-                let attr = match attr {
-                    SpanAttr::Input => 0,
-                    SpanAttr::Converted => 1,
-                    SpanAttr::Focused => 2,
-                };
-                format!("{},{},{attr}", u16_at(a), u16_at(b))
-            })
-            .collect();
         let (kind, selected, session_items) = match self.session.candidates() {
             Some(list) => match list.kind {
-                ListKind::Conversion => (0, Some(list.selected), list.items),
-                ListKind::Suggestion => (1, None, list.items),
+                ListKind::Conversion => (0u8, Some(list.selected), list.items),
+                ListKind::Suggestion => (1u8, None, list.items),
             },
-            None => (1, None, Vec::new()),
+            None => (1u8, None, Vec::new()),
         };
-        self.listed = (0..session_items.len())
-            .filter(|&i| {
-                !self.typed.contains(&session_items[i]) && !self.cloud.contains(&session_items[i])
-            })
-            .collect();
+        self.listed.clear();
+        self.listed.extend((0..session_items.len()).filter(|&i| {
+            !self.typed.contains(&session_items[i]) && !self.cloud.contains(&session_items[i])
+        }));
         self.cloud.retain(|item| !self.typed.contains(item));
         let items: Vec<&String> = self
             .typed
@@ -432,19 +568,45 @@ impl Context {
             .and_then(|index| session_items.get(index))
             .and_then(|item| items.iter().position(|shown| *shown == item))
             .map_or(-1, |index| index as i64);
-        let clean = |s: &str| s.replace([FIELD, ITEM], "");
-        let items: Vec<String> = items.iter().map(|s| clean(s)).collect();
-        [
-            clean(&commit),
-            clean(&p.text),
-            u16_at(p.caret).to_string(),
-            spans.join(";"),
-            kind.to_string(),
-            selected.to_string(),
-            items.join(&ITEM.to_string()),
-            u8::from(undoable).to_string(),
-        ]
-        .join(&FIELD.to_string())
+        let push_clean = |out: &mut String, s: &str| {
+            if !s.contains([FIELD, ITEM]) {
+                out.push_str(s);
+            } else {
+                for ch in s.chars() {
+                    if ch != FIELD && ch != ITEM {
+                        out.push(ch);
+                    }
+                }
+            }
+        };
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(commit.len() + p.text.len() + items.len() * 12 + 32);
+        push_clean(&mut out, &commit);
+        out.push(FIELD);
+        push_clean(&mut out, &p.text);
+        out.push(FIELD);
+        let _ = write!(out, "{}", u16_at(p.caret));
+        out.push(FIELD);
+        for (idx, &(a, b, attr)) in p.spans.iter().enumerate() {
+            if idx > 0 {
+                out.push(';');
+            }
+            let attr = match attr {
+                SpanAttr::Input => 0u8,
+                SpanAttr::Converted => 1u8,
+                SpanAttr::Focused => 2u8,
+            };
+            let _ = write!(out, "{},{},{attr}", u16_at(a), u16_at(b));
+        }
+        let _ = write!(out, "{FIELD}{kind}{FIELD}{selected}{FIELD}");
+        for (idx, item) in items.iter().enumerate() {
+            if idx > 0 {
+                out.push(ITEM);
+            }
+            push_clean(&mut out, item);
+        }
+        let _ = write!(out, "{FIELD}{}", u8::from(undoable));
+        out
     }
 }
 
@@ -506,8 +668,101 @@ mod tests {
             Some(Key::ShiftedLetter('G'))
         );
         assert_eq!(Context::key_of(KEY_SPACE), Some(Key::Space));
+        assert_eq!(Context::key_of(KEY_HALF_SPACE), Some(Key::HalfSpace));
         assert_eq!(Context::key_of(KEY_KANA_VARIANT), Some(Key::KanaVariant));
+        assert_eq!(Context::key_of(KEY_UP), Some(Key::Up));
+        assert_eq!(Context::key_of(KEY_DOWN), Some(Key::Down));
+        assert_eq!(Context::key_of(KEY_DELETE), Some(Key::Delete));
+        assert_eq!(Context::key_of(KEY_TAB), Some(Key::Tab));
+        assert_eq!(Context::key_of(KEY_HOME), Some(Key::Home));
+        assert_eq!(Context::key_of(KEY_END), Some(Key::End));
+        assert_eq!(Context::key_of(KEY_PAGE_UP), Some(Key::PageUp));
+        assert_eq!(Context::key_of(KEY_PAGE_DOWN), Some(Key::PageDown));
+        assert_eq!(
+            Context::key_of(KEY_SHRINK_SEGMENT),
+            Some(Key::ShrinkSegment)
+        );
+        assert_eq!(
+            Context::key_of(KEY_EXTEND_SEGMENT),
+            Some(Key::ExtendSegment)
+        );
+        assert_eq!(Context::key_of(KEY_TO_HIRAGANA), Some(Key::ToHiragana));
+        assert_eq!(Context::key_of(KEY_TO_KATAKANA), Some(Key::ToKatakana));
+        assert_eq!(
+            Context::key_of(KEY_TO_HALF_KATAKANA),
+            Some(Key::ToHalfKatakana)
+        );
+        assert_eq!(Context::key_of(KEY_TO_FULL_ASCII), Some(Key::ToFullAscii));
+        assert_eq!(Context::key_of(KEY_TO_HALF_ASCII), Some(Key::ToHalfAscii));
         assert_eq!(Context::key_of(-100), None);
+    }
+
+    #[test]
+    fn hardware_keyboard_conversion_and_transliteration_keys() {
+        let dict = PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../data/system.dict"
+        ));
+        if !dict.exists() {
+            return;
+        }
+        let dir = std::env::temp_dir().join("sweet-android-test");
+        assert!(init(dict, dir.to_str().unwrap()));
+        let mut c = Context::new();
+        c.session.options.live_conversion = false;
+        c.session.options.suggestions = false;
+
+        // While idle, navigation and transliteration keys pass through to the app.
+        for key in [
+            KEY_UP,
+            KEY_DOWN,
+            KEY_DELETE,
+            KEY_TAB,
+            KEY_HOME,
+            KEY_END,
+            KEY_PAGE_UP,
+            KEY_PAGE_DOWN,
+            KEY_SHRINK_SEGMENT,
+            KEY_EXTEND_SEGMENT,
+            KEY_TO_HIRAGANA,
+            KEY_TO_KATAKANA,
+            KEY_TO_HALF_KATAKANA,
+            KEY_TO_FULL_ASCII,
+            KEY_TO_HALF_ASCII,
+        ] {
+            assert_eq!(c.key(key), None, "idle key {key} should pass through");
+        }
+
+        // F6..F10 transliterate the current reading.
+        for ch in "kanji".chars() {
+            c.key(ch as i32).unwrap();
+        }
+        let kata = c.key(KEY_TO_KATAKANA).unwrap();
+        assert_eq!(kata.split(FIELD).nth(1), Some("カンジ"));
+        let half_kata = c.key(KEY_TO_HALF_KATAKANA).unwrap();
+        assert_eq!(half_kata.split(FIELD).nth(1), Some("ｶﾝｼﾞ"));
+        let full_ascii = c.key(KEY_TO_FULL_ASCII).unwrap();
+        assert_eq!(full_ascii.split(FIELD).nth(1), Some("ｋａｎｊｉ"));
+        let half_ascii = c.key(KEY_TO_HALF_ASCII).unwrap();
+        assert_eq!(half_ascii.split(FIELD).nth(1), Some("kanji"));
+        let hira = c.key(KEY_TO_HIRAGANA).unwrap();
+        assert_eq!(hira.split(FIELD).nth(1), Some("かんじ"));
+        let done = c.key(KEY_ENTER).unwrap();
+        assert_eq!(done.split(FIELD).next(), Some("かんじ"));
+
+        // Down / Up navigate conversion candidates.
+        for ch in "kanji".chars() {
+            c.key(ch as i32).unwrap();
+        }
+        let first = c.key(KEY_SPACE).unwrap();
+        let first_sel: usize = first.split(FIELD).nth(5).unwrap().parse().unwrap();
+        let second = c.key(KEY_DOWN).unwrap();
+        let second_sel: usize = second.split(FIELD).nth(5).unwrap().parse().unwrap();
+        assert_ne!(first_sel, second_sel);
+        let back = c.key(KEY_UP).unwrap();
+        let back_sel: usize = back.split(FIELD).nth(5).unwrap().parse().unwrap();
+        assert_eq!(back_sel, first_sel);
+        c.key(KEY_ESCAPE).unwrap();
     }
 
     #[test]
@@ -524,6 +779,14 @@ mod tests {
         let mut c = Context::new();
         c.session.options.live_conversion = false;
         c.session.options.suggestions = false;
+        c.session.options.halfwidth_space = false;
+        let idle_space = c.key(KEY_SPACE).unwrap();
+        assert_eq!(idle_space.split(FIELD).next(), Some("\u{3000}"));
+        let shifted_space = c.key(KEY_HALF_SPACE).unwrap();
+        assert_eq!(shifted_space.split(FIELD).next(), Some(" "));
+        c.session.options.halfwidth_space = true;
+        let idle_space = c.key(KEY_SPACE).unwrap();
+        assert_eq!(idle_space.split(FIELD).next(), Some(" "));
         assert_eq!(c.key(KEY_KANA_VARIANT), None);
         for kana in "かつはう".chars() {
             c.key(kana as i32).unwrap();
@@ -552,6 +815,16 @@ mod tests {
         assert_eq!(c.key(KEY_KANA_VARIANT), None);
         let state = c.key(KEY_ENTER).unwrap();
         assert_eq!(state.split(FIELD).next(), Some(fields[1]));
+
+        c.session.options.suggestions = true;
+        c.set_left_context("シオン");
+        for kana in "なかぐろ".chars() {
+            c.key(kana as i32).unwrap();
+        }
+        let state = c.snapshot();
+        let items = state.split(FIELD).nth(6).unwrap();
+        let halfwidth_dot = items.split(ITEM).position(|item| item == "･").unwrap();
+        assert_eq!(c.select(halfwidth_dot).split(FIELD).next(), Some("･"));
     }
 
     #[test]

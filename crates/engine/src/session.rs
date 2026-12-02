@@ -14,7 +14,7 @@ mod url;
 
 use conversion::{Converting, SegState};
 use live::{LiveConversion, LiveTypo};
-pub use options::Options;
+pub use options::{AnimationSpeed, Options};
 
 const MIN_KANA_TYPO_KEYS: usize = 8;
 const KANA_TYPO_MARGIN: i32 = 3200;
@@ -27,6 +27,8 @@ pub enum Key {
     /// A letter typed with Shift held, which starts a temporary English word.
     ShiftedLetter(char),
     Space,
+    /// Commits active text and inserts an ASCII space.
+    HalfSpace,
     Enter,
     Backspace,
     Delete,
@@ -121,6 +123,9 @@ struct Composing {
     live_typo: Option<LiveTypo>,
     suggestions: Vec<String>,
     typo_suggestion: Option<crate::typo::Correction>,
+    /// Keys of this composition were typed while restricted, so it stays
+    /// restricted until it ends even if private mode is turned off.
+    private: bool,
 }
 
 impl Composing {
@@ -305,8 +310,10 @@ impl Composing {
         // Once the caret splits the composition, the raw keys may be out of order.
         if !self.before.is_empty()
             || !self.after.is_empty()
-            || !(5..=64).contains(&self.raw.len())
-            || !self.raw.bytes().all(|b| b.is_ascii_lowercase() || matches!(b, b'-' | b'\''))
+            || !(5..=96).contains(&self.raw.len())
+            || !self.raw.bytes().all(|b| {
+                b.is_ascii_lowercase() || matches!(b, b'-' | b'\'' | b',' | b'.' | b'?' | b'!')
+            })
             || romaji::to_hiragana(&self.raw) != reading
         {
             return None;
@@ -377,6 +384,8 @@ pub struct Session {
     /// The text field is private (a password, a private browser window):
     /// nothing typed there is learned. Set by the frontend.
     pub private: bool,
+    /// Set by frontends after opt-in and a positive field privacy check.
+    pub capture_feedback: bool,
     /// Text before the composition (for context-aware conversion).
     left_context: String,
     /// The last commit, while the next key may still take it back.
@@ -385,6 +394,11 @@ pub struct Session {
     undo: Option<String>,
     /// A commit just reported (see [`Session::take_report`]).
     report: Option<crate::reports::Report>,
+    /// First-candidate text captured after a pick changed the selection.
+    /// `Some(None)` means the pick explicitly cleared it.
+    pending_original: Option<Option<String>>,
+    /// Feedback eligibility captured after a pick changed the selection.
+    pending_feedback_eligible: Option<bool>,
     simeji_request: Option<u64>,
 }
 
@@ -394,6 +408,11 @@ struct LastCommit {
     kana: String,
     raw: String,
     literal: bool,
+    reportable: bool,
+    /// The composition was typed under restriction (see `Composing::private`).
+    private: bool,
+    feedback_eligible: bool,
+    original_candidate: Option<String>,
 }
 
 impl Default for Session {
@@ -411,16 +430,33 @@ impl Session {
             page_size: 9,
             options: Options::default(),
             private: false,
+            capture_feedback: false,
             left_context: String::new(),
             last_commit: None,
             undo: None,
             report: None,
+            pending_original: None,
+            pending_feedback_eligible: None,
             simeji_request: None,
         }
     }
 
     pub fn is_active(&self) -> bool {
         !self.comp.is_empty() || self.conv.is_some()
+    }
+
+    /// Whether nothing typed may be learned, reported or sent anywhere: a
+    /// password/private field, or the user's private mode.
+    fn is_restricted(&self) -> bool {
+        self.private || self.options.private_mode || self.comp.private
+    }
+
+    /// Marks the active composition as restricted while keys are typed
+    /// under restriction.
+    fn note_restriction(&mut self) {
+        if (self.private || self.options.private_mode) && self.is_active() {
+            self.comp.private = true;
+        }
     }
 
     /// Whether a conversion (Space) is in progress, as opposed to typing.
@@ -472,11 +508,38 @@ impl Session {
         self.report = None;
     }
 
-    /// Commit whatever is shown (used when focus is lost).
-    pub fn commit_all(&mut self) {
-        let text = self.preedit().text;
+    /// Commits the composition as Enter would, or the conversion as shown
+    /// (used when focus is lost or the IME is turned off). Pending romaji
+    /// resolves to kana instead of staying as typed ("にほn" -> "にほん").
+    /// Without a converter, the reading is committed without converting the
+    /// resolved kana again.
+    pub fn commit_all(&mut self, conv: Option<&Converter>) {
+        let text = if self.conv.is_some() {
+            self.preedit().text
+        } else {
+            self.enter_text(conv)
+        };
         self.commit.push_str(&text);
         self.reset();
+    }
+
+    /// What Enter commits while composing: exactly what is shown, unless
+    /// pending romaji resolves to more kana, which is converted again.
+    fn enter_text(&self, conv: Option<&Converter>) -> String {
+        let kana = self.comp.live_kana();
+        match &self.comp.live {
+            Some(live)
+                if self.comp.live_english
+                    || self.comp.live_pending
+                    || self.comp.live_composer().pending().is_empty() =>
+            {
+                live.surface.clone()
+            }
+            Some(_) => conv
+                .and_then(|conv| conv.convert(&kana, &[], 1).first().map(|r| r.surface()))
+                .unwrap_or(kana),
+            None => kana,
+        }
     }
 
     pub fn preedit(&self) -> Preedit {
@@ -511,6 +574,16 @@ impl Session {
             vec![(0, text.len(), SpanAttr::Input)]
         };
         Preedit { text, caret, spans }
+    }
+
+    /// Kind of candidate list currently open, without cloning the candidates.
+    pub fn candidate_list_kind(&self) -> Option<ListKind> {
+        match self.conv.as_ref() {
+            None if self.comp.suggestions.is_empty() => None,
+            None => Some(ListKind::Suggestion),
+            Some(cv) if !cv.window => None,
+            Some(_) => Some(ListKind::Conversion),
+        }
     }
 
     pub fn candidates(&self) -> Option<CandidateList> {
@@ -549,6 +622,9 @@ impl Session {
                     self.learn_selected_typo(conv, &text);
                     self.commit.push_str(&text);
                     self.reset();
+                    // A prediction/suggestion pick is not a confirmed
+                    // conversion; do not report it as feedback.
+                    self.pending_feedback_eligible = Some(false);
                     true
                 }
                 None => false,
@@ -578,7 +654,7 @@ impl Session {
             .comp
             .typo_suggestion
             .as_ref()
-            .filter(|fix| !self.private && fix.surface == selected)
+            .filter(|fix| !self.is_restricted() && fix.surface == selected)
         {
             conv.learn(&fix.reading, selected);
         }
@@ -587,6 +663,7 @@ impl Session {
     /// Selects candidate `idx` of the focused segment, closes the window and
     /// moves on (committing after the last segment).
     fn choose(&mut self, conv: &Converter, idx: usize) -> bool {
+        let restricted = self.is_restricted();
         let cv = self.conv.as_mut().unwrap();
         let s = &mut cv.segs[cv.focus];
         if idx >= s.cands.len() {
@@ -594,6 +671,22 @@ impl Session {
         }
         s.selected = idx;
         cv.window = false;
+        // The pick has changed the selection, so the first-candidate snapshot
+        // taken before this call is stale. Capture it now, while the
+        // conversion still exists, for the commit this call is about to make.
+        let predicted = cv
+            .segs
+            .iter()
+            .any(|seg| seg.predicted || seg.cloud.contains(&seg.selected));
+        self.pending_original = Some(
+            (self.capture_feedback
+                && !restricted
+                && !predicted
+                && cv.segs.iter().any(|seg| seg.selected != 0))
+            .then(|| cv.segs.iter().map(|seg| seg.cands[0].as_str()).collect()),
+        );
+        self.pending_feedback_eligible =
+            Some(self.capture_feedback && !restricted && !predicted);
         if cv.focus + 1 < cv.segs.len() {
             cv.focus += 1;
         } else {
@@ -641,14 +734,33 @@ impl Session {
     pub fn reportable_commit(&self) -> Option<&str> {
         self.last_commit
             .as_ref()
-            .filter(|last| !self.private && !self.is_active() && !last.kana.is_empty())
+            .filter(|last| last.reportable && !self.is_restricted() && !self.is_active())
             .map(|last| last.text.as_str())
     }
 
     /// The commit that [`Key::ReportCommit`] reported, for the frontend to
     /// store (see [`crate::reports::add`]).
     pub fn take_report(&mut self) -> Option<crate::reports::Report> {
-        self.report.take()
+        self.report.take().filter(|_| !self.is_restricted())
+    }
+
+    /// Prevents the frontend from reporting the last commit when the host
+    /// identifies a sensitive field or its privacy check fails.
+    pub fn suppress_commit_report(&mut self) {
+        if let Some(last) = &mut self.last_commit {
+            last.reportable = false;
+        }
+        self.report = None;
+    }
+
+    /// A confirmed Japanese conversion, with the original first candidate
+    /// when the user chose an alternative.
+    pub fn conversion_feedback(&self, committed: &str) -> Option<(&str, &str, Option<&str>)> {
+        let last = self.last_commit.as_ref()?;
+        (self.capture_feedback && last.feedback_eligible && last.reportable && !last.literal
+            && last.text == committed
+            && (last.text != last.kana || last.original_candidate.is_some()))
+        .then_some((&last.kana, &last.text, last.original_candidate.as_deref()))
     }
 
     /// Text to remove before the caret: the commit that
@@ -660,6 +772,7 @@ impl Session {
 
     /// Handles a key. Returns whether the key was consumed.
     pub fn handle(&mut self, conv: &Converter, key: Key) -> bool {
+        self.note_restriction();
         if !matches!(key, Key::Space | Key::Up | Key::Down | Key::Tab | Key::PageUp | Key::PageDown) {
             self.cancel_simeji();
         }
@@ -676,6 +789,8 @@ impl Session {
         if key == Key::UndoCommit {
             let Some(last) = last.filter(|_| self.options.undo_commit && !self.is_active()) else { return false };
             self.comp = Composing::default();
+            // The restored reading keeps the restriction it was typed under.
+            self.comp.private = last.private;
             if !last.literal && romaji::to_hiragana(&last.raw) == last.kana {
                 for c in last.raw.chars() {
                     self.comp.composer.push(c);
@@ -691,34 +806,94 @@ impl Session {
             self.refresh(conv);
             return true;
         }
+        if self.conv.is_none()
+            && matches!(
+                key,
+                Key::Backspace
+                    | Key::Delete
+                    | Key::Left
+                    | Key::Right
+                    | Key::Home
+                    | Key::End
+                    | Key::Escape
+                    | Key::KanaVariant
+            )
+        {
+            return self.handle_key(conv, key);
+        }
         let before = self.commit_state();
         let consumed = self.handle_key(conv, key);
         self.remember_commit(before);
+        // The key may have committed the old composition and started a new one.
+        self.note_restriction();
         consumed
     }
 
-    fn commit_state(&self) -> (String, String, bool, usize) {
+    fn commit_state(&self) -> (String, String, bool, usize, Option<String>, bool, bool) {
+        let predicted = self.conv.as_ref().is_some_and(|cv| {
+            cv.segs
+                .iter()
+                .any(|seg| seg.predicted || seg.cloud.contains(&seg.selected))
+        });
+        let original_candidate = self.conv.as_ref().filter(|cv| {
+            self.capture_feedback
+                && !self.is_restricted()
+                && !cv.segs.iter().any(|seg| seg.predicted || seg.cloud.contains(&seg.selected))
+                && cv.segs.iter().any(|seg| seg.selected != 0)
+        }).map(|cv| cv.segs.iter().map(|seg| seg.cands[0].as_str()).collect());
         (
-            self.comp.kana(),
+            // A live typo correction commits the corrected reading, so use
+            // that reading for feedback rather than the raw composition.
+            self.comp.live_kana(),
             self.comp.raw.clone(),
             self.comp.literal,
             self.commit.len(),
+            original_candidate,
+            self.capture_feedback && !self.is_restricted() && !predicted,
+            // Committing ends the composition, and with it its restriction.
+            self.is_restricted(),
         )
     }
 
-    fn remember_commit(&mut self, (kana, raw, literal, commit_start): (String, String, bool, usize)) {
+    fn remember_commit(
+        &mut self,
+        (kana, raw, literal, commit_start, mut original_candidate, state_eligible, restricted): (
+            String,
+            String,
+            bool,
+            usize,
+            Option<String>,
+            bool,
+            bool,
+        ),
+    ) {
+        // A click or number-key pick captured the first candidates and the
+        // final eligibility after changing the selection; it supersedes the
+        // pre-key snapshot. `Some(None)` explicitly clears an earlier value.
+        if let Some(pending) = self.pending_original.take() {
+            original_candidate = pending;
+        }
+        let feedback_eligible = self
+            .pending_feedback_eligible
+            .take()
+            .unwrap_or(state_eligible);
         if self.commit.len() > commit_start && !self.is_active() && !kana.is_empty() {
             self.last_commit = Some(LastCommit {
                 text: self.commit[commit_start..].to_string(),
                 kana,
                 raw,
                 literal,
+                reportable: !restricted,
+                private: restricted,
+                feedback_eligible,
+                original_candidate,
             });
         }
     }
 
     fn handle_key(&mut self, conv: &Converter, key: Key) -> bool {
         let commit_start = self.commit.len();
+        let half_space = key == Key::HalfSpace;
         let key = if let Key::ShiftedLetter(ch) = key {
             if !self.comp.literal {
                 if self.conv.is_some() {
@@ -729,6 +904,8 @@ impl Session {
                 self.comp.literal = true;
             }
             Key::Char(ch)
+        } else if half_space {
+            Key::Enter
         } else {
             key
         };
@@ -737,18 +914,22 @@ impl Session {
         } else {
             self.handle_composing(conv, key)
         };
+        if half_space {
+            self.commit.push(' ');
+        }
         // A single key can commit the previous text and begin a new reading
         // (for example when Shift-started English gives way to Japanese).
         if self.is_active() && self.commit.len() > commit_start {
             self.left_context.push_str(&self.commit[commit_start..]);
         }
         self.refresh(conv);
-        consumed
+        consumed || half_space
     }
 
     /// Keeps a dedicated symbol key in an active URL or bundled spelling.
     /// The frontend handles other symbols as usual.
     pub fn handle_symbol(&mut self, conv: &Converter, ch: char) -> bool {
+        self.note_restriction();
         self.cancel_simeji();
         let c = &self.comp;
         if self.conv.is_some() {
@@ -872,7 +1053,10 @@ impl Session {
         let word = &text[..end];
         self.commit
             .push_str(english::canonical_spelling(word).unwrap_or(word));
+        // The rest stays in the composition, with its restriction.
+        let private = self.comp.private;
         self.comp = Composing::default();
+        self.comp.private = private && end < text.len();
         for ch in text[end..].chars() {
             self.comp.composer.push(ch);
             self.comp.raw.push(ch);
@@ -900,6 +1084,12 @@ impl Session {
                     && (matches!(c, ':' | '.' | 'a'..='z')
                         || (c.is_ascii_digit() && self.comp.raw.contains(':')))
                     && url::recognizes(&self.comp.raw)
+                    // A bare domain spelled only in romaji ("desu.me" for
+                    // です。め) is more likely Japanese text, so it also needs
+                    // letters that did not become kana. A scheme, port, or
+                    // email address is evidence enough.
+                    && (self.comp.raw.contains([':', '@'])
+                        || self.comp.composer.kana().bytes().any(|b| b.is_ascii_alphabetic()))
                 {
                     self.comp.before = std::mem::take(&mut self.comp.raw);
                     self.comp.composer.clear();
@@ -908,7 +1098,11 @@ impl Session {
                 true
             }
             Key::Space if empty => {
-                self.commit.push('\u{3000}');
+                self.commit.push(if self.options.halfwidth_space {
+                    ' '
+                } else {
+                    '\u{3000}'
+                });
                 true
             }
             _ if empty => false,
@@ -918,36 +1112,17 @@ impl Session {
                 self.handle_composing(conv, key)
             }
             Key::Space if self.comp.literal => {
-                self.commit_all();
+                self.commit_all(Some(conv));
                 self.commit.push(' ');
                 true
             }
             Key::Down if self.comp.literal => false,
-            Key::Space if self.comp.live_typo.is_some() => {
-                // Restore the original keys before a subsequent conversion.
-                self.comp.live_off = true;
-                self.comp.refined = None;
-                true
-            }
             Key::Space | Key::Down => {
                 self.start_conversion(conv);
                 true
             }
             Key::Enter => {
-                let kana = self.comp.live_kana();
-                let text = match &self.comp.live {
-                    // Commit exactly what is shown.
-                    Some(live)
-                        if self.comp.live_english
-                            || self.comp.live_pending
-                            || self.comp.live_composer().pending().is_empty() =>
-                    {
-                        live.surface.clone()
-                    }
-                    // Pending romaji resolves to more kana: convert again.
-                    Some(_) => conv.convert(&kana, &[], 1).first().map(|r| r.surface()).unwrap_or(kana),
-                    None => kana,
-                };
+                let text = self.enter_text(Some(conv));
                 self.commit.push_str(&text);
                 self.reset();
                 true
@@ -1070,6 +1245,9 @@ mod tests {
         assert!(session.simeji_conversion_reading(Key::Space).is_none());
         session.private = false;
         assert_eq!(session.simeji_conversion_reading(Key::Space).as_deref(), Some("えがお"));
+        session.options.private_mode = true;
+        assert!(session.simeji_conversion_reading(Key::Space).is_none());
+        session.options.private_mode = false;
         assert!(session.simeji_conversion_reading(Key::Tab).is_none());
         assert!(session.handle(&conv, Key::Space));
         assert!(session.simeji_conversion_reading(Key::Space).is_none());

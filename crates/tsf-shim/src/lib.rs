@@ -19,7 +19,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::{
-    CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_POINTER, HINSTANCE, HMODULE, MAX_PATH, S_FALSE, S_OK,
+    CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_POINTER, E_UNEXPECTED, HINSTANCE, HMODULE,
+    MAX_PATH, S_FALSE, S_OK,
 };
 use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl};
 use windows::Win32::System::LibraryLoader::{DisableThreadLibraryCalls, GetModuleFileNameW};
@@ -42,11 +43,20 @@ pub(crate) fn dll_path() -> PathBuf {
 }
 
 pub(crate) fn lock_module(lock: bool) {
-    if lock {
-        LOCKS.fetch_add(1, Ordering::SeqCst);
-    } else {
-        LOCKS.fetch_sub(1, Ordering::SeqCst);
-    }
+    // Keep the count from going negative when LockServer calls are unbalanced.
+    let _ = LOCKS.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+        Some(if lock {
+            n.saturating_add(1)
+        } else {
+            n.saturating_sub(1)
+        })
+    });
+}
+
+/// Runs `f`, turning panics into `fallback`, for entry points that return a
+/// raw `HRESULT` instead of `Result`.
+pub(crate) fn guard_hr(f: impl FnOnce() -> HRESULT, fallback: HRESULT) -> HRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(fallback)
 }
 
 /// Runs `f`, turning panics into `E_UNEXPECTED` so they never unwind into
@@ -77,12 +87,14 @@ impl IClassFactory_Impl for ClassFactory_Impl {
         if ppv.is_null() {
             return Err(E_POINTER.into());
         }
-        unsafe { *ppv = std::ptr::null_mut() };
-        if outer.is_some() {
-            return Err(CLASS_E_NOAGGREGATION.into());
-        }
-        let unk: IUnknown = shim::Shim::new().into();
-        unsafe { unk.query(riid, ppv).ok() }
+        crate::guard(|| {
+            unsafe { *ppv = std::ptr::null_mut() };
+            if outer.is_some() {
+                return Err(CLASS_E_NOAGGREGATION.into());
+            }
+            let unk: IUnknown = shim::Shim::new().into();
+            unsafe { unk.query(riid, ppv).ok() }
+        })
     }
 
     fn LockServer(&self, lock: BOOL) -> Result<()> {
@@ -96,39 +108,52 @@ unsafe extern "system" fn DllGetClassObject(rclsid: *const GUID, riid: *const GU
     if ppv.is_null() || rclsid.is_null() {
         return E_POINTER;
     }
-    unsafe {
-        *ppv = std::ptr::null_mut();
-        if *rclsid != CLSID_SWEET_IME {
-            return CLASS_E_CLASSNOTAVAILABLE;
-        }
-        let factory: IClassFactory = ClassFactory.into();
-        factory.query(riid, ppv)
-    }
+    guard_hr(
+        || unsafe {
+            *ppv = std::ptr::null_mut();
+            if *rclsid != CLSID_SWEET_IME {
+                return CLASS_E_CLASSNOTAVAILABLE;
+            }
+            let factory: IClassFactory = ClassFactory.into();
+            factory.query(riid, ppv)
+        },
+        E_UNEXPECTED,
+    )
 }
 
 #[unsafe(no_mangle)]
 extern "system" fn DllCanUnloadNow() -> HRESULT {
-    // Loaded cores stay loaded; only this DLL's own objects count.
-    if LOCKS.load(Ordering::SeqCst) == 0 { S_OK } else { S_FALSE }
+    // Keep the core registry for the lifetime of the process once used.
+    if LOCKS.load(Ordering::SeqCst) == 0 && !shim::has_loaded_core() {
+        S_OK
+    } else {
+        S_FALSE
+    }
 }
 
 #[unsafe(no_mangle)]
 extern "system" fn DllRegisterServer() -> HRESULT {
-    match register::register() {
-        Ok(()) => S_OK,
-        Err(e) => {
-            let _ = register::unregister();
-            e.code()
-        }
-    }
+    guard_hr(
+        || match register::register() {
+            Ok(()) => S_OK,
+            Err(e) => {
+                let _ = register::unregister();
+                e.code()
+            }
+        },
+        E_UNEXPECTED,
+    )
 }
 
 #[unsafe(no_mangle)]
 extern "system" fn DllUnregisterServer() -> HRESULT {
-    match register::unregister() {
-        Ok(()) => S_OK,
-        Err(e) => e.code(),
-    }
+    guard_hr(
+        || match register::unregister() {
+            Ok(()) => S_OK,
+            Err(e) => e.code(),
+        },
+        E_UNEXPECTED,
+    )
 }
 
 /// Writes the file name of the core loaded most recently into `buf`

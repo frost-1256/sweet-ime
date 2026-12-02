@@ -1,8 +1,65 @@
 //! GPT-2 forward pass with a KV cache, loading HF safetensors (F32/BF16/F16).
 
-use crate::kernels::matmul;
+use std::sync::Mutex;
 
+use crate::kernels::{
+    GROUP, Q8Matrix, QuantizedRows, attention_row_f32, log_normalizer_f32, matmul_q8_prequantized,
+};
+
+mod gguf;
+mod q8cache;
 mod weights;
+
+#[derive(Default)]
+struct ForwardScratch {
+    x: Vec<f32>,
+    qkv: Vec<f32>,
+    att: Vec<f32>,
+    ff: Vec<f32>,
+    scores: Vec<f32>,
+    logits: Vec<f32>,
+    act: QuantizedRows,
+    anc_data: Vec<usize>,
+    anc_ranges: Vec<(usize, usize)>,
+}
+
+impl ForwardScratch {
+    fn trim(&mut self, e: usize, vsz: usize) {
+        let trim_buf = |buf: &mut Vec<f32>, cap: usize| {
+            if buf.capacity() > cap {
+                buf.clear();
+                buf.shrink_to(cap);
+            }
+        };
+        let row_cap = 128 * e;
+        trim_buf(&mut self.x, row_cap);
+        trim_buf(&mut self.att, row_cap);
+        trim_buf(&mut self.qkv, 128 * 3 * e);
+        trim_buf(&mut self.ff, 128 * 4 * e);
+        trim_buf(&mut self.logits, 128 * vsz);
+        if e == 0 {
+            self.act.trim(0, 0);
+        } else {
+            self.act.trim(128 * 4 * e, 128 * (4 * e / GROUP).max(1));
+        }
+        if self.anc_data.capacity() > 4096 {
+            self.anc_data.clear();
+            self.anc_data.shrink_to(4096);
+        }
+    }
+}
+
+/// Keep initialized scratch between calls with differently sized batches.
+fn scratch_prefix(buffer: &mut Vec<f32>, len: usize) -> &mut [f32] {
+    if buffer.len() < len {
+        buffer.resize(len, 0.0);
+    }
+    &mut buffer[..len]
+}
+
+/// Shared single-slot scratch buffer: avoids retaining one multi-megabyte
+/// scratch buffer per Rayon worker thread in long-running IME processes.
+static FORWARD_SCRATCH: Mutex<Option<ForwardScratch>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
@@ -36,15 +93,11 @@ struct Layer {
 struct LayerView<'a> {
     ln1_w: &'a [f32],
     ln1_b: &'a [f32],
-    attn_w: &'a [f32],
     attn_b: &'a [f32],
-    proj_w: &'a [f32],
     proj_b: &'a [f32],
     ln2_w: &'a [f32],
     ln2_b: &'a [f32],
-    fc_w: &'a [f32],
     fc_b: &'a [f32],
-    fc2_w: &'a [f32],
     fc2_b: &'a [f32],
 }
 
@@ -69,13 +122,22 @@ impl Store {
     }
 }
 
+struct Q8Layer {
+    attn_w: Q8Matrix,
+    proj_w: Q8Matrix,
+    fc_w: Q8Matrix,
+    fc2_w: Q8Matrix,
+}
+
 pub struct Model {
     pub cfg: Config,
     store: Store,
     wte: R,   // [V, E]
     wte_t: R, // [E, V] for the LM head
-    wpe: R,   // [P, E]
+    wte_t_q8: Q8Matrix,
+    wpe: R, // [P, E]
     layers: Vec<Layer>,
+    q8_layers: Vec<Q8Layer>,
     lnf_w: R,
     lnf_b: R,
 }
@@ -97,60 +159,91 @@ impl KvCache {
         }
         self.len = len.min(self.len);
     }
-}
 
-fn add_bias(y: &mut [f32], b: &[f32]) {
-    for row in y.chunks_exact_mut(b.len()) {
-        for (v, bb) in row.iter_mut().zip(b) {
-            *v += bb;
+    pub(crate) fn trim_to(&mut self, max_elems: usize) {
+        for buf in self.k.iter_mut().chain(self.v.iter_mut()) {
+            let cap = max_elems.max(buf.len());
+            if buf.capacity() > cap * 2 {
+                buf.shrink_to(cap);
+            }
         }
     }
 }
 
-fn layer_norm(x: &[f32], w: &[f32], b: &[f32], eps: f32, out: &mut [f32]) {
-    let e = w.len();
-    for (xr, or) in x.chunks_exact(e).zip(out.chunks_exact_mut(e)) {
-        let mean = xr.iter().sum::<f32>() / e as f32;
-        let var = xr.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / e as f32;
-        let inv = 1.0 / (var + eps).sqrt();
-        for i in 0..e {
-            or[i] = (xr[i] - mean) * inv * w[i] + b[i];
-        }
-    }
-}
-
+#[cfg(test)]
 fn gelu_new(v: &mut [f32]) {
-    if v.len() >= 16_384 {
-        use rayon::prelude::*;
-        crate::kernels::pool().install(|| v.par_chunks_mut(4096).for_each(gelu_chunk));
-    } else {
-        gelu_chunk(v);
-    }
-}
-
-fn gelu_chunk(v: &mut [f32]) {
-    // (1 + tanh(z)) / 2 = 1 / (1 + exp(-2z)).
-    const C: f32 = -1.595_769_2; // -2 * sqrt(2/pi)
-    for x in v {
-        let exponent = C * (*x + 0.044715 * *x * *x * *x);
-        *x /= 1.0 + exponent.exp();
-    }
+    crate::kernels::gelu_f32(v);
 }
 
 impl Model {
+    /// Shapes `(k, n)` of the quantized matrices, in the order `quantize`
+    /// returns them: the LM head, then the attention, projection and two
+    /// feed-forward matrices of each layer.
+    fn q8_shapes(cfg: &Config) -> Vec<(usize, usize)> {
+        let e = cfg.n_embd;
+        let mut shapes = vec![(e, cfg.vocab_size)];
+        for _ in 0..cfg.n_layer {
+            shapes.extend([(e, 3 * e), (e, e), (e, 4 * e), (4 * e, e)]);
+        }
+        shapes
+    }
+
+    fn quantize(cfg: &Config, d: &[f32], wte_t: &R, layers: &[Layer]) -> Vec<Q8Matrix> {
+        let ranges = std::iter::once(wte_t)
+            .chain(layers.iter().flat_map(|l| [&l.attn_w, &l.proj_w, &l.fc_w, &l.fc2_w]));
+        ranges
+            .zip(Self::q8_shapes(cfg))
+            .map(|(r, (k, n))| Q8Matrix::from_f32(&d[r.clone()], k, n))
+            .collect()
+    }
+
+    fn build_q8(
+        cfg: Config,
+        store: Store,
+        wte: R,
+        wte_t: R,
+        wpe: R,
+        layers: Vec<Layer>,
+        lnf_w: R,
+        lnf_b: R,
+        q8: Option<Vec<Q8Matrix>>,
+    ) -> Self {
+        let q8 = q8.unwrap_or_else(|| Self::quantize(&cfg, store.data(), &wte_t, &layers));
+        let mut q8 = q8.into_iter();
+        let mut next = || q8.next().expect("one quantized matrix per shape");
+        let wte_t_q8 = next();
+        let q8_layers: Vec<Q8Layer> = layers
+            .iter()
+            .map(|_| Q8Layer {
+                attn_w: next(),
+                proj_w: next(),
+                fc_w: next(),
+                fc2_w: next(),
+            })
+            .collect();
+        Self {
+            cfg,
+            store,
+            wte,
+            wte_t,
+            wte_t_q8,
+            wpe,
+            layers,
+            q8_layers,
+            lnf_w,
+            lnf_b,
+        }
+    }
+
     fn view<'a>(&'a self, d: &'a [f32], l: &Layer) -> LayerView<'a> {
         LayerView {
             ln1_w: &d[l.ln1_w.clone()],
             ln1_b: &d[l.ln1_b.clone()],
-            attn_w: &d[l.attn_w.clone()],
             attn_b: &d[l.attn_b.clone()],
-            proj_w: &d[l.proj_w.clone()],
             proj_b: &d[l.proj_b.clone()],
             ln2_w: &d[l.ln2_w.clone()],
             ln2_b: &d[l.ln2_b.clone()],
-            fc_w: &d[l.fc_w.clone()],
             fc_b: &d[l.fc_b.clone()],
-            fc2_w: &d[l.fc2_w.clone()],
             fc2_b: &d[l.fc2_b.clone()],
         }
     }
@@ -162,8 +255,28 @@ impl Model {
     /// Runs `tokens` after the cached prefix and appends them to the cache.
     /// Returns logits for every position (`want_all`) or only the last one.
     pub fn forward(&self, tokens: &[u32], cache: &mut KvCache, want_all: bool) -> Vec<f32> {
-        let parents: Vec<Option<usize>> = (0..tokens.len()).map(|i| i.checked_sub(1)).collect();
-        self.forward_impl(tokens, &parents, cache, true, if want_all { 0 } else { tokens.len() - 1 })
+        self.forward_with(tokens, cache, want_all, |logits| logits.to_vec())
+    }
+
+    /// Consumes logits directly from the reusable forward scratch buffer.
+    pub(crate) fn forward_with<T: Send>(
+        &self,
+        tokens: &[u32],
+        cache: &mut KvCache,
+        want_all: bool,
+        consume: impl FnOnce(&[f32]) -> T + Send,
+    ) -> T {
+        let from = if want_all { 0 } else { tokens.len().saturating_sub(1) };
+        if crate::kernels::pool().current_thread_index().is_some() {
+            self.forward_impl(tokens, None, cache, tokens.len(), from, consume)
+        } else {
+            let cancel = sweet_engine::cancel::current();
+            crate::kernels::pool().install(|| {
+                in_pool_with(cancel, || {
+                    self.forward_impl(tokens, None, cache, tokens.len(), from, consume)
+                })
+            })
+        }
     }
 
     /// Tree attention: evaluates a whole token trie in one pass. `parents[i]`
@@ -172,128 +285,247 @@ impl Model {
     /// The cache is left unchanged. Returns logits `[tokens.len() - logits_from, V]`
     /// for the nodes from index `logits_from` on.
     pub fn forward_tree(&self, tokens: &[u32], parents: &[Option<usize>], cache: &mut KvCache, logits_from: usize) -> Vec<f32> {
-        // Keep the layer work on the same workers as the matrix products.
-        crate::kernels::pool().install(|| self.forward_impl(tokens, parents, cache, false, logits_from))
+        self.forward_tree_with(tokens, parents, cache, logits_from, |logits| logits.to_vec())
     }
 
-    fn forward_impl(
+    /// Like [`Self::forward_tree`], but borrows the reusable scratch logits
+    /// slice directly inside `f` without allocating a fresh `[rows, V]` buffer.
+    pub(crate) fn forward_tree_with<T: Send>(
         &self,
         tokens: &[u32],
         parents: &[Option<usize>],
         cache: &mut KvCache,
-        append: bool,
         logits_from: usize,
-    ) -> Vec<f32> {
+        f: impl FnOnce(&[f32]) -> T + Send,
+    ) -> T {
+        self.forward_tree_caching_with(tokens, parents, cache, 0, logits_from, f)
+    }
+
+    /// Like [`Self::forward_tree_with`], and also appends the linear prefix
+    /// `tokens[..save_kv_prefix]` to `cache` in the same pass so subsequent
+    /// incremental prompts can reuse its K/V states without recomputing them.
+    pub(crate) fn forward_tree_caching_with<T: Send>(
+        &self,
+        tokens: &[u32],
+        parents: &[Option<usize>],
+        cache: &mut KvCache,
+        save_kv_prefix: usize,
+        logits_from: usize,
+        f: impl FnOnce(&[f32]) -> T + Send,
+    ) -> T {
+        // Keep the layer work on the same workers as the matrix products.
+        let cancel = sweet_engine::cancel::current();
+        crate::kernels::pool().install(|| {
+            in_pool_with(cancel, || {
+                self.forward_impl(tokens, Some(parents), cache, save_kv_prefix, logits_from, f)
+            })
+        })
+    }
+
+    fn forward_impl<T>(
+        &self,
+        tokens: &[u32],
+        parents: Option<&[Option<usize>]>,
+        cache: &mut KvCache,
+        save_kv_prefix: usize,
+        logits_from: usize,
+        consume: impl FnOnce(&[f32]) -> T,
+    ) -> T {
         let Config { n_embd: e, n_head: nh, eps, vocab_size: vsz, .. } = self.cfg;
         let t = tokens.len();
         if t == 0 {
-            return Vec::new();
+            return consume(&[]);
         }
+        let mut cancelled = false;
         let past = cache.len;
         let hd = e / nh;
         let scale = 1.0 / (hd as f32).sqrt();
-        // Ancestor chains (root..=self) within the batch.
-        let mut anc: Vec<Vec<usize>> = Vec::with_capacity(t);
-        for i in 0..t {
-            let mut a = match parents[i] {
-                Some(p) => {
-                    assert!(p < i, "parent must precede child");
-                    anc[p].clone()
-                }
-                None => Vec::new(),
-            };
-            a.push(i);
-            anc.push(a);
-        }
         let d = self.store.data();
         let (wte, wpe) = (&d[self.wte.clone()], &d[self.wpe.clone()]);
-        let mut x = vec![0f32; t * e];
-        for (i, &tok) in tokens.iter().enumerate() {
-            let pos = (past + anc[i].len() - 1).min(self.cfg.n_positions - 1);
-            let te = &wte[tok as usize * e..][..e];
-            let pe = &wpe[pos * e..][..e];
-            for j in 0..e {
-                x[i * e + j] = te[j] + pe[j];
+        let rows = t - logits_from.min(t - 1);
+        // Take scratch out of the shared slot for the duration of this call.
+        let mut scratch = FORWARD_SCRATCH
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_default();
+        let out_val = {
+            let ForwardScratch {
+                x,
+                qkv,
+                att,
+                ff,
+                scores,
+                logits,
+                act,
+                anc_data,
+                anc_ranges,
+            } = &mut scratch;
+            // Flat ancestor chains (root..=self) within the batch.
+            anc_data.clear();
+            anc_ranges.clear();
+            anc_ranges.reserve(t);
+            let mut max_depth = 0usize;
+            for i in 0..t {
+                let mut start = anc_data.len();
+                if let Some(p) = parents.map_or_else(|| i.checked_sub(1), |parents| parents[i]) {
+                    assert!(p < i, "parent must precede child");
+                    let (ps, pe) = anc_ranges[p];
+                    // Extend the previous path in place when its range reaches
+                    // the end of the buffer. Earlier ranges remain valid.
+                    if pe == start {
+                        start = ps;
+                    } else {
+                        anc_data.extend_from_within(ps..pe);
+                    }
+                }
+                anc_data.push(i);
+                let end = anc_data.len();
+                max_depth = max_depth.max(end - start);
+                anc_ranges.push((start, end));
             }
-        }
-        let mut h = vec![0f32; t * e];
-        let mut qkv = vec![0f32; t * 3 * e];
-        let mut att = vec![0f32; t * e];
-        let mut ff = vec![0f32; t * 4 * e];
-        let max_ctx = past + anc.iter().map(|a| a.len()).max().unwrap_or(0);
-        let mut scores = vec![0f32; max_ctx];
-        for (li, lr) in self.layers.iter().enumerate() {
-            let l = self.view(d, lr);
-            layer_norm(&x, &l.ln1_w, &l.ln1_b, eps, &mut h);
-            matmul(&h, &l.attn_w, &mut qkv, t, e, 3 * e, false);
-            add_bias(&mut qkv, &l.attn_b);
-            {
-                let kc = &cache.k[li];
-                let vc = &cache.v[li];
-                for i in 0..t {
-                    let n_ctx = past + anc[i].len();
-                    for hh in 0..nh {
-                        let off = hh * hd;
-                        let q = &qkv[i * 3 * e + off..][..hd];
-                        let mut mx = f32::NEG_INFINITY;
-                        for j in 0..n_ctx {
-                            let k: &[f32] = if j < past {
-                                &kc[j * e + off..][..hd]
-                            } else {
-                                &qkv[anc[i][j - past] * 3 * e + e + off..][..hd]
-                            };
-                            let s = q.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() * scale;
-                            scores[j] = s;
-                            mx = mx.max(s);
+            let max_ctx = past + max_depth;
+            let x = scratch_prefix(x, t * e);
+            let qkv = scratch_prefix(qkv, t * 3 * e);
+            let att = scratch_prefix(att, t * e);
+            let ff = scratch_prefix(ff, t * 4 * e);
+            let scores = scratch_prefix(scores, max_ctx);
+            let logits = scratch_prefix(logits, rows * vsz);
+            for (i, &tok) in tokens.iter().enumerate() {
+                let (as_, ae) = anc_ranges[i];
+                let pos = (past + (ae - as_) - 1).min(self.cfg.n_positions - 1);
+                let te = &wte[tok as usize * e..][..e];
+                let pe = &wpe[pos * e..][..e];
+                let xr = &mut x[i * e..][..e];
+                for j in 0..e {
+                    xr[j] = te[j] + pe[j];
+                }
+            }
+            for (li, (lr, ql)) in self.layers.iter().zip(&self.q8_layers).enumerate() {
+                // Obsolete work stops between layers. The caller discards
+                // the logits and the cache.
+                if sweet_engine::cancel::is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
+                let l = self.view(d, lr);
+                act.quantize_layer_norm(x, l.ln1_w, l.ln1_b, eps, t, e);
+                matmul_q8_prequantized(act, &ql.attn_w, Some(l.attn_b), qkv, t, false);
+                // All rows supply keys and values. In the final layer, only
+                // the rows whose logits are requested need attention output
+                // and the feed-forward network.
+                let start = if li + 1 == self.layers.len() {
+                    t - rows
+                } else {
+                    0
+                };
+                let active = t - start;
+                let att = &mut att[..active * e];
+                {
+                    let kc = &cache.k[li];
+                    let vc = &cache.v[li];
+                    let anc_data_ref: &[usize] = anc_data;
+                    let anc_ranges_ref: &[(usize, usize)] = anc_ranges;
+                    let run_row = |i: usize, att_row: &mut [f32], row_scores: &mut [f32]| {
+                        let (as_, ae) = anc_ranges_ref[i];
+                        attention_row_f32(
+                            qkv,
+                            kc,
+                            vc,
+                            &anc_data_ref[as_..ae],
+                            past,
+                            e,
+                            nh,
+                            hd,
+                            scale,
+                            i,
+                            att_row,
+                            row_scores,
+                        );
+                    };
+                    if active >= 16 {
+                        use rayon::prelude::*;
+                        if max_ctx <= 256 {
+                            att.par_chunks_exact_mut(e)
+                                .enumerate()
+                                .for_each(|(i, att_row)| {
+                                    let mut row_scores = [0f32; 256];
+                                    run_row(start + i, att_row, &mut row_scores[..max_ctx]);
+                                });
+                        } else {
+                            att.par_chunks_exact_mut(e)
+                                .enumerate()
+                                .for_each_init(
+                                    || vec![0f32; max_ctx],
+                                    |row_scores, (i, att_row)| run_row(start + i, att_row, row_scores),
+                                );
                         }
-                        let mut sum = 0.0;
-                        for s in &mut scores[..n_ctx] {
-                            *s = (*s - mx).exp();
-                            sum += *s;
-                        }
-                        let out = &mut att[i * e + off..][..hd];
-                        out.fill(0.0);
-                        let inv_sum = sum.recip();
-                        for j in 0..n_ctx {
-                            let w = scores[j] * inv_sum;
-                            let v: &[f32] = if j < past {
-                                &vc[j * e + off..][..hd]
-                            } else {
-                                &qkv[anc[i][j - past] * 3 * e + 2 * e + off..][..hd]
-                            };
-                            for d in 0..hd {
-                                out[d] += w * v[d];
-                            }
+                    } else {
+                        for (i, att_row) in att.chunks_exact_mut(e).enumerate() {
+                            run_row(start + i, att_row, scores);
                         }
                     }
                 }
-            }
-            if append {
-                for i in 0..t {
-                    cache.k[li].extend_from_slice(&qkv[i * 3 * e + e..i * 3 * e + 2 * e]);
-                    cache.v[li].extend_from_slice(&qkv[i * 3 * e + 2 * e..i * 3 * e + 3 * e]);
+                let save_n = save_kv_prefix.min(t);
+                if save_n > 0 {
+                    cache.k[li].reserve(save_n * e);
+                    cache.v[li].reserve(save_n * e);
+                    for i in 0..save_n {
+                        cache.k[li].extend_from_slice(&qkv[i * 3 * e + e..i * 3 * e + 2 * e]);
+                        cache.v[li].extend_from_slice(&qkv[i * 3 * e + 2 * e..i * 3 * e + 3 * e]);
+                    }
                 }
+                let x = &mut x[start * e..];
+                let ff = &mut ff[..active * 4 * e];
+                act.quantize(att, active, e);
+                matmul_q8_prequantized(act, &ql.proj_w, Some(l.proj_b), x, active, true);
+                act.quantize_layer_norm(x, l.ln2_w, l.ln2_b, eps, active, e);
+                matmul_q8_prequantized(act, &ql.fc_w, Some(l.fc_b), ff, active, false);
+                act.quantize_gelu(ff, active, 4 * e);
+                matmul_q8_prequantized(act, &ql.fc2_w, Some(l.fc2_b), x, active, true);
             }
-            matmul(&att, &l.proj_w, &mut x, t, e, e, true);
-            add_bias(&mut x, &l.proj_b);
-            layer_norm(&x, &l.ln2_w, &l.ln2_b, eps, &mut h);
-            matmul(&h, &l.fc_w, &mut ff, t, e, 4 * e, false);
-            add_bias(&mut ff, &l.fc_b);
-            gelu_new(&mut ff);
-            matmul(&ff, &l.fc2_w, &mut x, t, 4 * e, e, true);
-            add_bias(&mut x, &l.fc2_b);
+            if cancelled {
+                // Earlier layers already appended their K/V rows. Restore the
+                // cache to the state before this call so a retry does not
+                // read those abandoned rows as committed history.
+                for layer in 0..cache.k.len() {
+                    cache.k[layer].truncate(past * e);
+                    cache.v[layer].truncate(past * e);
+                }
+            } else {
+                let src = &x[(t - rows) * e..];
+                act.quantize_layer_norm(src, &d[self.lnf_w.clone()], &d[self.lnf_b.clone()], eps, rows, e);
+                matmul_q8_prequantized(act, &self.wte_t_q8, None, logits, rows, false);
+            }
+            consume(logits)
+        };
+        // Keep steady-state memory bounded after unusually large batches,
+        // and release scratch buffers immediately under memory pressure.
+        if sweet_engine::system_load::state().high_memory {
+            scratch.trim(0, 0);
+        } else {
+            scratch.trim(e, vsz);
         }
-        if append {
-            cache.len = past + t;
+        let mut slot = FORWARD_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(scratch);
         }
-        let rows = t - logits_from.min(t - 1);
-        let src = &x[(t - rows) * e..];
-        let mut hf = vec![0f32; rows * e];
-        layer_norm(src, &d[self.lnf_w.clone()], &d[self.lnf_b.clone()], eps, &mut hf);
-        let mut logits = vec![0f32; rows * vsz];
-        matmul(&hf, &d[self.wte_t.clone()], &mut logits, rows, e, vsz, false);
-        logits
+        let save_n = save_kv_prefix.min(t);
+        if save_n > 0 && !cancelled {
+            cache.len = past + save_n;
+        }
+        out_val
     }
+}
+
+/// Runs `f` on a pool worker with the caller's cancellation flag, or with
+/// none. The worker may be waiting inside other, cancelled work, whose flag
+/// must not apply to `f`.
+pub(crate) fn in_pool_with<T>(
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    f: impl FnOnce() -> T,
+) -> T {
+    sweet_engine::cancel::with_current(cancel, f)
 }
 
 /// log-softmax value of `idx` within `logits`.
@@ -303,16 +535,19 @@ pub fn log_prob(logits: &[f32], idx: usize) -> f32 {
 }
 
 pub(crate) fn log_normalizer(logits: &[f32]) -> (f32, f32) {
-    let mx = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-    let sum: f32 = logits.iter().map(|v| (v - mx).exp()).sum();
-    (mx, sum.ln())
+    log_normalizer_f32(logits)
 }
 
 pub fn argmax(logits: &[f32]) -> usize {
+    let Some(&first) = logits.first() else {
+        return 0;
+    };
     let mut best = 0;
-    for (i, v) in logits.iter().enumerate() {
-        if *v > logits[best] {
+    let mut best_val = first;
+    for (i, &v) in logits.iter().enumerate().skip(1) {
+        if v > best_val {
             best = i;
+            best_val = v;
         }
     }
     best

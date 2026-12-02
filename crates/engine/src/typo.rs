@@ -59,19 +59,21 @@ fn near_stray_letters(b: &[char]) -> Vec<bool> {
             at[j] = true;
         }
     };
-    for (i, &ch) in b.iter().enumerate() {
-        let before = letters(&composer);
-        composer.push(ch);
-        if letters(&composer) > before {
-            mark(i, &mut at);
+    romaji::with_active(|table| {
+        for (i, &ch) in b.iter().enumerate() {
+            let before = letters(&composer);
+            composer.push_with(table, ch);
+            if letters(&composer) > before {
+                mark(i, &mut at);
+            }
         }
-    }
-    let before = letters(&composer);
-    composer.flush();
-    if letters(&composer) > before {
-        mark(b.len() - 1, &mut at);
-        at[b.len()] = true;
-    }
+        let before = letters(&composer);
+        composer.flush_with(table);
+        if letters(&composer) > before {
+            mark(b.len() - 1, &mut at);
+            at[b.len()] = true;
+        }
+    });
     at
 }
 
@@ -80,9 +82,10 @@ fn near_stray_letters(b: &[char]) -> Vec<bool> {
 /// distinct reading. Edits are limited to the keys around letters left
 /// over, if any, or else to the last `window` keys.
 pub fn variants(raw: &str, window: usize) -> Vec<(String, String)> {
-    edits(raw, window, false)
+    let b: Vec<char> = raw.chars().collect();
+    edits_for_chars(&b, window, false)
         .into_iter()
-        .map(|(keys, kana, _)| (keys, kana))
+        .map(|(spec, kana, _)| (spec.materialize(&b), kana))
         .collect()
 }
 
@@ -108,7 +111,7 @@ impl Slip {
     /// leaves another valid word), swapping two the safest.
     fn penalty(self) -> i32 {
         match self {
-            Slip::Extra => EDIT_PENALTY + 500,
+            Slip::Extra => EDIT_PENALTY + 1150,
             Slip::Repeated => EDIT_PENALTY,
             Slip::Swapped => EDIT_PENALTY - 500,
             Slip::Missing | Slip::Neighbour => EDIT_PENALTY,
@@ -117,9 +120,71 @@ impl Slip {
     }
 }
 
-fn edits(raw: &str, window: usize, earlier: bool) -> Vec<(String, String, Slip)> {
-    let b: Vec<char> = raw.chars().collect();
-    let mut at = near_stray_letters(&b);
+/// Keys around suspicious kana byte spans (high-cost nodes/transitions on the
+/// Viterbi best path). Maps each kana byte span back to the romaji key indices
+/// that produced it, padded by a small margin so edits before/after are covered.
+fn near_kana_spans(b: &[char], spans: &[(usize, usize)]) -> Vec<bool> {
+    let mut at = vec![false; b.len() + 1];
+    if spans.is_empty() {
+        return at;
+    }
+    let mut composer = Composer::new();
+    let mut key_kana_pos = Vec::with_capacity(b.len() + 1);
+    key_kana_pos.push(0usize);
+    let total_kana = romaji::with_active(|table| {
+        for &ch in b {
+            composer.push_with(table, ch);
+            key_kana_pos.push(composer.kana().len());
+        }
+        composer.flush_with(table);
+        composer.kana().len()
+    });
+    for &(start, end) in spans {
+        let mut first_key = b.len();
+        let mut last_key = 0usize;
+        for i in 0..b.len() {
+            let k_start = key_kana_pos[i];
+            let k_end = if i + 1 == b.len() {
+                total_kana
+            } else {
+                key_kana_pos[i + 1]
+            };
+            if k_end >= start && k_start <= end {
+                first_key = first_key.min(i);
+                last_key = last_key.max(i);
+            }
+        }
+        if first_key <= last_key {
+            let lo = first_key.saturating_sub(4);
+            let hi = (last_key + 4).min(b.len());
+            for flag in &mut at[lo..=hi] {
+                *flag = true;
+            }
+        }
+    }
+    at
+}
+
+#[derive(Clone, Copy)]
+struct EditSpec {
+    i: usize,
+    edit: [char; 2],
+    edit_len: u8,
+    tail_start: usize,
+}
+
+impl EditSpec {
+    fn materialize(self, b: &[char]) -> String {
+        let mut keys = String::with_capacity(b.len() + 2);
+        keys.extend(&b[..self.i]);
+        keys.extend(&self.edit[..self.edit_len as usize]);
+        keys.extend(&b[self.tail_start..]);
+        keys
+    }
+}
+
+fn edits_for_chars(b: &[char], window: usize, earlier: bool) -> Vec<(EditSpec, String, Slip)> {
+    let mut at = near_stray_letters(b);
     if !at.contains(&true) {
         let from = b.len().saturating_sub(window);
         if earlier {
@@ -128,99 +193,127 @@ fn edits(raw: &str, window: usize, earlier: bool) -> Vec<(String, String, Slip)>
             at[from..].fill(true);
         }
     }
+    edits_at(b, &at)
+}
+
+fn edits_at(b: &[char], at: &[bool]) -> Vec<(EditSpec, String, Slip)> {
     let from = at.iter().position(|&x| x).unwrap_or(b.len());
-    // Keep the pending romaji as well as the kana before each edit, so a
-    // variant only reprocesses the part of the input that could change.
-    let mut composer = Composer::new();
-    for &ch in &b[..from] {
-        composer.push(ch);
+    if from > b.len() {
+        return Vec::new();
     }
-    let mut prefixes = Vec::with_capacity(b.len() - from + 1);
-    for &ch in &b[from..] {
+    romaji::with_active(|table| {
+        // Keep the pending romaji as well as the kana before each edit, so a
+        // variant only reprocesses the part of the input that could change.
+        let mut composer = Composer::new();
+        for &ch in &b[..from] {
+            composer.push_with(table, ch);
+        }
+        let mut prefixes = Vec::with_capacity(b.len() - from + 1);
+        for &ch in &b[from..] {
+            prefixes.push(composer.clone());
+            composer.push_with(table, ch);
+        }
         prefixes.push(composer.clone());
-        composer.push(ch);
-    }
-    prefixes.push(composer.clone());
-    composer.flush();
-    let mut out: Vec<(String, String, Slip)> = Vec::new();
-    let mut seen = HashMap::new();
-    let mut add = |i: usize, edit: &[char], tail: &[char], slip: Slip| {
-        if !at[i] {
-            return;
-        }
-        let mut variant = prefixes[i - from].clone();
-        for &ch in edit.iter().chain(tail) {
-            variant.push(ch);
-        }
-        variant.flush();
-        let kana = variant.kana();
-        if kana.is_empty() || kana == composer.kana() || has_unresolved_romaji(kana) {
-            return;
-        }
-        if let Some(&index) = seen.get(kana) {
-            let (keys, _, previous): &mut (String, String, Slip) = &mut out[index];
-            if slip.penalty() < previous.penalty() {
-                *keys = b[..i].iter().chain(edit).chain(tail).collect();
-                *previous = slip;
+        composer.flush_with(table);
+        let orig_kana = composer.kana();
+        let mut variant = Composer::new();
+        let mut out: Vec<(EditSpec, String, Slip)> = Vec::new();
+        let mut seen = HashMap::new();
+        let mut add = |i: usize, edit: &[char], tail_start: usize, slip: Slip| {
+            if !at[i] {
+                return;
             }
-        } else {
-            seen.insert(kana.to_owned(), out.len());
-            out.push((
-                b[..i].iter().chain(edit).chain(tail).collect(),
-                kana.to_owned(),
-                slip,
-            ));
-        }
-    };
-    // Give a missing n (ん) a chance before the broader search.
-    for i in from..=b.len() {
-        add(i, &['n'], &b[i..], Slip::Missing);
-    }
-    for i in from..b.len() {
-        if !b[i].is_ascii_alphabetic() {
-            continue;
-        }
-        // Extra key.
-        let repeated = b.get(i + 1) == Some(&b[i]);
-        add(
-            i,
-            &[],
-            &b[i + 1..],
-            if repeated {
-                Slip::Repeated
+            let tail = &b[tail_start..];
+            variant.clone_from(&prefixes[i - from]);
+            for &ch in edit.iter().chain(tail) {
+                variant.push_with(table, ch);
+            }
+            variant.flush_with(table);
+            let kana = variant.kana();
+            if kana.is_empty() || kana == orig_kana || has_unresolved_romaji(kana) {
+                return;
+            }
+            let mut edit_buf = ['\0'; 2];
+            for (dst, &src) in edit_buf.iter_mut().zip(edit.iter()) {
+                *dst = src;
+            }
+            let spec = EditSpec {
+                i,
+                edit: edit_buf,
+                edit_len: edit.len() as u8,
+                tail_start,
+            };
+            if let Some(&index) = seen.get(kana) {
+                let (prev_spec, _, previous): &mut (EditSpec, String, Slip) = &mut out[index];
+                if slip.penalty() < previous.penalty() {
+                    *prev_spec = spec;
+                    *previous = slip;
+                }
             } else {
-                Slip::Extra
-            },
-        );
-        // Swapped keys.
-        if i + 1 < b.len() && b[i] != b[i + 1] {
-            add(i, &[b[i + 1], b[i]], &b[i + 2..], Slip::Swapped);
-        }
-        // Neighbouring key.
-        for n in neighbours(b[i]).chars() {
-            add(i, &[n], &b[i + 1..], Slip::Neighbour);
-        }
-    }
-    for i in from..b.len() {
-        let ch = b[i];
-        if "aiueoy".contains(ch) {
-            for onset in "kstmgzdbprfwcjv".chars() {
-                add(i, &[onset], &b[i..], Slip::MissingConsonant);
+                let kana_owned = kana.to_owned();
+                seen.insert(kana_owned.clone(), out.len());
+                out.push((spec, kana_owned, slip));
             }
-        } else if ch.is_ascii_lowercase()
-            && ch != 'n'
-            && ch != b.get(i.wrapping_sub(1)).copied().unwrap_or('\0')
-        {
-            add(i, &[ch], &b[i..], Slip::MissingConsonant);
+        };
+        // Give a missing n (ん) a chance before the broader search.
+        for i in from..=b.len() {
+            add(i, &['n'], i, Slip::Missing);
         }
-    }
-    // Other missing keys: vowels, y (yoon) and h (sh/ch).
-    for i in from..=b.len() {
-        for k in "aiueoyh".chars() {
-            add(i, &[k], &b[i..], Slip::Missing);
+        for i in from..b.len() {
+            if !b[i].is_ascii_alphabetic() {
+                continue;
+            }
+            // Extra key.
+            let repeated = b.get(i + 1) == Some(&b[i]);
+            add(
+                i,
+                &[],
+                i + 1,
+                if repeated {
+                    Slip::Repeated
+                } else {
+                    Slip::Extra
+                },
+            );
+            // Swapped keys.
+            if i + 1 < b.len() && b[i] != b[i + 1] {
+                add(i, &[b[i + 1], b[i]], i + 2, Slip::Swapped);
+            }
+            // Neighbouring key.
+            for n in neighbours(b[i]).chars() {
+                add(i, &[n], i + 1, Slip::Neighbour);
+            }
         }
-    }
-    out
+        for i in from..b.len() {
+            let ch = b[i];
+            if "aiueoy".contains(ch) {
+                for onset in "kstmgzdbprfwcjv".chars() {
+                    add(i, &[onset], i, Slip::MissingConsonant);
+                }
+            } else if ch == 'h' {
+                for onset in ['s', 'c'] {
+                    add(i, &[onset], i, Slip::MissingConsonant);
+                }
+            } else if ch == 's' {
+                add(i, &['t'], i, Slip::MissingConsonant);
+                if ch != b.get(i.wrapping_sub(1)).copied().unwrap_or('\0') {
+                    add(i, &[ch], i, Slip::MissingConsonant);
+                }
+            } else if ch.is_ascii_lowercase()
+                && ch != 'n'
+                && ch != b.get(i.wrapping_sub(1)).copied().unwrap_or('\0')
+            {
+                add(i, &[ch], i, Slip::MissingConsonant);
+            }
+        }
+        // Other missing keys: vowels, y (yoon) and h (sh/ch).
+        for i in from..=b.len() {
+            for k in "aiueoyh".chars() {
+                add(i, &[k], i, Slip::Missing);
+            }
+        }
+        out
+    })
 }
 
 /// A suggested correction of the typed romaji.
@@ -242,53 +335,131 @@ pub fn correct(conv: &Converter, raw: &str, margin: i32, budget: Duration) -> Op
     correct_with_gain(conv, raw, margin, budget).map(|(fix, _)| fix)
 }
 
+/// Whether `kana` contains an unnatural romaji slip sequence such as `んお`
+/// (from typing `nn` before `o`, e.g. `eiganno`) or `っ` before a voiced/nasal/
+/// liquid consonant (e.g. `kare-ddatte` -> `かれーっだって`).
+pub(crate) fn has_unnatural_kana(kana: &str) -> bool {
+    if kana.contains("んお") {
+        return true;
+    }
+    let mut chars = kana.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == 'っ'
+            && let Some(&next) = chars.peek()
+            && "がぎぐげござじずぜぞだぢづでどばびぶべぼなにぬねのまみむめもらりるれろわをん"
+                .contains(next)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn correct_with_gain(
     conv: &Converter,
     raw: &str,
     margin: i32,
     budget: Duration,
 ) -> Option<(Correction, i64)> {
-    let t = Instant::now();
     let typed = romaji::to_hiragana(raw);
+    correct_with_typed(conv, raw, &typed, None, margin, budget)
+}
+
+pub(crate) fn correct_with_spans(
+    conv: &Converter,
+    raw: &str,
+    typed: &str,
+    spans: &[(usize, usize)],
+    margin: i32,
+    budget: Duration,
+) -> Option<(Correction, i64)> {
+    correct_with_typed(conv, raw, typed, Some(spans), margin, budget)
+}
+
+fn correct_with_typed(
+    conv: &Converter,
+    raw: &str,
+    typed: &str,
+    precomputed_spans: Option<&[(usize, usize)]>,
+    margin: i32,
+    budget: Duration,
+) -> Option<(Correction, i64)> {
+    let t = Instant::now();
     if typed.is_empty() {
         return None;
     }
-    const RECENT_KEYS: usize = 12;
-    let variants = edits(raw, RECENT_KEYS, false);
-    let (raw, reading, gain) = conv.score_typos(|cost| {
-        let base = cost(&typed);
-        let mut pick = |variants: Vec<(String, String, Slip)>, minimum_gain| {
-            let mut best = None;
-            let mut best_gain = minimum_gain;
-            for (r, kana, slip) in variants {
-                if t.elapsed() > budget {
-                    break;
-                }
-                // Whole costs: scaling them by length favours fixes that add kana.
-                let gain = i64::from(base) - i64::from(cost(&kana)) - i64::from(slip.penalty());
-                if gain > best_gain {
-                    best_gain = gain;
-                    best = Some((r, kana, gain));
-                }
-            }
-            best
+    const RECENT_KEYS: usize = 16;
+    let unresolved = has_unresolved_romaji(typed);
+    let typed_unnatural = !unresolved && has_unnatural_kana(typed);
+    let raw_chars: Vec<char>;
+    let mut variants = if unresolved {
+        raw_chars = raw.chars().collect();
+        edits_for_chars(&raw_chars, RECENT_KEYS, false)
+    } else if raw.len() <= RECENT_KEYS {
+        // Skip exhaustive variant generation when every step on the best path
+        // is already a common word/transition and the kana has no slip pattern.
+        let empty_spans = match precomputed_spans {
+            Some(spans) => spans.is_empty(),
+            None => !typed_unnatural && conv.suspicious_kana_spans(typed, 3800).is_empty(),
         };
-        let recent = pick(variants, i64::from(margin));
-        if !(RECENT_KEYS + 1..=64).contains(&raw.len())
-            || has_unresolved_romaji(&typed)
-            || t.elapsed() >= budget
-        {
-            return recent;
+        if !typed_unnatural && empty_spans {
+            return None;
         }
-        // Earlier changes need more evidence than edits near the caret.
-        // An incidental late edit should not hide a substantially better
-        // repair near the start.
-        let earlier_margin = recent
-            .as_ref()
-            .map_or(i64::from(margin), |(_, _, gain)| *gain)
-            + 1400;
-        pick(edits(raw, RECENT_KEYS, true), earlier_margin).or(recent)
+        raw_chars = raw.chars().collect();
+        edits_for_chars(&raw_chars, RECENT_KEYS, false)
+    } else {
+        // For longer all-kana input, focus on high-cost regions of the Viterbi
+        // best path. Clean sentences have no suspicious spans and return
+        // immediately instead of burning the full typo budget on fruitless edits.
+        let owned_spans;
+        let spans = match precomputed_spans {
+            Some(spans) => spans,
+            None => {
+                let min_step_cost = if typed_unnatural {
+                    4800
+                } else {
+                    4800 + (margin - 1000).clamp(0, 600)
+                };
+                owned_spans = conv.suspicious_kana_spans(typed, min_step_cost);
+                &owned_spans
+            }
+        };
+        if spans.is_empty() {
+            return None;
+        }
+        raw_chars = raw.chars().collect();
+        let at = near_kana_spans(&raw_chars, spans);
+        edits_at(&raw_chars, &at)
+    };
+    variants.sort_by_key(|v| v.2.penalty());
+    let effective_budget = if crate::system_load::state().is_low_load() {
+        budget / 2
+    } else {
+        budget
+    };
+    let (spec, reading, gain) = conv.score_typos(|cost| {
+        let base = cost(typed);
+        let mut best = None;
+        let mut best_gain = i64::MIN;
+        for (spec, kana, slip) in variants {
+            if t.elapsed() > effective_budget {
+                break;
+            }
+            let min_gain = if typed_unnatural && !has_unnatural_kana(&kana) {
+                i64::from(margin.min(1800))
+            } else {
+                i64::from(margin)
+            };
+            // Whole costs: scaling them by length favours fixes that add kana.
+            let gain = i64::from(base) - i64::from(cost(&kana)) - i64::from(slip.penalty());
+            if gain > min_gain && gain > best_gain {
+                best_gain = gain;
+                best = Some((spec, kana, gain));
+            }
+        }
+        best
     })?;
+    let raw = spec.materialize(&raw_chars);
     let surface = conv.convert(&reading, &[], 1).into_iter().next()?.surface();
     Some((
         Correction {

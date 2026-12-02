@@ -1,0 +1,549 @@
+//! Reading of user files that v1.0.0-beta.8 encrypted: the learning history
+//! (`history.dat`), the user dictionary and the conversion reports.
+//!
+//! That version protected these files with DPAPI on Windows, and on macOS
+//! and Linux with ChaCha20-Poly1305 under a random key in the login keychain
+//! or the Secret Service. Later versions store them as plain text again.
+//! They still decrypt such files, and [`unprotect_existing`] writes them back
+//! as plain text.
+//!
+//! An encrypted file starts with [`MAGIC`], a format byte and a scheme byte.
+//! A file that is encrypted but cannot be decrypted is an error with
+//! [`io::ErrorKind::PermissionDenied`], and the callers keep it untouched
+//! instead of saving over it.
+
+use std::fs::OpenOptions;
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// How long conversion trusts a user file's last check before it looks at
+/// the file's time again. A keystroke converts several times, and on Windows
+/// each check opens the file. Edits from other processes (another app's
+/// input method, the settings app) show up within this time.
+pub(crate) const RECHECK_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
+
+const MAGIC: &[u8; 12] = b"SWEETIME\0ENC";
+const FORMAT: u8 = 1;
+#[cfg(any(windows, test))]
+const SCHEME_DPAPI: u8 = 1;
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+const SCHEME_KEY_STORE: u8 = 2;
+const HEADER_LEN: usize = MAGIC.len() + 2;
+
+/// Lets this process read the key that v1.0.0-beta.8 kept in the system key
+/// store, which macOS and Linux need to decrypt its files. Frontends and the
+/// settings app call it; tests and tools that do not call it never wait on a
+/// keychain prompt. The key is only fetched for an encrypted file.
+pub fn enable_key_store() {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    key_store::enable();
+}
+
+/// Whether `bytes` are an encrypted user file.
+pub fn is_encrypted_bytes(bytes: &[u8]) -> bool {
+    bytes.starts_with(MAGIC)
+}
+
+/// The largest user file this app loads (history, dictionary, reports).
+const MAX_USER_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Opens a regular file and checks the object that was actually opened, not
+/// the pathname. On Unix the nonblocking flag avoids waiting on a FIFO that
+/// replaced the file after a path check.
+pub(crate) fn open_regular(path: &Path) -> io::Result<std::fs::File> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const O_NONBLOCK: i32 = 0o4000;
+        #[cfg(target_os = "macos")]
+        const O_NONBLOCK: i32 = 0x0004;
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos"
+        )))]
+        const O_NONBLOCK: i32 = 0;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK)
+            .open(path)?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the user file is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// The text of a user file, decrypted if needed.
+pub fn read(path: &Path) -> io::Result<String> {
+    let file = open_regular(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_USER_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_USER_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the user file is larger than 8 MiB",
+        ));
+    }
+    decode(&bytes)
+}
+
+/// The text of user file contents, decrypted if needed. Plain text must be
+/// UTF-8.
+pub fn decode(bytes: &[u8]) -> io::Result<String> {
+    let plain = if is_encrypted_bytes(bytes) {
+        decrypt(bytes)?
+    } else {
+        bytes.to_vec()
+    };
+    String::from_utf8(plain)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "the file is not UTF-8"))
+}
+
+/// Writes `text` to `path` through a temporary file, so readers never see
+/// half a file.
+pub fn write(path: &Path, text: &str) -> io::Result<()> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    // A file this large could not be read back, so refuse to replace the
+    // saved copy with one.
+    if text.len() as u64 > MAX_USER_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the user file would be larger than 8 MiB",
+        ));
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let (tmp, mut file) = loop {
+        let mut name = path.as_os_str().to_os_string();
+        let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        name.push(format!(".tmp{}-{sequence}", std::process::id()));
+        let tmp = std::path::PathBuf::from(name);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let written = file.write_all(text.as_bytes());
+    // Close the temporary file before replacing the destination on Windows.
+    drop(file);
+    if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Rewrites an encrypted file as plain text. Returns whether it did. A file
+/// that cannot be decrypted is an error and stays as it is.
+pub fn unprotect_existing(path: &Path) -> io::Result<bool> {
+    let mut file = match open_regular(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    // Only read the header here: a plain file may be large, and callers run
+    // this for every user file on startup.
+    let mut head = [0u8; HEADER_LEN];
+    let n = file.read(&mut head)?;
+    if !is_encrypted_bytes(&head[..n]) {
+        return Ok(false);
+    }
+    drop(file);
+    let text = read(path)?;
+    write(path, &text)?;
+    Ok(true)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn header(scheme: u8) -> [u8; HEADER_LEN] {
+    let mut h = [0; HEADER_LEN];
+    h[..MAGIC.len()].copy_from_slice(MAGIC);
+    h[MAGIC.len()] = FORMAT;
+    h[MAGIC.len() + 1] = scheme;
+    h
+}
+
+fn decrypt(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    if bytes.len() < HEADER_LEN || bytes[MAGIC.len()] != FORMAT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the file is encrypted in a format this version cannot read",
+        ));
+    }
+    let (head, body) = bytes.split_at(HEADER_LEN);
+    match head[MAGIC.len() + 1] {
+        #[cfg(windows)]
+        SCHEME_DPAPI => dpapi::unprotect(body),
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        SCHEME_KEY_STORE => {
+            let key = key_store::key().ok_or_else(key_unavailable)?;
+            match open(&key, head, body) {
+                Ok(plain) => Ok(plain),
+                // The key may have changed since it was cached.
+                Err(_) => {
+                    let key = key_store::reload().ok_or_else(key_unavailable)?;
+                    open(&key, head, body)
+                }
+            }
+        }
+        _ => {
+            let _ = body;
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the file was encrypted on another kind of system",
+            ))
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn key_unavailable() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "the file is encrypted and its key is not available; unlock the keychain or keyring",
+    )
+}
+
+/// ChaCha20-Poly1305 with a random nonce in front of the ciphertext, as
+/// v1.0.0-beta.8 wrote it. Tests use it to make encrypted files.
+#[cfg(test)]
+fn seal(key: &[u8; 32], aad: &[u8], plain: &[u8]) -> io::Result<Vec<u8>> {
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    let cipher = chacha20poly1305::ChaCha20Poly1305::new(key.into());
+    let mut nonce = [0u8; 12];
+    getrandom::fill(&mut nonce).map_err(|e| io::Error::other(e.to_string()))?;
+    let sealed = cipher
+        .encrypt((&nonce).into(), Payload { msg: plain, aad })
+        .map_err(|_| io::Error::other("encryption failed"))?;
+    Ok([nonce.as_slice(), &sealed].concat())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn open(key: &[u8; 32], aad: &[u8], body: &[u8]) -> io::Result<Vec<u8>> {
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the encrypted file is damaged or uses another key",
+        )
+    };
+    if body.len() < 12 {
+        return Err(invalid());
+    }
+    let (nonce, sealed) = body.split_at(12);
+    let cipher = chacha20poly1305::ChaCha20Poly1305::new(key.into());
+    cipher
+        .decrypt(nonce.into(), Payload { msg: sealed, aad })
+        .map_err(|_| invalid())
+}
+
+#[cfg(windows)]
+mod dpapi {
+    use std::io;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
+    };
+
+    /// The optional entropy v1.0.0-beta.8 passed to DPAPI.
+    const ENTROPY: &[u8] = b"Sweet IME user data";
+
+    fn blob(data: &[u8]) -> CRYPT_INTEGER_BLOB {
+        CRYPT_INTEGER_BLOB {
+            cbData: data.len() as u32,
+            pbData: data.as_ptr() as *mut u8,
+        }
+    }
+
+    fn take(out: CRYPT_INTEGER_BLOB) -> Vec<u8> {
+        // SAFETY: DPAPI returned `cbData` bytes at `pbData`, allocated with
+        // LocalAlloc, which we free after copying them.
+        unsafe {
+            let bytes = if out.cbData == 0 {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec()
+            };
+            LocalFree(out.pbData.cast());
+            bytes
+        }
+    }
+
+    /// Encrypts like v1.0.0-beta.8. Tests use it to make encrypted files.
+    #[cfg(test)]
+    pub fn protect(plain: &[u8]) -> io::Result<Vec<u8>> {
+        use windows_sys::Win32::Security::Cryptography::CryptProtectData;
+        let mut out = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: std::ptr::null_mut(),
+        };
+        // SAFETY: the input blobs point at live slices, and `out` receives a
+        // buffer that `take` frees.
+        let ok = unsafe {
+            CryptProtectData(
+                &blob(plain),
+                std::ptr::null(),
+                &blob(ENTROPY),
+                std::ptr::null(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(take(out))
+    }
+
+    pub fn unprotect(sealed: &[u8]) -> io::Result<Vec<u8>> {
+        let mut out = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: std::ptr::null_mut(),
+        };
+        // SAFETY: the input blobs point at live slices, and `out` receives a
+        // buffer that `take` frees.
+        let ok = unsafe {
+            CryptUnprotectData(
+                &blob(sealed),
+                std::ptr::null_mut(),
+                &blob(ENTROPY),
+                std::ptr::null(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        };
+        if ok == 0 {
+            let error = io::Error::last_os_error();
+            // Another user's or another computer's file.
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("the file was encrypted for another Windows user or computer: {error}"),
+            ));
+        }
+        Ok(take(out))
+    }
+}
+
+/// The key v1.0.0-beta.8 kept in the system key store, cached for the
+/// process. It is only read, never created.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod key_store {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// How long to wait before asking an unavailable key store again.
+    const RETRY: Duration = Duration::from_secs(30);
+
+    struct State {
+        enabled: bool,
+        key: Option<[u8; 32]>,
+        failed_at: Option<Instant>,
+    }
+
+    static STATE: Mutex<State> = Mutex::new(State {
+        enabled: false,
+        key: None,
+        failed_at: None,
+    });
+
+    pub fn enable() {
+        STATE.lock().unwrap_or_else(|e| e.into_inner()).enabled = true;
+    }
+
+    /// The key, if the key store has one and can give it.
+    pub fn key() -> Option<[u8; 32]> {
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.enabled {
+            return None;
+        }
+        if state.key.is_some() {
+            return state.key;
+        }
+        if state.failed_at.is_some_and(|at| at.elapsed() < RETRY) {
+            return None;
+        }
+        match fetch() {
+            Ok(Some(key)) => state.key = Some(key),
+            // An absent key is as expensive to look up as a failed one;
+            // throttle both so a legacy file cannot cause a keyring call on
+            // every learning operation.
+            Ok(None) | Err(()) => state.failed_at = Some(Instant::now()),
+        }
+        state.key
+    }
+
+    /// Fetches the key again, bypassing the cache.
+    pub fn reload() -> Option<[u8; 32]> {
+        {
+            let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            state.key = None;
+            state.failed_at = None;
+        }
+        key()
+    }
+
+    fn to_key(bytes: &[u8]) -> Result<[u8; 32], ()> {
+        bytes.try_into().map_err(|_| ())
+    }
+
+    #[cfg(target_os = "macos")]
+    const SERVICE: &str = "Sweet IME";
+    const ACCOUNT: &str = "user-data-key";
+
+    /// The login keychain entry.
+    #[cfg(target_os = "macos")]
+    fn fetch() -> Result<Option<[u8; 32]>, ()> {
+        use security_framework::os::macos::passwords::find_generic_password;
+        const NOT_FOUND: i32 = -25300;
+        match find_generic_password(None, SERVICE, ACCOUNT) {
+            Ok((password, _)) => to_key(password.as_ref()).map(Some),
+            Err(e) if e.code() == NOT_FOUND => Ok(None),
+            Err(_) => Err(()),
+        }
+    }
+
+    /// The item in the default collection; the oldest one when two
+    /// processes created a key at once. A locked collection counts as
+    /// unavailable, so the IME never raises an unlock prompt.
+    #[cfg(target_os = "linux")]
+    fn fetch() -> Result<Option<[u8; 32]>, ()> {
+        use secret_service::EncryptionType;
+        use secret_service::blocking::SecretService;
+        use std::collections::HashMap;
+        let attributes = HashMap::from([("application", "sweet-ime"), ("purpose", ACCOUNT)]);
+        let service = SecretService::connect(EncryptionType::Dh).map_err(|_| ())?;
+        let collection = service.get_default_collection().map_err(|_| ())?;
+        if collection.is_locked().map_err(|_| ())? {
+            return Err(());
+        }
+        let mut found: Option<(u64, [u8; 32])> = None;
+        for item in collection.search_items(attributes).map_err(|_| ())? {
+            if item.is_locked().unwrap_or(true) {
+                continue;
+            }
+            let (Ok(created), Ok(secret)) = (item.get_created(), item.get_secret()) else {
+                continue;
+            };
+            let Ok(key) = to_key(&secret) else { continue };
+            if found.is_none_or(|f| (created, key) < f) {
+                found = Some((created, key));
+            }
+        }
+        Ok(found.map(|(_, key)| key))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("sweet-ime-user-file-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("data.tsv")
+    }
+
+    #[test]
+    fn reads_and_writes_plain_text() {
+        let path = temp("plain");
+        std::fs::write(&path, "よみ\t読み\n").unwrap();
+        assert_eq!(read(&path).unwrap(), "よみ\t読み\n");
+        write(&path, "かき\t書き\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "かき\t書き\n");
+        assert!(!unprotect_existing(&path).unwrap());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn rejects_damaged_and_foreign_files() {
+        let mut bytes = header(SCHEME_KEY_STORE + 40).to_vec();
+        bytes.extend(b"xxxx");
+        assert_eq!(
+            decode(&bytes).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let mut newer = header(SCHEME_DPAPI).to_vec();
+        newer[MAGIC.len()] = FORMAT + 1;
+        assert_eq!(
+            decode(&newer).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            decode(&[0xff, 0xfe]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn keeps_a_file_it_cannot_decrypt() {
+        let path = temp("undecryptable");
+        let mut bytes = header(SCHEME_KEY_STORE + 40).to_vec();
+        bytes.extend(b"sealed");
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(unprotect_existing(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn sealed_text_needs_the_same_key_and_header() {
+        let key = [7; 32];
+        let head = header(SCHEME_KEY_STORE);
+        let sealed = seal(&key, &head, "ひみつ".as_bytes()).unwrap();
+        assert_eq!(open(&key, &head, &sealed).unwrap(), "ひみつ".as_bytes());
+        assert!(open(&[8; 32], &head, &sealed).is_err());
+        assert!(open(&key, &header(SCHEME_DPAPI), &sealed).is_err());
+        let mut tampered = sealed.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        assert!(open(&key, &head, &tampered).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn turns_a_dpapi_file_back_into_plain_text() {
+        let path = temp("dpapi");
+        let mut bytes = header(SCHEME_DPAPI).to_vec();
+        bytes.extend(dpapi::protect("ひみつ\t秘密\n".as_bytes()).unwrap());
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(read(&path).unwrap(), "ひみつ\t秘密\n");
+        assert!(unprotect_existing(&path).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "ひみつ\t秘密\n");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn refuses_to_write_a_file_it_could_not_read_back() {
+        let path = temp("too-large");
+        std::fs::write(&path, "old").unwrap();
+        let over = "x".repeat(MAX_USER_FILE_BYTES as usize + 1);
+        assert!(write(&path, &over).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+
+        let exact = "y".repeat(MAX_USER_FILE_BYTES as usize);
+        write(&path, &exact).unwrap();
+        assert_eq!(read(&path).unwrap().len(), exact.len());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+}

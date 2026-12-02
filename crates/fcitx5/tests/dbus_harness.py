@@ -6,11 +6,14 @@ fcitx5 on its own D-Bus session with only Sweet IME enabled, so the desktop's
 input method is not touched.
 """
 
+import os
+from pathlib import Path
 import sys
 import time
 
 import dbus
 import dbus.mainloop.glib
+import dbus.service
 from gi.repository import GLib
 
 PREEDIT = 1 << 1
@@ -31,6 +34,8 @@ KEYSYMS = {
     "Down": 0xFF54,
     "F7": 0xFFC4,
     "Zenkaku_Hankaku": 0xFF2A,
+    "Alt_L": 0xFFE9,
+    "Alt_R": 0xFFEA,
 }
 
 dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
@@ -49,7 +54,7 @@ path, _uuid = im.CreateInputContext([("program", "sweet-harness")])
 ic = dbus.Interface(bus.get_object("org.fcitx.Fcitx5", path), "org.fcitx.Fcitx.InputContext1")
 controller = dbus.Interface(bus.get_object("org.fcitx.Fcitx5", "/controller"), "org.fcitx.Fcitx.Controller1")
 
-state = {"commit": "", "preedit": "", "candidates": [], "cursor": -1, "aux": ""}
+state = {"commit": "", "preedit": "", "candidates": [], "cursor": -1, "aux": "", "mode_tip": ""}
 
 
 def on_commit(text):
@@ -60,10 +65,11 @@ def on_preedit(spans, _cursor):
     state["preedit"] = "".join(str(s) for s, _ in spans)
 
 
-def on_ui(preedit, _cursor, _aux_up, aux_down, candidates, index, *_rest):
+def on_ui(preedit, _cursor, aux_up, aux_down, candidates, index, *_rest):
     state["candidates"] = [str(text) for _, text in candidates]
     state["cursor"] = int(index)
     state["aux"] = "".join(str(s) for s, _ in aux_down)
+    state["mode_tip"] = "".join(str(s) for s, _ in aux_up)
 
 
 ic.connect_to_signal("CommitString", on_commit)
@@ -84,10 +90,15 @@ def pump(seconds=0.05):
         time.sleep(0.005)
 
 
-def key(name, mods=0):
+def key_event(name, mods=0, released=False):
     sym = KEYSYMS.get(name, ord(name[0]) if len(name) == 1 else None)
-    eaten = ic.ProcessKeyEvent(dbus.UInt32(sym), dbus.UInt32(0), dbus.UInt32(mods), False, dbus.UInt32(0))
-    ic.ProcessKeyEvent(dbus.UInt32(sym), dbus.UInt32(0), dbus.UInt32(mods), True, dbus.UInt32(0))
+    return bool(ic.ProcessKeyEvent(
+        dbus.UInt32(sym), dbus.UInt32(0), dbus.UInt32(mods), released, dbus.UInt32(0)))
+
+
+def key(name, mods=0):
+    eaten = key_event(name, mods)
+    key_event(name, mods, released=True)
     pump()
     return bool(eaten)
 
@@ -113,6 +124,16 @@ def check(name, got, want):
 
 pump(0.3)
 check("current input method", str(controller.CurrentInputMethod()), "sweetime")
+
+# fcitx5-configtool runs an external option as a command unless it is an
+# fcitx://config/addon/ URI, which needs a Qt config plugin.
+_value, descriptions = controller.GetConfig("fcitx://config/addon/sweetime")
+external = [str(props.get("External", ""))
+            for _type, options in descriptions
+            for name, _kind, _desc, _default, props in options
+            if str(name) == "Settings"]
+check("settings button runs the settings app",
+      [uri.split("/")[-1] for uri in external if not uri.startswith("fcitx://")], ["sweet-settings"])
 
 type_str("kyouhaiitenkidesune")
 check("live preedit", state["preedit"], "今日はいい天気ですね")
@@ -170,6 +191,99 @@ type_str("nginx")
 key("space")
 key("Return")
 check("technical spelling", state["commit"], "Nginx")
+
+clear()
+ic.FocusOut()
+ic.FocusIn()
+# Submit the first press immediately after focus, without pumping the UI.
+check("first letter after refocus starts composing", key_event("k"), True)
+key_event("k", released=True)
+type_str("onnichiha")
+key("Return")
+check("first letter participates in kana conversion", state["commit"], "こんにちは")
+
+check("left Alt press passes through", key_event("Alt_L"), False)
+check("left Alt release passes through", key_event("Alt_L", ALT, released=True), False)
+check("left Alt tap switched the IME off", key("a"), False)
+key_event("Alt_R")
+check("Alt chord passes through", key("x", ALT), False)
+key_event("Alt_R", ALT, released=True)
+check("chord left the IME off", key("a"), False)
+key_event("Alt_R")
+key_event("Alt_R", ALT, released=True)
+check("right Alt tap switched the IME on", key("a"), True)
+
+key("Escape")
+settings = Path(os.environ["XDG_CONFIG_HOME"]) / "sweet-ime" / "config.txt"
+for enabled in (True, False, True):
+    settings.write_text(f"mode_indicator = {'on' if enabled else 'off'}\n", encoding="utf-8")
+    pump(0.6)  # The addon checks for settings changes at most twice per second.
+    for method in ("keyboard-us", "sweetime"):
+        state["mode_tip"] = ""
+        controller.SetCurrentIM(method)
+        pump()
+        check(f"switched to {method}", str(controller.CurrentInputMethod()), method)
+        check(f"mode tip for {method} with indicator {'on' if enabled else 'off'}",
+              bool(state["mode_tip"]), enabled)
+
+
+
+# The status area menu, which the tray icon's right-click menu lists. Act as
+# a kimpanel panel to read the entries and trigger them.
+class Panel(dbus.service.Object):
+    def __init__(self):
+        self.properties = []
+        super().__init__(bus, "/org/kde/impanel")
+
+    @dbus.service.signal("org.kde.impanel")
+    def PanelCreated(self):
+        pass
+
+    @dbus.service.signal("org.kde.impanel", signature="s")
+    def TriggerProperty(self, _key):
+        pass
+
+
+panel = Panel()
+
+
+def on_register_properties(properties):
+    panel.properties = [str(p) for p in properties]
+
+
+bus.add_signal_receiver(on_register_properties, signal_name="RegisterProperties",
+                        dbus_interface="org.kde.kimpanel.inputmethod")
+panel_name = dbus.service.BusName("org.kde.impanel", bus)
+pump(0.3)
+panel.PanelCreated()
+ic.FocusOut()
+ic.FocusIn()
+pump(0.3)
+# Each property is "key:label:icon:hint".
+menu = {p.split(":")[1]: p.split(":")[0] for p in panel.properties
+        if p.startswith("/Fcitx/sweetime-")}
+MENU_LABELS = ["ローマ字", "直接入力", "プライベートモード", "設定", "Sweet IME について"]
+check("status area menu entries", list(menu), MENU_LABELS)
+
+
+def trigger(label):
+    panel.TriggerProperty(menu[label])
+    # The signal reaches fcitx5 asynchronously; give it time to act.
+    pump(0.5)
+
+
+if list(menu) == MENU_LABELS:
+    trigger("直接入力")
+    check("menu turns the IME off", key("a"), False)
+    trigger("ローマ字")
+    check("menu turns the IME on", key("a"), True)
+    key("Escape")
+    trigger("プライベートモード")
+    check("menu saves private mode", "private_mode = on" in settings.read_text(encoding="utf-8"),
+          True)
+    trigger("プライベートモード")
+    check("menu turns private mode off",
+          "private_mode = off" in settings.read_text(encoding="utf-8"), True)
 
 print("ALL PASSED" if failures == 0 else f"{failures} FAILED")
 sys.exit(1 if failures else 0)

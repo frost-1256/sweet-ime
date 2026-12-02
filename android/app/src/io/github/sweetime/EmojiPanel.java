@@ -241,15 +241,25 @@ final class EmojiPanel extends LinearLayout {
             setMeasuredDimension(w, (int) y + dp(8));
         }
 
+        private final android.graphics.Rect clip = new android.graphics.Rect();
+
         @Override
         protected void onDraw(Canvas c) {
             if (theme == null) return;
+            boolean hasClip = c.getClipBounds(clip);
             paint.setTextAlign(Paint.Align.LEFT);
             for (int si = 0; si < sections.size(); si++) {
                 Section s = sections.get(si);
-                paint.setColor(theme.subText);
-                paint.setTextSize(dp(13));
-                c.drawText(s.title, dp(12), s.top + titleH - dp(9), paint);
+                int rows = Math.max(1, (s.items.size() + cols - 1) / cols);
+                float sectionBottom = s.top + titleH + rows * cell;
+                if (hasClip && (sectionBottom < clip.top || s.top > clip.bottom)) {
+                    continue;
+                }
+                if (!hasClip || s.top + titleH >= clip.top) {
+                    paint.setColor(theme.subText);
+                    paint.setTextSize(dp(13));
+                    c.drawText(s.title, dp(12), s.top + titleH - dp(9), paint);
+                }
                 if (s.items.isEmpty()) {
                     paint.setTextSize(dp(13));
                     c.drawText("使った絵文字がここに出ます", dp(12), s.top + titleH + cell / 2 + dp(4), paint);
@@ -258,7 +268,11 @@ final class EmojiPanel extends LinearLayout {
                 paint.setTextAlign(Paint.Align.CENTER);
                 paint.setTextSize(cell * 0.56f);
                 paint.setColor(theme.text);
-                for (int i = 0; i < s.items.size(); i++) {
+                int startRow = hasClip ? Math.max(0, (int) ((clip.top - (s.top + titleH)) / cell)) : 0;
+                int endRow = hasClip ? Math.min(rows - 1, (int) ((clip.bottom - (s.top + titleH)) / cell)) : rows - 1;
+                int startIdx = startRow * cols;
+                int endIdx = Math.min(s.items.size(), (endRow + 1) * cols);
+                for (int i = startIdx; i < endIdx; i++) {
                     float x = (i % cols) * cell;
                     float y = s.top + titleH + (i / cols) * cell;
                     if (pressed == index(si, i)) {
