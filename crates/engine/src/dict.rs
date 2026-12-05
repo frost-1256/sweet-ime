@@ -744,7 +744,7 @@ fn write_dictionary(
     });
 
     let mut strings: Vec<u8> = Vec::new();
-    let mut string_ids: std::collections::HashMap<String, u32> = Default::default();
+    let mut string_ids: std::collections::HashMap<&str, u32> = Default::default();
     let mut ent_bytes: Vec<u8> = Vec::with_capacity(entries.len() * ENTRY_LEN);
     let mut builder = fst::MapBuilder::memory();
 
@@ -765,7 +765,7 @@ fn write_dictionary(
             )
             .map_err(|e| invalid(&e.to_string()))?;
         for e in &entries[i..j] {
-            let off = *string_ids.entry(e.surface.clone()).or_insert_with(|| {
+            let off = *string_ids.entry(&e.surface).or_insert_with(|| {
                 let o = strings.len() as u32;
                 strings.extend_from_slice(e.surface.as_bytes());
                 o
@@ -778,6 +778,9 @@ fn write_dictionary(
         }
         i = j;
     }
+    let entry_count = entries.len();
+    drop(string_ids);
+    drop(entries);
     let fst_bytes = builder.into_inner().map_err(|e| invalid(&e.to_string()))?;
 
     let align = |x: usize| (x + 7) & !7;
@@ -796,7 +799,7 @@ fn write_dictionary(
         fst_off,
         fst_bytes.len(),
         ent_off,
-        entries.len(),
+        entry_count,
         str_off,
         strings.len(),
         if matrix.is_some() { conn_off } else { 0 },
