@@ -144,6 +144,7 @@ final class KeyboardView extends View {
     /** The key's hint already fired; the release types nothing. */
     private boolean hintEntered;
     private boolean canFlickHint;
+    private boolean hintFlickClaimed;
     private final Runnable longPress = new Runnable() {
         @Override
         public void run() {
@@ -636,7 +637,8 @@ final class KeyboardView extends View {
             canvas.drawRoundRect(p, radius * 1.5f, radius * 1.5f, keyPaint);
             textPaint.setTextSize(28 * density);
             textPaint.setColor(theme.text);
-            drawCentered(canvas, hintEntered && pressed.hint != null && !pressed.hint.equals(EMOJI_HINT)
+            boolean showHint = hintEntered || (hintFlickClaimed && flickDirection == 2);
+            drawCentered(canvas, showHint && pressed.hint != null && !pressed.hint.equals(EMOJI_HINT)
                     ? hintOf(pressed) : labelOf(pressed), p.centerX(), p.centerY());
         }
     }
@@ -809,6 +811,7 @@ final class KeyboardView extends View {
         startFlick(e.getX(index), e.getY(index));
         swiped = false;
         hintEntered = false;
+        hintFlickClaimed = false;
         String hint = pressed.hint;
         canFlickHint = hint != null && !EMOJI_HINT.equals(hint)
                 && (isDigitShortcut(hint) || qwertySymbolFlick);
@@ -844,14 +847,13 @@ final class KeyboardView extends View {
 
     /** Gives an up flick first use of the motion before sliding onto a key above. */
     private boolean updateHintFlick(float x, float y) {
-        if (!canFlickHint || hintEntered || used || listener == null) return false;
+        if (!canFlickHint || hintEntered || used) return false;
         float up = flickStartY - y;
-        if (up <= Math.abs(x - flickStartX)) return false;
-        if (up >= FLICK_THRESHOLD_DP * density) {
+        if (!hintFlickClaimed && up <= Math.abs(x - flickStartX)) return false;
+        updateFlick(x, y);
+        if (!hintFlickClaimed && flickDirection == 2) {
+            hintFlickClaimed = true;
             handler.removeCallbacks(longPress);
-            hintEntered = true;
-            fireShortcut(pressed.hint);
-            invalidate();
         }
         return true;
     }
@@ -867,12 +869,20 @@ final class KeyboardView extends View {
     private void release(MotionEvent e) {
         KeyDef k = pressed;
         int index = e.findPointerIndex(pointerId);
+        boolean useHint = false;
         if (k != null && index >= 0) {
-            if (k.flick != null) updateFlick(e.getX(index), e.getY(index));
-            else updateHintFlick(e.getX(index), e.getY(index));
+            if (k.flick != null) {
+                updateFlick(e.getX(index), e.getY(index));
+            } else if (canFlickHint && e.getActionMasked() != MotionEvent.ACTION_POINTER_DOWN) {
+                updateFlick(e.getX(index), e.getY(index));
+                useHint = flickDirection == 2;
+            }
         }
         endPress();
-        if (k != null && !used && !swiped && !hintEntered) fire(k);
+        if (k != null && !used && !swiped && !hintEntered) {
+            if (useHint && listener != null) fireShortcut(k.hint);
+            else fire(k);
+        }
     }
 
     @Override

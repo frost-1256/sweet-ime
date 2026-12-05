@@ -856,6 +856,14 @@ mod tests {
         let state = c.key(KEY_ENTER).unwrap();
         assert_eq!(state.split(FIELD).next(), Some(fields[1]));
 
+        c.key('ゔ' as i32).unwrap();
+        let small = c.key(KEY_KANA_SMALL).unwrap();
+        assert_eq!(small.split(FIELD).nth(1), Some("ぅ"));
+        c.key('ぢ' as i32).unwrap();
+        assert_eq!(c.key(KEY_KANA_SMALL), None);
+        assert_eq!(c.snapshot().split(FIELD).nth(1), Some("ぅぢ"));
+        c.key(KEY_ESCAPE).unwrap();
+
         c.session.options.suggestions = true;
         c.set_left_context("シオン");
         for kana in "なかぐろ".chars() {

@@ -2649,6 +2649,10 @@ fn learned_kanji_does_not_override_learned_kanji_feeling_in_noun_positions() {
 #[test]
 fn converting_typed_corner_brackets_offers_alternative_brackets() {
     let Some(c) = converter() else { return };
+    let mut suggestions = Session::new();
+    type_str(&mut suggestions, &c, "[]");
+    let items = suggestions.candidates().unwrap().items;
+    assert_eq!(items.get(..2).unwrap(), ["【】", "『』"]);
     for (input, brackets) in [
         ("[]", ["【】", "（）", "()"]),
         ("[", ["【", "（", "("]),
