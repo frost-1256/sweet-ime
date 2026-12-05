@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use sweet_engine::{
-    Converter, Dictionary, Key, ListKind, Session, SpanAttr, alpha_feedback, paths,
+    Converter, Dictionary, KanaForm, Key, ListKind, Session, SpanAttr, alpha_feedback, paths,
 };
 
 mod ffi;
@@ -41,6 +41,9 @@ pub const KEY_TO_KATAKANA: i32 = -21;
 pub const KEY_TO_HALF_KATAKANA: i32 = -22;
 pub const KEY_TO_FULL_ASCII: i32 = -23;
 pub const KEY_TO_HALF_ASCII: i32 = -24;
+pub const KEY_KANA_SMALL: i32 = -25;
+pub const KEY_KANA_VOICED: i32 = -26;
+pub const KEY_KANA_SEMI_VOICED: i32 = -27;
 /// Added to a letter typed with Shift.
 pub const SHIFTED: i32 = 0x4000_0000;
 
@@ -317,6 +320,9 @@ impl Context {
             KEY_RIGHT => Key::Right,
             KEY_ESCAPE => Key::Escape,
             KEY_KANA_VARIANT => Key::KanaVariant,
+            KEY_KANA_SMALL => Key::KanaForm(KanaForm::Small),
+            KEY_KANA_VOICED => Key::KanaForm(KanaForm::Voiced),
+            KEY_KANA_SEMI_VOICED => Key::KanaForm(KanaForm::SemiVoiced),
             KEY_HALF_SPACE => Key::HalfSpace,
             KEY_UP => Key::Up,
             KEY_DOWN => Key::Down,
@@ -807,6 +813,7 @@ mod tests {
         let idle_space = c.key(KEY_SPACE).unwrap();
         assert_eq!(idle_space.split(FIELD).next(), Some(" "));
         assert_eq!(c.key(KEY_KANA_VARIANT), None);
+        assert_eq!(c.key(KEY_KANA_SMALL), None);
         for kana in "かつはう".chars() {
             c.key(kana as i32).unwrap();
         }
@@ -816,8 +823,21 @@ mod tests {
             let state = c.key(KEY_KANA_VARIANT).unwrap();
             assert_eq!(state.split(FIELD).nth(1), Some(expected));
         }
+        for (key, expected) in [
+            (KEY_KANA_SEMI_VOICED, "かつぱ"),
+            (KEY_KANA_VOICED, "かつば"),
+            (KEY_KANA_VARIANT, "かつぱ"),
+            (KEY_KANA_VARIANT, "かつは"),
+        ] {
+            let state = c.key(key).unwrap();
+            assert_eq!(state.split(FIELD).nth(1), Some(expected));
+        }
+        assert_eq!(c.key(KEY_KANA_SMALL), None);
         c.key(KEY_LEFT).unwrap();
-        let state = c.key(KEY_KANA_VARIANT).unwrap();
+        assert_eq!(c.key(KEY_KANA_SEMI_VOICED), None);
+        let voiced = c.key(KEY_KANA_VOICED).unwrap();
+        assert_eq!(voiced.split(FIELD).nth(1), Some("かづは"));
+        let state = c.key(KEY_KANA_SMALL).unwrap();
         assert_eq!(
             state.split(FIELD).take(3).collect::<Vec<_>>(),
             ["", "かっは", "2"]
@@ -832,6 +852,7 @@ mod tests {
         assert_eq!(fields[4], "0");
         assert!(!fields[6].is_empty());
         assert_eq!(c.key(KEY_KANA_VARIANT), None);
+        assert_eq!(c.key(KEY_KANA_VOICED), None);
         let state = c.key(KEY_ENTER).unwrap();
         assert_eq!(state.split(FIELD).next(), Some(fields[1]));
 

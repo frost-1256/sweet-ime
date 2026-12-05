@@ -30,6 +30,9 @@ final class Native {
     static final int KEY_TO_HALF_KATAKANA = -22;
     static final int KEY_TO_FULL_ASCII = -23;
     static final int KEY_TO_HALF_ASCII = -24;
+    static final int KEY_KANA_SMALL = -25;
+    static final int KEY_KANA_VOICED = -26;
+    static final int KEY_KANA_SEMI_VOICED = -27;
     /** Added to a letter typed with Shift. */
     static final int SHIFTED = 0x40000000;
 

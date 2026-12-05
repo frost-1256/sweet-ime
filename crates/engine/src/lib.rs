@@ -35,7 +35,6 @@ pub use learning::UserHistory;
 pub use user_dict::UserDictionary;
 pub use theme::{Theme, UserTheme};
 pub use session::{
-    AnimationSpeed, CandidateList, CandidateNumberLabelStyle, Key, ListKind, Options, Preedit,
-    Session,
-    SpanAttr,
+    AnimationSpeed, CandidateList, CandidateNumberLabelStyle, KanaForm, Key, ListKind, Options,
+    Preedit, Session, SpanAttr,
 };
