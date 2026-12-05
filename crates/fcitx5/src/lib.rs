@@ -14,8 +14,8 @@
 
 use std::ffi::{CString, c_void};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::SystemTime;
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use sweet_engine::keymap::{Action, Chord, Keymap, ModifierTap, is_modifier_key};
 use sweet_engine::live::LiveConversionWorker;
@@ -76,6 +76,57 @@ static CONV: OnceLock<Option<Converter>> = OnceLock::new();
 pub fn release_memory() {
     if let Some(Some(conv)) = CONV.get() {
         conv.release_memory();
+    }
+}
+
+/// How long after an input context is deactivated, with no key typed in
+/// any context, the converter's caches are freed. One process serves every
+/// context, so moving between fields must not rebuild them each time.
+const IDLE_RELEASE: Duration = Duration::from_secs(60);
+
+static IDLE_DUE: Mutex<Option<Instant>> = Mutex::new(None);
+static IDLE_WAKE: Condvar = Condvar::new();
+
+/// Frees the converter's caches once no key has been typed for
+/// [`IDLE_RELEASE`], on a background thread.
+pub fn release_memory_when_idle() {
+    static WORKER: Once = Once::new();
+    *IDLE_DUE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + IDLE_RELEASE);
+    WORKER.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("sweet-idle-release".into())
+            .spawn(idle_release_worker);
+    });
+    IDLE_WAKE.notify_one();
+}
+
+/// A key was typed: keep the caches.
+pub fn note_input() {
+    *IDLE_DUE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn idle_release_worker() {
+    let mut due = IDLE_DUE.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        due = match *due {
+            None => IDLE_WAKE.wait(due).unwrap_or_else(|e| e.into_inner()),
+            Some(at) => {
+                let now = Instant::now();
+                if now < at {
+                    IDLE_WAKE
+                        .wait_timeout(due, at - now)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                } else {
+                    *due = None;
+                    drop(due);
+                    // Only try_lock inside: a conversion running now keeps
+                    // what it holds.
+                    release_memory();
+                    IDLE_DUE.lock().unwrap_or_else(|e| e.into_inner())
+                }
+            }
+        };
     }
 }
 
@@ -605,6 +656,15 @@ impl LiveShared {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typing_cancels_the_idle_release() {
+        release_memory_when_idle();
+        let due = *IDLE_DUE.lock().unwrap();
+        assert!(due.is_some_and(|at| at > Instant::now() + IDLE_RELEASE / 2));
+        note_input();
+        assert!(IDLE_DUE.lock().unwrap().is_none());
+    }
 
     /// Points the shared converter and the settings at a temporary directory.
     /// The converter opens the user's files and may rewrite them, so it must

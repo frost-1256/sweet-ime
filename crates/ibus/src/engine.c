@@ -390,16 +390,16 @@ static void sweet_engine_focus_in(IBusEngine *engine) {
 
 static void sweet_engine_focus_out(IBusEngine *engine) {
     finish_composition(SWEET_ENGINE(engine));
-    // Keep only the shared, memory-mapped model weights until the next
-    // conversion, as an application in the background does on Windows.
-    sweet_release_memory();
+    // After a minute without typing, keep only the shared, memory-mapped
+    // model weights, as an application in the background does on Windows.
+    sweet_release_memory_when_idle();
 }
 
 static void sweet_engine_reset(IBusEngine *engine) { finish_composition(SWEET_ENGINE(engine)); }
 
 static void sweet_engine_disable(IBusEngine *engine) {
     finish_composition(SWEET_ENGINE(engine));
-    sweet_release_memory();
+    sweet_release_memory_when_idle();
 }
 
 static void sweet_engine_set_content_type(IBusEngine *engine, guint purpose, guint hints) {

@@ -18,11 +18,11 @@ pub extern "C" fn sweet_init() -> bool {
     guard(false, || converter().is_some())
 }
 
-/// Frees the converter's caches while no input context is active. The next
-/// conversion builds them again.
+/// Frees the converter's caches once no key has been typed in any context
+/// for a minute. The next conversion builds them again.
 #[unsafe(no_mangle)]
-pub extern "C" fn sweet_release_memory() {
-    guard((), super::release_memory)
+pub extern "C" fn sweet_release_memory_when_idle() {
+    guard((), super::release_memory_when_idle)
 }
 
 #[unsafe(no_mangle)]
@@ -76,7 +76,10 @@ pub unsafe extern "C" fn sweet_process_key(
     allow_cloud: bool,
 ) -> u32 {
     let c = unsafe { ctx(p) };
-    guard(0, || c.process_key(sym, unicode, mods, allow_cloud))
+    guard(0, || {
+        super::note_input();
+        c.process_key(sym, unicode, mods, allow_cloud)
+    })
 }
 
 /// # Safety
