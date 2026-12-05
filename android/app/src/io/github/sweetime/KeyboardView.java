@@ -139,7 +139,6 @@ final class KeyboardView extends View {
     private boolean englishFlick;
     private boolean numberRow = false;
     private boolean keySymbols = false;
-    private boolean qwertySymbolFlick;
     private int kanaFlickBrackets;
     /** The comma and period the punctuation keys enter. */
     private String punctuation = "、。";
@@ -208,13 +207,12 @@ final class KeyboardView extends View {
 
     /** Applies the keyboard settings. */
     void configure(Theme theme, boolean haptic, boolean sound, boolean kanaFlick, boolean englishFlick,
-                   boolean numberRow, boolean keySymbols, boolean qwertySymbolFlick,
+                   boolean numberRow, boolean keySymbols,
                    int kanaFlickBrackets, boolean keyPreview, int keyHeight, int symbolWidth) {
         this.theme = theme;
         this.haptic = haptic;
         this.sound = sound;
         this.keyPreview = keyPreview;
-        this.qwertySymbolFlick = qwertySymbolFlick;
         // Gboard-sized by default; low and high step about 8% each way.
         int newRowHeightDp = keyHeight == 0 ? 53 : keyHeight == 2 ? 64 : 58;
         boolean layoutChanged = newRowHeightDp != rowHeightDp;
@@ -823,8 +821,8 @@ final class KeyboardView extends View {
         hintEntered = false;
         hintFlickClaimed = false;
         String hint = pressed.hint;
-        canFlickHint = hint != null && !EMOJI_HINT.equals(hint)
-                && (isDigitShortcut(hint) || qwertySymbolFlick);
+        // Digits, and the symbols that "key symbols" shows, flick up.
+        canFlickHint = hint != null && !EMOJI_HINT.equals(hint);
         used = false;
         if (pressed.hint != null) handler.postDelayed(longPress, 350);
         if (repeats(pressed)) {

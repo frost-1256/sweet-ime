@@ -468,11 +468,8 @@ public final class SettingsActivity extends Activity {
                 "QWERTY 配列の文字キーの上に数字の段を表示します。オフのときは q〜p の上フリックや長押しで数字を入力します。",
                 Prefs.NUMBER_ROW, false));
         layout.addView(prefToggle("キーの記号",
-                "QWERTY 配列の文字キーに記号を表示し、長押しで入力します。数字の段がオンのときは q〜p にも記号が付きます。",
+                "QWERTY 配列の文字キーに記号を表示し、上フリックか長押しで入力します。数字の段がオンのときは q〜p にも記号が付きます。",
                 Prefs.KEY_SYMBOLS, false));
-        layout.addView(prefToggle("記号の上フリック",
-                "QWERTY 配列で「キーの記号」を表示しているとき、上にはじいて入力できます。",
-                Prefs.QWERTY_SYMBOL_FLICK, false));
         layout.addView(prefToggle("数字の欄はテンキー",
                 "電話番号や認証コードなど数字の入力欄では、テンキーで開きます。",
                 Prefs.NUMBER_PAD, true));

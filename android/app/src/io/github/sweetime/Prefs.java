@@ -24,7 +24,6 @@ final class Prefs {
     static final String ENGLISH_FLICK = "english_flick";
     static final String NUMBER_ROW = "number_row";
     static final String KEY_SYMBOLS = "key_symbols";
-    static final String QWERTY_SYMBOL_FLICK = "qwerty_symbol_flick";
     static final String NUMBER_PAD = "number_pad";
     static final String KEY_PREVIEW = "key_preview";
     static final String SIMEJI_CLOUD = "simeji_cloud";
