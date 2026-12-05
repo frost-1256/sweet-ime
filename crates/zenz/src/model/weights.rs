@@ -411,16 +411,35 @@ impl Model {
         let vocab = hdr["vocab"].as_str().unwrap_or("").to_string();
         let merges = hdr["merges"].as_str().unwrap_or("").to_string();
         let key = cache.map(|_| q8cache::key(&file, &map, 16 + hl));
-        let store = Store::Mapped {
+        let map_len = map.len();
+        let mut store = Store::Mapped {
             map,
             offset: off,
             len: n,
         };
+        let mut quantized = false;
         let q8 = cache.zip(key).map(|(dir, key)| {
             q8cache::load_or_build(dir, path, key, &Self::q8_shapes(&cfg), || {
+                quantized = true;
                 Self::quantize(&cfg, store.data(), &wte_t, &layers)
             })
         });
+        if quantized {
+            // Quantizing read every weight, and those pages stay counted
+            // against this process (Android's PSS, the Windows working set)
+            // while the mapping lives. Conversion reads only part of the
+            // file, so map it again to drop the rest.
+            // SAFETY: as above, the file is read-only and must not change.
+            if let Ok(fresh) = unsafe { memmap2::Mmap::map(&file) }
+                && fresh.len() == map_len
+            {
+                store = Store::Mapped {
+                    map: fresh,
+                    offset: off,
+                    len: n,
+                };
+            }
+        }
         let model = Self::build_q8(cfg, store, wte, wte_t, wpe, layers, lnf_w, lnf_b, q8);
         Ok((model, vocab, merges))
     }
