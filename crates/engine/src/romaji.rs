@@ -4,6 +4,7 @@
 //! Kunrei variants, `x`/`l` small kana, `nn`/`n'` for ん, doubled consonants
 //! for っ). Users can replace it with their own table (see [`set_rules`]).
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -272,6 +273,91 @@ pub(crate) fn with_active<R>(f: impl FnOnce(&Table) -> R) -> R {
     }
 }
 
+/// Comma and period used in Japanese input.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PunctuationStyle {
+    #[default]
+    Japanese,
+    Fullwidth,
+    JapaneseComma,
+    JapanesePeriod,
+}
+
+impl PunctuationStyle {
+    pub const ALL: [Self; 4] = [
+        Self::Japanese,
+        Self::Fullwidth,
+        Self::JapaneseComma,
+        Self::JapanesePeriod,
+    ];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Japanese => "japanese",
+            Self::Fullwidth => "fullwidth",
+            Self::JapaneseComma => "japanese_comma",
+            Self::JapanesePeriod => "japanese_period",
+        }
+    }
+
+    /// The pair as shown in the settings ("、。").
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Japanese => "、。",
+            Self::Fullwidth => "，．",
+            Self::JapaneseComma => "、．",
+            Self::JapanesePeriod => "，。",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|style| style.id() == id.trim())
+    }
+
+    pub const fn comma(self) -> &'static str {
+        match self {
+            Self::Japanese | Self::JapaneseComma => "、",
+            Self::Fullwidth | Self::JapanesePeriod => "，",
+        }
+    }
+
+    pub const fn period(self) -> &'static str {
+        match self {
+            Self::Japanese | Self::JapanesePeriod => "。",
+            Self::Fullwidth | Self::JapaneseComma => "．",
+        }
+    }
+}
+
+thread_local! {
+    static PUNCTUATION: Cell<PunctuationStyle> = const { Cell::new(PunctuationStyle::Japanese) };
+}
+
+/// Makes composers on this thread emit `style`'s comma and period where the
+/// table emits 、 and 。, until the scope drops. Per thread, so sessions
+/// with different options (and tests running in parallel) do not mix.
+pub(crate) struct PunctuationScope(PunctuationStyle);
+
+impl PunctuationScope {
+    pub(crate) fn enter(style: PunctuationStyle) -> Self {
+        Self(PUNCTUATION.replace(style))
+    }
+}
+
+impl Drop for PunctuationScope {
+    fn drop(&mut self) {
+        PUNCTUATION.set(self.0);
+    }
+}
+
+fn punctuate(out: &str, style: PunctuationStyle) -> &str {
+    match out {
+        "、" => style.comma(),
+        "。" => style.period(),
+        _ => out,
+    }
+}
+
 /// Replaces the table every composer in this process uses. `None` or a
 /// list without rows restores the built-in table.
 pub fn set_rules(rules: Option<&[Rule]>) {
@@ -324,7 +410,7 @@ impl Composer {
         }
     }
 
-    /// Between digits, 。 and 、 are a decimal point and a thousands
+    /// Between digits, 。 and 、 (or ． and ，) are a decimal point and a thousands
     /// separator ("5.5", "1,000"); elsewhere they stay Japanese ("5。").
     fn number_separator(&mut self) {
         let mut tail = self.kana.chars().rev();
@@ -333,8 +419,8 @@ impl Composer {
             return;
         }
         let ascii = match sep {
-            '。' => '.',
-            '、' => ',',
+            '。' | '．' => '.',
+            '、' | '，' => ',',
             _ => return,
         };
         let at = self.kana.len() - last.len_utf8() - sep.len_utf8();
@@ -352,6 +438,7 @@ impl Composer {
     fn resolve(&mut self, t: &Table, flush: bool) {
         // A user table can push back its own input forever ("a" -> "" + "a").
         let mut budget = 64 + 4 * self.pending.len();
+        let style = PUNCTUATION.get();
         while !self.pending.is_empty() {
             if budget == 0 {
                 self.kana.push_str(&self.pending);
@@ -364,7 +451,7 @@ impl Composer {
                 return; // wait for more input
             }
             if let Some((out, rest)) = t.exact.get(self.pending.as_str()) {
-                self.kana.push_str(out);
+                self.kana.push_str(punctuate(out, style));
                 self.pending.clear();
                 self.pending.push_str(rest);
                 continue;
@@ -379,11 +466,13 @@ impl Composer {
                 .filter(|&i| i > 0)
                 .find_map(|i| t.exact.get(&self.pending[..i]).map(|e| (i, e)));
             if let Some((len, (out, rest))) = longest {
-                self.kana.push_str(out);
+                self.kana.push_str(punctuate(out, style));
                 self.pending.replace_range(..len, rest);
             } else {
                 let first = self.pending.remove(0);
-                self.kana.push(first);
+                let mut buf = [0; 4];
+                self.kana
+                    .push_str(punctuate(first.encode_utf8(&mut buf), style));
             }
         }
     }
@@ -450,7 +539,7 @@ pub(crate) fn display_romaji(reading: &str) -> String {
             ("しゃ", "sha"), ("しゅ", "shu"), ("しょ", "sho"), ("しぇ", "she"),
             ("ちゃ", "cha"), ("ちゅ", "chu"), ("ちょ", "cho"), ("ちぇ", "che"),
             ("じゃ", "ja"), ("じゅ", "ju"), ("じょ", "jo"), ("じぇ", "je"),
-            ("ゐ", "wi"), ("ゑ", "we"),
+            ("ゐ", "wi"), ("ゑ", "we"), ("，", ","), ("．", "."),
         ]);
         table
     });

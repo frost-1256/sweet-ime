@@ -116,7 +116,7 @@ pub(super) fn casual_phrases(
     .find(|(reading, _)| {
         text.strip_prefix(reading).is_some_and(|tail| {
             tail.is_empty()
-                || tail.starts_with(['、', '。', '！', '？', '…', '!', '?'])
+                || tail.starts_with(['、', '。', '，', '．', '！', '？', '…', '!', '?'])
                 || (*reading == "もうそろ"
                     && ["いこう", "いく", "かえ", "ねる", "でかけ", "はじめ", "おわ"]
                         .iter()
@@ -131,7 +131,7 @@ pub(super) fn casual_phrases(
             .find_map(|reading| {
                 let before = body.strip_suffix(reading)?;
                 (before.is_empty()
-                    || before.ends_with(['は', '、', '。', '！', '？', ',', '!', '?']))
+                    || before.ends_with(['は', '、', '。', '，', '．', '！', '？', ',', '!', '?']))
                 .then_some((before.len(), reading, "どうか"))
             })
     });
@@ -412,7 +412,7 @@ impl Converter {
             .into_iter()
             .find(|(reading, _)| {
                 text.strip_prefix(reading).is_some_and(|rest| {
-                    rest.is_empty() || rest.starts_with(['、', '。', '！', '？', '…'])
+                    rest.is_empty() || rest.starts_with(['、', '。', '，', '．', '！', '？', '…'])
                 })
             })
         else {

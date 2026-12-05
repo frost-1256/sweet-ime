@@ -746,7 +746,7 @@ impl sweet_engine::Reranker for ZenzReranker {
         let mid_sentence = !left_context.trim_end().is_empty()
             && !left_context
                 .trim_end()
-                .ends_with(['。', '！', '？', '.', '!', '?']);
+                .ends_with(['。', '．', '！', '？', '.', '!', '?']);
         let (repetition_weight, effective_mix) = match repeated {
             Some((_, count, _)) if count >= 3 => (3.2, self.mix.min(0.12)),
             Some(_) => (2.7, self.mix.min(0.12)),

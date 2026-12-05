@@ -355,7 +355,7 @@ pub(crate) fn marked_spelling_matches(
     let marked = text
         .bytes()
         .any(|b| b.is_ascii_digit() || b.is_ascii_punctuation())
-        || text.contains(['。', 'ー', '・']);
+        || text.contains(['。', '．', 'ー', '・']);
     let spellings = if marked { marked_spellings() } else { &[] };
     spellings.iter().flat_map(move |(reading, spelling)| {
         text.match_indices(reading.as_str())

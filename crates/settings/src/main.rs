@@ -1147,6 +1147,17 @@ impl App {
             setting_divider(ui);
             setting_row(
                 ui,
+                "句読点",
+                "「,」と「.」で入力する句読点です。数字の間では小数点と桁区切りになります。",
+                |ui| {
+                    let options = sweet_engine::PunctuationStyle::ALL.map(|s| (s, s.label()));
+                    changed |= sweet_ui::segmented(ui, &mut self.opts.punctuation_style, &options)
+                        .changed();
+                },
+            );
+            setting_divider(ui);
+            setting_row(
+                ui,
                 "英単語の判定",
                 "文の途中でもローマ字にならない英単語を変換します（例: softwarewo → softwareを）。F10 で直した単語も覚えます。",
                 |ui| {

@@ -73,6 +73,7 @@ impl Session {
     /// Replaces the live conversion with `surface` if `reading` is still what
     /// is being typed. Returns whether the display changed.
     pub fn apply_live(&mut self, reading: &str, surface: &str) -> bool {
+        let _punctuation = self.punctuation_scope();
         let Some(live) = &mut self.comp.live else {
             return false;
         };
@@ -94,6 +95,7 @@ impl Session {
     /// `left_context` so a delayed background result from an earlier
     /// composition with the same reading cannot overwrite a new context.
     pub fn apply_live_for(&mut self, reading: &str, left_context: &str, surface: &str) -> bool {
+        let _punctuation = self.punctuation_scope();
         if self.left_context != left_context {
             return false;
         }
@@ -449,7 +451,7 @@ fn continue_typo(
 fn is_plain_interjection(reading: &str) -> bool {
     // Keep standalone reactions intact in live conversion. Space still
     // offers kanji for the same reading.
-    let reading = reading.trim_end_matches(['、', '。', '！', '？', '…', 'ー', '～']);
+    let reading = reading.trim_end_matches(['、', '。', '，', '．', '！', '？', '…', 'ー', '～']);
     matches!(
         reading,
         "おお" | "おおっ" | "ああ" | "あっ" | "おっ" | "へえ" | "へぇ" | "うわ" | "うわっ" | "わあ"
@@ -466,7 +468,7 @@ fn stable_live(refined: Option<&LiveConversion>, reading: &str, lattice: &Conver
     let Some(r) = refined else { return surface };
     let Some(tail) = reading.strip_prefix(r.reading.as_str()) else { return surface };
     if surface.starts_with(&r.surface) ||
-        (!r.reading.ends_with(['。', '！', '？']) && tail.chars().nth(2).is_some())
+        (!r.reading.ends_with(['。', '．', '！', '？']) && tail.chars().nth(2).is_some())
     {
         return surface;
     }

@@ -2951,3 +2951,38 @@ fn a_colon_alone_starts_an_emoji_shortcode_from_a_symbol_key() {
     assert!(s.handle(&c, Key::Space));
     assert_eq!(s.preedit().text, "😄");
 }
+
+#[test]
+fn punctuation_style_changes_typed_comma_and_period() {
+    use sweet_engine::PunctuationStyle;
+    let Some(c) = converter() else { return };
+    for (style, comma, period) in [
+        (PunctuationStyle::Japanese, "、", "。"),
+        (PunctuationStyle::Fullwidth, "，", "．"),
+        (PunctuationStyle::JapaneseComma, "、", "．"),
+        (PunctuationStyle::JapanesePeriod, "，", "。"),
+    ] {
+        let mut s = plain();
+        s.options.punctuation_style = style;
+        type_str(&mut s, &c, "nihon,nihon.");
+        assert_eq!(
+            s.preedit().text,
+            format!("にほん{comma}にほん{period}"),
+            "{style:?}"
+        );
+        assert_eq!(s.typed_input(), "nihon,nihon.", "{style:?}");
+        assert!(s.handle(&c, Key::Space));
+        let converted = s.preedit().text;
+        assert!(
+            converted.contains(comma) && converted.ends_with(period),
+            "{style:?}: {converted}"
+        );
+        assert!(s.handle(&c, Key::Enter));
+        assert_eq!(s.take_commit(), converted);
+
+        // Between digits they stay a decimal point and a thousands separator.
+        type_str(&mut s, &c, "1,000.5");
+        assert_eq!(s.preedit().text, "1,000.5", "{style:?}");
+        s.reset();
+    }
+}

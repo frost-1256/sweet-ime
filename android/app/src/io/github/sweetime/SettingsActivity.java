@@ -333,6 +333,9 @@ public final class SettingsActivity extends Activity {
         engineToggle(input, "live_conversion");
         engineToggle(input, "suggestions");
         engineToggle(input, "halfwidth_space");
+        input.addView(engineChoice("句読点",
+                new String[] {"japanese", "fullwidth", "japanese_comma", "japanese_period"},
+                new String[] {"、。", "，．", "、．", "，。"}, "punctuation_style"));
         LinearLayout english = card("英単語");
         engineToggle(english, "english_words");
         engineToggle(english, "english_katakana");
@@ -1582,8 +1585,12 @@ public final class SettingsActivity extends Activity {
 
     /** Saves an engine switch, keeping the old value if the file cannot be written. */
     private boolean saveEngine(String key, boolean on) {
+        return saveEngine(key, on ? "on" : "off");
+    }
+
+    private boolean saveEngine(String key, String value) {
         try {
-            engine.save(key, on);
+            engine.save(key, value);
             return true;
         } catch (IOException e) {
             Toast.makeText(this, "保存できませんでした: " + e.getMessage(), Toast.LENGTH_LONG).show();
@@ -1701,6 +1708,45 @@ public final class SettingsActivity extends Activity {
 
     private View choice(String title, String[] labels, String key, int def) {
         return choice(title, labels, key, def, null);
+    }
+
+    /** Radio buttons for engine option `key`, whose values are `ids`. */
+    private View engineChoice(String title, String[] ids, String[] labels, String key) {
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(0, dp(10), 0, dp(6));
+        col.addView(text(title, 16, theme.text));
+        RadioGroup group = new RadioGroup(this);
+        group.setOrientation(RadioGroup.HORIZONTAL);
+        String current = engine.value(key);
+        RadioButton[] buttons = new RadioButton[ids.length];
+        for (int i = 0; i < ids.length; i++) {
+            RadioButton rb = new RadioButton(this);
+            rb.setText(labels[i]);
+            rb.setTextColor(theme.text);
+            rb.setButtonTintList(ColorStateList.valueOf(theme.accent));
+            rb.setId(View.generateViewId());
+            buttons[i] = rb;
+            final String value = ids[i];
+            group.addView(rb, new RadioGroup.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            if (ids[i].equals(current) || (i == 0 && current == null)) rb.setChecked(true);
+        }
+        boolean[] reverting = {false};
+        group.setOnCheckedChangeListener((g, checkedId) -> {
+            if (reverting[0]) return;
+            for (int i = 0; i < buttons.length; i++) {
+                if (buttons[i].getId() != checkedId || saveEngine(key, ids[i])) continue;
+                // Show the saved value again.
+                String saved = engine.value(key);
+                reverting[0] = true;
+                for (int j = 0; j < ids.length; j++) {
+                    if (ids[j].equals(saved) || (j == 0 && saved == null)) g.check(buttons[j].getId());
+                }
+                reverting[0] = false;
+            }
+        });
+        col.addView(group);
+        return col;
     }
 
     private View choice(String title, String[] labels, String key, int def, Runnable onChange) {
