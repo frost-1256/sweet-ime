@@ -2986,3 +2986,33 @@ fn punctuation_style_changes_typed_comma_and_period() {
         s.reset();
     }
 }
+
+#[test]
+fn katakana_loanwords_offer_their_english_word_after_the_katakana() {
+    let Some(c) = converter() else { return };
+    for (reading, katakana, english) in [
+        ("てすと", "テスト", "test"),
+        ("さーばー", "サーバー", "server"),
+        ("てすとを", "テストを", "testを"),
+        ("ぶろっく", "ブロック", "block"),
+    ] {
+        let cands = c.segment_candidates(reading, 20);
+        let k = cands.iter().position(|s| s == katakana).unwrap_or_else(|| panic!("{reading}: {cands:?}"));
+        assert_eq!(cands.get(k + 1).map(String::as_str), Some(english), "{reading}: {cands:?}");
+    }
+    // Readings that are not listed loanwords get no English word.
+    let cands = c.segment_candidates("ちゃんと", 20);
+    assert!(!cands.iter().any(|s| s == "chant"), "{cands:?}");
+    // Both spellings of a katakana with two.
+    let cands = c.segment_candidates("らいと", 20);
+    let k = cands.iter().position(|s| s == "ライト").unwrap();
+    assert_eq!(&cands[k + 1..k + 3], ["light", "right"], "{cands:?}");
+
+    let mut s = plain();
+    type_str(&mut s, &c, "tesuto");
+    assert!(s.handle(&c, Key::Space));
+    assert!(s.handle(&c, Key::Space));
+    let items = s.candidates().expect("candidate list").items;
+    let k = items.iter().position(|s| s == "テスト").unwrap_or_else(|| panic!("{items:?}"));
+    assert_eq!(items.get(k + 1).map(String::as_str), Some("test"), "{items:?}");
+}

@@ -1902,6 +1902,7 @@ impl Converter {
                 _ => {}
             }
         }
+        loanword_spellings(reading, &mut out);
         out
     }
 
@@ -1915,6 +1916,40 @@ impl Converter {
             .map(|entry| entry.surface.to_owned())
             .collect();
         candidates.extend(missing);
+    }
+}
+
+/// Puts the English word right after a common katakana loanword among the
+/// candidates (テスト, test), also before trailing hiragana such as a
+/// particle (テストを, testを). Where the katakana ranks does not change.
+fn loanword_spellings(reading: &str, out: &mut Vec<String>) {
+    let ends = std::iter::once(reading.len()).chain(
+        reading
+            .char_indices()
+            .rev()
+            .map(|(i, _)| i)
+            .filter(|&i| i > 0),
+    );
+    for at in ends {
+        let (head, tail) = reading.split_at(at);
+        if !tail.chars().all(|c| matches!(c, 'ぁ'..='ゖ')) {
+            // Only hiragana can follow the loanword.
+            return;
+        }
+        let mut spellings = crate::english::loanword_spellings(head).peekable();
+        if spellings.peek().is_none() {
+            continue;
+        }
+        let katakana = format!("{}{tail}", crate::romaji::to_katakana(head));
+        let Some(mut pos) = out.iter().position(|s| *s == katakana) else { return };
+        for spelling in spellings {
+            let text = format!("{spelling}{tail}");
+            if !out.contains(&text) {
+                pos += 1;
+                out.insert(pos, text);
+            }
+        }
+        return;
     }
 }
 

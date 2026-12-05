@@ -67,6 +67,33 @@ pub fn katakana_name(reading: &str) -> Option<(&'static str, &'static str)> {
         })
 }
 
+/// Common katakana loanwords with the English words they come from.
+pub const LOANWORDS: &str = include_str!("loanwords.tsv");
+
+/// English spellings of the loanword whose katakana reads `reading`
+/// (てすと -> test), in file order.
+pub fn loanword_spellings(reading: &str) -> impl Iterator<Item = &'static str> {
+    static INDEX: OnceLock<Vec<(String, &'static str)>> = OnceLock::new();
+    let index = INDEX.get_or_init(|| {
+        let mut pairs: Vec<(String, &'static str)> = LOANWORDS
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .filter_map(|line| line.split_once('\t'))
+            .filter(|(kana, spelling)| !kana.is_empty() && !spelling.is_empty())
+            .map(|(kana, spelling)| (to_hiragana(kana), spelling))
+            .collect();
+        // A stable sort keeps each reading's spellings in file order.
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        pairs.dedup();
+        pairs
+    });
+    let start = index.partition_point(|(r, _)| r.as_str() < reading);
+    index[start..]
+        .iter()
+        .take_while(move |(r, _)| r == reading)
+        .map(|&(_, spelling)| spelling)
+}
+
 fn to_hiragana(katakana: &str) -> String {
     katakana
         .chars()
