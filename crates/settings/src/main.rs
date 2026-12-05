@@ -684,6 +684,34 @@ impl eframe::App for App {
                                 #[cfg(target_os = "linux")]
                                 setting_row(
                                     ui,
+                                    "文字の太さ",
+                                    "候補ウィンドウの文字の太さです。フォント自体の指定は fcitx5 の設定に従います。",
+                                    |ui| {
+                                        use sweet_engine::CandidateFontWeight;
+                                        let options = CandidateFontWeight::ALL.map(|s| {
+                                            let label = match s {
+                                                CandidateFontWeight::Current => "フォントに従う",
+                                                CandidateFontWeight::Light => "細い",
+                                                CandidateFontWeight::Normal => "標準",
+                                                CandidateFontWeight::Medium => "中",
+                                                CandidateFontWeight::Semibold => "やや太い",
+                                                CandidateFontWeight::Bold => "太い",
+                                            };
+                                            (s, label)
+                                        });
+                                        display_changed |= sweet_ui::segmented(
+                                            ui,
+                                            &mut self.opts.candidate_font_weight,
+                                            &options,
+                                        )
+                                        .changed();
+                                    },
+                                );
+                                #[cfg(target_os = "linux")]
+                                setting_divider(ui);
+                                #[cfg(target_os = "linux")]
+                                setting_row(
+                                    ui,
                                     "候補の番号ラベル",
                                     "候補の前にある番号の表示形式です（縦並びのみ）。",
                                     |ui| {
