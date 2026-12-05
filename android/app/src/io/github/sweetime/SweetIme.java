@@ -575,6 +575,8 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
                 Prefs.flag(this, Prefs.ENGLISH_FLICK, false),
                 Prefs.flag(this, Prefs.NUMBER_ROW, false),
                 Prefs.flag(this, Prefs.KEY_SYMBOLS, false),
+                Prefs.flag(this, Prefs.QWERTY_SYMBOL_FLICK, false),
+                Prefs.number(this, Prefs.KANA_FLICK_BRACKETS, 0),
                 Prefs.flag(this, Prefs.KEY_PREVIEW, true),
                 Prefs.number(this, Prefs.KEY_HEIGHT, 1),
                 Prefs.number(this, Prefs.PUNCTUATION_WIDTH, 1));

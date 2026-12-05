@@ -53,7 +53,7 @@ final class KeyboardView extends View {
         final int code;
         final float width;
         final RectF rect = new RectF();
-        /** Shown small in the corner and typed by a long press. */
+        /** Shown small in the corner and typed by a long press or an up flick. */
         String hint;
         /** Characters in tap, left, up, right, down order. A space leaves a direction unused. */
         final String flick;
@@ -130,6 +130,7 @@ final class KeyboardView extends View {
     private final RectF flickRect = new RectF();
     private static final int[] FLICK_X = {0, -1, 0, 1, 0};
     private static final int[] FLICK_Y = {0, 0, -1, 0, 1};
+    private static final int FLICK_THRESHOLD_DP = 14;
 
     // Settings.
     private boolean haptic = true;
@@ -138,13 +139,17 @@ final class KeyboardView extends View {
     private boolean englishFlick;
     private boolean numberRow = false;
     private boolean keySymbols = false;
-    /** The long press fired; the release types nothing. */
-    private boolean longPressed;
+    private boolean qwertySymbolFlick;
+    private int kanaFlickBrackets;
+    /** The key's hint already fired; the release types nothing. */
+    private boolean hintEntered;
+    private boolean canFlickHint;
+    private boolean hintFlickClaimed;
     private final Runnable longPress = new Runnable() {
         @Override
         public void run() {
             if (pressed != null && pressed.hint != null && listener != null) {
-                longPressed = true;
+                hintEntered = true;
                 if (haptic) performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
                 String h = hintOf(pressed);
                 if (h.equals(EMOJI_HINT)) {
@@ -154,13 +159,7 @@ final class KeyboardView extends View {
                     listener.onEmoji();
                     return;
                 }
-                // Digits join the reading (1じ converts to 1時); symbols
-                // are typed as they are.
-                if (h.length() == 1 && h.charAt(0) >= '0' && h.charAt(0) <= '9') {
-                    listener.onKey(h.charAt(0));
-                } else {
-                    listener.onSymbol(h);
-                }
+                fireShortcut(h);
                 invalidate();
             }
         }
@@ -207,12 +206,13 @@ final class KeyboardView extends View {
 
     /** Applies the keyboard settings. */
     void configure(Theme theme, boolean haptic, boolean sound, boolean kanaFlick, boolean englishFlick,
-                   boolean numberRow, boolean keySymbols, boolean keyPreview, int keyHeight,
-                   int symbolWidth) {
+                   boolean numberRow, boolean keySymbols, boolean qwertySymbolFlick,
+                   int kanaFlickBrackets, boolean keyPreview, int keyHeight, int symbolWidth) {
         this.theme = theme;
         this.haptic = haptic;
         this.sound = sound;
         this.keyPreview = keyPreview;
+        this.qwertySymbolFlick = qwertySymbolFlick;
         // Gboard-sized by default; low and high step about 8% each way.
         int newRowHeightDp = keyHeight == 0 ? 53 : keyHeight == 2 ? 64 : 58;
         boolean layoutChanged = newRowHeightDp != rowHeightDp;
@@ -220,11 +220,13 @@ final class KeyboardView extends View {
         float width = symbolWidth == 0 ? 0.85f : symbolWidth == 2 ? 1.35f : 1f;
         if (kanaFlick != this.kanaFlick || englishFlick != this.englishFlick
                 || numberRow != this.numberRow || keySymbols != this.keySymbols
+                || kanaFlickBrackets != this.kanaFlickBrackets
                 || punctuationWidth != width) {
             this.kanaFlick = kanaFlick;
             this.englishFlick = englishFlick;
             this.numberRow = numberRow;
             this.keySymbols = keySymbols;
+            this.kanaFlickBrackets = kanaFlickBrackets;
             punctuationWidth = width;
             build();
             layoutChanged = true;
@@ -244,6 +246,11 @@ final class KeyboardView extends View {
         rows.clear();
         List<KeyDef> bottom = new ArrayList<>();
         if (isFlickPage()) {
+            String yaRow = switch (kanaFlickBrackets) {
+                case 1 -> "や（ゆ）よ";
+                case 2 -> "や『ゆ』よ";
+                default -> "や「ゆ」よ";
+            };
             rows.add(Arrays.asList(new KeyDef("", UNDO, 2).fn(),
                     flickKey("あいうえお", "@ 1", "@-_/1"), flickKey("かきくけこ", "abc", "abc 2"),
                     flickKey("さしすせそ", "def", "def 3"),
@@ -253,11 +260,12 @@ final class KeyboardView extends View {
                     flickKey("はひふへほ", "mno", "mno 6"),
                     new KeyDef("▶", Native.KEY_RIGHT, 2).fn()));
             rows.add(Arrays.asList(new KeyDef("?123", SYMBOLS, 1), new KeyDef("", EMOJI, 1).fn(),
-                    flickKey("まみむめも", "pqrs", "pqrs7"), flickKey("や「ゆ」よ", "tuv", "tuv 8"),
+                    flickKey("まみむめも", "pqrs", "pqrs7"), flickKey(yaRow, "tuv", "tuv 8"),
                     flickKey("らりるれろ", "wxyz", "wxyz9"),
                     new KeyDef("", Native.KEY_SPACE, 2).fn()));
             bottom.addAll(Arrays.asList(new KeyDef(english ? "かな" : "英数", MODE, 2).fn(),
-                    english ? new KeyDef("⇧", SHIFT, 2) : new KeyDef("小゛゜", Native.KEY_KANA_VARIANT, 2).fn(),
+                    english ? new KeyDef("⇧", SHIFT, 2)
+                            : new KeyDef("小゛゜", Native.KEY_KANA_VARIANT, 2, "↻゛ ゜小").fn(),
                     flickKey("わをんー～", "0", "0'+=&"), flickKey("、。？！…", ", . ?", ",.!?:"),
                     new KeyDef("⏎", Native.KEY_ENTER, 2)));
         } else if (page == 0) {
@@ -594,7 +602,7 @@ final class KeyboardView extends View {
                 }
                 boolean flickPressed = k == pressed && k.flick != null;
                 char selected = flickPressed ? flickChar(k, flickDirection) : ' ';
-                String label = flickPressed && !keyPreview && selected != ' '
+                String label = flickPressed && !keyPreview && flickDirection != 0 && selected != ' '
                         ? String.valueOf(selected) : labelOf(k);
                 float size = label.length() > 2 ? 14 : label.length() == 2 && !label.equals("1/2")
                         && !label.equals("2/2") ? 15 : 22;
@@ -629,7 +637,8 @@ final class KeyboardView extends View {
             canvas.drawRoundRect(p, radius * 1.5f, radius * 1.5f, keyPaint);
             textPaint.setTextSize(28 * density);
             textPaint.setColor(theme.text);
-            drawCentered(canvas, longPressed && pressed.hint != null && !pressed.hint.equals(EMOJI_HINT)
+            boolean showHint = hintEntered || (hintFlickClaimed && flickDirection == 2);
+            drawCentered(canvas, showHint && pressed.hint != null && !pressed.hint.equals(EMOJI_HINT)
                     ? hintOf(pressed) : labelOf(pressed), p.centerX(), p.centerY());
         }
     }
@@ -801,7 +810,11 @@ final class KeyboardView extends View {
         swipeX = e.getX(index);
         startFlick(e.getX(index), e.getY(index));
         swiped = false;
-        longPressed = false;
+        hintEntered = false;
+        hintFlickClaimed = false;
+        String hint = pressed.hint;
+        canFlickHint = hint != null && !EMOJI_HINT.equals(hint)
+                && (isDigitShortcut(hint) || qwertySymbolFlick);
         used = false;
         if (pressed.hint != null) handler.postDelayed(longPress, 350);
         if (repeats(pressed)) {
@@ -820,7 +833,7 @@ final class KeyboardView extends View {
     private void updateFlick(float x, float y) {
         float dx = x - flickStartX;
         float dy = y - flickStartY;
-        float threshold = 14 * density;
+        float threshold = FLICK_THRESHOLD_DP * density;
         int direction = 0;
         if (Math.max(Math.abs(dx), Math.abs(dy)) >= threshold) {
             if (Math.abs(dx) >= Math.abs(dy)) direction = dx < 0 ? 1 : 3;
@@ -830,6 +843,19 @@ final class KeyboardView extends View {
             flickDirection = direction;
             invalidate();
         }
+    }
+
+    /** Gives an up flick first use of the motion before sliding onto a key above. */
+    private boolean updateHintFlick(float x, float y) {
+        if (!canFlickHint || hintEntered || used) return false;
+        float up = flickStartY - y;
+        if (!hintFlickClaimed && up <= Math.abs(x - flickStartX)) return false;
+        updateFlick(x, y);
+        if (!hintFlickClaimed && flickDirection == 2) {
+            hintFlickClaimed = true;
+            handler.removeCallbacks(longPress);
+        }
+        return true;
     }
 
     private void endPress() {
@@ -843,11 +869,20 @@ final class KeyboardView extends View {
     private void release(MotionEvent e) {
         KeyDef k = pressed;
         int index = e.findPointerIndex(pointerId);
-        if (k != null && k.flick != null && index >= 0) {
-            updateFlick(e.getX(index), e.getY(index));
+        boolean useHint = false;
+        if (k != null && index >= 0) {
+            if (k.flick != null) {
+                updateFlick(e.getX(index), e.getY(index));
+            } else if (canFlickHint && e.getActionMasked() != MotionEvent.ACTION_POINTER_DOWN) {
+                updateFlick(e.getX(index), e.getY(index));
+                useHint = flickDirection == 2;
+            }
         }
         endPress();
-        if (k != null && !used && !swiped && !longPressed) fire(k);
+        if (k != null && !used && !swiped && !hintEntered) {
+            if (useHint && listener != null) fireShortcut(k.hint);
+            else fire(k);
+        }
     }
 
     @Override
@@ -879,6 +914,7 @@ final class KeyboardView extends View {
                     updateFlick(x, y);
                     return true;
                 }
+                if (updateHintFlick(x, y)) return true;
                 if (pressed.code == Native.KEY_SPACE) {
                     float step = 14 * density;
                     while (Math.abs(x - swipeX) >= step) {
@@ -892,9 +928,10 @@ final class KeyboardView extends View {
                 // A finger sliding off a key types the key it ends on;
                 // keys that already acted stay pressed.
                 KeyDef k = keyAt(x, y);
-                if (k != pressed && k != null && !longPressed && !used) {
+                if (k != pressed && k != null && !hintEntered && !used) {
                     handler.removeCallbacks(longPress);
                     pressed = k;
+                    canFlickHint = false;
                     if (k.code != SHIFT) lastShiftTap = 0;
                     startFlick(x, y);
                     if (k.code == Native.KEY_SPACE) swipeX = x;
@@ -924,6 +961,16 @@ final class KeyboardView extends View {
         }
     }
 
+    private static boolean isDigitShortcut(String text) {
+        return text.length() == 1 && text.charAt(0) >= '0' && text.charAt(0) <= '9';
+    }
+
+    private void fireShortcut(String text) {
+        // Digits join the reading (1じ converts to 1時).
+        if (isDigitShortcut(text)) listener.onKey(text.charAt(0));
+        else listener.onSymbol(text);
+    }
+
     private void fire(KeyDef k) {
         if (listener == null) return;
         switch (k.code) {
@@ -937,6 +984,14 @@ final class KeyboardView extends View {
                 listener.onKey(ch);
                 return;
             }
+            case Native.KEY_KANA_VARIANT:
+                switch (flickDirection) {
+                    case 0 -> listener.onKey(Native.KEY_KANA_VARIANT);
+                    case 1 -> listener.onKey(Native.KEY_KANA_VOICED);
+                    case 3 -> listener.onKey(Native.KEY_KANA_SEMI_VOICED);
+                    case 4 -> listener.onKey(Native.KEY_KANA_SMALL);
+                }
+                return;
             case EMOJI:
                 listener.onEmoji();
                 return;
@@ -988,12 +1043,7 @@ final class KeyboardView extends View {
                 build();
                 return;
             case TEXT:
-                // Digits join the reading, as from the letters page.
-                if (k.label.length() == 1 && k.label.charAt(0) >= '0' && k.label.charAt(0) <= '9') {
-                    listener.onKey(k.label.charAt(0));
-                } else {
-                    listener.onSymbol(k.label);
-                }
+                fireShortcut(k.label);
                 return;
             default:
                 break;
