@@ -5,6 +5,8 @@ pub const DEFAULT_LIVE_DEBOUNCE_MS: u32 = 0;
 /// Upper bound accepted for `live_debounce_ms`.
 pub const MAX_LIVE_DEBOUNCE_MS: u32 = 500;
 
+pub use crate::romaji::PunctuationStyle;
+
 /// How fast the settings app animates its controls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AnimationSpeed {
@@ -81,6 +83,9 @@ pub struct Options {
     pub suggestions: bool,
     /// Insert an ASCII space when Space is pressed with no active reading.
     pub halfwidth_space: bool,
+    /// Comma and period that `,` and `.` (and the kana keyboard's 、 and 。)
+    /// enter.
+    pub punctuation_style: PunctuationStyle,
     /// Keep showing predictive suggestions even on 1-char readings or when
     /// dictionary completions are sparse.
     pub always_show_suggestions: bool,
@@ -159,6 +164,7 @@ impl Default for Options {
             always_show_suggestions: false,
             // Android's Japanese keyboard already uses ASCII space by default.
             halfwidth_space: cfg!(target_os = "android"),
+            punctuation_style: PunctuationStyle::Japanese,
             simeji_cloud: false,
             google_cloud: false,
             show_typed_input: false,
@@ -224,6 +230,9 @@ impl Options {
                 }
                 "suggestions" => o.suggestions = on,
                 "halfwidth_space" => o.halfwidth_space = on,
+                "punctuation_style" => {
+                    o.punctuation_style = PunctuationStyle::from_id(v).unwrap_or_default()
+                }
                 "always_show_suggestions" => o.always_show_suggestions = on,
                 "simeji_cloud" => o.simeji_cloud = on,
                 "google_cloud" => o.google_cloud = on,
@@ -309,6 +318,7 @@ impl Options {
              live_debounce_ms = {}
              suggestions = {}
              halfwidth_space = {}
+             punctuation_style = {}
              always_show_suggestions = {}
              simeji_cloud = {}
              google_cloud = {}
@@ -344,6 +354,7 @@ impl Options {
             self.live_debounce_ms.min(MAX_LIVE_DEBOUNCE_MS),
             b(self.suggestions),
             b(self.halfwidth_space),
+            self.punctuation_style.id(),
             b(self.always_show_suggestions),
             b(self.simeji_cloud),
             b(self.google_cloud),
@@ -401,6 +412,7 @@ mod tests {
             suggestions: true,
             always_show_suggestions: true,
             halfwidth_space: true,
+            punctuation_style: super::PunctuationStyle::JapanesePeriod,
             simeji_cloud: true,
             google_cloud: true,
             show_typed_input: true,

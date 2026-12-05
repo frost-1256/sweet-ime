@@ -51,6 +51,15 @@ final class Prefs {
         return keyboard(c).getInt(key, def);
     }
 
+    /** The comma and period the punctuation keys enter ("、。"). */
+    static String punctuation(Context c) {
+        String style = new Engine(c).value("punctuation_style");
+        if ("fullwidth".equals(style)) return "，．";
+        if ("japanese_comma".equals(style)) return "、．";
+        if ("japanese_period".equals(style)) return "，。";
+        return "、。";
+    }
+
     /** Engine switches with values resolved by the Rust engine. */
     static final class Engine {
         static final String[][] SWITCHES = {
@@ -83,6 +92,10 @@ final class Prefs {
             return "on".equals(resolved.get(key));
         }
 
+        String value(String key) {
+            return resolved.get(key);
+        }
+
         private String readConfig() throws IOException {
             try {
                 return new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
@@ -104,9 +117,13 @@ final class Prefs {
         }
 
         void save(String key, boolean on) throws IOException {
+            save(key, on ? "on" : "off");
+        }
+
+        void save(String key, String value) throws IOException {
             // Keep unknown keys and settings changed since this page was opened.
             Map<String, String> values = settings(readConfig());
-            values.put(key, on ? "on" : "off");
+            values.put(key, value);
             StringBuilder sb = new StringBuilder("# Sweet IME settings\n");
             values.forEach((k, v) -> sb.append(k).append(" = ").append(v).append('\n'));
             File dir = file.getParentFile();

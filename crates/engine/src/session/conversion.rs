@@ -65,6 +65,7 @@ impl Session {
     }
 
     pub fn apply_simeji(&mut self, conv: &Converter, response: crate::simeji::Response) -> bool {
+        let _punctuation = self.punctuation_scope();
         if self.simeji_request != Some(response.id) {
             return false;
         }

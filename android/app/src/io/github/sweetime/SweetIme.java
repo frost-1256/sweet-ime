@@ -702,6 +702,8 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
             }
         }
         if (keyboard != null) {
+            // From the settings file: the engine starts on the first key.
+            keyboard.setPunctuation(Prefs.punctuation(this));
             keyboard.setEnglish(english);
             // A Shift tapped in the previous editor must not carry over.
             if (!restarting) keyboard.clearShift();

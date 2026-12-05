@@ -141,6 +141,8 @@ final class KeyboardView extends View {
     private boolean keySymbols = false;
     private boolean qwertySymbolFlick;
     private int kanaFlickBrackets;
+    /** The comma and period the punctuation keys enter. */
+    private String punctuation = "、。";
     /** The key's hint already fired; the release types nothing. */
     private boolean hintEntered;
     private boolean canFlickHint;
@@ -237,6 +239,14 @@ final class KeyboardView extends View {
         invalidate();
     }
 
+    /** Shows the comma and period from the engine settings ("，．"). */
+    void setPunctuation(String pair) {
+        if (pair == null || pair.length() != 2 || pair.equals(punctuation)) return;
+        punctuation = pair;
+        build();
+        invalidate();
+    }
+
     /**
      * The pages: 0 letters, 1 symbols, 2 more symbols, 3 number pad. The
      * layout follows common Android keyboards.
@@ -266,7 +276,7 @@ final class KeyboardView extends View {
             bottom.addAll(Arrays.asList(new KeyDef(english ? "かな" : "英数", MODE, 2).fn(),
                     english ? new KeyDef("⇧", SHIFT, 2)
                             : new KeyDef("小゛゜", Native.KEY_KANA_VARIANT, 2, "↻゛ ゜小").fn(),
-                    flickKey("わをんー～", "0", "0'+=&"), flickKey("、。？！…", ", . ?", ",.!?:"),
+                    flickKey("わをんー～", "0", "0'+=&"), flickKey(punctuation + "？！…", ", . ?", ",.!?:"),
                     new KeyDef("⏎", Native.KEY_ENTER, 2)));
         } else if (page == 0) {
             if (numberRow) addRow("1234567890");
@@ -526,9 +536,9 @@ final class KeyboardView extends View {
             case Native.KEY_ENTER:
                 return composing ? "確定" : "";
             case ',':
-                return english ? "," : "、";
+                return english ? "," : punctuation.substring(0, 1);
             case '.':
-                return english ? "." : "。";
+                return english ? "." : punctuation.substring(1, 2);
             case '-':
                 return english ? "-" : "ー";
             case SHIFT:

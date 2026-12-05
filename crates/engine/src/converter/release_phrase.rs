@@ -4,7 +4,7 @@ pub(super) const READING: &str = "でたね";
 pub(super) const SURFACE: &str = "出たね";
 
 fn ending(text: &str) -> Option<&str> {
-    text.trim_end_matches(['。', '！', '？', '!', '?'])
+    text.trim_end_matches(['。', '．', '！', '？', '!', '?'])
         .strip_suffix(READING)
 }
 

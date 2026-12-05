@@ -15,7 +15,7 @@ mod url;
 
 use conversion::{Converting, SegState};
 use live::{LiveConversion, LiveTypo};
-pub use options::{AnimationSpeed, CandidateNumberLabelStyle, Options};
+pub use options::{AnimationSpeed, CandidateNumberLabelStyle, Options, PunctuationStyle};
 
 const MIN_KANA_TYPO_KEYS: usize = 8;
 const KANA_TYPO_MARGIN: i32 = 3200;
@@ -586,6 +586,11 @@ impl Session {
         })
     }
 
+    /// Applies this session's punctuation to composers until dropped.
+    fn punctuation_scope(&self) -> romaji::PunctuationScope {
+        romaji::PunctuationScope::enter(self.options.punctuation_style)
+    }
+
     pub fn cancel_simeji(&mut self) {
         self.simeji_request = None;
     }
@@ -593,6 +598,7 @@ impl Session {
     /// Original keystrokes, or a romaji rendering of the current reading
     /// if a mid-composition edit invalidated their mapping to the text.
     pub fn typed_input(&self) -> std::borrow::Cow<'_, str> {
+        let _punctuation = self.punctuation_scope();
         let c = &self.comp;
         let reading = c.kana();
         if !c.raw.is_empty() && c.raw.is_ascii() && romaji::to_hiragana(&c.raw) == reading {
@@ -628,6 +634,7 @@ impl Session {
     /// Without a converter, the reading is committed without converting the
     /// resolved kana again.
     pub fn commit_all(&mut self, conv: Option<&Converter>) {
+        let _punctuation = self.punctuation_scope();
         if self.conv.is_none() && self.options.emoji && !self.comp.literal && self.comp.reopen_shortcode() {
             match conv {
                 Some(conv) => self.refresh(conv),
@@ -733,6 +740,7 @@ impl Session {
     /// Picks entry `index` of the list returned by [`Session::candidates`]
     /// (e.g. a mouse click). Returns whether anything changed.
     pub fn select_candidate(&mut self, conv: &Converter, index: usize) -> bool {
+        let _punctuation = self.punctuation_scope();
         self.cancel_simeji();
         let before = self.commit_snapshot();
         let changed = if self.conv.is_none() {
@@ -763,6 +771,7 @@ impl Session {
 
     /// Commits the frontend's choice of surface for the current reading.
     pub fn commit_as(&mut self, text: &str) {
+        let _punctuation = self.punctuation_scope();
         let before = self.commit_snapshot();
         self.commit.push_str(text);
         self.reset();
@@ -806,6 +815,7 @@ impl Session {
     /// keeping the selection (touch keyboards show it at once). Returns
     /// whether it opened.
     pub fn open_candidates(&mut self, conv: &Converter) -> bool {
+        let _punctuation = self.punctuation_scope();
         if self.conv.as_ref().is_none_or(|cv| cv.window) {
             return false;
         }
@@ -816,6 +826,7 @@ impl Session {
 
     /// Opens conversion candidates from a touch keyboard's prediction bar.
     pub fn expand_predictions(&mut self, conv: &Converter) -> bool {
+        let _punctuation = self.punctuation_scope();
         if self.conv.is_some() || self.comp.is_empty() || self.comp.literal {
             return false;
         }
@@ -833,6 +844,7 @@ impl Session {
     /// reading, as typed, next to Japanese (とーkん, 今日wq). A commit that
     /// spells a word in those letters (VRChatで for vrちゃtで) is not reopened.
     pub fn backspace_reopens(&self) -> bool {
+        let _punctuation = self.punctuation_scope();
         let letters = |s: &str| -> String { s.chars().filter(char::is_ascii_alphabetic).collect() };
         self.last_commit
             .as_ref()
@@ -903,6 +915,7 @@ impl Session {
 
     /// Handles a key. Returns whether the key was consumed.
     pub fn handle(&mut self, conv: &Converter, key: Key) -> bool {
+        let _punctuation = self.punctuation_scope();
         self.note_restriction();
         if !matches!(key, Key::Space | Key::Up | Key::Down | Key::Tab | Key::PageUp | Key::PageDown) {
             self.cancel_simeji();
@@ -1049,6 +1062,7 @@ impl Session {
     /// Keeps a dedicated symbol key in an active URL or bundled spelling.
     /// The frontend handles other symbols as usual.
     pub fn handle_symbol(&mut self, conv: &Converter, ch: char) -> bool {
+        let _punctuation = self.punctuation_scope();
         self.note_restriction();
         self.cancel_simeji();
         let c = &self.comp;

@@ -2965,3 +2965,68 @@ fn a_colon_alone_starts_an_emoji_shortcode_from_a_symbol_key() {
     assert!(s.handle(&c, Key::Space));
     assert_eq!(s.preedit().text, "😄");
 }
+
+#[test]
+fn punctuation_style_changes_typed_comma_and_period() {
+    use sweet_engine::PunctuationStyle;
+    let Some(c) = converter() else { return };
+    for (style, comma, period) in [
+        (PunctuationStyle::Japanese, "、", "。"),
+        (PunctuationStyle::Fullwidth, "，", "．"),
+        (PunctuationStyle::JapaneseComma, "、", "．"),
+        (PunctuationStyle::JapanesePeriod, "，", "。"),
+    ] {
+        let mut s = plain();
+        s.options.punctuation_style = style;
+        type_str(&mut s, &c, "nihon,nihon.");
+        assert_eq!(
+            s.preedit().text,
+            format!("にほん{comma}にほん{period}"),
+            "{style:?}"
+        );
+        assert_eq!(s.typed_input(), "nihon,nihon.", "{style:?}");
+        assert!(s.handle(&c, Key::Space));
+        let converted = s.preedit().text;
+        assert!(
+            converted.contains(comma) && converted.ends_with(period),
+            "{style:?}: {converted}"
+        );
+        assert!(s.handle(&c, Key::Enter));
+        assert_eq!(s.take_commit(), converted);
+
+        // Between digits they stay a decimal point and a thousands separator.
+        type_str(&mut s, &c, "1,000.5");
+        assert_eq!(s.preedit().text, "1,000.5", "{style:?}");
+        s.reset();
+    }
+}
+
+#[test]
+fn katakana_loanwords_offer_their_english_word_after_the_katakana() {
+    let Some(c) = converter() else { return };
+    for (reading, katakana, english) in [
+        ("てすと", "テスト", "test"),
+        ("さーばー", "サーバー", "server"),
+        ("てすとを", "テストを", "testを"),
+        ("ぶろっく", "ブロック", "block"),
+    ] {
+        let cands = c.segment_candidates(reading, 20);
+        let k = cands.iter().position(|s| s == katakana).unwrap_or_else(|| panic!("{reading}: {cands:?}"));
+        assert_eq!(cands.get(k + 1).map(String::as_str), Some(english), "{reading}: {cands:?}");
+    }
+    // Readings that are not listed loanwords get no English word.
+    let cands = c.segment_candidates("ちゃんと", 20);
+    assert!(!cands.iter().any(|s| s == "chant"), "{cands:?}");
+    // Both spellings of a katakana with two.
+    let cands = c.segment_candidates("らいと", 20);
+    let k = cands.iter().position(|s| s == "ライト").unwrap();
+    assert_eq!(&cands[k + 1..k + 3], ["light", "right"], "{cands:?}");
+
+    let mut s = plain();
+    type_str(&mut s, &c, "tesuto");
+    assert!(s.handle(&c, Key::Space));
+    assert!(s.handle(&c, Key::Space));
+    let items = s.candidates().expect("candidate list").items;
+    let k = items.iter().position(|s| s == "テスト").unwrap_or_else(|| panic!("{items:?}"));
+    assert_eq!(items.get(k + 1).map(String::as_str), Some("test"), "{items:?}");
+}
