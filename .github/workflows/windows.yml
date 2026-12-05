@@ -400,6 +400,9 @@ jobs:
           api-level: 36
           arch: x86_64
           target: google_apis
+          # A hardware keyboard, so the smoke test can also check the
+          # candidate row shown without soft keys.
+          enable-hw-keyboard: true
           script: bash android/tests/smoke.sh out/SweetIME-Android.apk
 
   linux:
