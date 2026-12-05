@@ -270,6 +270,19 @@ impl Converter {
         crate::system_load::set_enabled(options.auto_low_load);
     }
 
+    /// User dictionary abbreviations whose reading is exactly `reading`
+    /// (ありがとうございます。 for あり), in dictionary order.
+    pub fn abbreviations(&self, reading: &str) -> Vec<String> {
+        if self.private_mode() {
+            return Vec::new();
+        }
+        self.user_dict()
+            .lookup(reading)
+            .filter(|w| crate::user_dict::is_abbreviation(&w.pos))
+            .map(|w| w.surface.clone())
+            .collect()
+    }
+
     /// Whether learned words and the user dictionary are ignored. Set by
     /// [`Converter::apply_options`] from [`crate::Options::private_mode`].
     pub fn private_mode(&self) -> bool {

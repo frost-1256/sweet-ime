@@ -3030,3 +3030,53 @@ fn katakana_loanwords_offer_their_english_word_after_the_katakana() {
     let k = items.iter().position(|s| s == "テスト").unwrap_or_else(|| panic!("{items:?}"));
     assert_eq!(items.get(k + 1).map(String::as_str), Some("test"), "{items:?}");
 }
+
+#[test]
+fn abbreviations_convert_only_their_whole_reading_on_space() {
+    let Some(c) = converter() else { return };
+    let dir = std::env::temp_dir().join(format!("sweet-ime-abbreviation-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("user_dict.tsv");
+    let mut d = sweet_engine::UserDictionary::with_file(&path);
+    d.add("あり", "ありがとうございます。", "短縮よみ", "")
+        .unwrap();
+    let c = c.with_user_dict(sweet_engine::UserDictionary::with_file(&path));
+    let abbreviation = "ありがとうございます。";
+
+    // Never inside a longer conversion or live conversion.
+    assert!(
+        !c.convert_best("ありだとおもいます", &[], "")[0]
+            .surface()
+            .contains(abbreviation)
+    );
+    let mut s = Session::new();
+    type_str(&mut s, &c, "aridatoomoimasu");
+    assert!(
+        !s.preedit().text.contains(abbreviation),
+        "{}",
+        s.preedit().text
+    );
+    // Its segment still lists it among the candidates.
+    assert!(
+        c.segment_candidates("あり", 10)
+            .contains(&abbreviation.to_string())
+    );
+
+    // Live conversion leaves the reading alone; Space converts to it.
+    let mut s = Session::new();
+    type_str(&mut s, &c, "ari");
+    assert!(
+        !s.preedit().text.contains(abbreviation),
+        "{}",
+        s.preedit().text
+    );
+    assert!(s.handle(&c, Key::Space));
+    assert_eq!(s.preedit().text, abbreviation);
+    assert!(s.handle(&c, Key::Space));
+    let items = s.candidates().expect("candidate list").items;
+    assert_eq!(items[0], abbreviation, "{items:?}");
+    assert!(items.len() > 1, "{items:?}");
+    assert!(s.handle(&c, Key::Enter));
+    assert_eq!(s.take_commit(), items[1]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

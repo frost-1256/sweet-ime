@@ -186,6 +186,33 @@ impl Session {
             });
             return;
         }
+        // Space on exactly an abbreviation's reading (あり) converts to it
+        // first. The lattice leaves abbreviations out, so live conversion
+        // and longer readings (ありだと) are not taken over.
+        let abbreviations = conv.abbreviations(&kana);
+        if !abbreviations.is_empty() {
+            let mut cands = abbreviations;
+            if let Some(best) = conv.convert_best(&kana, &[], &self.left_context).first() {
+                let best = best.surface();
+                if !cands.contains(&best) {
+                    cands.push(best);
+                }
+            }
+            self.conv = Some(Converting {
+                segs: vec![SegState {
+                    reading: kana,
+                    cands,
+                    expanded: false,
+                    selected: 0,
+                    predicted: false,
+                    cloud: 0..0,
+                }],
+                focus: 0,
+                window: false,
+                corrected: false,
+            });
+            return;
+        }
         if let Some(candidates) = self.comp.bundled_candidates(&kana) {
             self.conv = Some(Converting {
                 segs: vec![SegState {
