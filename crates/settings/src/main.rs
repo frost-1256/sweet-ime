@@ -688,7 +688,7 @@ impl eframe::App for App {
                                         use sweet_engine::CandidateNumberLabelStyle;
                                         let options = CandidateNumberLabelStyle::ALL.map(|s| {
                                             let label = match s {
-                                                CandidateNumberLabelStyle::Current => "今までどおり",
+                                                CandidateNumberLabelStyle::Current => "1.（標準）",
                                                 CandidateNumberLabelStyle::Bracket => "[1]",
                                                 CandidateNumberLabelStyle::Circled => "\u{2460}",
                                                 CandidateNumberLabelStyle::Hidden => "表示しない",
