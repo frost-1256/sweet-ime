@@ -227,7 +227,8 @@ fn line(ui: &mut egui::Ui, spans: &[Span], style: impl Fn(RichText) -> RichText)
             }
             match &span.url {
                 Some(url) => {
-                    ui.hyperlink_to(text, url).on_hover_text(url);
+                    let link = ui.hyperlink_to(text, url);
+                    crate::appearance::tooltip(ui, link, url);
                 }
                 None => {
                     ui.label(text);
