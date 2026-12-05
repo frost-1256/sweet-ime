@@ -314,6 +314,9 @@ public:
         // Sweet IME no longer handles this context.
         sendKeyboardState({false, false, false}, true);
         sendKeyboardMode(false, true);
+        // Keep only the shared, memory-mapped model weights until the next
+        // conversion, as an application in the background does on Windows.
+        sweet_release_memory();
     }
 
     void reset(const fcitx::InputMethodEntry &, fcitx::InputContextEvent &event) override {

@@ -67,6 +67,9 @@ final class Native {
 
     static native void setLeftContext(long ctx, String text);
 
+    /** Frees the converter's caches while the keyboard is hidden. */
+    static native void releaseMemory();
+
     /** Reads the settings file again. */
     static native void reloadOptions(long ctx);
 

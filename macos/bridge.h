@@ -9,6 +9,7 @@ bool sweet_macos_load(const char *dictionary);
 SweetContext *sweet_macos_new(void);
 void sweet_macos_free(SweetContext *context);
 void sweet_macos_activate(SweetContext *context);
+void sweet_macos_release_memory(void);
 bool sweet_macos_key(SweetContext *context, uint16_t vk, uint32_t character, uint8_t modifiers);
 bool sweet_macos_modifier(SweetContext *context, uint16_t vk, bool pressed, bool alone);
 bool sweet_macos_enabled(const SweetContext *context);

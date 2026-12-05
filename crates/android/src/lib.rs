@@ -97,6 +97,15 @@ fn build(dict: &Path, zenz: Option<&Path>) -> Option<Converter> {
     Some(conv)
 }
 
+/// Frees what the loaded converter keeps only to speed up the next
+/// conversion (the AI model's prompt state and scratch buffers), while the
+/// keyboard is hidden. Does not load the converter.
+pub fn release_memory() {
+    if let Some(s) = CONV.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        s.conv.release_memory();
+    }
+}
+
 /// The shared converter; `None` before `init` names the dictionary.
 pub fn converter() -> Option<Arc<Converter>> {
     if let Some(s) = CONV.read().unwrap_or_else(|e| e.into_inner()).as_ref() {

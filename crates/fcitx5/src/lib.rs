@@ -68,9 +68,19 @@ fn dictionary_paths() -> Vec<PathBuf> {
     v
 }
 
+static CONV: OnceLock<Option<Converter>> = OnceLock::new();
+
+/// Frees what the loaded converter keeps only to speed up the next
+/// conversion (the AI model's prompt state and scratch buffers). Does not
+/// load the converter.
+pub fn release_memory() {
+    if let Some(Some(conv)) = CONV.get() {
+        conv.release_memory();
+    }
+}
+
 /// The converter shared by every input context in the process.
 pub fn converter() -> Option<&'static Converter> {
-    static CONV: OnceLock<Option<Converter>> = OnceLock::new();
     CONV.get_or_init(|| {
         let conv = dictionary_paths()
             .into_iter()

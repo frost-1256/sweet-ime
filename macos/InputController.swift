@@ -183,6 +183,9 @@ final class SweetInputController: IMKInputController {
         hasLastAnchor = false
         lastPreedit = nil
         lastSpans = nil
+        // Keep only the shared, memory-mapped model weights until the next
+        // conversion, as an application in the background does on Windows.
+        sweet_macos_release_memory()
         super.deactivateServer(sender)
     }
 

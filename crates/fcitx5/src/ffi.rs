@@ -18,6 +18,13 @@ pub extern "C" fn sweet_init() -> bool {
     guard(false, || converter().is_some())
 }
 
+/// Frees the converter's caches while no input context is active. The next
+/// conversion builds them again.
+#[unsafe(no_mangle)]
+pub extern "C" fn sweet_release_memory() {
+    guard((), super::release_memory)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn sweet_context_new() -> *mut SweetContext {
     guard(std::ptr::null_mut(), || {
