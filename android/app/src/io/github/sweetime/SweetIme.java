@@ -41,6 +41,8 @@ import java.util.concurrent.Future;
 /** The input method service and its candidate bar. */
 public final class SweetIme extends InputMethodService implements KeyboardView.Listener {
     private static final String TAG = "SweetIME";
+    private static final int TOOLBAR_BUTTON_DP = 48;
+    private static final int SETTINGS_BUTTON_DP = 52;
 
     private static volatile boolean ready;
     private static volatile boolean loading;
@@ -75,6 +77,10 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
     private UndoTarget undoTarget;
     private TextView panelTitle;
     private View settingsGearButton;
+    /** The recent copy beside the settings button. */
+    private ClipChip clipChip;
+    /** The space after the settings button that centers the clip chip. */
+    private FrameLayout clipSlot;
     private boolean optionsReloadedInStartInput;
     private String[] candidateItems = new String[0];
     private Typeface displayFont = Typeface.DEFAULT;
@@ -247,6 +253,7 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
         cloudWorker.shutdownNow();
         refineThread.quitSafely();
         if (clipboardPanel != null) clipboardPanel.setInputActive(false, privateField);
+        if (clipChip != null) clipChip.setActive(false, privateField);
         if (ctx != 0) {
             Native.free(ctx);
             ctx = 0;
@@ -318,6 +325,8 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
 
         candidateScroll = new HorizontalScrollView(this);
         candidateScroll.setHorizontalScrollBarEnabled(false);
+        // The row spans the bar, so the clip chip can center in it.
+        candidateScroll.setFillViewport(true);
         candidateRow = new LinearLayout(this);
         candidateRow.setOrientation(LinearLayout.HORIZONTAL);
         candidateScroll.addView(candidateRow);
@@ -329,7 +338,7 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
         panelTitle.setPadding(dp(14), 0, 0, 0);
         toolbar.addView(panelTitle, new LinearLayout.LayoutParams(0, dp(48), 1));
         undoButton = iconButton(() -> Icons.UNDO, "確定を取り消して読みに戻す", this::onUndo);
-        toolbar.addView(undoButton, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        toolbar.addView(undoButton, new LinearLayout.LayoutParams(dp(TOOLBAR_BUTTON_DP), dp(48)));
         cloudButton = iconButton(() -> Icons.CLOUD, "Simejiで顔文字を検索", this::requestCloud);
         cloudButton.setVisibility(View.GONE);
         expandButton = iconButton(() -> candidatesExpanded ? Icons.COLLAPSE : Icons.EXPAND,
@@ -362,7 +371,7 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
                     updatePanelVisibility();
                     if (clipboardOpen) clipboardPanel.open(theme);
                 });
-        toolbar.addView(clipboardButton, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        toolbar.addView(clipboardButton, new LinearLayout.LayoutParams(dp(TOOLBAR_BUTTON_DP), dp(48)));
         root.addView(toolbar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
         toolbarRow = toolbar;
 
@@ -398,6 +407,14 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
             @Override public void pasteCurrent() { pasteSystemClipboard(); }
             @Override public void pasteImage(Uri uri, String mime) { pasteSavedImage(uri, mime); }
         });
+        if (clipChip == null) {
+            clipChip = new ClipChip(this, new ClipChip.Listener() {
+                @Override public void paste(String text) {
+                    if (!privateField && !hidingInput && !composing) onText(text);
+                }
+                @Override public void changed() { refreshIdleToolbar(); }
+            });
+        }
         board.addView(clipboardPanel, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         emojiPanel = new EmojiPanel(this, new EmojiPanel.Listener() {
@@ -528,6 +545,10 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
 
     private void refreshCandidateRowTheme(LinearLayout row) {
         if (row == null) return;
+        if (settingsGearButton != null && row.getChildAt(0) == settingsGearButton) {
+            settingsGearButton.invalidate();
+            return;
+        }
         Theme t = currentTheme();
         for (int i = 0; i < row.getChildCount(); i++) {
             View child = row.getChildAt(i);
@@ -538,8 +559,6 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
                 }
             } else if (i % 2 == 1) {
                 child.setBackgroundColor(t.specialKey);
-            } else {
-                child.invalidate(); // Settings icon
             }
         }
     }
@@ -621,6 +640,7 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
             Native.setFeedbackField(ctx, feedbackField, fieldInputType);
         }
         if (clipboardPanel != null) clipboardPanel.setInputActive(false, privateField);
+        if (clipChip != null) clipChip.setActive(false, privateField);
         clipboardOpen = false;
         emojiOpen = false;
         fieldNumeric = cls == EditorInfo.TYPE_CLASS_NUMBER || cls == EditorInfo.TYPE_CLASS_PHONE
@@ -661,6 +681,8 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
             refreshTheme();
             boolean fontChanged = configureKeyboard();
             clipboardPanel.setInputActive(true, privateField);
+            clipChip.setActive(true, privateField);
+            refreshIdleToolbar();
             if (fontChanged && candidateItems.length > 0) {
                 if (candidatesExpanded) renderExpandedCandidates();
                 populateCandidateRow(candidateRow, candidateScroll, candidateItems, selectedCandidate,
@@ -705,6 +727,7 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
         cancelCloud();
         clearUndo();
         if (clipboardPanel != null) clipboardPanel.setInputActive(false, privateField);
+        if (clipChip != null) clipChip.setActive(false, privateField);
         clipboardOpen = false;
         emojiOpen = false;
         candidatesExpanded = false;
@@ -1122,7 +1145,7 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
     private void clearUndo() {
         undoTarget = null;
         if (keyboard != null) keyboard.setUndoAvailable(false);
-        if (undoButton != null) undoButton.setVisibility(View.GONE);
+        setUndoButtonVisible(false);
     }
 
     /** Returns the absolute UTF-16 caret offset if this exact text precedes it. */
@@ -1457,7 +1480,7 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
         panelTitle.setVisibility(panel ? View.VISIBLE : View.GONE);
         panelTitle.setText(emojiOpen ? "絵文字" : clipboardOpen ? "クリップボード" : "候補一覧");
         panelTitle.setTextColor(theme.text);
-        undoButton.setVisibility(!panel && undoTarget != null ? View.VISIBLE : View.GONE);
+        setUndoButtonVisible(!panel && undoTarget != null);
         expandButton.setVisibility(!clipboardOpen && !emojiOpen && candidateItems.length > 1
                 ? View.VISIBLE : View.GONE);
         String expandLabel = candidatesExpanded ? "候補を閉じる" : "候補を展開";
@@ -1523,6 +1546,30 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
         return view;
     }
 
+    private static void detach(View view) {
+        if (view.getParent() instanceof ViewGroup) ((ViewGroup) view.getParent()).removeView(view);
+    }
+
+    private void setUndoButtonVisible(boolean visible) {
+        if (undoButton == null) return;
+        undoButton.setVisibility(visible ? View.VISIBLE : View.GONE);
+        centerClipSlot();
+    }
+
+    private void centerClipSlot() {
+        if (clipSlot == null) return;
+        // Balance the settings button against the clipboard and optional undo buttons.
+        int endWidth = dp(TOOLBAR_BUTTON_DP) * (undoButton.getVisibility() == View.VISIBLE ? 2 : 1);
+        int difference = endWidth - dp(SETTINGS_BUTTON_DP);
+        clipSlot.setPaddingRelative(Math.max(0, difference), 0, Math.max(0, -difference), 0);
+    }
+
+    /** Shows the settings button and the clip chip again while nothing is typed. */
+    private void refreshIdleToolbar() {
+        if (hidingInput || candidateRow == null || candidateItems.length != 0) return;
+        populateCandidateRow(candidateRow, candidateScroll, candidateItems, -1, true, false, -1);
+    }
+
     private void populateCandidateRow(LinearLayout row, HorizontalScrollView scroll,
                                       String[] items, int selected, boolean showSettingsWhenEmpty,
                                       boolean newItems, int prevSelected) {
@@ -1537,13 +1584,28 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
                         startActivity(i);
                     });
                 }
-                if (row.getChildCount() != 1 || row.getChildAt(0) != settingsGearButton) {
+                View chip = clipChip == null || composing ? null : clipChip.view(t);
+                if (row.getChildCount() != (chip == null ? 1 : 2) || row.getChildAt(0) != settingsGearButton) {
                     row.removeAllViews();
-                    if (settingsGearButton.getParent() instanceof ViewGroup) {
-                        ((ViewGroup) settingsGearButton.getParent()).removeView(settingsGearButton);
-                    }
+                    detach(settingsGearButton);
                     row.addView(settingsGearButton, new LinearLayout.LayoutParams(
-                            dp(52), ViewGroup.LayoutParams.MATCH_PARENT));
+                            dp(SETTINGS_BUTTON_DP), ViewGroup.LayoutParams.MATCH_PARENT));
+                    if (chip != null) {
+                        if (clipSlot == null) {
+                            clipSlot = new FrameLayout(this);
+                            centerClipSlot();
+                        }
+                        detach(clipSlot);
+                        // Between the settings and clipboard buttons, centered.
+                        row.addView(clipSlot, new LinearLayout.LayoutParams(
+                                0, ViewGroup.LayoutParams.MATCH_PARENT, 1));
+                    }
+                }
+                if (chip != null && chip.getParent() != clipSlot) {
+                    detach(chip);
+                    clipSlot.addView(chip, new FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT,
+                            Gravity.CENTER));
                 }
             } else if (row.getChildCount() > 0) {
                 row.removeAllViews();
@@ -1568,8 +1630,9 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
                 }
             }
         } else {
-            if (row.getChildCount() == 1 && row.getChildAt(0) == settingsGearButton) {
-                row.removeViewAt(0);
+            // The settings button and the clip chip give way to candidates.
+            if (row.getChildCount() > 0 && row.getChildAt(0) == settingsGearButton) {
+                row.removeAllViews();
             }
             int currentCount = row.getChildCount();
             if (currentCount > wantedChildren) {

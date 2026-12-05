@@ -280,9 +280,17 @@ final class ClipboardPanel extends ScrollView {
     private void render(ClipData clip) {
         items.removeAllViews();
         if (!privateField) {
+            // Only the switch itself turns history on or off: a tap on the
+            // label, easy to make while reaching for a clip, does nothing.
+            String title = "履歴を保存(テキストと画像)";
+            LinearLayout row = new LinearLayout(getContext());
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setMinimumHeight(dp(48));
+            TextView text = label(title, 14, theme.text);
+            text.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            row.addView(text, new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1));
             Switch toggle = new Switch(getContext());
-            toggle.setText("履歴を保存(テキストと画像)");
-            toggle.setTextColor(theme.text);
+            toggle.setContentDescription(title);
             toggle.setMinHeight(dp(48));
             int[][] states = {{android.R.attr.state_checked}, {}};
             toggle.setThumbTintList(new ColorStateList(states,
@@ -301,7 +309,9 @@ final class ClipboardPanel extends ScrollView {
                 }
                 render(currentClip());
             });
-            items.addView(toggle);
+            row.addView(toggle, new LinearLayout.LayoutParams(
+                    LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
+            items.addView(row);
         }
 
         String latest = plainText(clip);
