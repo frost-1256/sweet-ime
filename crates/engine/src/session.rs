@@ -25,6 +25,8 @@ pub enum Key {
     Char(char),
     /// Cycle the kana before the caret through its small and voiced forms.
     KanaVariant,
+    /// Select a specific form of the kana before the caret.
+    KanaForm(KanaForm),
     /// A letter typed with Shift held, which starts a temporary English word.
     ShiftedLetter(char),
     Space,
@@ -64,6 +66,13 @@ pub enum Key {
     /// Right after a commit: report it as the conversion wanted for its
     /// reading (see [`Session::take_report`]).
     ReportCommit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KanaForm {
+    Small = 1,
+    Voiced = 2,
+    SemiVoiced = 3,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,37 +157,38 @@ impl Composing {
         self.composer.clear();
     }
 
-    fn cycle_kana_variant(&mut self) -> bool {
+    fn change_kana_variant(&mut self, form: Option<KanaForm>) -> bool {
+        // Base, small, voiced, half-voiced. Spaces indicate unavailable forms.
         const VARIANTS: &[&str] = &[
-            "あぁ",
-            "いぃ",
-            "うぅゔ",
-            "えぇ",
-            "おぉ",
-            "かが",
-            "きぎ",
-            "くぐ",
-            "けげ",
-            "こご",
-            "さざ",
-            "しじ",
-            "すず",
-            "せぜ",
-            "そぞ",
-            "ただ",
-            "ちぢ",
-            "つっづ",
-            "てで",
-            "とど",
-            "はばぱ",
-            "ひびぴ",
-            "ふぶぷ",
-            "へべぺ",
-            "ほぼぽ",
-            "やゃ",
-            "ゆゅ",
-            "よょ",
-            "わゎ",
+            "あぁ  ",
+            "いぃ  ",
+            "うぅゔ ",
+            "えぇ  ",
+            "おぉ  ",
+            "か が ",
+            "き ぎ ",
+            "く ぐ ",
+            "け げ ",
+            "こ ご ",
+            "さ ざ ",
+            "し じ ",
+            "す ず ",
+            "せ ぜ ",
+            "そ ぞ ",
+            "た だ ",
+            "ち ぢ ",
+            "つっづ ",
+            "て で ",
+            "と ど ",
+            "は ばぱ",
+            "ひ びぴ",
+            "ふ ぶぷ",
+            "へ べぺ",
+            "ほ ぼぽ",
+            "やゃ  ",
+            "ゆゅ  ",
+            "よょ  ",
+            "わゎ  ",
         ];
         if self.literal || !self.composer.pending().is_empty() {
             return false;
@@ -192,21 +202,29 @@ impl Composing {
         else {
             return false;
         };
-        for group in VARIANTS {
-            if let Some(offset) = group.find(kana) {
-                let next = group[offset + kana.len_utf8()..]
-                    .chars()
-                    .next()
-                    .or_else(|| group.chars().next())
-                    .unwrap();
-                self.settle();
-                self.before.pop();
-                self.before.push(next);
-                self.raw.clear();
-                return true;
-            }
-        }
-        false
+        let Some(group) = VARIANTS
+            .iter()
+            .find(|group| kana != ' ' && group.contains(kana))
+        else {
+            return false;
+        };
+        let next = match form {
+            Some(form) => group.chars().nth(form as usize),
+            None => group
+                .chars()
+                .chain(group.chars())
+                .skip_while(|&ch| ch != kana)
+                .skip(1)
+                .find(|&ch| ch != ' '),
+        };
+        let Some(next) = next.filter(|&ch| ch != ' ' && ch != kana) else {
+            return false;
+        };
+        self.settle();
+        self.before.pop();
+        self.before.push(next);
+        self.raw.clear();
+        true
     }
 
     fn resume_romaji(&mut self) {
@@ -952,6 +970,7 @@ impl Session {
                     | Key::End
                     | Key::Escape
                     | Key::KanaVariant
+                    | Key::KanaForm(_)
             )
         {
             return self.handle_key(conv, key);
@@ -1195,14 +1214,15 @@ impl Session {
         // key ends it.
         if self.options.emoji
             && !self.comp.literal
-            && !matches!(key, Key::Char(_) | Key::Backspace)
+            && !matches!(key, Key::Char(_) | Key::Backspace | Key::KanaForm(_))
             && self.comp.reopen_shortcode()
         {
             self.refresh(conv);
         }
         let empty = self.comp.is_empty();
         match key {
-            Key::KanaVariant => self.comp.cycle_kana_variant(),
+            Key::KanaVariant => self.comp.change_kana_variant(None),
+            Key::KanaForm(form) => self.comp.change_kana_variant(Some(form)),
             Key::Char(ch) if self.comp.literal && !ch.is_control() => {
                 self.comp.before.push(ch);
                 self.end_shift_word(false);

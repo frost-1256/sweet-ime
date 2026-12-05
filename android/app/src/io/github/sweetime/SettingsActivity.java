@@ -459,15 +459,20 @@ public final class SettingsActivity extends Activity {
         LinearLayout layout = card("レイアウト");
         layout.addView(prefToggle("かなフリック入力", "日本語入力に12キーのかな配列を使います。",
                 Prefs.KANA_FLICK, false));
+        layout.addView(choice("や行の左右フリック", new String[] {"「」", "（）", "『』"},
+                Prefs.KANA_FLICK_BRACKETS, 0));
         layout.addView(prefToggle("英数フリック入力",
                 "英字の直接入力に12キー配列を使います。パスワード欄ではQWERTY配列になります。",
                 Prefs.ENGLISH_FLICK, false));
         layout.addView(prefToggle("数字の段",
-                "QWERTY 配列の文字キーの上に数字の段を表示します。オフのときは q〜p の長押しで数字を入力します。",
+                "QWERTY 配列の文字キーの上に数字の段を表示します。オフのときは q〜p の上フリックや長押しで数字を入力します。",
                 Prefs.NUMBER_ROW, false));
         layout.addView(prefToggle("キーの記号",
                 "QWERTY 配列の文字キーに記号を表示し、長押しで入力します。数字の段がオンのときは q〜p にも記号が付きます。",
                 Prefs.KEY_SYMBOLS, false));
+        layout.addView(prefToggle("記号の上フリック",
+                "QWERTY 配列で「キーの記号」を表示しているとき、上にはじいて入力できます。",
+                Prefs.QWERTY_SYMBOL_FLICK, false));
         layout.addView(prefToggle("数字の欄はテンキー",
                 "電話番号や認証コードなど数字の入力欄では、テンキーで開きます。",
                 Prefs.NUMBER_PAD, true));
@@ -483,7 +488,7 @@ public final class SettingsActivity extends Activity {
             "地球儀または英数／かなキーで、日本語と英字入力を切り替えます。",
             "かなフリックでは、あのキーをタップすると「あ」、左・上・右・下にはじくと「い・う・え・お」が入力できます。",
             "英数フリックでは、abc のキーをタップすると「a」、左・上・下にはじくと「b・c・2」が入力できます。",
-            "小゛゜キーで、カーソルの直前のかなを小文字・濁音・半濁音に切り替えます。",
+            "小゛゜キーを左にはじくと濁点、右で半濁点、下で小文字になります。タップすると順に切り替わります。",
             "スペースキーを左右になぞると、カーソルが動きます。",
             "候補バーの右の矢印で、すべての候補を一覧できます。",
             "キーを押したまま次のキーを押しても、両方とも入力されます。",
