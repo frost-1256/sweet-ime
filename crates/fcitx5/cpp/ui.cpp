@@ -189,6 +189,28 @@ ClassicUIPrefs readClassicUIPrefs() {
     return prefs;
 }
 
+// The display form of a candidate's number label, chosen by the
+// candidate_number_label_style setting (SweetUiTheme::number_label_style).
+// Style 0 keeps the label as provided ("1. "); an empty label (shown
+// for predictions) stays empty in every style.
+std::string displayLabel(const std::string &label, size_t index, uint32_t style,
+                         bool vertical) {
+    if (!vertical || label.empty() || style == 0) return label;
+    if (style == 4) return std::string();
+    const int n = static_cast<int>(index) + 1;
+    if (style == 1) return std::to_string(n) + ".";
+    if (style == 2) return "[" + std::to_string(n) + "]";
+    if (style == 3) {
+        static constexpr const char *kCircled[] = {
+            "\u2460", "\u2461", "\u2462", "\u2463", "\u2464",
+            "\u2465", "\u2466", "\u2467", "\u2468",
+        };
+        if (n >= 1 && n <= 9) return kCircled[n - 1];
+        return std::to_string(n) + ".";
+    }
+    return label;
+}
+
 void roundedRectPath(cairo_t *cr, double x, double y, double w, double h, double r) {
     r = std::min(r, std::min(w, h) * 0.5);
     constexpr double deg = M_PI / 180.0;
@@ -643,9 +665,11 @@ public:
             const auto &item = snap_.items[i];
             const auto &r = itemRects_[i];
             double tx = r.x + padH;
-            if (!item.label.empty()) {
+            const std::string label =
+                displayLabel(item.label, i, theme_.number_label_style, prefs_.vertical);
+            if (!label.empty()) {
                 pango_layout_set_font_description(layout, smallDesc);
-                pango_layout_set_text(layout, item.label.c_str(), -1);
+                pango_layout_set_text(layout, label.c_str(), -1);
                 int lw = 0, lh = 0;
                 pango_layout_get_pixel_size(layout, &lw, &lh);
                 cairo_set_source_rgba(cr, theme_.sub[0] / 255.0, theme_.sub[1] / 255.0,
@@ -794,12 +818,15 @@ private:
         double maxItemW = 0.0;
         double maxItemH = 0.0;
         double sumItemW = 0.0;
-        for (const auto &item : snap_.items) {
+        for (size_t itemIndex = 0; itemIndex < snap_.items.size(); ++itemIndex) {
+            const auto &item = snap_.items[itemIndex];
             double w = 2.0 * padH;
             double h = 0.0;
-            if (!item.label.empty()) {
+            const std::string label = displayLabel(item.label, itemIndex,
+                                                   theme_.number_label_style, prefs_.vertical);
+            if (!label.empty()) {
                 pango_layout_set_font_description(layout, smallDesc);
-                pango_layout_set_text(layout, item.label.c_str(), -1);
+                pango_layout_set_text(layout, label.c_str(), -1);
                 int lw = 0, lh = 0;
                 pango_layout_get_pixel_size(layout, &lw, &lh);
                 w += lw + 4.0;

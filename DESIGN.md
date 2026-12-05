@@ -105,6 +105,7 @@ Sweet IME の見た目の基準です。設定アプリと候補ウィンドウ�
 | 選択行の角丸 | 5.0 | `candidate_selection_corner_radius`（0〜16、0.1 刻み）。項目がないときは候補ウィンドウの角丸に 0.625 を掛け、上限を 5.0 として 0.1 単位で切り捨て |
 | 行の間隔（縦並び） | 2.0 | `candidate_row_gap`（0〜16、0.1 刻み） |
 | 候補どうしの区切り線（縦並び） | 表示しない | `candidate_separator`（on / off）。表示するときは行間の中央に太さ 1、枠線の色を不透明度 0.5 で描く |
+| 番号ラベルのスタイル（縦並び） | そのまま（「1. 」） | `candidate_number_label_style`（current / number_dot / bracket / circled / hidden）。hidden のときは幅の計算からも除く |
 | 選択のバー | 幅 3、角丸 1.5 | なし |
 | 最小の幅 | 148 | なし |
 | 影のための余白 | 6 | なし |

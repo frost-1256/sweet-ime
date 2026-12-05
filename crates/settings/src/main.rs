@@ -682,6 +682,31 @@ impl eframe::App for App {
                                 setting_divider(ui);
                                 setting_row(
                                     ui,
+                                    "候補の番号ラベル",
+                                    "候補の前にある番号の表示形式です（縦並びのみ）。",
+                                    |ui| {
+                                        use sweet_engine::NumberLabelStyle;
+                                        let options = NumberLabelStyle::ALL.map(|s| {
+                                            let label = match s {
+                                                NumberLabelStyle::Current => "今までどおり",
+                                                NumberLabelStyle::NumberDot => "1.",
+                                                NumberLabelStyle::Bracket => "[1]",
+                                                NumberLabelStyle::Circled => "\u{2460}",
+                                                NumberLabelStyle::Hidden => "表示しない",
+                                            };
+                                            (s, label)
+                                        });
+                                        display_changed |= sweet_ui::segmented(
+                                            ui,
+                                            &mut self.opts.candidate_number_label_style,
+                                            &options,
+                                        )
+                                        .changed();
+                                    },
+                                );
+                                setting_divider(ui);
+                                setting_row(
+                                    ui,
                                     "候補どうしの区切り線",
                                     "候補と候補の間に線を表示します。行間が 0 のときは線が候補に接します。",
                                     |ui| {
