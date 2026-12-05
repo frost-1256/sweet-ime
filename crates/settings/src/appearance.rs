@@ -338,8 +338,10 @@ impl Appearance {
             "サイドバーを狭くする"
         };
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-        // A square around the icon, like other icon buttons.
-        let rect = egui::Rect::from_center_size(rect.center(), Vec2::splat(NAV_ROW_HEIGHT));
+        // A square around the icon, like other icon buttons. The row can be
+        // narrower than the icon column, so center both on the icon.
+        let icon_center = pos2(rect.left() + NAV_ICON_COLUMN / 2.0, rect.center().y);
+        let rect = egui::Rect::from_center_size(icon_center, Vec2::splat(NAV_ROW_HEIGHT));
         if response.hovered() {
             ui.painter().rect_filled(
                 rect,
@@ -357,7 +359,7 @@ impl Appearance {
         }
         paint_nav_icon(
             ui.painter(),
-            pos2(rect.left() + NAV_ICON_COLUMN / 2.0, rect.center().y),
+            icon_center,
             lucide::MENU,
             ui.visuals().weak_text_color(),
         );
@@ -449,15 +451,22 @@ pub(super) fn install_icon_font(ctx: &egui::Context) {
     ));
 }
 
-/// Paints a Lucide icon centered on `center`.
+/// Paints a Lucide icon with its drawn lines centered on `center`. The
+/// glyphs sit at the left of their box and below its middle, so centering
+/// the box would leave the lines off center in a highlight.
 fn paint_nav_icon(painter: &egui::Painter, center: Pos2, glyph: &str, color: Color32) {
-    painter.text(
-        center,
-        egui::Align2::CENTER_CENTER,
-        glyph,
+    let galley = painter.layout_no_wrap(
+        glyph.to_owned(),
         FontId::new(NAV_ICON_SIZE, egui::FontFamily::Name(ICON_FAMILY.into())),
         color,
     );
+    let ink = galley.mesh_bounds;
+    let pos = if ink.is_positive() {
+        center - ink.center().to_vec2()
+    } else {
+        center - galley.size() * 0.5
+    };
+    painter.galley(pos, galley, color);
 }
 
 fn with_alpha(color: Color32, alpha: f32) -> Color32 {
