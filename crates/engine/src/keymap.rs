@@ -25,7 +25,7 @@ pub enum Action {
 }
 
 /// Format version written to files (see [`Keymap::parse`]).
-pub const KEYMAP_VERSION: u32 = 4;
+pub const KEYMAP_VERSION: u32 = 5;
 
 /// When a binding applies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -380,6 +380,9 @@ impl Default for Keymap {
                 b(k(0x77), Key(super::Key::ToHalfKatakana)),
                 b(k(0x78), Key(super::Key::ToFullAscii)),
                 b(k(0x79), Key(super::Key::ToHalfAscii)),
+                // F10 without reaching for the function row. Applications
+                // keep the chord while nothing is being typed.
+                b(Chord { vk: 0x41, ctrl: true, shift: true, alt: false }, Key(super::Key::ToHalfAscii)),
                 // Right after committing: back to the reading.
                 Binding {
                     chord: Chord { vk: 0x08, ctrl: true, shift: false, alt: false },
@@ -473,6 +476,11 @@ impl Keymap {
         let added = [
             (2, Chord { vk: 0xC0, ctrl: false, shift: false, alt: true }, Action::ImeToggle),
             (3, Chord::shift(0x20), Action::Key(Key::HalfSpace)),
+            (
+                5,
+                Chord { vk: 0x41, ctrl: true, shift: true, alt: false },
+                Action::Key(Key::ToHalfAscii),
+            ),
         ];
         for (since, chord, action) in added {
             if version < since && !self.bindings.iter().any(|b| b.chord == chord) {
@@ -553,6 +561,23 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_shift_a_converts_to_half_width_ascii() {
+        let ctrl_shift_a = Chord { vk: 0x41, ctrl: true, shift: true, alt: false };
+        let half = Some(Action::Key(Key::ToHalfAscii));
+        assert_eq!(Keymap::default().lookup(ctrl_shift_a, true), half);
+        // Files from version 4 get it, unless they already use the chord.
+        let old = Keymap::parse("#! version 4
+Kanji ime_toggle
+");
+        assert_eq!(old.lookup(ctrl_shift_a, true), half);
+        let taken = Keymap::parse("#! version 4
+Ctrl+Shift+A ime_toggle
+");
+        assert_eq!(taken.lookup(ctrl_shift_a, true), Some(Action::ImeToggle));
+        assert_eq!(taken.bindings.iter().filter(|b| b.chord == ctrl_shift_a).count(), 1);
+    }
+
+    #[test]
     fn legacy_eisu_default_becomes_a_toggle() {
         let map = Keymap::parse("#! version 3\nEisu ime_off\nEisu ime_off composing\n");
         assert_eq!(map.lookup(Chord::key(0xF0), false), Some(Action::ImeToggle));
@@ -579,7 +604,10 @@ mod tests {
 
     #[test]
     fn parse_skips_bad_lines() {
-        let m = Keymap::parse("#! version 3\nCtrl+Space ime_toggle\nBogus ime_on\nSpace nope\nHenkan convert composing # c\n");
+        // A current file, so no default bindings are added.
+        let m = Keymap::parse(&format!(
+            "#! version {KEYMAP_VERSION}\nCtrl+Space ime_toggle\nBogus ime_on\nSpace nope\nHenkan convert composing # c\n"
+        ));
         assert_eq!(m.bindings.len(), 2);
         assert_eq!(m.bindings[1].when, When::Composing);
     }
