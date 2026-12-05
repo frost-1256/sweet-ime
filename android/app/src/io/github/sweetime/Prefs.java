@@ -51,6 +51,15 @@ final class Prefs {
         return keyboard(c).getInt(key, def);
     }
 
+    /** The comma and period the punctuation keys enter ("、。"). */
+    static String punctuation(Context c) {
+        String style = new Engine(c).value("punctuation_style");
+        if ("fullwidth".equals(style)) return "，．";
+        if ("japanese_comma".equals(style)) return "、．";
+        if ("japanese_period".equals(style)) return "，。";
+        return "、。";
+    }
+
     /** Engine switches with values resolved by the Rust engine. */
     static final class Engine {
         static final String[][] SWITCHES = {

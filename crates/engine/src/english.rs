@@ -768,9 +768,10 @@ pub fn has_spelling_suffix(text: &str, listed: bool) -> bool {
             return true;
         }
     }
+    let canonical = romaji::canonical_punctuation(text);
     marked_spellings()
         .iter()
-        .any(|(r, _)| text.ends_with(r.as_str()))
+        .any(|(r, _)| canonical.ends_with(r.as_str()))
         || kana_spelled_readings()
             .iter()
             .any(|(r, _)| text.ends_with(r.as_str()))
@@ -788,7 +789,10 @@ pub fn is_spelling(reading: &str, surface: &str) -> bool {
     (has_letters
         && (word_index().get(reading) == Some(surface)
             || romaji_reading_index().contains_pair(reading, surface)))
-        || marked_spellings().iter().any(|(r, s)| r == reading && *s == surface)
+        || {
+            let reading = romaji::canonical_punctuation(reading);
+            marked_spellings().iter().any(|(r, s)| *r == reading && *s == surface)
+        }
         || kana_spelled_readings().iter().any(|(r, s)| r == reading && *s == surface)
 }
 
@@ -821,6 +825,8 @@ mod tests {
                     marked_spelling_matches(&reading).any(|(_, _, s)| s == spelling),
                     "{style:?} {reading}"
                 );
+                assert!(is_spelling(&reading, spelling), "{style:?} {reading}");
+                assert!(has_spelling_suffix(&reading, false), "{style:?} {reading}");
             }
         }
     }

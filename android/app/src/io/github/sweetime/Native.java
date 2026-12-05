@@ -70,9 +70,6 @@ final class Native {
     /** Reads the settings file again. */
     static native void reloadOptions(long ctx);
 
-    /** The comma and period the punctuation keys enter ("、。"), or null. */
-    static native String punctuation(long ctx);
-
     /** Whether conversion candidates are shown. */
     static native boolean converting(long ctx);
 
