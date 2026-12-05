@@ -190,12 +190,12 @@ impl RomajiPage {
                                 changed |= ui.add(edit).changed();
                             }
                             if let Some(reason) = romaji::validate_rule(r) {
-                                ui.label(
+                                let label = ui.label(
                                     RichText::new("無効")
                                         .small()
                                         .color(ui.visuals().error_fg_color),
-                                )
-                                .on_hover_text(reason);
+                                );
+                                crate::appearance::tooltip(ui, label, reason);
                             } else if duplicate {
                                 ui.label(
                                     RichText::new("重複")

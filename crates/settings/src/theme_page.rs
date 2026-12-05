@@ -162,11 +162,13 @@ pub fn ui(
                 {
                     ui.horizontal(|ui| {
                         ui.label("アクリルエフェクトを使う");
-                        edited |= sweet_ui::toggle(ui, &mut user_theme.acrylic)
-                            .on_hover_text(
-                                "Windows 11 22H2以降で、背景の不透明度が100%未満のときに適用されます。",
-                            )
-                            .changed();
+                        let toggle = sweet_ui::toggle(ui, &mut user_theme.acrylic);
+                        edited |= crate::appearance::tooltip(
+                            ui,
+                            toggle,
+                            "Windows 11 22H2以降で、背景の不透明度が100%未満のときに適用されます。",
+                        )
+                        .changed();
                     });
                 }
 
@@ -565,7 +567,7 @@ fn tile(
     if hover_text == name {
         response
     } else {
-        response.on_hover_text(hover_text)
+        crate::appearance::tooltip(ui, response, hover_text)
     }
 }
 
