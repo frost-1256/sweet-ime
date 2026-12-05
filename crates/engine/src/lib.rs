@@ -37,5 +37,5 @@ pub use user_dict::UserDictionary;
 pub use theme::{Theme, UserTheme};
 pub use session::{
     AnimationSpeed, CandidateFontWeight, CandidateList, CandidateNumberLabelStyle, KanaForm,
-    Key, ListKind, Options, Preedit, PunctuationStyle, Session, SpanAttr,
+    Key, ListKind, Options, Preedit, PunctuationStyle, ReadingColor, Session, SpanAttr,
 };

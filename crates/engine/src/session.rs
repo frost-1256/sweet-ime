@@ -17,6 +17,7 @@ use conversion::{Converting, SegState};
 use live::{LiveConversion, LiveTypo};
 pub use options::{
     AnimationSpeed, CandidateFontWeight, CandidateNumberLabelStyle, Options, PunctuationStyle,
+    ReadingColor,
 };
 
 const MIN_KANA_TYPO_KEYS: usize = 8;
