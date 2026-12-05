@@ -294,7 +294,7 @@ mod tests {
             candidate_gaming_border_width: 25,
             candidate_row_gap: 45,
             candidate_separator: true,
-            candidate_number_label_style: crate::NumberLabelStyle::Circled,
+            candidate_number_label_style: crate::CandidateNumberLabelStyle::Circled,
             ..Options::default()
         }
     }

@@ -193,20 +193,25 @@ ClassicUIPrefs readClassicUIPrefs() {
 // candidate_number_label_style setting (SweetUiTheme::number_label_style).
 // Style 0 keeps the label as provided ("1. "); an empty label (shown
 // for predictions) stays empty in every style.
-std::string displayLabel(const std::string &label, size_t index, uint32_t style,
-                         bool vertical) {
+std::string displayLabel(const std::string &label, uint32_t style, bool vertical) {
     if (!vertical || label.empty() || style == 0) return label;
-    if (style == 4) return std::string();
-    const int n = static_cast<int>(index) + 1;
-    if (style == 1) return std::to_string(n) + ".";
-    if (style == 2) return "[" + std::to_string(n) + "]";
-    if (style == 3) {
+    if (style == 3) return std::string();
+    // The number the provided label starts with ("1. " -> 1).
+    int n = 0;
+    size_t digits = 0;
+    while (digits < label.size() && label[digits] >= '0' && label[digits] <= '9') {
+        n = n * 10 + (label[digits] - '0');
+        ++digits;
+    }
+    if (digits == 0) return label;
+    if (style == 1) return "[" + std::to_string(n) + "]";
+    if (style == 2) {
         static constexpr const char *kCircled[] = {
             "\u2460", "\u2461", "\u2462", "\u2463", "\u2464",
             "\u2465", "\u2466", "\u2467", "\u2468",
         };
         if (n >= 1 && n <= 9) return kCircled[n - 1];
-        return std::to_string(n) + ".";
+        return label;
     }
     return label;
 }
@@ -666,7 +671,7 @@ public:
             const auto &r = itemRects_[i];
             double tx = r.x + padH;
             const std::string label =
-                displayLabel(item.label, i, theme_.number_label_style, prefs_.vertical);
+                displayLabel(item.label, theme_.number_label_style, prefs_.vertical);
             if (!label.empty()) {
                 pango_layout_set_font_description(layout, smallDesc);
                 pango_layout_set_text(layout, label.c_str(), -1);
@@ -822,8 +827,8 @@ private:
             const auto &item = snap_.items[itemIndex];
             double w = 2.0 * padH;
             double h = 0.0;
-            const std::string label = displayLabel(item.label, itemIndex,
-                                                   theme_.number_label_style, prefs_.vertical);
+            const std::string label =
+                displayLabel(item.label, theme_.number_label_style, prefs_.vertical);
             if (!label.empty()) {
                 pango_layout_set_font_description(layout, smallDesc);
                 pango_layout_set_text(layout, label.c_str(), -1);

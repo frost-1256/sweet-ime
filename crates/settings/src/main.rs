@@ -685,14 +685,13 @@ impl eframe::App for App {
                                     "候補の番号ラベル",
                                     "候補の前にある番号の表示形式です（縦並びのみ）。",
                                     |ui| {
-                                        use sweet_engine::NumberLabelStyle;
-                                        let options = NumberLabelStyle::ALL.map(|s| {
+                                        use sweet_engine::CandidateNumberLabelStyle;
+                                        let options = CandidateNumberLabelStyle::ALL.map(|s| {
                                             let label = match s {
-                                                NumberLabelStyle::Current => "今までどおり",
-                                                NumberLabelStyle::NumberDot => "1.",
-                                                NumberLabelStyle::Bracket => "[1]",
-                                                NumberLabelStyle::Circled => "\u{2460}",
-                                                NumberLabelStyle::Hidden => "表示しない",
+                                                CandidateNumberLabelStyle::Current => "今までどおり",
+                                                CandidateNumberLabelStyle::Bracket => "[1]",
+                                                CandidateNumberLabelStyle::Circled => "\u{2460}",
+                                                CandidateNumberLabelStyle::Hidden => "表示しない",
                                             };
                                             (s, label)
                                         });
