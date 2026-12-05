@@ -680,6 +680,7 @@ impl eframe::App for App {
                                     },
                                 );
                                 setting_divider(ui);
+                                #[cfg(target_os = "linux")]
                                 setting_row(
                                     ui,
                                     "候補の番号ラベル",
@@ -703,6 +704,7 @@ impl eframe::App for App {
                                         .changed();
                                     },
                                 );
+                                #[cfg(target_os = "linux")]
                                 setting_divider(ui);
                                 setting_row(
                                     ui,
