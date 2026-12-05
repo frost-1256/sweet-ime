@@ -63,6 +63,7 @@ fn main() -> Result<()> {
     let matrix: Vec<i16> = it
         .map(|l| l.trim().parse::<i32>().map(|v| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16))
         .collect::<Result<_, _>>()?;
+    drop(conn);
     if matrix.len() != dim * dim {
         bail!("matrix has {} values, expected {}", matrix.len(), dim * dim);
     }
@@ -114,7 +115,7 @@ fn main() -> Result<()> {
         }
         entries.extend(added);
     }
-    add_compounds(&mut entries, &matrix, dim)?;
+    add_compounds(&mut entries, &matrix, dim, include_str!("compounds.tsv"))?;
     if let Some(noun) = features.iter().position(|f| f == "名詞,一般,*,*,*,*,*") {
         for (file, terms) in [
             ("vrchat.tsv", VRCHAT_TERMS),
@@ -188,8 +189,16 @@ fn main() -> Result<()> {
 }
 
 /// Builds compounds using the outer connection IDs of the best component path.
-fn add_compounds(entries: &mut Vec<SourceEntry>, matrix: &[i16], dim: usize) -> Result<()> {
-    for (i, line) in include_str!("compounds.tsv").lines().enumerate() {
+fn add_compounds(
+    entries: &mut Vec<SourceEntry>,
+    matrix: &[i16],
+    dim: usize,
+    rules: &str,
+) -> Result<()> {
+    // Equal-cost paths use the first matching entry in dictionary order.
+    entries.sort_by(|a, b| a.reading.cmp(&b.reading));
+    let mut compounds: Vec<SourceEntry> = Vec::new();
+    for (i, line) in rules.lines().enumerate() {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -207,9 +216,12 @@ fn add_compounds(entries: &mut Vec<SourceEntry>, matrix: &[i16], dim: usize) -> 
         let mut paths: Vec<(&SourceEntry, u16, i32)> = Vec::new();
         for pair in pairs.chunks_exact(2) {
             let (reading, surface) = (pair[0], pair[1]);
-            let next: Vec<_> = entries
+            let start = entries.partition_point(|e| e.reading.as_str() < reading);
+            let next: Vec<_> = entries[start..]
                 .iter()
-                .filter(|e| e.reading == reading && e.surface == surface)
+                .take_while(|e| e.reading == reading)
+                .chain(compounds.iter().filter(|e| e.reading == reading))
+                .filter(|e| e.surface == surface)
                 .map(|entry| {
                     let (lid, cost) = paths
                         .iter()
@@ -228,7 +240,7 @@ fn add_compounds(entries: &mut Vec<SourceEntry>, matrix: &[i16], dim: usize) -> 
             paths = next;
         }
         let (last, lid, _) = paths.into_iter().min_by_key(|&(_, _, cost)| cost).unwrap();
-        entries.push(SourceEntry {
+        compounds.push(SourceEntry {
             reading: pairs.chunks_exact(2).map(|pair| pair[0]).collect(),
             surface: pairs.chunks_exact(2).map(|pair| pair[1]).collect(),
             lid,
@@ -236,6 +248,7 @@ fn add_compounds(entries: &mut Vec<SourceEntry>, matrix: &[i16], dim: usize) -> 
             cost: cost.parse().with_context(source)?,
         });
     }
+    entries.extend(compounds);
     Ok(())
 }
 
@@ -259,4 +272,35 @@ fn adjust_costs(entries: &mut [SourceEntry]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_compounds_keep_the_first_equally_cheap_component() {
+        let mut entries = [
+            ("い", "乙", 0, 1),
+            ("あ", "甲", 2, 1),
+            ("う", "丙", 1, 2),
+            ("あ", "甲", 1, 2),
+        ]
+        .map(|(reading, surface, lid, rid)| SourceEntry {
+            reading: reading.into(),
+            surface: surface.into(),
+            lid,
+            rid,
+            cost: 0,
+        })
+        .to_vec();
+        let rules = "あ\t甲\tい\t乙\t8\nあい\t甲乙\tう\t丙\t10";
+        add_compounds(&mut entries, &[0; 9], 3, rules).unwrap();
+        let nested = entries.last().unwrap();
+        assert_eq!(
+            (nested.reading.as_str(), nested.surface.as_str()),
+            ("あいう", "甲乙丙")
+        );
+        assert_eq!((nested.lid, nested.rid, nested.cost), (2, 2, 10));
+    }
 }

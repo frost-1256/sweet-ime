@@ -84,10 +84,7 @@ pub fn words(dir: &Path, features: &[String], entries: &[SourceEntry]) -> Result
             Ok((sudachi, id as u16))
         })
         .collect::<Result<_>>()?;
-    let mut seen: HashSet<(String, String)> = entries
-        .iter()
-        .map(|e| (e.reading.clone(), e.surface.clone()))
-        .collect();
+    let mut seen = HashSet::new();
     let surfaces: HashSet<&str> = entries.iter().map(|e| e.surface.as_str()).collect();
     let mut out = Vec::new();
     for (file, cost) in LEXICONS {
