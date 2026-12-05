@@ -506,14 +506,30 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
 
     @Override
     public boolean onEvaluateInputViewShown() {
-        return super.onEvaluateInputViewShown() || hardwareCandidates;
+        return softKeysShown() || hardwareCandidates;
+    }
+
+    @Override
+    public boolean onShowInputRequested(int flags, boolean configChange) {
+        // With a hardware keyboard Android keeps the soft keys hidden and
+        // refuses the field's request. The app then counts the IME as
+        // requested, and a later request from here is dropped as a
+        // duplicate. Accept it with nothing shown (no height), so the
+        // candidate row can appear as soon as there are candidates.
+        if (!softKeysShown()) return true;
+        return super.onShowInputRequested(flags, configChange);
+    }
+
+    /** Whether Android shows the soft keys (no hardware keyboard, or set to show them anyway). */
+    private boolean softKeysShown() {
+        return super.onEvaluateInputViewShown();
     }
 
     @Override
     public boolean onEvaluateFullscreenMode() {
-        // The candidate row for a hardware keyboard must not open the
-        // landscape extract editor.
-        return !hardwareCandidates && super.onEvaluateFullscreenMode();
+        // The candidate row for a hardware keyboard, or the empty window
+        // before it, must not open the landscape extract editor.
+        return !hardwareCandidates && softKeysShown() && super.onEvaluateFullscreenMode();
     }
 
     @Override
@@ -1697,11 +1713,15 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
                         false, newItems, prevSelected);
             }
             if (items.length == 0) requestHideSelf(0);
-        } else if (!isShowInputRequested() && items.length > 0) {
+        } else if (items.length > 0 && (!isShowInputRequested() || !softKeysShown())) {
             // Use the input window for this row so Android's IME insets
-            // controller shows its surface even with no soft keys.
+            // controller shows its surface even with no soft keys. With a
+            // hardware keyboard the window may already be up and empty
+            // (onShowInputRequested): show the row in it.
             hardwareCandidates = true;
-            requestShowSelf(0);
+            setInputLayout();
+            if (!isShowInputRequested()) requestShowSelf(0);
+            updateInputViewShown();
         }
     }
 }
