@@ -435,6 +435,7 @@ pub struct SweetUiTheme {
     pub selection_corner_radius: f32,
     pub row_gap: f32,
     pub separator: bool,
+    pub number_label_style: u8,
 }
 
 /// Loads the active Sweet IME theme (including custom User Theme and opacity)
@@ -468,6 +469,7 @@ pub unsafe extern "C" fn sweet_ui_load_theme(out: *mut SweetUiTheme) {
             selection_corner_radius: 5.0,
             row_gap: 2.0,
             separator: false,
+            number_label_style: 0,
         },
         || {
             let opts = sweet_engine::paths::load_options();
@@ -508,6 +510,12 @@ pub unsafe extern "C" fn sweet_ui_load_theme(out: *mut SweetUiTheme) {
                 selection_corner_radius: opts.candidate_selection_corner_radius as f32 / 10.0,
                 row_gap: opts.candidate_row_gap as f32 / 10.0,
                 separator: opts.candidate_separator,
+                number_label_style: match opts.candidate_number_label_style {
+                    sweet_engine::CandidateNumberLabelStyle::Current => 0,
+                    sweet_engine::CandidateNumberLabelStyle::Bracket => 1,
+                    sweet_engine::CandidateNumberLabelStyle::Circled => 2,
+                    sweet_engine::CandidateNumberLabelStyle::Hidden => 3,
+                },
             }
         },
     );

@@ -668,6 +668,7 @@ pub fn import_theme(
         options.candidate_selection_corner_radius = display.candidate_selection_corner_radius;
         options.candidate_row_gap = display.candidate_row_gap;
         options.candidate_separator = display.candidate_separator;
+        options.candidate_number_label_style = display.candidate_number_label_style;
         options.candidate_border_width = display.candidate_border_width;
         options.candidate_shadow = display.candidate_shadow;
         options.candidate_gaming_border_width = display.candidate_gaming_border_width;

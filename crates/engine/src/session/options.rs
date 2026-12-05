@@ -39,6 +39,37 @@ impl AnimationSpeed {
     }
 }
 
+/// How the number label in front of each candidate is shown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CandidateNumberLabelStyle {
+    /// The label exactly as the candidate list provides it ("1. ").
+    #[default]
+    Current,
+    /// "[1]" form.
+    Bracket,
+    /// Circled digits (1-9).
+    Circled,
+    /// No label.
+    Hidden,
+}
+
+impl CandidateNumberLabelStyle {
+    pub const ALL: [Self; 4] = [Self::Current, Self::Bracket, Self::Circled, Self::Hidden];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::Bracket => "bracket",
+            Self::Circled => "circled",
+            Self::Hidden => "hidden",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.id() == id.trim())
+    }
+}
+
 /// User-facing behaviour switches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
@@ -85,6 +116,8 @@ pub struct Options {
     pub candidate_row_gap: u16,
     /// Draw separator lines between candidate rows in the vertical candidate window.
     pub candidate_separator: bool,
+    /// How the number label in front of each candidate is shown.
+    pub candidate_number_label_style: CandidateNumberLabelStyle,
     /// Border width of the fcitx5 candidate window, in tenths of a pixel (5..=30; config 0.5..=3.0).
     pub candidate_border_width: u16,
     /// Strength of the fcitx5 candidate window's drop shadow, in percent (0..=200; 100 is the default).
@@ -141,6 +174,7 @@ impl Default for Options {
             candidate_selection_corner_radius: 50,
             candidate_row_gap: 20,
             candidate_separator: false,
+            candidate_number_label_style: CandidateNumberLabelStyle::Current,
             candidate_border_width: 10,
             candidate_shadow: 100,
             candidate_gaming_border_width: 18,
@@ -222,6 +256,10 @@ impl Options {
                     }
                 }
                 "candidate_separator" => o.candidate_separator = on,
+                "candidate_number_label_style" => {
+                    o.candidate_number_label_style =
+                        CandidateNumberLabelStyle::from_id(v).unwrap_or_default()
+                }
                 "candidate_border_width" => {
                     if let Some(x) = v.trim().parse::<f32>().ok().filter(|x| x.is_finite()) {
                         o.candidate_border_width = (x * 10.0).round().clamp(5.0, 30.0) as u16;
@@ -287,6 +325,7 @@ impl Options {
              candidate_selection_corner_radius = {}
              candidate_row_gap = {}
              candidate_separator = {}
+             candidate_number_label_style = {}
              candidate_border_width = {}
              candidate_shadow = {}
              candidate_gaming_border_width = {}
@@ -321,6 +360,7 @@ impl Options {
             self.candidate_selection_corner_radius as f32 / 10.0,
             self.candidate_row_gap as f32 / 10.0,
             b(self.candidate_separator),
+            self.candidate_number_label_style.id(),
             self.candidate_border_width as f32 / 10.0,
             self.candidate_shadow as f32 / 100.0,
             self.candidate_gaming_border_width as f32 / 10.0,
@@ -376,6 +416,7 @@ mod tests {
             candidate_selection_corner_radius: 123,
             candidate_row_gap: 45,
             candidate_separator: true,
+            candidate_number_label_style: super::CandidateNumberLabelStyle::Bracket,
             candidate_border_width: 20,
             candidate_shadow: 50,
             candidate_gaming_border_width: 25,
@@ -459,6 +500,18 @@ mod tests {
             0
         );
         assert!(!Options::parse("").candidate_separator);
+        assert_eq!(
+            Options::parse("").candidate_number_label_style,
+            super::CandidateNumberLabelStyle::Current
+        );
+        assert_eq!(
+            Options::parse("candidate_number_label_style = circled").candidate_number_label_style,
+            super::CandidateNumberLabelStyle::Circled
+        );
+        assert_eq!(
+            Options::parse("candidate_number_label_style = bogus").candidate_number_label_style,
+            super::CandidateNumberLabelStyle::Current
+        );
         assert!(Options::parse("candidate_separator = true").candidate_separator);
         assert!(!Options::parse("candidate_separator = false").candidate_separator);
         assert_eq!(

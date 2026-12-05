@@ -34,4 +34,8 @@ pub use keymap::Keymap;
 pub use learning::UserHistory;
 pub use user_dict::UserDictionary;
 pub use theme::{Theme, UserTheme};
-pub use session::{AnimationSpeed, CandidateList, Key, ListKind, Options, Preedit, Session, SpanAttr};
+pub use session::{
+    AnimationSpeed, CandidateList, CandidateNumberLabelStyle, Key, ListKind, Options, Preedit,
+    Session,
+    SpanAttr,
+};
