@@ -37,6 +37,7 @@ final class Icons {
     static final int EMOJI = 24;
     static final int UNDO = 25;
     static final int CLOUD = 26;
+    static final int LINK = 27;
 
     private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -232,6 +233,22 @@ final class Icons {
                 c.drawPath(path, stroke);
                 arrowHead(c, 5, 9, -1);
                 break;
+            case LINK: {
+                // Two open links joined by a bar.
+                RectF half = new RectF(3, 8, 11, 16);
+                path.moveTo(10, 8);
+                path.lineTo(7, 8);
+                path.arcTo(half, 270, -180);
+                path.lineTo(10, 16);
+                half.set(13, 8, 21, 16);
+                path.moveTo(14, 8);
+                path.lineTo(17, 8);
+                path.arcTo(half, 270, 180);
+                path.lineTo(14, 16);
+                c.drawPath(path, stroke);
+                c.drawLine(8.5f, 12, 15.5f, 12, stroke);
+                break;
+            }
             case INFO:
                 c.drawCircle(12, 12, 9, stroke);
                 c.drawLine(12, 11, 12, 16.5f, stroke);

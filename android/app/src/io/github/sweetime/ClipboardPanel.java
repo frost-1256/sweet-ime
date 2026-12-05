@@ -8,6 +8,8 @@ import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
+import android.graphics.RectF;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.text.TextUtils;
@@ -30,6 +32,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Executor;
@@ -419,12 +422,15 @@ final class ClipboardPanel extends ScrollView {
     }
 
     private void addRow(String text, Runnable paste, String action, Runnable handleAction) {
-        LinearLayout row = new LinearLayout(getContext());
-        row.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout card = new LinearLayout(getContext());
+        card.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable background = new GradientDrawable();
         background.setCornerRadius(dp(8));
         background.setColor(theme.key);
-        row.setBackground(background);
+        card.setBackground(background);
+        LinearLayout row = new LinearLayout(getContext());
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        card.addView(row);
         TextView content = label(text, 16, theme.text);
         content.setMinHeight(dp(46));
         content.setGravity(Gravity.CENTER_VERTICAL);
@@ -441,10 +447,58 @@ final class ClipboardPanel extends ScrollView {
             button.setOnClickListener(v -> handleAction.run());
             row.addView(button);
         }
+        // A share message often wraps its link in other words: offer the
+        // links alone, so pasting one leaves the words out.
+        List<String> links = Links.in(text);
+        if (!links.isEmpty()) card.addView(linkChips(links));
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
                 LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
         params.bottomMargin = dp(5);
-        items.addView(row, params);
+        items.addView(card, params);
+    }
+
+    /** A row of chips that paste one link each. */
+    private View linkChips(List<String> links) {
+        LinearLayout line = new LinearLayout(getContext());
+        line.setPadding(dp(8), 0, dp(8), dp(8));
+        for (String link : links) {
+            LinearLayout chip = new LinearLayout(getContext());
+            chip.setGravity(Gravity.CENTER_VERTICAL);
+            GradientDrawable shape = new GradientDrawable();
+            shape.setCornerRadius(dp(16));
+            shape.setColor(theme.specialKey);
+            chip.setBackground(shape);
+            chip.setPadding(dp(8), 0, dp(12), 0);
+            chip.setMinimumHeight(dp(48));
+            chip.addView(linkIcon(), new LinearLayout.LayoutParams(dp(20), dp(20)));
+            TextView label = label(Links.label(link), 14, theme.text);
+            label.setSingleLine(true);
+            label.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+            label.setPadding(dp(6), 0, 0, 0);
+            chip.addView(label, new LinearLayout.LayoutParams(
+                    LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
+            chip.setContentDescription("リンクだけを貼り付け: " + link);
+            chip.setOnClickListener(v -> listener.pasteText(link));
+            // One link keeps its own width; several share the row equally.
+            LinearLayout.LayoutParams params = links.size() == 1
+                    ? new LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
+                    : new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1);
+            params.rightMargin = dp(6);
+            line.addView(chip, params);
+        }
+        return line;
+    }
+
+    private View linkIcon() {
+        Icons icons = new Icons();
+        RectF bounds = new RectF();
+        int color = theme.subText;
+        return new View(getContext()) {
+            @Override protected void onDraw(Canvas canvas) {
+                bounds.set(0, 0, getWidth(), getHeight());
+                icons.draw(canvas, Icons.LINK, bounds, getWidth(), color);
+            }
+        };
     }
 
     private void pin(String text) {
