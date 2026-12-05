@@ -957,6 +957,11 @@ impl Converter {
                     }
                 });
             for &(l, e) in hits.iter() {
+                // An abbreviation picked from a candidate list is learned
+                // like any word, but must stay out of longer conversions.
+                if self.is_abbreviation(&text[pos..pos + l], &e.surface) {
+                    continue;
+                }
                 let bonus = if l < longest {
                     0.0
                 } else {

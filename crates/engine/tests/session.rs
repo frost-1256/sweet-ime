@@ -3078,5 +3078,21 @@ fn abbreviations_convert_only_their_whole_reading_on_space() {
     assert!(items.len() > 1, "{items:?}");
     assert!(s.handle(&c, Key::Enter));
     assert_eq!(s.take_commit(), items[1]);
+
+    // Picking it from a candidate list mid-sentence is learned, but does
+    // not bring it into longer conversions.
+    c.learn("あり", abbreviation);
+    assert!(
+        !c.convert_best("ありだとおもいます", &[], "")[0]
+            .surface()
+            .contains(abbreviation)
+    );
+    let mut s = Session::new();
+    type_str(&mut s, &c, "aridatoomoimasu");
+    assert!(
+        !s.preedit().text.contains(abbreviation),
+        "{}",
+        s.preedit().text
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
