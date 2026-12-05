@@ -98,6 +98,7 @@ pub unsafe extern "C" fn sweet_apply_live(p: *mut SweetContext, allow_cloud: boo
 pub unsafe extern "C" fn sweet_select_candidate(p: *mut SweetContext, index: u32) -> bool {
     let c = unsafe { ctx(p) };
     guard(false, || {
+        super::note_input();
         let Some(conv) = converter() else {
             return false;
         };
@@ -175,7 +176,10 @@ pub unsafe extern "C" fn sweet_process_special(
     allow_cloud: bool,
 ) -> u32 {
     let c = unsafe { ctx(p) };
-    guard(0, || c.process_special(kind, allow_cloud))
+    guard(0, || {
+        super::note_input();
+        c.process_special(kind, allow_cloud)
+    })
 }
 
 /// `STATE_*` bits for an on-screen keyboard.
