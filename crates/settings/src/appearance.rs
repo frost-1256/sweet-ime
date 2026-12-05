@@ -321,7 +321,7 @@ impl Appearance {
                 .galley(text_pos, galley, text_color);
         }
         if compact >= 0.5 {
-            response.on_hover_text(label)
+            side_tooltip(ui, response, label)
         } else {
             response
         }
@@ -338,6 +338,8 @@ impl Appearance {
             "サイドバーを狭くする"
         };
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+        // A square around the icon, like other icon buttons.
+        let rect = egui::Rect::from_center_size(rect.center(), Vec2::splat(NAV_ROW_HEIGHT));
         if response.hovered() {
             ui.painter().rect_filled(
                 rect,
@@ -359,7 +361,12 @@ impl Appearance {
             lucide::MENU,
             ui.visuals().weak_text_color(),
         );
-        response.on_hover_text(label)
+        // Beside the icon when narrow; below it when the app name is beside it.
+        if compact >= 0.5 {
+            side_tooltip(ui, response, label)
+        } else {
+            tooltip(ui, response, label)
+        }
     }
 
     /// Paints the active sidebar accent bar, sliding smoothly between pages along Y.
@@ -387,6 +394,42 @@ impl Appearance {
 
 /// Height of a sidebar row.
 const NAV_ROW_HEIGHT: f32 = 34.0;
+
+/// A tooltip in the page's colors. Popups use the context's style, so the
+/// page's text color and opaque surface are carried over to it.
+pub fn tooltip(
+    ui: &Ui,
+    response: egui::Response,
+    text: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    show_tooltip(ui, &response, text.into(), None);
+    response
+}
+
+/// [`tooltip`] to the right of a sidebar row, clear of the rows below it.
+fn side_tooltip(ui: &Ui, response: egui::Response, text: &str) -> egui::Response {
+    show_tooltip(ui, &response, text.into(), Some(egui::RectAlign::RIGHT));
+    response
+}
+
+fn show_tooltip(
+    ui: &Ui,
+    response: &egui::Response,
+    text: egui::WidgetText,
+    align: Option<egui::RectAlign>,
+) {
+    let style = ui.style().clone();
+    let mut tip = egui::Tooltip::for_enabled(response);
+    tip.popup = tip.popup.style(egui::style::StyleModifier::from(
+        move |s: &mut egui::Style| {
+            *s = (*style).clone();
+        },
+    ));
+    if let Some(align) = align {
+        tip.popup = tip.popup.align(align).gap(sweet_ui::metrics::S);
+    }
+    tip.show(|ui| ui.label(text));
+}
 /// Width of the column the navigation icons are centered in.
 pub const NAV_ICON_COLUMN: f32 = 42.0;
 /// Size of the navigation icons: Lucide's 24-unit grid drawn 20 points wide.
