@@ -100,3 +100,34 @@ else:
     sys.exit("Sweet IME settings lost its test field")
 '
 printf '%s\n' 'Sweet IME converted and committed physical keyboard input'
+
+# Phones hide the soft keys while a hardware keyboard is attached. The field
+# still asks for the IME, which shows no keys and then the candidate row once
+# there are candidates. CI gives the emulator a hardware keyboard for this.
+adb shell settings put secure show_ime_with_hard_keyboard 0
+adb shell input tap "$x" "$y"
+wait_for_state 'mShowInputRequested=true' input_method
+wait_for_state 'mIsInputViewShown=false' input_method
+adb shell input keyevent KEYCODE_MOVE_END
+adb shell input keyevent KEYCODE_K KEYCODE_A KEYCODE_I KEYCODE_G KEYCODE_I
+wait_for_state 'mCursorCandStart=[0-9]+ mCursorCandEnd=[1-9]' input_method
+wait_for_state 'mIsInputViewShown=true' input_method
+adb shell input keyevent KEYCODE_SPACE
+adb shell input keyevent KEYCODE_ENTER
+wait_for_state 'mCursorCandStart=-1 mCursorCandEnd=-1' input_method
+
+adb shell uiautomator dump /sdcard/sweet-ime-smoke.xml
+adb shell cat /sdcard/sweet-ime-smoke.xml | python3 -c '
+import sys
+import xml.etree.ElementTree as ET
+
+for field in ET.parse(sys.stdin).iter("node"):
+    if field.get("package") == "io.github.sweetime" and field.get("class") == "android.widget.EditText":
+        actual = field.get("text")
+        if actual == "会議会議":
+            break
+        sys.exit(f"Expected 会議 committed again, got {actual!r}")
+else:
+    sys.exit("Sweet IME settings lost its test field")
+'
+printf '%s\n' 'Sweet IME showed candidates for a hardware keyboard without soft keys'
