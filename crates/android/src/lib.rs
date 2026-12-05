@@ -540,6 +540,11 @@ impl Context {
             .then(|| self.snapshot())
     }
 
+    /// The comma and period the punctuation keys enter ("、。").
+    pub fn punctuation(&self) -> &'static str {
+        self.session.options.punctuation_style.label()
+    }
+
     /// Whether a conversion is shown (Space picks the next candidate).
     pub fn converting(&self) -> bool {
         self.session.candidate_list_kind() == Some(ListKind::Conversion)

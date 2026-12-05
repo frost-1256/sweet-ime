@@ -260,7 +260,10 @@ pub(crate) fn accepts_spelling_symbol(raw: &str, symbol: char) -> bool {
 /// いめ) are left out so they don't take over Japanese input.
 pub fn romaji_readings() -> &'static [(String, &'static str)] {
     static READINGS: OnceLock<Vec<(String, &'static str)>> = OnceLock::new();
-    READINGS.get_or_init(|| word_keys::bundled_readings(spellings()))
+    READINGS.get_or_init(|| {
+        let _canonical = romaji::PunctuationScope::canonical();
+        word_keys::bundled_readings(spellings())
+    })
 }
 
 pub(crate) struct RomajiReadingIndex {
@@ -274,6 +277,7 @@ impl RomajiReadingIndex {
         if reading.len() > self.max_len {
             return &[];
         }
+        let reading = &*romaji::canonical_punctuation(reading);
         let lo = self.entries.partition_point(|&(r, _)| r < reading);
         if self.entries.get(lo).map(|&(r, _)| r) != Some(reading) {
             return &[];
@@ -339,6 +343,7 @@ pub(crate) fn has_bundled_part(text: &str) -> bool {
 fn marked_spellings() -> &'static [(String, &'static str)] {
     static READINGS: OnceLock<Vec<(String, &'static str)>> = OnceLock::new();
     READINGS.get_or_init(|| {
+        let _canonical = romaji::PunctuationScope::canonical();
         let mut readings = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for (spelling, _) in spellings().filter(|(s, _)| {
@@ -384,15 +389,23 @@ pub(crate) fn marked_spelling_matches(
         .any(|b| b.is_ascii_digit() || b.is_ascii_punctuation())
         || text.contains(['。', '．', 'ー', '・']);
     let spellings = if marked { marked_spellings() } else { &[] };
-    spellings.iter().flat_map(move |(reading, spelling)| {
-        text.match_indices(reading.as_str())
-            .filter_map(move |(start, _)| {
-                let end = start + reading.len();
-                let in_identifier = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
-                (!text[..start].ends_with(in_identifier) && !text[end..].starts_with(in_identifier))
+    // The readings use 、 and 。; offsets into `text` stay the same.
+    let canonical = romaji::canonical_punctuation(text);
+    let matches: Vec<_> = spellings
+        .iter()
+        .flat_map(|(reading, spelling)| {
+            let text = &*canonical;
+            text.match_indices(reading.as_str())
+                .filter_map(move |(start, _)| {
+                    let end = start + reading.len();
+                    let in_identifier = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+                    (!text[..start].ends_with(in_identifier)
+                        && !text[end..].starts_with(in_identifier))
                     .then_some((start, end, *spelling))
-            })
-    })
+                })
+        })
+        .collect();
+    matches.into_iter()
 }
 
 /// (reading, spelling) for each bundled spelling whose keys are all romaji
@@ -791,6 +804,26 @@ pub fn typed_word(reading: &str, surface: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marked_spellings_match_every_punctuation_style() {
+        use crate::romaji::{PunctuationScope, PunctuationStyle};
+        // Whichever style first builds the cache, both must match.
+        for style in [
+            PunctuationStyle::Fullwidth,
+            PunctuationStyle::Japanese,
+            PunctuationStyle::Fullwidth,
+        ] {
+            let _style = PunctuationScope::enter(style);
+            for (typed, spelling) in [("node.js", "Node.js"), ("m.2", "M.2")] {
+                let reading = romaji::to_hiragana(typed);
+                assert!(
+                    marked_spelling_matches(&reading).any(|(_, _, s)| s == spelling),
+                    "{style:?} {reading}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn spellings_accept_optional_separators_and_normalize_width() {

@@ -1902,7 +1902,9 @@ impl Converter {
                 _ => {}
             }
         }
-        loanword_spellings(reading, &mut out);
+        if self.english_words_enabled() {
+            loanword_spellings(reading, &mut out);
+        }
         out
     }
 

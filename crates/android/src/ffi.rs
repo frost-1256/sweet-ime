@@ -214,6 +214,21 @@ pub unsafe extern "system" fn Java_io_github_sweetime_Native_reloadOptions(
 /// # Safety
 /// `p` is a live context.
 #[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_io_github_sweetime_Native_punctuation(
+    mut env: JNIEnv,
+    _: JClass,
+    p: jlong,
+) -> jstring {
+    let Some(c) = (unsafe { ctx(p) }) else {
+        return std::ptr::null_mut();
+    };
+    let pair = guard(None, || Some(c.punctuation().to_owned()));
+    to_java(&mut env, pair)
+}
+
+/// # Safety
+/// `p` is a live context.
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_io_github_sweetime_Native_converting(
     _: JNIEnv,
     _: JClass,

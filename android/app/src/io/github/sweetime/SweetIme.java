@@ -700,6 +700,7 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
             } else {
                 Native.reloadOptions(ctx);
             }
+            if (keyboard != null) keyboard.setPunctuation(Native.punctuation(ctx));
         }
         if (keyboard != null) {
             keyboard.setEnglish(english);

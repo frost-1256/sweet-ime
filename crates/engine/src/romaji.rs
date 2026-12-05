@@ -350,6 +350,23 @@ impl Drop for PunctuationScope {
     }
 }
 
+impl PunctuationScope {
+    /// The table's own 、 and 。, for readings cached across sessions.
+    pub(crate) fn canonical() -> Self {
+        Self::enter(PunctuationStyle::Japanese)
+    }
+}
+
+/// `text` with ， and ． as the 、 and 。 they stand for. Byte offsets do
+/// not change (each is three bytes in UTF-8).
+pub(crate) fn canonical_punctuation(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains(['，', '．']) {
+        std::borrow::Cow::Owned(text.replace('，', "、").replace('．', "。"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
 fn punctuate(out: &str, style: PunctuationStyle) -> &str {
     match out {
         "、" => style.comma(),
