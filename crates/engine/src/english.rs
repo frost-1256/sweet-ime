@@ -83,12 +83,41 @@ pub fn is_known_word(word: &str) -> bool {
     canonical_spelling(word).is_some() || in_word_list(&word.to_ascii_lowercase())
 }
 
+type Spelling = (&'static str, Option<&'static str>);
+
+/// Keep spellings in file order, including ones with an optional leading
+/// separator (both "." and "n" can start ".NET").
+fn spelling_candidates(raw: &str) -> &'static [Spelling] {
+    static BY_FIRST: [OnceLock<Vec<Spelling>>; 129] = [const { OnceLock::new() }; 129];
+    let first = raw.chars().next();
+    let index = match first.map(typed_spelling_char) {
+        Some(ch) if ch.is_ascii() => ch.to_ascii_lowercase() as usize,
+        Some(_) => return &[],
+        None => 128,
+    };
+    BY_FIRST[index].get_or_init(|| {
+        let prefix = &raw[..first.map_or(0, char::len_utf8)];
+        spellings()
+            .filter(|(spelling, _)| matches_spelling(spelling, prefix, true))
+            .collect()
+    })
+}
+
+pub(crate) fn matching_spellings(raw: &str) -> impl Iterator<Item = Spelling> {
+    spelling_candidates(raw)
+        .iter()
+        .copied()
+        .filter(move |(spelling, _)| spells(spelling, raw))
+}
+
 pub(crate) fn canonical_spelling(raw: &str) -> Option<&'static str> {
-    spellings().find_map(|(spelling, _)| spells(spelling, raw).then_some(spelling))
+    matching_spellings(raw).next().map(|(spelling, _)| spelling)
 }
 
 pub(crate) fn starts_spelling(raw: &str) -> bool {
-    spellings().any(|(spelling, _)| matches_spelling(spelling, raw, true))
+    spelling_candidates(raw)
+        .iter()
+        .any(|(spelling, _)| matches_spelling(spelling, raw, true))
 }
 
 /// Whether the word list has `word` (lowercase). The list is sorted, so
@@ -195,7 +224,7 @@ pub(crate) fn accepts_spelling_symbol(raw: &str, symbol: char) -> bool {
     }
     let mut keys = raw.to_owned();
     keys.push(symbol);
-    spellings().any(|(spelling, _)| matches_spelling(spelling, &keys, true))
+    starts_spelling(&keys)
 }
 
 /// (reading, spelling) for each bundled spelling whose keys are not romaji:
@@ -749,6 +778,24 @@ mod tests {
         assert!(!spells("GGUF", "gg.uf"));
         assert!(!spells("GitHub", "githu"));
         assert!(!spells("C#", "c"));
+    }
+
+    #[test]
+    fn indexed_spellings_match_the_file_order() {
+        let variants = ["", ".", "。Ｎ", "ＮＥＴ", "ｍ。２", "q4km", "日本語"];
+        for raw in spellings().map(|(word, _)| word).chain(variants) {
+            let expected: Vec<_> = spellings().filter(|(word, _)| spells(word, raw)).collect();
+            assert_eq!(
+                matching_spellings(raw).collect::<Vec<_>>(),
+                expected,
+                "{raw}"
+            );
+            assert_eq!(
+                starts_spelling(raw),
+                spellings().any(|(word, _)| matches_spelling(word, raw, true)),
+                "{raw}"
+            );
+        }
     }
 
     #[test]

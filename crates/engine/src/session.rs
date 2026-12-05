@@ -293,7 +293,7 @@ impl Composing {
             return None;
         }
         let mut candidates = Vec::new();
-        for (spelling, kana) in english::spellings().filter(|(s, _)| english::spells(s, &self.raw)) {
+        for (spelling, kana) in english::matching_spellings(&self.raw) {
             for surface in std::iter::once(spelling).chain(kana) {
                 if !candidates.iter().any(|c| c == surface) {
                     candidates.push(surface.to_owned());

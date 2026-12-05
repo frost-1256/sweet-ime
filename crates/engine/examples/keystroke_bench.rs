@@ -39,4 +39,42 @@ fn main() {
         let r = c.predict_sentence(p, 5);
         println!("predict {p}: {:.3}ms {:?}", t.elapsed().as_secs_f64() * 1e3, r);
     }
+    bench_shift_words(&c);
+}
+
+fn bench_shift_words(c: &Converter) {
+    let words = [
+        "Googlehakensaku",
+        "Chromedehiraku",
+        "Hellowosagasu",
+        "GitHubdesu",
+        "Qwen3.6wotsukau",
+        "Zyph42wotsukau",
+        "Projectmoonwotsukau",
+        "Tomoko",
+    ];
+    let type_words = || {
+        for word in words {
+            let mut session = Session::new();
+            for ch in word.chars() {
+                let key = if ch.is_ascii_uppercase() {
+                    Key::ShiftedLetter(ch)
+                } else {
+                    Key::Char(ch)
+                };
+                session.handle(c, key);
+                session.take_commit();
+            }
+        }
+    };
+    type_words();
+    let t = Instant::now();
+    for _ in 0..20 {
+        type_words();
+    }
+    let keys = 20 * words.iter().map(|w| w.len()).sum::<usize>();
+    println!(
+        "Shift words: {:.1} µs/key",
+        t.elapsed().as_secs_f64() * 1e6 / keys as f64
+    );
 }
