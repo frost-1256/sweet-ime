@@ -1864,6 +1864,10 @@ impl Converter {
         {
             add(x.surface.clone(), &mut out);
         }
+        // Abbreviations are offered only for their exact reading.
+        for surface in self.abbreviations(reading) {
+            add(surface, &mut out);
+        }
         self.external_extras(reading, &mut extras);
         // A name written both ways: katakana, then English (エヌビディア, NVIDIA).
         if let Some((katakana, spelling)) = crate::english::katakana_name(reading) {

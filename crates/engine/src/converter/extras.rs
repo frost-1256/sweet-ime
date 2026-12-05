@@ -150,6 +150,9 @@ impl Converter {
         }
         for (pos, _) in text.char_indices() {
             d.common_prefix(&text[pos..], |l, w| {
+                if crate::user_dict::is_abbreviation(&w.pos) {
+                    return;
+                }
                 let Some(feature) = crate::user_dict::pos_feature(&w.pos) else {
                     return;
                 };
@@ -954,6 +957,11 @@ impl Converter {
                     }
                 });
             for &(l, e) in hits.iter() {
+                // An abbreviation picked from a candidate list is learned
+                // like any word, but must stay out of longer conversions.
+                if self.is_abbreviation(&text[pos..pos + l], &e.surface) {
+                    continue;
+                }
                 let bonus = if l < longest {
                     0.0
                 } else {

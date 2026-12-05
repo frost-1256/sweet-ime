@@ -53,6 +53,14 @@ fn canonical_pos(label: &str) -> &'static str {
     }
 }
 
+/// Whether words with this POS label are abbreviations (あり for
+/// ありがとうございます。): offered only when their whole reading is
+/// converted explicitly, never inside a longer conversion or live
+/// conversion.
+pub fn is_abbreviation(label: &str) -> bool {
+    canonical_pos(label) == "短縮よみ"
+}
+
 /// The id.def feature for a POS label, or `None` for words that are only
 /// suggested (never placed in the conversion lattice).
 pub fn pos_feature(label: &str) -> Option<&'static str> {
