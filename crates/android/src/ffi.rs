@@ -67,6 +67,11 @@ pub extern "system" fn Java_io_github_sweetime_Native_resolveEngineOptions(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_sweetime_Native_releaseMemory(_: JNIEnv, _: JClass) {
+    guard((), crate::release_memory);
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_sweetime_Native_create(_: JNIEnv, _: JClass) -> jlong {
     guard(0, || Box::into_raw(Box::new(Context::new())) as jlong)
 }

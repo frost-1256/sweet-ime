@@ -392,6 +392,18 @@ pub extern "C" fn sweet_macos_activate(context: &mut Context) {
     guard((), || context.reload());
 }
 
+/// Frees what the loaded converter keeps only to speed up the next
+/// conversion (the AI model's prompt state and scratch buffers). Does not
+/// load the converter.
+#[unsafe(no_mangle)]
+pub extern "C" fn sweet_macos_release_memory() {
+    guard((), || {
+        if let Some(conv) = CONVERTER.get() {
+            conv.release_memory();
+        }
+    });
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn sweet_macos_key(
     context: &mut Context,

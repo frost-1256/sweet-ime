@@ -1012,6 +1012,37 @@ mod tests {
     }
 
     #[test]
+    fn a_model_that_builds_its_cache_scores_like_one_without_it() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../data/zenz-v3.1-xsmall.swz"
+        );
+        let Ok(plain) = Zenz::load(path) else { return };
+        let cache =
+            std::env::temp_dir().join(format!("sweet-zenz-cache-build-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        let prompt = Zenz::prompt("きょうははしをわたる", "先ほどから");
+        let candidates = ["今日は橋を渡る", "今日は箸を渡る"].map(str::to_owned);
+        let want = plain.score_candidates(&prompt, &candidates, true);
+        // The first load quantizes, writes the cache and maps the model
+        // again; the second maps the cache it wrote.
+        for round in ["built", "mapped"] {
+            let zenz = Zenz::load_cached(path, &cache).unwrap();
+            let got = zenz.score_candidates(&prompt, &candidates, true);
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert!((g - w).abs() < 1e-3, "{round} cand {i}: {g} vs {w}");
+            }
+        }
+        let cached = std::fs::read_dir(&cache)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "q8"))
+            .count();
+        assert_eq!(cached, 1);
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
     fn skipping_unused_final_rows_preserves_logits_and_cache() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),

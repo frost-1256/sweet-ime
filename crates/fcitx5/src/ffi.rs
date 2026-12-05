@@ -18,6 +18,13 @@ pub extern "C" fn sweet_init() -> bool {
     guard(false, || converter().is_some())
 }
 
+/// Frees the converter's caches once no key has been typed in any context
+/// for a minute. The next conversion builds them again.
+#[unsafe(no_mangle)]
+pub extern "C" fn sweet_release_memory_when_idle() {
+    guard((), super::release_memory_when_idle)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn sweet_context_new() -> *mut SweetContext {
     guard(std::ptr::null_mut(), || {
@@ -69,7 +76,10 @@ pub unsafe extern "C" fn sweet_process_key(
     allow_cloud: bool,
 ) -> u32 {
     let c = unsafe { ctx(p) };
-    guard(0, || c.process_key(sym, unicode, mods, allow_cloud))
+    guard(0, || {
+        super::note_input();
+        c.process_key(sym, unicode, mods, allow_cloud)
+    })
 }
 
 /// # Safety
@@ -88,6 +98,7 @@ pub unsafe extern "C" fn sweet_apply_live(p: *mut SweetContext, allow_cloud: boo
 pub unsafe extern "C" fn sweet_select_candidate(p: *mut SweetContext, index: u32) -> bool {
     let c = unsafe { ctx(p) };
     guard(false, || {
+        super::note_input();
         let Some(conv) = converter() else {
             return false;
         };
@@ -165,7 +176,10 @@ pub unsafe extern "C" fn sweet_process_special(
     allow_cloud: bool,
 ) -> u32 {
     let c = unsafe { ctx(p) };
-    guard(0, || c.process_special(kind, allow_cloud))
+    guard(0, || {
+        super::note_input();
+        c.process_special(kind, allow_cloud)
+    })
 }
 
 /// `STATE_*` bits for an on-screen keyboard.

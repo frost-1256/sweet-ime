@@ -538,6 +538,15 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
         // The candidate-only window stays across a change of editor and ends
         // only when the window closes.
         hardwareCandidates = false;
+        // A hidden keyboard keeps only the shared, memory-mapped model
+        // weights, as an application in the background does on Windows.
+        Native.releaseMemory();
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        Native.releaseMemory();
     }
 
     private void refreshTheme() {

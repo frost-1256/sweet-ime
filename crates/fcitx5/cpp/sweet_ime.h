@@ -66,6 +66,10 @@ bool sweet_apply_live(SweetContext *ctx, bool allow_cloud);
 bool sweet_select_candidate(SweetContext *ctx, uint32_t index);
 void sweet_commit_all(SweetContext *ctx);
 void sweet_reset(SweetContext *ctx);
+/* Frees the converter's caches (the AI model's prompt state and scratch buffers) once no key has
+   been typed in any context for a minute, on a background thread. Call it when a context loses
+   focus. Does not load the converter. */
+void sweet_release_memory_when_idle(void);
 bool sweet_is_active(SweetContext *ctx);
 bool sweet_is_open(SweetContext *ctx);
 bool sweet_mode_indicator(SweetContext *ctx);
