@@ -1,6 +1,9 @@
 //! Installation and removal steps executed by the setup worker.
 
+use std::fs::File;
+use std::io::Write;
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::mpsc::Sender;
 
 use sweet_ui::eframe::egui;
@@ -8,6 +11,27 @@ use sweet_ui::eframe::egui;
 use crate::{ops, payload};
 
 const ZENZ_MODEL: &str = "Miwa-Keita/zenz-v3.1-xsmall";
+
+/// Labels of the steps `run_install` reports, by index.
+pub(super) const INSTALL_STEPS: &[&str] = &[
+    "ファイルを展開",
+    "64 ビットアプリ用に登録",
+    "32 ビットアプリ用に登録",
+    "日本語キーボードに追加",
+    "スタートメニューに追加",
+    "アプリの一覧に登録",
+    "AI 変換モデルをダウンロード",
+];
+
+/// Labels of the steps `run_uninstall` reports, by index.
+pub(super) const UNINSTALL_STEPS: &[&str] = &[
+    "キーボードの一覧から削除",
+    "Windows への登録を解除",
+    "スタートメニューから削除",
+    "アプリの一覧から削除",
+    "ファイルを削除",
+    "学習データと設定を削除",
+];
 
 pub(super) struct InstallOptions {
     pub(super) keyboard: bool,
@@ -31,15 +55,64 @@ pub(super) enum Msg {
     Finished(Result<bool, String>),
 }
 
+/// The text log that `--log <path>` asks for.
+pub(super) struct Log(Mutex<File>);
+
+impl Log {
+    pub(super) fn create(path: &Path) -> std::io::Result<Self> {
+        Ok(Self(Mutex::new(
+            File::options().create(true).append(true).open(path)?,
+        )))
+    }
+
+    pub(super) fn line(&self, text: &str) {
+        if let Ok(mut f) = self.0.lock() {
+            let _ = writeln!(f, "{text}");
+        }
+    }
+}
+
 pub(super) struct Reporter {
     pub(super) tx: Sender<Msg>,
-    pub(super) ctx: egui::Context,
+    /// The window to repaint; `None` when running without one.
+    pub(super) ctx: Option<egui::Context>,
+    pub(super) log: Option<std::sync::Arc<Log>>,
+    /// `INSTALL_STEPS` or `UNINSTALL_STEPS`, for the log.
+    pub(super) labels: &'static [&'static str],
 }
 
 impl Reporter {
     fn send(&self, m: Msg) {
+        if let Some(log) = &self.log {
+            match &m {
+                Msg::Step(i, s) => {
+                    let state = match s {
+                        StepState::Pending => None,
+                        StepState::Running => Some("start"),
+                        StepState::Done => Some("done"),
+                        StepState::Skipped => Some("skipped"),
+                        StepState::Failed => Some("failed"),
+                    };
+                    if let Some(state) = state {
+                        log.line(&format!(
+                            "[{state}] {}",
+                            self.labels.get(*i).unwrap_or(&"?")
+                        ));
+                    }
+                }
+                Msg::Detail(d) if !d.is_empty() => log.line(&format!("  {d}")),
+                Msg::Detail(_) => {}
+                Msg::Finished(Ok(true)) => log.line("[result] success"),
+                Msg::Finished(Ok(false)) => {
+                    log.line("[result] success; files in use are removed at the next restart")
+                }
+                Msg::Finished(Err(e)) => log.line(&format!("[result] error: {e}")),
+            }
+        }
         let _ = self.tx.send(m);
-        self.ctx.request_repaint();
+        if let Some(ctx) = &self.ctx {
+            ctx.request_repaint();
+        }
     }
 
     /// Runs step `i` if `enabled`, reporting its state; returns its error.
@@ -55,6 +128,9 @@ impl Reporter {
         }
         self.send(Msg::Step(i, StepState::Running));
         let r = f();
+        if let (Err(e), Some(log)) = (&r, &self.log) {
+            log.line(&format!("  {e}"));
+        }
         self.send(Msg::Step(
             i,
             if r.is_ok() {
@@ -110,29 +186,45 @@ pub(super) fn run_install(
 }
 
 pub(super) fn run_uninstall(target: &Path, remove_data: bool, r: &Reporter) {
-    // Best effort: keep going so as much as possible is removed.
-    let _ = r.step(0, true, ops::remove_from_language_list);
-    let _ = r.step(1, true, || {
+    // Best effort: keep going so as much as possible is removed, then report
+    // what could not be.
+    let mut errors = Vec::new();
+    let mut check = |result: ops::Result<()>| {
+        if let Err(e) = result {
+            errors.push(e);
+        }
+    };
+    check(r.step(0, true, ops::remove_from_language_list));
+    check(r.step(1, true, || {
         let a = ops::regsvr32(false, &target.join(r"x64\sweet_tsf.dll"), true);
         let b = ops::regsvr32(true, &target.join(r"x86\sweet_tsf.dll"), true);
         a.and(b)
-    });
-    let _ = r.step(2, true, || {
+    }));
+    check(r.step(2, true, || {
         ops::remove_shortcut();
-        Ok(())
-    });
-    let _ = r.step(3, true, || {
-        ops::unregister_uninstall();
-        Ok(())
-    });
+        if ops::has_shortcut() {
+            Err("スタートメニューのショートカットを削除できませんでした".into())
+        } else {
+            Ok(())
+        }
+    }));
+    check(r.step(3, true, ops::unregister_uninstall));
     let mut clean = true;
-    let _ = r.step(4, true, || {
+    check(r.step(4, true, || {
         clean = ops::remove_files(target);
         Ok(())
-    });
-    let _ = r.step(5, remove_data, || {
+    }));
+    check(r.step(5, remove_data, || {
         ops::remove_user_data();
         Ok(())
-    });
-    r.send(Msg::Finished(Ok(clean)));
+    }));
+    let result = if errors.is_empty() {
+        Ok(clean)
+    } else {
+        Err(format!(
+            "Sweet IME の一部を削除できませんでした。\n{}",
+            errors.join("\n")
+        ))
+    };
+    r.send(Msg::Finished(result));
 }

@@ -9,21 +9,45 @@
 //!   sweet-setup --verify            list the bundled files
 //!   sweet-setup --preview [--uninstall]
 //!                                   show the UI only (no elevation, no changes)
+//!
+//! Unattended installs (winget and other package managers):
+//!
+//!   --silent                        no window
+//!   --passive                       show progress, start and close by itself
+//!   --log <path>                    append a text log to <path>
+//!   --no-keyboard                   don't add Sweet IME to the keyboard list
+//!   --no-shortcut                   don't add the Start menu shortcut
+//!   --model                         also download the AI conversion model
+//!   --remove-data                   with --uninstall: also remove the
+//!                                   learning data, settings and model
+//!
+//! An unattended install over an existing one keeps its choices, like
+//! `--update`. The exit code is 0 on success, 1 when a step failed and 1223
+//! when the user cancelled or declined the administrator prompt. Without
+//! administrator rights the setup restarts itself elevated, waits for that
+//! run, and returns its exit code.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cli;
 mod ops;
 mod payload;
 mod workflow;
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 
 use eframe::egui::{self, Color32, RichText, Vec2};
 use sweet_ui::eframe;
 use sweet_ui::{card, card_frame, toggle};
 
-use workflow::{InstallOptions, Msg, Reporter, StepState, run_install, run_uninstall};
+use cli::{EXIT_CANCELLED, EXIT_FAILED, EXIT_OK, Options, Ui};
+use workflow::{
+    INSTALL_STEPS, InstallOptions, Log, Msg, Reporter, StepState, UNINSTALL_STEPS, run_install,
+    run_uninstall,
+};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -56,17 +80,42 @@ fn main() {
         }
         return;
     }
-    // --preview: show the UI without elevating or changing anything.
-    let preview = args.iter().any(|a| a == "--preview");
-    if !preview && !elevated() {
-        relaunch_elevated(&args[1..]);
-        return;
+    std::process::exit(run(&args[1..]));
+}
+
+/// Runs the installer or uninstaller and returns the process exit code.
+fn run(args: &[String]) -> i32 {
+    let cli = Options::parse(args);
+    let log = cli.log.as_deref().and_then(|p| {
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        Log::create(p).ok().map(Arc::new)
+    });
+    if let Some(log) = &log {
+        log.line(&format!(
+            "Sweet IME {} setup: {}",
+            env!("CARGO_PKG_VERSION"),
+            cli::command_line(args)
+        ));
     }
-    let uninstall = args.iter().any(|a| a == "--uninstall");
-    let update = !uninstall && args.iter().any(|a| a == "--update");
+    // --preview: show the UI without elevating or changing anything.
+    if !cli.preview && !elevated() {
+        // The elevated run appends to the same log.
+        return relaunch_elevated(args, log.as_deref());
+    }
     // Don't keep the install directory busy (uninstall.exe runs from it).
     let _ = std::env::set_current_dir(std::env::temp_dir());
-    let title = if uninstall { "Sweet IME のアンインストール" } else { "Sweet IME のセットアップ" };
+    if cli.ui == Ui::Silent && !cli.preview {
+        return run_silent(&cli, log);
+    }
+    // A preview changes nothing, so closing it is not a cancel.
+    let exit = Arc::new(AtomicI32::new(if cli.preview {
+        EXIT_OK
+    } else {
+        EXIT_CANCELLED
+    }));
+    let title = if cli.uninstall { "Sweet IME のアンインストール" } else { "Sweet IME のセットアップ" };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(title)
@@ -76,40 +125,141 @@ fn main() {
             .with_maximize_button(false),
         ..Default::default()
     };
-    let _ = eframe::run_native(
+    let setup = Setup::new(&cli, log.clone(), exit.clone());
+    let shown = eframe::run_native(
         title,
         options,
         Box::new(move |cc| {
             sweet_ui::setup(&cc.egui_ctx);
-            let mut s = Setup::new(uninstall);
-            s.preview = preview;
-            if update && s.upgrade {
-                // Keep the existing choices; the model and keyboard list are
-                // already set up.
-                s.add_keyboard = false;
-                s.shortcut = ops::has_shortcut();
-                s.model = false;
-                s.auto_start = true;
-            }
-            Ok(Box::new(s))
+            Ok(Box::new(setup))
         }),
     );
+    let code = exit.load(Ordering::SeqCst);
+    // --passive must not fail just because no window can be shown.
+    if shown.is_err() && cli.ui == Ui::Passive && !cli.preview && code == EXIT_CANCELLED {
+        return run_silent(&cli, log);
+    }
+    code
+}
+
+/// Install choices for an unattended run (and the defaults of the window).
+/// An update keeps the existing choices: the keyboard list is already set up
+/// and the shortcut stays as it is.
+fn install_options(cli: &Options, upgrade: bool, unattended: bool) -> InstallOptions {
+    let keep = upgrade && unattended;
+    InstallOptions {
+        keyboard: !cli.no_keyboard && !keep,
+        shortcut: !cli.no_shortcut && (!keep || ops::has_shortcut()),
+        model: cli.model,
+    }
+}
+
+fn exit_code(r: &Result<bool, String>) -> i32 {
+    // Ok(false): files in use go at the next restart, which is still a
+    // finished uninstall.
+    if r.is_ok() { EXIT_OK } else { EXIT_FAILED }
+}
+
+/// Runs without a window (`--silent`).
+fn run_silent(cli: &Options, log: Option<Arc<Log>>) -> i32 {
+    let target = ops::target_dir();
+    let (tx, rx) = channel();
+    if cli.uninstall {
+        let r = Reporter {
+            tx,
+            ctx: None,
+            log,
+            labels: UNINSTALL_STEPS,
+        };
+        run_uninstall(&target, cli.remove_data, &r);
+    } else {
+        if !payload::has_payload() {
+            if let Some(log) = &log {
+                log.line("[result] error: this program carries no files to install");
+            }
+            return EXIT_FAILED;
+        }
+        let opts = install_options(cli, ops::is_installed(), true);
+        let r = Reporter {
+            tx,
+            ctx: None,
+            log,
+            labels: INSTALL_STEPS,
+        };
+        run_install(&target, opts, &r);
+    }
+    rx.try_iter()
+        .find_map(|m| match m {
+            Msg::Finished(r) => Some(exit_code(&r)),
+            _ => None,
+        })
+        .unwrap_or(EXIT_FAILED)
 }
 
 fn elevated() -> bool {
     unsafe { windows::Win32::UI::Shell::IsUserAnAdmin().as_bool() }
 }
 
-/// Restarts this exe with administrator rights (UAC prompt).
-fn relaunch_elevated(args: &[String]) {
-    use windows::Win32::UI::Shell::ShellExecuteW;
+/// Restarts this exe with administrator rights (UAC prompt), waits for it
+/// and returns its exit code, so whoever started the setup (winget, the
+/// settings app) sees when it finishes and how.
+fn relaunch_elevated(args: &[String], log: Option<&Log>) -> i32 {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
+    use windows::Win32::UI::Shell::{
+        SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    use windows::core::{HSTRING, w};
-    let Ok(exe) = std::env::current_exe() else { return };
-    let params = args.iter().map(|a| format!("\"{a}\"")).collect::<Vec<_>>().join(" ");
-    unsafe {
-        ShellExecuteW(None, w!("runas"), &HSTRING::from(exe.as_os_str()), &HSTRING::from(params), None, SW_SHOWNORMAL);
+    use windows::core::{HSTRING, PCWSTR, w};
+    let note = |text: &str| {
+        if let Some(log) = log {
+            log.line(text);
+        }
+    };
+    note("[elevate] restarting with administrator rights");
+    let Ok(exe) = std::env::current_exe() else {
+        note("[result] error: cannot find this program");
+        return EXIT_FAILED;
+    };
+    let file = HSTRING::from(exe.as_os_str());
+    let params = HSTRING::from(cli::command_line(args));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(params.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    if let Err(e) = unsafe { ShellExecuteExW(&mut info) } {
+        return if e.code() == ERROR_CANCELLED.to_hresult() {
+            note("[result] cancelled: the administrator prompt was declined");
+            EXIT_CANCELLED
+        } else {
+            note(&format!(
+                "[result] error: cannot restart with administrator rights: {e}"
+            ));
+            EXIT_FAILED
+        };
     }
+    if info.hProcess.is_invalid() {
+        note("[result] error: the elevated run did not start");
+        return EXIT_FAILED;
+    }
+    let mut code = EXIT_FAILED as u32;
+    unsafe {
+        WaitForSingleObject(info.hProcess, INFINITE);
+        if GetExitCodeProcess(info.hProcess, &mut code).is_err() {
+            code = EXIT_FAILED as u32;
+        }
+        let _ = CloseHandle(info.hProcess);
+    }
+    note(&format!(
+        "[elevate] the elevated run exited with {}",
+        code as i32
+    ));
+    code as i32
 }
 
 enum Page {
@@ -133,26 +283,39 @@ struct Setup {
     detail: String,
     rx: Option<Receiver<Msg>>,
     preview: bool,
-    /// Start right away (update from the settings app).
+    /// Start right away (update from the settings app, `--passive`).
     auto_start: bool,
+    /// Close the window when done (`--passive`).
+    auto_close: bool,
+    log: Option<Arc<Log>>,
+    /// The process exit code, read after the window closes.
+    exit: Arc<AtomicI32>,
 }
 
 impl Setup {
-    fn new(uninstall: bool) -> Self {
+    fn new(cli: &Options, log: Option<Arc<Log>>, exit: Arc<AtomicI32>) -> Self {
+        let upgrade = ops::is_installed();
+        // An update from the settings app or a --passive run goes ahead
+        // without asking.
+        let unattended = (cli.update && upgrade) || cli.ui != Ui::Interactive;
+        let opts = install_options(cli, upgrade, unattended);
         Self {
-            uninstall,
-            upgrade: ops::is_installed(),
+            uninstall: cli.uninstall,
+            upgrade,
             target: ops::target_dir(),
             page: Page::Welcome,
-            add_keyboard: true,
-            shortcut: true,
-            model: false,
-            remove_data: false,
+            add_keyboard: opts.keyboard,
+            shortcut: opts.shortcut,
+            model: opts.model,
+            remove_data: cli.remove_data,
             steps: Vec::new(),
             detail: String::new(),
             rx: None,
-            preview: false,
-            auto_start: false,
+            preview: cli.preview,
+            auto_start: unattended,
+            auto_close: cli.ui != Ui::Interactive,
+            log,
+            exit,
         }
     }
 
@@ -169,38 +332,36 @@ impl Setup {
             self.page = Page::Progress;
             return;
         }
+        // Closing the window from here on is not a cancel.
+        self.exit.store(EXIT_FAILED, Ordering::SeqCst);
         let (tx, rx) = channel();
         self.rx = Some(rx);
         self.page = Page::Progress;
         let target = self.target.clone();
-        let ctx = ctx.clone();
-        if self.uninstall {
-            self.steps = vec![
-                ("キーボードの一覧から削除", StepState::Pending),
-                ("Windows への登録を解除", StepState::Pending),
-                ("スタートメニューから削除", StepState::Pending),
-                ("アプリの一覧から削除", StepState::Pending),
-                ("ファイルを削除", StepState::Pending),
-                ("学習データと設定を削除", StepState::Pending),
-            ];
-            let remove_data = self.remove_data;
-            std::thread::spawn(move || run_uninstall(&target, remove_data, &Reporter { tx, ctx }));
+        let ctx = Some(ctx.clone());
+        let log = self.log.clone();
+        let labels = if self.uninstall {
+            UNINSTALL_STEPS
         } else {
-            self.steps = vec![
-                ("ファイルを展開", StepState::Pending),
-                ("64 ビットアプリ用に登録", StepState::Pending),
-                ("32 ビットアプリ用に登録", StepState::Pending),
-                ("日本語キーボードに追加", StepState::Pending),
-                ("スタートメニューに追加", StepState::Pending),
-                ("アプリの一覧に登録", StepState::Pending),
-                ("AI 変換モデルをダウンロード", StepState::Pending),
-            ];
+            INSTALL_STEPS
+        };
+        self.steps = labels.iter().map(|&l| (l, StepState::Pending)).collect();
+        let r = Reporter {
+            tx,
+            ctx,
+            log,
+            labels,
+        };
+        if self.uninstall {
+            let remove_data = self.remove_data;
+            std::thread::spawn(move || run_uninstall(&target, remove_data, &r));
+        } else {
             let opts = InstallOptions {
                 keyboard: self.add_keyboard,
                 shortcut: self.shortcut,
                 model: self.model,
             };
-            std::thread::spawn(move || run_install(&target, opts, &Reporter { tx, ctx }));
+            std::thread::spawn(move || run_install(&target, opts, &r));
         }
     }
 }
@@ -256,7 +417,13 @@ impl eframe::App for Setup {
                 match m {
                     Msg::Step(i, s) => self.steps[i].1 = s,
                     Msg::Detail(d) => self.detail = d,
-                    Msg::Finished(r) => self.page = Page::Finished(r),
+                    Msg::Finished(r) => {
+                        self.exit.store(exit_code(&r), Ordering::SeqCst);
+                        if self.auto_close {
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        self.page = Page::Finished(r);
+                    }
                 }
             }
         }
