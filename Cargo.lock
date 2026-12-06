@@ -3865,7 +3865,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "sweet-android"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "jni 0.21.1",
  "sweet-engine",
@@ -3874,7 +3874,7 @@ dependencies = [
 
 [[package]]
 name = "sweet-cli"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "anyhow",
  "regex",
@@ -3886,7 +3886,7 @@ dependencies = [
 
 [[package]]
 name = "sweet-dictc"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "anyhow",
  "sweet-engine",
@@ -3894,7 +3894,7 @@ dependencies = [
 
 [[package]]
 name = "sweet-engine"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "chacha20poly1305",
  "fst",
@@ -3908,7 +3908,7 @@ dependencies = [
 
 [[package]]
 name = "sweet-fcitx5"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "sweet-engine",
  "sweet-zenz",
@@ -3916,7 +3916,7 @@ dependencies = [
 
 [[package]]
 name = "sweet-installer"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "embed-resource",
  "miniz_oxide 0.9.1",
@@ -3927,7 +3927,7 @@ dependencies = [
 
 [[package]]
 name = "sweet-macos"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "serde_json",
  "sweet-engine",
@@ -3936,7 +3936,7 @@ dependencies = [
 
 [[package]]
 name = "sweet-server"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -3947,7 +3947,7 @@ dependencies = [
 
 [[package]]
 name = "sweet-settings"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -3969,7 +3969,7 @@ dependencies = [
 
 [[package]]
 name = "sweet-sign"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "base64",
  "getrandom 0.4.3",
@@ -3979,7 +3979,7 @@ dependencies = [
 
 [[package]]
 name = "sweet-tsf"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "sweet-engine",
  "sweet-zenz",
@@ -3990,7 +3990,7 @@ dependencies = [
 
 [[package]]
 name = "sweet-tsf-shim"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "embed-resource",
  "windows",
@@ -3999,7 +3999,7 @@ dependencies = [
 
 [[package]]
 name = "sweet-ui"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "eframe",
  "winit",
@@ -4007,7 +4007,7 @@ dependencies = [
 
 [[package]]
 name = "sweet-zenz"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "memmap2",
  "rayon",
