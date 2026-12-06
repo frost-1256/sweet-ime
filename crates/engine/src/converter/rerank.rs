@@ -253,11 +253,11 @@ fn homophone_pool(
 }
 
 /// Reranker key: (reading, left context, candidate surfaces).
-type RerankKey = (String, String, Vec<Conversion>);
+type RerankKey = std::sync::Arc<(String, String, Vec<Conversion>)>;
 
 /// Generation cache key: (reading, left context, best total cost, best words'
 /// `(reading, surface, cost, learned, user)`).
-type GenerateKey = (String, String, i32, Vec<(String, String, i32, bool, bool)>);
+type GenerateKey = std::sync::Arc<(String, String, i32, Vec<(String, String, i32, bool, bool)>)>;
 
 #[derive(Default)]
 pub(super) struct RerankState {
@@ -541,7 +541,7 @@ impl RerankState {
         res: &[Conversion],
     ) -> Option<usize> {
         // Learning can change costs and word origins without changing the surfaces.
-        let key: RerankKey = (text.to_string(), left_context.to_string(), res.to_vec());
+        let key: RerankKey = std::sync::Arc::new((text.to_string(), left_context.to_string(), res.to_vec()));
         let mut st = self.decisions.lock().unwrap_or_else(|e| e.into_inner());
         // The same run already in progress (the live conversion worker, when
         // Space follows the last key): wait for it rather than run the model
@@ -618,7 +618,8 @@ impl RerankState {
                 )
             })
             .collect();
-        let key: GenerateKey = (text.to_string(), left_context.to_string(), best.cost, words);
+        let key: GenerateKey =
+            std::sync::Arc::new((text.to_string(), left_context.to_string(), best.cost, words));
         let mut st = self.decisions.lock().unwrap_or_else(|e| e.into_inner());
         let deadline = std::time::Instant::now() + RERANK_WAIT;
         loop {

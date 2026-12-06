@@ -283,13 +283,6 @@ impl Converter {
             .collect()
     }
 
-    /// Whether `surface` is a user dictionary abbreviation read `reading`.
-    pub(crate) fn is_abbreviation(&self, reading: &str, surface: &str) -> bool {
-        self.user_dict()
-            .lookup(reading)
-            .any(|w| w.surface == surface && crate::user_dict::is_abbreviation(&w.pos))
-    }
-
     /// Whether learned words and the user dictionary are ignored. Set by
     /// [`Converter::apply_options`] from [`crate::Options::private_mode`].
     pub fn private_mode(&self) -> bool {

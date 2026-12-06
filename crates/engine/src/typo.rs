@@ -218,7 +218,17 @@ fn edits_at(b: &[char], at: &[bool]) -> Vec<(EditSpec, String, Slip)> {
         let orig_kana = composer.kana();
         let mut variant = Composer::new();
         let mut out: Vec<(EditSpec, String, Slip)> = Vec::new();
-        let mut seen = HashMap::new();
+        // Map FNV-1a hash of `kana` to its index in `out`, avoiding a second
+        // `String` allocation per unique variant.
+        let mut seen: HashMap<u64, usize> = HashMap::new();
+        let hash_str = |s: &str| -> u64 {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for &b in s.as_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            h
+        };
         let mut add = |i: usize, edit: &[char], tail_start: usize, slip: Slip| {
             if !at[i] {
                 return;
@@ -243,16 +253,22 @@ fn edits_at(b: &[char], at: &[bool]) -> Vec<(EditSpec, String, Slip)> {
                 edit_len: edit.len() as u8,
                 tail_start,
             };
-            if let Some(&index) = seen.get(kana) {
+            let h = hash_str(kana);
+            let existing = match seen.get(&h) {
+                Some(&idx) if out[idx].1 == kana => Some(idx),
+                Some(_) => out.iter().position(|(_, s, _)| s == kana),
+                None => None,
+            };
+            if let Some(index) = existing {
                 let (prev_spec, _, previous): &mut (EditSpec, String, Slip) = &mut out[index];
                 if slip.penalty() < previous.penalty() {
                     *prev_spec = spec;
                     *previous = slip;
                 }
             } else {
-                let kana_owned = kana.to_owned();
-                seen.insert(kana_owned.clone(), out.len());
-                out.push((spec, kana_owned, slip));
+                let idx = out.len();
+                seen.entry(h).or_insert(idx);
+                out.push((spec, kana.to_owned(), slip));
             }
         };
         // Give a missing n (ん) a chance before the broader search.
