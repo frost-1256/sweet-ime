@@ -83,7 +83,16 @@ impl Zenz {
     fn load_with_cache(path: impl AsRef<Path>, cache: Option<&Path>) -> io::Result<Self> {
         let path = path.as_ref();
         let (model, vocab, merges) = if path.is_file() {
-            Model::load_packed(path, cache)?
+            let mut magic = [0u8; 4];
+            let is_gguf = std::fs::File::open(path)
+                .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic))
+                .is_ok()
+                && &magic == b"GGUF";
+            if is_gguf {
+                Model::load_gguf(path)?
+            } else {
+                Model::load_packed(path, cache)?
+            }
         } else {
             (
                 Model::load(path)?,
@@ -91,10 +100,11 @@ impl Zenz {
                 std::fs::read_to_string(path.join("merges.txt"))?,
             )
         };
+        let add_bos = model.cfg.arch == model::Arch::Llama;
         Ok(Self {
             tokenizer: Tokenizer::from_strings_with_limit(&vocab, &merges, model.cfg.vocab_size)?,
             model,
-            add_bos: false,
+            add_bos,
             prefix_cache: Mutex::new(None),
         })
     }
@@ -559,7 +569,7 @@ impl ZenzReranker {
         let (mix, generate_margin, generate_margin_long, generate_spelled_margin) =
             match (cfg.n_layer, cfg.n_embd, cfg.vocab_size) {
                 (12, 768, 6000) => (0.70, 1.0, 0.8, 0.8),
-                (6, 512, 6000) => (0.70, 3.0, 3.0, 2.0),
+                (_, e, 6000) if e <= 512 => (0.70, 3.0, 3.0, 2.0),
                 _ => (0.70, 1.0, 0.8, 0.8),
             };
         Self {
