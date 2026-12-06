@@ -397,7 +397,7 @@ pub fn remove_files(target: &Path) -> bool {
                 walk(&p, all_gone);
             } else if std::fs::remove_file(&p).is_err() {
                 *all_gone = false;
-                delete_later(&p);
+                delete_later(&move_aside(&p));
             }
         }
         if std::fs::remove_dir(dir).is_err() {
@@ -407,6 +407,27 @@ pub fn remove_files(target: &Path) -> bool {
     }
     walk(target, &mut all_gone);
     all_gone
+}
+
+/// Moves a file that is in use (`uninstall.exe` itself, a DLL loaded in a
+/// running app) into the temp folder, so the install directory can go now.
+/// Windows allows renaming such a file within its volume. Returns where the
+/// file is, moved or not.
+fn move_aside(p: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let Some(name) = p.file_name() else {
+        return p.to_path_buf();
+    };
+    let n = COUNT.fetch_add(1, Ordering::Relaxed);
+    let mut dst = std::ffi::OsString::from(format!("sweet-ime-removed-{}-{n}-", timestamp()));
+    dst.push(name);
+    let dst = std::env::temp_dir().join(dst);
+    if std::fs::rename(p, &dst).is_ok() {
+        dst
+    } else {
+        p.to_path_buf()
+    }
 }
 
 /// Per-user settings, learning history and the downloaded model.
@@ -475,5 +496,26 @@ mod tests {
         save_shortcut(&lnk, &dir.join("sweet-settings.exe"), &dir).unwrap();
         assert!(lnk.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn moves_a_loaded_dll_out_of_the_install_directory() {
+        use windows::Win32::Foundation::FreeLibrary;
+        use windows::Win32::System::LibraryLoader::LoadLibraryW;
+        let dir = temp("in-use");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dll = dir.join("loaded.dll");
+        std::fs::copy(system_dir(r"System32\version.dll"), &dll).unwrap();
+        let module = unsafe { LoadLibraryW(&HSTRING::from(dll.as_os_str())) }.unwrap();
+        // A mapped image cannot be deleted, only renamed.
+        assert!(std::fs::remove_file(&dll).is_err());
+        let moved = move_aside(&dll);
+        assert_ne!(moved, dll);
+        assert!(!dll.exists() && moved.exists());
+        std::fs::remove_dir(&dir).unwrap();
+        unsafe {
+            let _ = FreeLibrary(module);
+        }
+        std::fs::remove_file(&moved).unwrap();
     }
 }

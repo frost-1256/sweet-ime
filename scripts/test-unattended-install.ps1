@@ -91,14 +91,11 @@ foreach ($left in $arpKey, $clsidKey) {
 if (Test-Path -Path $shortcuts) {
     throw 'uninstall left the Start menu shortcut behind'
 }
-# Files in use (uninstall.exe itself, DLLs loaded in running apps) go at the
-# next restart; everything else must be gone now.
-$pending = @((Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations -ErrorAction SilentlyContinue).PendingFileRenameOperations) |
-    Where-Object { $_ } | ForEach-Object { $_ -replace '^\\\?\?\\', '' }
-$left = @(Get-ChildItem -LiteralPath $target -Recurse -File -ErrorAction SilentlyContinue |
-    Where-Object { $pending -notcontains $_.FullName })
-if ($left) {
-    throw "uninstall left files behind: $($left.FullName -join ', ')"
+# Files in use (uninstall.exe itself, DLLs loaded in running apps) move to the
+# temp folder until the next restart, so the install folder is gone now.
+if (Test-Path -LiteralPath $target) {
+    $left = @(Get-ChildItem -LiteralPath $target -Recurse -Force | ForEach-Object FullName)
+    throw "uninstall left $target behind: $($left -join ', ')"
 }
 
 # 4. Install again with the optional steps turned off.
