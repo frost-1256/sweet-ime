@@ -18,6 +18,9 @@ permissions:
 env:
   RUSTUP_TOOLCHAIN: stable
   MOZC_REF: 1527a4cd1217cec4611cd4bc8d46f8c66ea79e6a
+  # Public keys are repository variables: the build job embeds them and does
+  # not use the release environment. The matching private keys are release
+  # environment secrets, read only by signing-check and release.
   # Ed25519 public key for the signed SHA256SUMS; empty disables manifest checks.
   SWEET_IME_MANIFEST_PUBKEY: ${{ vars.SWEET_IME_MANIFEST_PUBKEY }}
   # P-384 public key for the classical half of SHA256SUMS.

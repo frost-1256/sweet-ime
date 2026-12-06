@@ -50,7 +50,8 @@ The P-384 public key is the repository variable `SWEET_IME_P384_PUBKEY`; the
 ML-DSA-65 public key is `SWEET_IME_MLDSA_PUBKEY`; the legacy Ed25519 public key
 is `SWEET_IME_MANIFEST_PUBKEY`. Maintainers sign `SHA256SUMS` in the release
 workflow with `SWEET_IME_P384_SIGNING_KEY`, `SWEET_IME_MLDSA_SIGNING_KEY` and
-`SWEET_IME_SIGNING_KEY`; the private keys never enter the build steps.
+`SWEET_IME_SIGNING_KEY`, which are secrets on the `release` environment; the
+private keys never enter the build steps.
 
 ### Signing keys
 
