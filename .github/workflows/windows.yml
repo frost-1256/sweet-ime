@@ -84,7 +84,7 @@ jobs:
               crates/tsf/*|crates/tsf-shim/*|crates/installer/*)
                 win=true; tst=true
                 ;;
-              scripts/build.ps1|scripts/get-zenz.ps1)
+              scripts/build.ps1|scripts/get-zenz.ps1|scripts/test-unattended-install.ps1)
                 win=true
                 ;;
               crates/android/*)
@@ -225,6 +225,9 @@ jobs:
           name: SweetIME-Windows
           path: out/SweetIME-Setup.exe
           if-no-files-found: error
+
+      - name: Test unattended install, upgrade and uninstall
+        run: ./scripts/test-unattended-install.ps1 -Setup out/SweetIME-Setup.exe -LogDir $env:RUNNER_TEMP
 
   test:
     name: Test
