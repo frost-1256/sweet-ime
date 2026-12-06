@@ -73,6 +73,7 @@ const BASE: &[(&str, &str)] = &[
     ("tsa", "つぁ"), ("tsi", "つぃ"), ("tse", "つぇ"), ("tso", "つぉ"),
     ("thi", "てぃ"), ("thu", "てゅ"), ("dhi", "でぃ"), ("dhu", "でゅ"),
     ("twu", "とぅ"), ("dwu", "どぅ"), ("whi", "うぃ"), ("whe", "うぇ"), ("who", "うぉ"),
+    ("wyi", "ゐ"), ("wye", "ゑ"),
     ("qa", "くぁ"), ("qi", "くぃ"), ("qu", "くぅ"), ("qe", "くぇ"), ("qo", "くぉ"), ("kwa", "くぁ"),
     ("gwa", "ぐぁ"),
     // Small kana
@@ -556,7 +557,7 @@ pub(crate) fn display_romaji(reading: &str) -> String {
             ("しゃ", "sha"), ("しゅ", "shu"), ("しょ", "sho"), ("しぇ", "she"),
             ("ちゃ", "cha"), ("ちゅ", "chu"), ("ちょ", "cho"), ("ちぇ", "che"),
             ("じゃ", "ja"), ("じゅ", "ju"), ("じょ", "jo"), ("じぇ", "je"),
-            ("ゐ", "wi"), ("ゑ", "we"), ("，", ","), ("．", "."),
+            ("，", ","), ("．", "."),
         ]);
         table
     });
@@ -681,6 +682,8 @@ mod tests {
             "kon'nichiha,gakkou!ko-hi- Qwen3.6"
         );
         assert_eq!(display_romaji("しゃちょっ"), "shachoxtsu");
+        assert_eq!(display_romaji("ゐゑ"), "wyiwye");
+        assert_eq!(display_romaji("うぃうぇ"), "wiwe");
     }
 
     #[test]
@@ -694,6 +697,9 @@ mod tests {
         assert_eq!(t.to_hiragana("xk"), "xk");
         assert_eq!(t.to_hiragana("kusawwwww"), "くさwwwww");
         assert_eq!(t.to_hiragana("wwa"), "wわ");
+        assert_eq!(t.to_hiragana("wyiwye"), "ゐゑ");
+        // wi and we stay うぃ and うぇ, which is why ゐ and ゑ need wy.
+        assert_eq!(t.to_hiragana("wiwe"), "うぃうぇ");
         assert_eq!(t.to_hiragana("kitte"), "きって");
     }
 
