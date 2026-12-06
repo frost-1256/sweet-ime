@@ -354,10 +354,15 @@ fn write_values(subkey: &str, values: &[(&str, Value)]) -> Result<()> {
     r
 }
 
-pub fn unregister_uninstall() {
+pub fn unregister_uninstall() -> Result<()> {
     unsafe {
         let _ = RegDeleteTreeW(HKEY_LOCAL_MACHINE, &HSTRING::from(UNINSTALL_KEY));
         let _ = RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, &HSTRING::from(RUN_KEY), &HSTRING::from(UPDATE_CHECK_VALUE));
+    }
+    if is_installed() {
+        Err("アプリの一覧から削除できませんでした".into())
+    } else {
+        Ok(())
     }
 }
 

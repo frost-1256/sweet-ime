@@ -6,6 +6,11 @@ checks the exit codes and what each run leaves behind.
 .DESCRIPTION
 This changes the machine: run it from an administrator shell on a disposable
 machine such as a CI runner or Windows Sandbox.
+
+Because the shell is already elevated, the setup never restarts itself with
+administrator rights here. Check that path by hand from a standard shell: the
+setup should show the UAC prompt, wait for the elevated run and return its
+exit code, or 1223 when the prompt is declined.
 #>
 param(
     [string]$Setup = 'out/SweetIME-Setup.exe',

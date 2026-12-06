@@ -186,29 +186,45 @@ pub(super) fn run_install(
 }
 
 pub(super) fn run_uninstall(target: &Path, remove_data: bool, r: &Reporter) {
-    // Best effort: keep going so as much as possible is removed.
-    let _ = r.step(0, true, ops::remove_from_language_list);
-    let _ = r.step(1, true, || {
+    // Best effort: keep going so as much as possible is removed, then report
+    // what could not be.
+    let mut errors = Vec::new();
+    let mut check = |result: ops::Result<()>| {
+        if let Err(e) = result {
+            errors.push(e);
+        }
+    };
+    check(r.step(0, true, ops::remove_from_language_list));
+    check(r.step(1, true, || {
         let a = ops::regsvr32(false, &target.join(r"x64\sweet_tsf.dll"), true);
         let b = ops::regsvr32(true, &target.join(r"x86\sweet_tsf.dll"), true);
         a.and(b)
-    });
-    let _ = r.step(2, true, || {
+    }));
+    check(r.step(2, true, || {
         ops::remove_shortcut();
-        Ok(())
-    });
-    let _ = r.step(3, true, || {
-        ops::unregister_uninstall();
-        Ok(())
-    });
+        if ops::has_shortcut() {
+            Err("スタートメニューのショートカットを削除できませんでした".into())
+        } else {
+            Ok(())
+        }
+    }));
+    check(r.step(3, true, ops::unregister_uninstall));
     let mut clean = true;
-    let _ = r.step(4, true, || {
+    check(r.step(4, true, || {
         clean = ops::remove_files(target);
         Ok(())
-    });
-    let _ = r.step(5, remove_data, || {
+    }));
+    check(r.step(5, remove_data, || {
         ops::remove_user_data();
         Ok(())
-    });
-    r.send(Msg::Finished(Ok(clean)));
+    }));
+    let result = if errors.is_empty() {
+        Ok(clean)
+    } else {
+        Err(format!(
+            "Sweet IME の一部を削除できませんでした。\n{}",
+            errors.join("\n")
+        ))
+    };
+    r.send(Msg::Finished(result));
 }

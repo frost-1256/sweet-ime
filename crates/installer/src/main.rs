@@ -86,10 +86,6 @@ fn main() {
 /// Runs the installer or uninstaller and returns the process exit code.
 fn run(args: &[String]) -> i32 {
     let cli = Options::parse(args);
-    // --preview: show the UI without elevating or changing anything.
-    if !cli.preview && !elevated() {
-        return relaunch_elevated(args);
-    }
     let log = cli.log.as_deref().and_then(|p| {
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -103,12 +99,22 @@ fn run(args: &[String]) -> i32 {
             cli::command_line(args)
         ));
     }
+    // --preview: show the UI without elevating or changing anything.
+    if !cli.preview && !elevated() {
+        // The elevated run appends to the same log.
+        return relaunch_elevated(args, log.as_deref());
+    }
     // Don't keep the install directory busy (uninstall.exe runs from it).
     let _ = std::env::set_current_dir(std::env::temp_dir());
     if cli.ui == Ui::Silent && !cli.preview {
         return run_silent(&cli, log);
     }
-    let exit = Arc::new(AtomicI32::new(EXIT_CANCELLED));
+    // A preview changes nothing, so closing it is not a cancel.
+    let exit = Arc::new(AtomicI32::new(if cli.preview {
+        EXIT_OK
+    } else {
+        EXIT_CANCELLED
+    }));
     let title = if cli.uninstall { "Sweet IME のアンインストール" } else { "Sweet IME のセットアップ" };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -130,7 +136,7 @@ fn run(args: &[String]) -> i32 {
     );
     let code = exit.load(Ordering::SeqCst);
     // --passive must not fail just because no window can be shown.
-    if shown.is_err() && cli.ui == Ui::Passive && code == EXIT_CANCELLED {
+    if shown.is_err() && cli.ui == Ui::Passive && !cli.preview && code == EXIT_CANCELLED {
         return run_silent(&cli, log);
     }
     code
@@ -197,7 +203,7 @@ fn elevated() -> bool {
 /// Restarts this exe with administrator rights (UAC prompt), waits for it
 /// and returns its exit code, so whoever started the setup (winget, the
 /// settings app) sees when it finishes and how.
-fn relaunch_elevated(args: &[String]) -> i32 {
+fn relaunch_elevated(args: &[String], log: Option<&Log>) -> i32 {
     use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED};
     use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
     use windows::Win32::UI::Shell::{
@@ -205,7 +211,14 @@ fn relaunch_elevated(args: &[String]) -> i32 {
     };
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     use windows::core::{HSTRING, PCWSTR, w};
+    let note = |text: &str| {
+        if let Some(log) = log {
+            log.line(text);
+        }
+    };
+    note("[elevate] restarting with administrator rights");
     let Ok(exe) = std::env::current_exe() else {
+        note("[result] error: cannot find this program");
         return EXIT_FAILED;
     };
     let file = HSTRING::from(exe.as_os_str());
@@ -221,12 +234,17 @@ fn relaunch_elevated(args: &[String]) -> i32 {
     };
     if let Err(e) = unsafe { ShellExecuteExW(&mut info) } {
         return if e.code() == ERROR_CANCELLED.to_hresult() {
+            note("[result] cancelled: the administrator prompt was declined");
             EXIT_CANCELLED
         } else {
+            note(&format!(
+                "[result] error: cannot restart with administrator rights: {e}"
+            ));
             EXIT_FAILED
         };
     }
     if info.hProcess.is_invalid() {
+        note("[result] error: the elevated run did not start");
         return EXIT_FAILED;
     }
     let mut code = EXIT_FAILED as u32;
@@ -237,6 +255,10 @@ fn relaunch_elevated(args: &[String]) -> i32 {
         }
         let _ = CloseHandle(info.hProcess);
     }
+    note(&format!(
+        "[elevate] the elevated run exited with {}",
+        code as i32
+    ));
     code as i32
 }
 
