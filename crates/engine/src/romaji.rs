@@ -683,6 +683,7 @@ mod tests {
         );
         assert_eq!(display_romaji("しゃちょっ"), "shachoxtsu");
         assert_eq!(display_romaji("ゐゑ"), "wyiwye");
+        assert_eq!(display_romaji("うぃうぇ"), "wiwe");
     }
 
     #[test]
@@ -697,6 +698,8 @@ mod tests {
         assert_eq!(t.to_hiragana("kusawwwww"), "くさwwwww");
         assert_eq!(t.to_hiragana("wwa"), "wわ");
         assert_eq!(t.to_hiragana("wyiwye"), "ゐゑ");
+        // wi and we stay うぃ and うぇ, which is why ゐ and ゑ need wy.
+        assert_eq!(t.to_hiragana("wiwe"), "うぃうぇ");
         assert_eq!(t.to_hiragana("kitte"), "きって");
     }
 
