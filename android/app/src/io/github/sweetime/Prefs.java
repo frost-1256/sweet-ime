@@ -28,7 +28,6 @@ final class Prefs {
     static final String KEY_PREVIEW = "key_preview";
     static final String SIMEJI_CLOUD = "simeji_cloud";
     static final String GOOGLE_CLOUD = "google_cloud";
-    /** 0 small, 1 normal, 2 large. */
     /** The old height choice (0 low, 1 standard, 2 high), read for the defaults below. */
     static final String KEY_HEIGHT = "key_height";
     /** Row height in dp of the QWERTY and other non-flick pages. */
