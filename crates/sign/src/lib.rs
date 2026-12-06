@@ -1,91 +1,90 @@
 //! Hybrid release-manifest signatures for Sweet IME.
 //!
-//! Ed25519 stays the classical half; ML-DSA-65 (FIPS 204) is the
+//! P-384 ECDSA is the classical half; ML-DSA-65 (FIPS 204) is the
 //! post-quantum half. New clients require both when both public keys are
 //! compiled in, so a break in either family alone cannot forge an update.
-//! The `ml-dsa` implementation has not been independently audited, which is
-//! exactly why it is paired with Ed25519 rather than used on its own.
+//! ML-DSA uses libcrux, whose field arithmetic, NTT polynomial arithmetic and
+//! serialization are formally verified with hax/F*.
 
 use base64::Engine as _;
-use ml_dsa::{
-    EncodedSignature, EncodedVerifyingKey, Generate, MlDsa65, Seed, Signature, SigningKey,
-    VerifyingKey,
-};
-use ml_dsa::{Signer as MlDsaSigner, Verifier as MlDsaVerifier};
+use libcrux_ml_dsa::ml_dsa_65;
+use libcrux_ml_dsa::ml_dsa_65::{MLDSA65Signature, MLDSA65VerificationKey};
+use p384::ecdsa::signature::{Signer as P384Signer, Verifier as P384Verifier};
 use p384::ecdsa::{
     Signature as P384Signature, SigningKey as P384SigningKey, VerifyingKey as P384VerifyingKey,
 };
+use p384::elliptic_curve::Generate as P384Generate;
 
 const B64: base64::engine::general_purpose::GeneralPurpose =
     base64::engine::general_purpose::STANDARD;
 
-/// The parameter set used for release manifests. ML-DSA-65 is NIST category 3
-/// (192-bit), the balance recommended by FIPS 204.
-pub type Params = MlDsa65;
+/// ML-DSA-65 public key and signature sizes from FIPS 204.
+const MLDSA_PUBLIC_KEY_BYTES: usize = 1952;
+const MLDSA_SIGNATURE_BYTES: usize = 3309;
 
 /// Encodes a verifying key as base64 (the repository variable form).
-pub fn public_key_b64(key: &VerifyingKey<Params>) -> String {
-    B64.encode(key.encode())
+pub fn public_key_b64(key: &MLDSA65VerificationKey) -> String {
+    B64.encode(key.as_ref())
 }
 
 /// Decodes a base64 ML-DSA-65 verifying key.
-pub fn decode_public_key(text: &str) -> Result<VerifyingKey<Params>, String> {
+pub fn decode_public_key(text: &str) -> Result<MLDSA65VerificationKey, String> {
     let bytes = B64
         .decode(text.trim())
         .map_err(|e| format!("公開鍵を読めません: {e}"))?;
-    let bytes: EncodedVerifyingKey<Params> = bytes
+    let bytes: [u8; MLDSA_PUBLIC_KEY_BYTES] = bytes
         .try_into()
         .map_err(|_| "ML-DSA 公開鍵の長さが違います".to_string())?;
-    // A correct-length but invalid key must not panic the settings app.
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        VerifyingKey::decode(&bytes)
-    }))
-    .map_err(|_| "ML-DSA 公開鍵が不正です".to_string())
+    Ok(MLDSA65VerificationKey::new(bytes))
 }
 
 /// Verifies a base64 ML-DSA-65 signature over `data`.
 pub fn verify(
-    public_key: &VerifyingKey<Params>,
+    public_key: &MLDSA65VerificationKey,
     data: &[u8],
     signature: &str,
 ) -> Result<(), String> {
     let bytes = B64
         .decode(signature.trim())
         .map_err(|e| format!("署名を読めません: {e}"))?;
-    let bytes: EncodedSignature<Params> = bytes
+    let bytes: [u8; MLDSA_SIGNATURE_BYTES] = bytes
         .try_into()
         .map_err(|_| "ML-DSA 署名の長さが違います".to_string())?;
-    let signature =
-        Signature::decode(&bytes).ok_or_else(|| "ML-DSA 署名を読めません".to_string())?;
-    public_key
-        .verify(data, &signature)
+    let signature = MLDSA65Signature::new(bytes);
+    ml_dsa_65::verify(public_key, data, &[], &signature)
         .map_err(|_| "ML-DSA 署名が一致しません".to_string())
 }
 
-/// Signs `data` with a 32-byte seed and returns the base64 signature.
-pub fn sign(seed: &Seed, data: &[u8]) -> String {
-    let key = SigningKey::<Params>::from_seed(seed);
-    B64.encode(key.sign(data).encode())
+/// Signs `data` with a 32-byte seed and returns the base64 signature. The
+/// empty context string matches the release verifier; the zero signing
+/// randomness selects FIPS 204's deterministic variant.
+pub fn sign(seed: &[u8; 32], data: &[u8]) -> String {
+    let keypair = ml_dsa_65::generate_key_pair(*seed);
+    let signature = ml_dsa_65::sign(&keypair.signing_key, data, &[], [0u8; 32])
+        .expect("ML-DSA signing with a valid key cannot fail");
+    B64.encode(signature.as_ref())
 }
 
 /// The base64 public key for a 32-byte seed.
-pub fn public_key_for_seed(seed: &Seed) -> String {
-    let key = SigningKey::<Params>::from_seed(seed);
-    public_key_b64(key.as_ref())
+pub fn public_key_for_seed(seed: &[u8; 32]) -> String {
+    let keypair = ml_dsa_65::generate_key_pair(*seed);
+    public_key_b64(&keypair.verification_key)
 }
 
 /// Generates a new 32-byte seed.
-pub fn generate_seed() -> Seed {
-    SigningKey::<Params>::generate().to_seed()
+pub fn generate_seed() -> [u8; 32] {
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).expect("system randomness");
+    seed
 }
 
 /// Encodes a seed as base64 (the signing-key secret form).
-pub fn seed_b64(seed: &Seed) -> String {
+pub fn seed_b64(seed: &[u8; 32]) -> String {
     B64.encode(seed)
 }
 
 /// Decodes a base64 32-byte seed.
-pub fn decode_seed(text: &str) -> Result<Seed, String> {
+pub fn decode_seed(text: &str) -> Result<[u8; 32], String> {
     let bytes = B64
         .decode(text.trim())
         .map_err(|e| format!("署名鍵を読めません: {e}"))?;
@@ -164,8 +163,8 @@ fn p384_signing_key(secret: &str) -> Result<P384SigningKey, String> {
 mod tests {
     use super::*;
 
-    fn seed() -> Seed {
-        Seed::from([7u8; 32])
+    fn seed() -> [u8; 32] {
+        [7u8; 32]
     }
 
     #[test]

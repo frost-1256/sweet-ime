@@ -7,5 +7,6 @@ description = "Hybrid release-manifest signatures for Sweet IME"
 
 [dependencies]
 base64 = "0.22"
-ml-dsa = "0.1.2"
+getrandom = "0.4"
+libcrux-ml-dsa = { version = "0.0.12", default-features = false, features = ["std", "mldsa65"] }
 p384 = "0.14.0"

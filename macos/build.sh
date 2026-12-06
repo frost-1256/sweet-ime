@@ -34,7 +34,7 @@ done
 cp "$dictionary" "$resources/system.dict"
 cp LICENSE "$settings_resources/licenses/sweet-ime.txt"
 cp "$mozc/README.txt" "$settings_resources/licenses/dictionary-oss.txt"
-cp assets/licenses/{english-words,sudachidict,gemoji,emoji-data,lucide}.txt "$settings_resources/licenses/"
+cp assets/licenses/{english-words,sudachidict,gemoji,emoji-data,lucide,libcrux-ml-dsa}.txt "$settings_resources/licenses/"
 cp scripts/get-zenz.sh "$settings_resources/"
 
 iconset="$work/SweetIME.iconset"

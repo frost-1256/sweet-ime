@@ -127,7 +127,7 @@ fn run() -> Result<(), String> {
     }
 }
 
-fn read_seed(path: &str) -> Result<ml_dsa::Seed, String> {
+fn read_seed(path: &str) -> Result<[u8; 32], String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     decode_seed(&text)
 }

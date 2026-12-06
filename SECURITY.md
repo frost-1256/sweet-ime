@@ -100,13 +100,14 @@ openssl pkeyutl -sign -rawin -inkey sweet-ime-signing.pem -in SHA256SUMS -out SH
 base64 -w0 SHA256SUMS.sig.bin > SHA256SUMS.sig
 ```
 
-The `ml-dsa` implementation has not been independently audited. It is paired
-with P-384 for that reason: an implementation bug that rejects good signatures
-costs availability, while one that accepts bad ones still leaves the P-384
-signature to forge. P-384 is a FIPS 186 classical curve with a 192-bit security
-level, not a post-quantum algorithm; the ML-DSA half is what resists a quantum
-attacker. The release workflow refuses to publish unless both the P-384 and
-ML-DSA keys are configured.
+The ML-DSA implementation is libcrux, whose field arithmetic, NTT polynomial
+arithmetic and serialization are formally verified with hax/F*. It is paired
+with P-384 so that a break in either family alone cannot forge an update: a bug
+that rejects good signatures costs availability, while one that accepts bad
+ones still leaves the P-384 signature to forge. P-384 is a FIPS 186 classical
+curve with a 192-bit security level, not a post-quantum algorithm; the ML-DSA
+half is what resists a quantum attacker. The release workflow refuses to
+publish unless both the P-384 and ML-DSA keys are configured.
 
 Keep the private keys offline or in protected secrets, and rotate a key if it
 may have leaked. Publish the next release with all three signatures so existing
