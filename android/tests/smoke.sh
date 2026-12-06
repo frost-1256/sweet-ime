@@ -83,7 +83,9 @@ wait_for_state 'mInputShown=true' input_method
 wait_for_state 'mCursorCandStart=0 mCursorCandEnd=[1-9]' input_method
 adb shell input keyevent KEYCODE_ENTER
 wait_for_state 'mCursorCandStart=-1 mCursorCandEnd=-1' input_method
-wait_for_state 'mInputShown=false' input_method
+# The floating candidate window hides its list but stays, so the navigation
+# bar and the app's layout do not change between words.
+wait_for_state 'mInputShown=true' input_method
 
 adb shell uiautomator dump /sdcard/sweet-ime-smoke.xml
 adb shell cat /sdcard/sweet-ime-smoke.xml | python3 -c '
@@ -104,6 +106,9 @@ printf '%s\n' 'Sweet IME converted and committed physical keyboard input'
 # Phones hide the soft keys while a hardware keyboard is attached. The field
 # still asks for the IME, which shows no keys and then the candidate row once
 # there are candidates. CI gives the emulator a hardware keyboard for this.
+# Close the window left from the pass above, so this pass starts fresh.
+adb shell input keyevent KEYCODE_BACK
+wait_for_state 'mInputShown=false' input_method
 adb shell settings put secure show_ime_with_hard_keyboard 0
 adb shell input tap "$x" "$y"
 wait_for_state 'mShowInputRequested=true' input_method
