@@ -83,10 +83,9 @@ pub(crate) fn latest_core_name() -> String {
 
 /// The core `core.txt` names, or the development core.
 fn wanted_core() -> String {
-    let dir = crate::dll_path()
-        .parent()
-        .map(|d| d.to_path_buf())
-        .unwrap_or_default();
+    let Some(dir) = crate::dll_path().and_then(|p| p.parent().map(|d| d.to_path_buf())) else {
+        return DEV_CORE.to_string();
+    };
     std::fs::read_to_string(dir.join(CORE_POINTER))
         .ok()
         .map(|s| s.trim().to_string())
@@ -116,8 +115,7 @@ fn load_core(name: &str, allow_fallback: bool) -> Result<Core> {
         return Err(E_FAIL.into());
     }
     let path = crate::dll_path()
-        .parent()
-        .map(|d| d.join(name))
+        .and_then(|p| p.parent().map(|d| d.join(name)))
         .ok_or(windows_core::Error::from(E_FAIL))?;
     unsafe {
         let module = LoadLibraryExW(

@@ -530,7 +530,7 @@ fn system_post(url: &str, body: &str) -> io::Result<()> {
             Command::new(if system.exists() {
                 system
             } else {
-                Path::new("curl")
+                Path::new("/bin/curl")
             }),
             "/dev/null",
         )

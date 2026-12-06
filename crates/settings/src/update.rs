@@ -188,7 +188,19 @@ fn system_command(name: &str) -> std::process::Command {
             return std::process::Command::new(path);
         }
     }
-    std::process::Command::new(name)
+    std::process::Command::new(format!("/usr/bin/{name}"))
+}
+
+/// The updater's HTTP client, never resolved through `PATH`.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn system_curl() -> std::process::Command {
+    for dir in ["/usr/bin", "/bin"] {
+        let path = Path::new(dir).join("curl");
+        if path.exists() {
+            return std::process::Command::new(path);
+        }
+    }
+    std::process::Command::new("/usr/bin/curl")
 }
 
 fn curl() -> std::process::Command {
@@ -206,7 +218,7 @@ fn curl() -> std::process::Command {
     #[cfg(target_os = "macos")]
     let mut command = std::process::Command::new("/usr/bin/curl");
     #[cfg(not(any(windows, target_os = "macos")))]
-    let mut command = system_command("curl");
+    let mut command = system_curl();
     sweet_engine::net::secure_curl(&mut command);
     command
 }
@@ -258,6 +270,9 @@ fn release_from(v: &serde_json::Value) -> Result<Release, String> {
     let tag = v["tag_name"]
         .as_str()
         .ok_or("応答にバージョンがありません")?;
+    if !valid_tag(tag) {
+        return Err("リリースのタグが不正です".into());
+    }
     let name = installer();
     let expected_url = format!("https://github.com/{REPO}/releases/download/{tag}/{name}");
     let installer = v["assets"].as_array().into_iter().flatten().find_map(|a| {
@@ -281,6 +296,33 @@ fn release_from(v: &serde_json::Value) -> Result<Release, String> {
         notes: v["body"].as_str().unwrap_or("").trim().to_string(),
         page: v["html_url"].as_str().unwrap_or("").to_string(),
         installer,
+    })
+}
+
+/// A release tag that is safe to put in a URL and a file name: `vX.Y.Z` with
+/// an optional `-pre.release` suffix. The version is never used as a path
+/// component any more, but the tag still builds the download URL.
+fn valid_tag(tag: &str) -> bool {
+    let rest = tag.strip_prefix('v').unwrap_or(tag);
+    let (core, pre) = match rest.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (rest, None),
+    };
+    let mut parts = core.split('.');
+    let (Some(major), Some(minor), Some(patch), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let numeric = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    if !numeric(major) || !numeric(minor) || !numeric(patch) {
+        return false;
+    }
+    pre.is_none_or(|pre| {
+        !pre.is_empty()
+            && pre
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
     })
 }
 
@@ -941,7 +983,7 @@ pub fn try_pkexec() -> Result<(), String> {
         .into_iter()
         .find(|path| Path::new(path).exists())
         .ok_or("true コマンドが見つかりません")?;
-    let status = std::process::Command::new("pkexec")
+    let status = system_command("pkexec")
         .arg(program)
         .stdin(std::process::Stdio::null())
         .status()
@@ -1077,6 +1119,33 @@ fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// An unpredictable, per-update staging folder in the temporary directory.
+/// The name must not be guessable: another local user on a shared `/tmp`
+/// could otherwise pre-create it and redirect the download.
+fn staging_dir() -> std::path::PathBuf {
+    use std::hash::{BuildHasher, Hasher};
+    let random = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    std::env::temp_dir().join(format!("sweet-ime-update-{random:016x}"))
+}
+
+/// Creates the staging folder, failing if anything already exists at the
+/// path. On Unix only the user can enter it.
+fn create_staging_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::DirBuilder::new().create(dir)
+    }
 }
 
 impl Remembered {
@@ -1248,14 +1317,12 @@ impl Updater {
         };
         let r = r.clone();
         let tag = r.tag.clone();
-        #[cfg(windows)]
-        let dest = std::env::temp_dir()
-            .join(format!("sweet-ime-update-{}-{}", std::process::id(), now()))
-            .join(format!("SweetIME-Setup-{}.exe", r.version));
-        #[cfg(not(windows))]
-        let dest = std::env::temp_dir()
-            .join(format!("sweet-ime-update-{}-{}", std::process::id(), now()))
-            .join(installer());
+        let dir = staging_dir();
+        if let Err(e) = create_staging_dir(&dir) {
+            self.state = State::Failed(format!("更新用フォルダーを作れません: {e}"));
+            return;
+        }
+        let dest = dir.join(installer());
         self.download_path = Some((dest.clone(), asset.size));
         let (tx, rx) = channel();
         let ctx2 = ctx.clone();
@@ -1373,6 +1440,30 @@ mod tests {
         updater.poll(&ctx);
         assert!(matches!(updater.state, State::Failed(_)));
         assert!(!updater.busy());
+    }
+
+    #[test]
+    fn staging_directory_names_are_unpredictable_and_fresh() {
+        let a = staging_dir();
+        let b = staging_dir();
+        assert_ne!(a, b);
+        assert_eq!(a.parent(), Some(std::env::temp_dir().as_path()));
+        // Creating it twice must not reuse an existing directory.
+        let _ = std::fs::remove_dir(&a);
+        create_staging_dir(&a).unwrap();
+        assert!(create_staging_dir(&a).is_err());
+        let _ = std::fs::remove_dir(&a);
+    }
+
+    #[test]
+    fn rejects_unsafe_release_tags() {
+        assert!(valid_tag("v1.2.3"));
+        assert!(valid_tag("1.2.3-beta.1"));
+        assert!(!valid_tag("v1.2"));
+        assert!(!valid_tag("v1.2.3/../../x"));
+        assert!(!valid_tag("v1.2.3\\x"));
+        assert!(!valid_tag("v1.2.3:stream"));
+        assert!(!valid_tag("v1.2.3-alpha/../../x"));
     }
 
     #[test]

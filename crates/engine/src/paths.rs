@@ -244,7 +244,7 @@ pub fn save_user_theme(theme: &crate::UserTheme) -> std::io::Result<()> {
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d)?;
     }
-    std::fs::write(p, theme.to_text())?;
+    crate::user_file::write(&p, &theme.to_text())?;
     // The local file is the source of truth. A failed shared-copy sync must
     // not make the caller treat the color change as failed and skip saving
     // the selected theme.
@@ -297,7 +297,7 @@ pub fn save_candidate_font(family: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, family)?;
+    crate::user_file::write(&path, family)?;
     settings_saved()
 }
 
@@ -422,7 +422,7 @@ pub fn save_options(o: &crate::Options) -> std::io::Result<()> {
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d)?;
     }
-    std::fs::write(p, o.to_text())?;
+    crate::user_file::write(&p, &o.to_text())?;
     settings_saved()
 }
 
@@ -449,7 +449,7 @@ pub fn request_settings_page(page: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, page)
+    crate::user_file::write(&path, page)
 }
 
 /// Per-application modes (see [`crate::app_modes`]).
@@ -477,7 +477,7 @@ pub fn save_app_modes(m: &crate::app_modes::AppModes) -> std::io::Result<()> {
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d)?;
     }
-    std::fs::write(p, m.to_text())?;
+    crate::user_file::write(&p, &m.to_text())?;
     settings_saved()
 }
 
@@ -500,7 +500,7 @@ pub fn save_keymap(k: &crate::Keymap) -> std::io::Result<()> {
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d)?;
     }
-    std::fs::write(p, k.to_text())?;
+    crate::user_file::write(&p, &k.to_text())?;
     settings_saved()
 }
 
@@ -635,7 +635,7 @@ pub fn export_theme(
     if text.len() > crate::theme_bundle::MAX_BUNDLE_BYTES {
         return Err(std::io::Error::other("the theme is too large to export"));
     }
-    std::fs::write(path, text)
+    crate::user_file::write(path, &text)
 }
 
 /// Reads a theme bundle from `path` and applies it. The display settings and

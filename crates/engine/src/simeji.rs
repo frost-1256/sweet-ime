@@ -79,7 +79,7 @@ fn curl() -> Command {
     #[cfg(target_os = "macos")]
     let mut command = Command::new("/usr/bin/curl");
     #[cfg(not(any(windows, target_os = "macos")))]
-    let mut command = Command::new(option_env!("SWEET_IME_CURL").unwrap_or("curl"));
+    let mut command = Command::new(option_env!("SWEET_IME_CURL").unwrap_or("/usr/bin/curl"));
     crate::net::secure_curl(&mut command);
     command
 }

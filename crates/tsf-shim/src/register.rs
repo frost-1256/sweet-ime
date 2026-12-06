@@ -1,7 +1,7 @@
 //! COM server and TSF profile registration.
 
 use crate::{CLSID_SWEET_IME, DISPLAY_NAME, GUID_PROFILE, LANGID_JAPANESE, dll_path};
-use windows::Win32::Foundation::{ERROR_SUCCESS, WIN32_ERROR};
+use windows::Win32::Foundation::{E_FAIL, ERROR_SUCCESS, WIN32_ERROR};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
@@ -66,7 +66,7 @@ fn register_server() -> Result<()> {
     unsafe { let _ = RegCloseKey(key); }
     r?;
     let key = create_key(&format!("{base}\\InprocServer32"))?;
-    let path = dll_path();
+    let path = dll_path().ok_or_else(|| windows_core::Error::from(E_FAIL))?;
     let r = set_string(key, None, &path.to_string_lossy())
         .and_then(|_| set_string(key, Some("ThreadingModel"), "Apartment"));
     unsafe { let _ = RegCloseKey(key); }
@@ -78,7 +78,8 @@ pub fn register() -> Result<()> {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
     register_server()?;
-    let path: Vec<u16> = dll_path().to_string_lossy().encode_utf16().collect();
+    let path = dll_path().ok_or_else(|| windows_core::Error::from(E_FAIL))?;
+    let path: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
     let name: Vec<u16> = DISPLAY_NAME.encode_utf16().collect();
     unsafe {
         let profiles: ITfInputProcessorProfileMgr =

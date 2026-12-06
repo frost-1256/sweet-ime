@@ -12,7 +12,7 @@
 //! (`reading \t word \t part of speech`), which also reads the exports of
 //! Mozc, Google Japanese Input and Microsoft IME.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
@@ -70,13 +70,24 @@ impl ExternalDictionary {
         if !lexicon.is_lexicon() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "not an external dictionary"));
         }
+        let mut by_feature: HashMap<&str, u16> = HashMap::new();
+        for id in 0..system.pos_count() {
+            if let Some(feature) = system.feature(id as u16) {
+                by_feature.entry(feature).or_insert(id as u16);
+            }
+        }
         let ids = (0..lexicon.pos_count())
             .map(|id| {
                 let feature = lexicon.feature(id as u16)?;
                 if feature.is_empty() {
                     return None;
                 }
-                Some(system.pos_id(feature).unwrap_or_else(|| system.unknown_id()))
+                Some(
+                    by_feature
+                        .get(feature)
+                        .copied()
+                        .unwrap_or_else(|| system.unknown_id()),
+                )
             })
             .collect();
         Ok(Self {

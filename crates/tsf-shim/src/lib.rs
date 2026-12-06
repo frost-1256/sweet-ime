@@ -35,11 +35,18 @@ pub const LANGID_JAPANESE: u16 = 0x0411;
 static DLL_INSTANCE: AtomicIsize = AtomicIsize::new(0);
 static LOCKS: AtomicI32 = AtomicI32::new(0);
 
-pub(crate) fn dll_path() -> PathBuf {
+/// The full path of this DLL, or `None` when Windows cannot report it
+/// completely. Callers must never fall back to a relative path: the host
+/// application's current directory is not a trusted place to load from.
+pub(crate) fn dll_path() -> Option<PathBuf> {
     let mut buf = [0u16; MAX_PATH as usize * 4];
     let module = HMODULE(DLL_INSTANCE.load(Ordering::Relaxed) as *mut c_void);
     let n = unsafe { GetModuleFileNameW(Some(module), &mut buf) } as usize;
-    PathBuf::from(String::from_utf16_lossy(&buf[..n]))
+    if n == 0 || n >= buf.len() {
+        return None;
+    }
+    let path = PathBuf::from(String::from_utf16_lossy(&buf[..n]));
+    path.is_absolute().then_some(path)
 }
 
 pub(crate) fn lock_module(lock: bool) {
