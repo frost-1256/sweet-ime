@@ -4096,5 +4096,46 @@ mod tests {
                 assert!((or[i] - want).abs() < 1e-4, "ln[{row},{i}]: {} vs {want}", or[i]);
             }
         }
+
+        // Verify RMSNorm, SwiGLU, and interleaved RoPE against scalar references.
+        let mut out_rms = vec![0f32; 67];
+        rms_norm_dispatch(&x_ln[..67], &w_ln, 1e-6, &mut out_rms);
+        let ms = x_ln[..67].iter().map(|v| v * v).sum::<f32>() / 67.0;
+        let inv_rms = 1.0 / (ms + 1e-6).sqrt();
+        for i in 0..67 {
+            let want = x_ln[i] * inv_rms * w_ln[i];
+            assert!(
+                (out_rms[i] - want).abs() < 1e-4,
+                "rms[{i}]: {} vs {want}",
+                out_rms[i]
+            );
+        }
+
+        let mut sw_gate: Vec<f32> = (0..67).map(|i| (i as f32 - 33.0) * 0.2).collect();
+        let sw_up: Vec<f32> = (0..67).map(|i| ((i * 5 % 17) as f32 - 8.0) * 0.15).collect();
+        let sw_orig = sw_gate.clone();
+        swiglu_row_f32(&mut sw_gate, &sw_up);
+        for i in 0..67 {
+            let want = (sw_orig[i] / (1.0 + (-sw_orig[i]).exp())) * sw_up[i];
+            assert!(
+                (sw_gate[i] - want).abs() < 2e-5,
+                "swiglu[{i}]: {} vs {want}",
+                sw_gate[i]
+            );
+        }
+
+        let mut rope_buf = vec![1.0f32, 0.0, 0.0, 1.0, 2.0, -1.0, 0.5, 0.5];
+        let rope_orig = rope_buf.clone();
+        apply_rope_interleaved_f32(&mut rope_buf, 2, 4, 4, 3, 10_000.0);
+        for h in 0..2 {
+            for p in 0..2 {
+                let angle = 3.0f32 * 10_000.0f32.powf(-((2 * p) as f32) / 4.0);
+                let (s, c) = angle.sin_cos();
+                let x0 = rope_orig[h * 4 + 2 * p];
+                let x1 = rope_orig[h * 4 + 2 * p + 1];
+                assert!((rope_buf[h * 4 + 2 * p] - (x0 * c - x1 * s)).abs() < 1e-6);
+                assert!((rope_buf[h * 4 + 2 * p + 1] - (x0 * s + x1 * c)).abs() < 1e-6);
+            }
+        }
     }
 }

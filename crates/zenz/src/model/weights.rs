@@ -278,6 +278,8 @@ impl Model {
             eps: cfg_json["layer_norm_epsilon"].as_f64().unwrap_or(1e-5) as f32,
             rope_theta: 0.0,
             rope_dim: 0,
+            bos_token_id: None,
+            eos_token_id: None,
         };
         checked_config(&cfg)?;
         let layer_sizes = layer_sizes(&cfg)?;
@@ -374,6 +376,18 @@ impl Model {
             obj.insert("rope_theta".to_string(), serde_json::json!(c.rope_theta));
             obj.insert("rope_dim".to_string(), serde_json::json!(c.rope_dim));
         }
+        if let Some(bos) = c.bos_token_id {
+            header
+                .as_object_mut()
+                .unwrap()
+                .insert("bos_token_id".to_string(), serde_json::json!(bos));
+        }
+        if let Some(eos) = c.eos_token_id {
+            header
+                .as_object_mut()
+                .unwrap()
+                .insert("eos_token_id".to_string(), serde_json::json!(eos));
+        }
         let hb = serde_json::to_vec(&header).map_err(|e| invalid(e.to_string()))?;
         let mut buf = Vec::new();
         buf.extend_from_slice(SWZ_MAGIC);
@@ -443,6 +457,25 @@ impl Model {
             None if arch == Arch::Llama && n_head > 0 => n_embd / n_head,
             None => 0,
         };
+        let vocab_size = g("vocab_size")?;
+        let bos_token_id = hdr["bos_token_id"]
+            .as_u64()
+            .map(|id| {
+                u32::try_from(id)
+                    .ok()
+                    .filter(|&v| (v as usize) < vocab_size)
+                    .ok_or_else(|| invalid("bos_token_id out of vocab range"))
+            })
+            .transpose()?;
+        let eos_token_id = hdr["eos_token_id"]
+            .as_u64()
+            .map(|id| {
+                u32::try_from(id)
+                    .ok()
+                    .filter(|&v| (v as usize) < vocab_size)
+                    .ok_or_else(|| invalid("eos_token_id out of vocab range"))
+            })
+            .transpose()?;
         let cfg = Config {
             arch,
             n_embd,
@@ -451,10 +484,12 @@ impl Model {
             n_ff,
             n_layer: g("n_layer")?,
             n_positions: g("n_positions")?,
-            vocab_size: g("vocab_size")?,
+            vocab_size,
             eps: hdr["eps"].as_f64().unwrap_or(1e-5) as f32,
             rope_theta: hdr["rope_theta"].as_f64().unwrap_or(10_000.0) as f32,
             rope_dim,
+            bos_token_id,
+            eos_token_id,
         };
         checked_config(&cfg)?;
         let e = cfg.n_embd;
@@ -544,6 +579,8 @@ mod tests {
             eps: 1e-5,
             rope_theta: 0.0,
             rope_dim: 0,
+            bos_token_id: None,
+            eos_token_id: None,
         };
         assert!(super::checked_config(&cfg).is_err());
     }

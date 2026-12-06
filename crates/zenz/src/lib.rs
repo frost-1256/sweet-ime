@@ -101,8 +101,16 @@ impl Zenz {
             )
         };
         let add_bos = model.cfg.arch == model::Arch::Llama;
+        let mut tokenizer =
+            Tokenizer::from_strings_with_limit(&vocab, &merges, model.cfg.vocab_size)?;
+        if let Some(bos) = model.cfg.bos_token_id {
+            tokenizer.bos = bos;
+        }
+        if let Some(eos) = model.cfg.eos_token_id {
+            tokenizer.eos = eos;
+        }
         Ok(Self {
-            tokenizer: Tokenizer::from_strings_with_limit(&vocab, &merges, model.cfg.vocab_size)?,
+            tokenizer,
             model,
             add_bos,
             prefix_cache: Mutex::new(None),
@@ -567,9 +575,10 @@ impl ZenzReranker {
         // own generation replaces a ranked candidate.
         let cfg = &zenz.model.cfg;
         let (mix, generate_margin, generate_margin_long, generate_spelled_margin) =
-            match (cfg.n_layer, cfg.n_embd, cfg.vocab_size) {
-                (12, 768, 6000) => (0.70, 1.0, 0.8, 0.8),
-                (_, e, 6000) if e <= 512 => (0.70, 3.0, 3.0, 2.0),
+            match (cfg.arch, cfg.n_layer, cfg.n_embd, cfg.vocab_size) {
+                (model::Arch::Gpt2, 12, 768, 6000) => (0.70, 1.0, 0.8, 0.8),
+                (model::Arch::Gpt2, 6, 512, 6000) => (0.70, 3.0, 3.0, 2.0),
+                (model::Arch::Llama, _, e, _) if e <= 512 => (0.70, 3.0, 3.0, 2.0),
                 _ => (0.70, 1.0, 0.8, 0.8),
             };
         Self {

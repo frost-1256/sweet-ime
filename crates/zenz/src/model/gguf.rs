@@ -488,6 +488,8 @@ impl Model {
         let mut eps = 1e-5f32;
         let mut rope_theta = 10_000.0f32;
         let mut rope_dim = None;
+        let mut bos_token_id = None;
+        let mut eos_token_id = None;
         let mut tokens: Option<Vec<String>> = None;
         let mut merges: Option<Vec<String>> = None;
 
@@ -533,6 +535,12 @@ impl Model {
                 ) => eps = v as f32,
                 ("llama.rope.freq_base", MetaValue::Float(v)) => rope_theta = v as f32,
                 ("llama.rope.dimension_count", MetaValue::Uint(v)) => rope_dim = Some(v as usize),
+                ("tokenizer.ggml.bos_token_id", MetaValue::Uint(v)) => {
+                    bos_token_id = u32::try_from(v).ok();
+                }
+                ("tokenizer.ggml.eos_token_id", MetaValue::Uint(v)) => {
+                    eos_token_id = u32::try_from(v).ok();
+                }
                 ("tokenizer.ggml.tokens", MetaValue::StringArray(arr)) => tokens = Some(arr),
                 ("tokenizer.ggml.merges", MetaValue::StringArray(arr)) => merges = Some(arr),
                 _ => {}
@@ -579,6 +587,13 @@ impl Model {
             Arch::Gpt2 => 0,
             Arch::Llama => rope_dim.unwrap_or(n_embd / n_head),
         };
+        let vocab_size = tokens.len();
+        if bos_token_id.is_some_and(|id| id as usize >= vocab_size) {
+            return Err(invalid("gguf bos_token_id out of vocab range"));
+        }
+        if eos_token_id.is_some_and(|id| id as usize >= vocab_size) {
+            return Err(invalid("gguf eos_token_id out of vocab range"));
+        }
         let cfg = Config {
             arch: arch_kind,
             n_embd,
@@ -587,7 +602,7 @@ impl Model {
             n_ff,
             n_layer,
             n_positions,
-            vocab_size: tokens.len(),
+            vocab_size,
             eps,
             rope_theta: if arch_kind == Arch::Llama {
                 rope_theta
@@ -595,6 +610,8 @@ impl Model {
                 0.0
             },
             rope_dim,
+            bos_token_id,
+            eos_token_id,
         };
         checked_config(&cfg)?;
 
@@ -1065,7 +1082,7 @@ mod tests {
         buf.extend_from_slice(GGUF_MAGIC);
         buf.extend_from_slice(&3u32.to_le_bytes());
         buf.extend_from_slice(&(specs.len() as u64).to_le_bytes());
-        buf.extend_from_slice(&9u64.to_le_bytes());
+        buf.extend_from_slice(&11u64.to_le_bytes());
         push_kv_str(&mut buf, "general.architecture", "llama");
         push_kv_u32(&mut buf, "llama.embedding_length", e as u32);
         push_kv_u32(&mut buf, "llama.attention.head_count", nh as u32);
@@ -1073,7 +1090,9 @@ mod tests {
         push_kv_u32(&mut buf, "llama.feed_forward_length", n_ff as u32);
         push_kv_u32(&mut buf, "llama.block_count", l as u32);
         push_kv_u32(&mut buf, "llama.context_length", p as u32);
-        push_kv_str_arr(&mut buf, "tokenizer.ggml.tokens", &["a", "b", "ab", "</s>"]);
+        push_kv_u32(&mut buf, "tokenizer.ggml.bos_token_id", 0);
+        push_kv_u32(&mut buf, "tokenizer.ggml.eos_token_id", 3);
+        push_kv_str_arr(&mut buf, "tokenizer.ggml.tokens", &["<bos>", "a", "b", "<eos>"]);
         push_kv_str_arr(&mut buf, "tokenizer.ggml.merges", &["a b"]);
 
         let mut data_section = Vec::new();
@@ -1098,6 +1117,8 @@ mod tests {
         assert_eq!(model.cfg.arch, Arch::Llama);
         assert_eq!(model.cfg.n_kv_head, nkv);
         assert_eq!(model.cfg.n_ff, n_ff);
+        assert_eq!(model.cfg.bos_token_id, Some(0));
+        assert_eq!(model.cfg.eos_token_id, Some(3));
         let mut cache = model.new_cache();
         let logits_gguf = model.forward(&[0, 1, 2], &mut cache, false);
         assert_eq!(logits_gguf.len(), v);
@@ -1112,6 +1133,8 @@ mod tests {
         let _ = std::fs::remove_file(&swz_path);
         assert_eq!(packed.cfg.arch, Arch::Llama);
         assert_eq!(packed.cfg.n_kv_head, nkv);
+        assert_eq!(packed.cfg.bos_token_id, Some(0));
+        assert_eq!(packed.cfg.eos_token_id, Some(3));
         let mut packed_cache = packed.new_cache();
         let logits_swz = packed.forward(&[0, 1, 2], &mut packed_cache, false);
         assert_eq!(logits_gguf, logits_swz);

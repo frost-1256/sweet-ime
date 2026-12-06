@@ -89,6 +89,8 @@ pub struct Config {
     pub eps: f32,
     pub rope_theta: f32,
     pub rope_dim: usize,
+    pub bos_token_id: Option<u32>,
+    pub eos_token_id: Option<u32>,
 }
 
 impl Config {
