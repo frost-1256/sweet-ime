@@ -183,9 +183,14 @@ fn diverse(
         .filter(|(_, candidate)| keeps_personal_words(candidate, &personal))
         .filter_map(|(idx, candidate)| Some((idx + 1, region(candidate)?)))
         .collect();
+    let (extra_limit, crossover_limit) = if n >= 16 {
+        (RERANK_EXTRA * 2, RERANK_CROSSOVER * 2)
+    } else {
+        (RERANK_EXTRA, RERANK_CROSSOVER)
+    };
     let mut picked: Vec<usize> = (0..n).collect();
     for (i, c) in pool.iter().enumerate().skip(n) {
-        if picked.len() >= n + RERANK_EXTRA {
+        if picked.len() >= n + extra_limit {
             break;
         }
         if !keeps_personal_words(c, &personal) {
@@ -204,7 +209,7 @@ fn diverse(
     let mut added_crossovers = 0;
     'outer: for i in 0..region_sources.len() {
         for j in (i + 1)..region_sources.len() {
-            if added_crossovers >= RERANK_CROSSOVER {
+            if added_crossovers >= crossover_limit {
                 break 'outer;
             }
             let (ia, ra) = region_sources[i];
