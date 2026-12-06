@@ -18,6 +18,9 @@ permissions:
 env:
   RUSTUP_TOOLCHAIN: stable
   MOZC_REF: 1527a4cd1217cec4611cd4bc8d46f8c66ea79e6a
+  # Tag builds must embed all three public keys; the settings build script
+  # fails when one is missing instead of falling back to the API digest.
+  SWEET_IME_RELEASE: ${{ github.ref_type == 'tag' && '1' || '' }}
   # Public keys are repository variables: the build job embeds them and does
   # not use the release environment. The matching private keys are release
   # environment secrets, read only by signing-check and release.

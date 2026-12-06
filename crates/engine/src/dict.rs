@@ -414,9 +414,13 @@ impl Dictionary {
     #[inline]
     pub(crate) fn connection_row_le(&self, rid: u16) -> Option<&[i16]> {
         #[cfg(target_endian = "little")]
-        if !self.lexicon {
-            let start = self.conn_off + rid as usize * self.dim * 2;
-            let bytes = self.map.get(start..start + self.dim * 2)?;
+        if !self.lexicon && usize::from(rid) < self.dim {
+            let start = usize::from(rid)
+                .checked_mul(self.dim)?
+                .checked_mul(2)?
+                .checked_add(self.conn_off)?;
+            let len = self.dim.checked_mul(2)?;
+            let bytes = self.map.get(start..start.checked_add(len)?)?;
             if (bytes.as_ptr() as usize) % std::mem::align_of::<i16>() == 0 {
                 // SAFETY: length is `self.dim * 2` bytes, pointer is aligned to `i16`,
                 // and target endianness matches the little-endian dictionary layout.
@@ -792,6 +796,9 @@ fn write_dictionary(
                 strings.extend_from_slice(e.surface.as_bytes());
                 o
             });
+            if e.surface.len() > usize::from(u16::MAX) {
+                return Err(invalid("dictionary surface too long"));
+            }
             ent_bytes.extend_from_slice(&e.lid.to_le_bytes());
             ent_bytes.extend_from_slice(&e.rid.to_le_bytes());
             ent_bytes.extend_from_slice(&e.cost.to_le_bytes());
@@ -874,10 +881,8 @@ mod tests {
         // The FST starts at HEADER_LEN and its first u64 is the version.
         bytes[HEADER_LEN] = 2;
 
-        let path = std::env::temp_dir().join(format!(
-            "sweet-ime-old-fst-{}.dict",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("sweet-ime-old-fst-{}.dict", std::process::id()));
         std::fs::write(&path, &bytes).unwrap();
         let error = match Dictionary::open(&path) {
             Ok(_) => panic!("an old dictionary index version was accepted"),

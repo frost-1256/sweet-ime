@@ -519,7 +519,7 @@ pub fn read_romaji_table(
 ) -> std::io::Result<Option<(Vec<crate::romaji::Rule>, usize)>> {
     use std::io::Read;
 
-    let file = match std::fs::File::open(path) {
+    let file = match crate::user_file::open_regular(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         file => file?,
     };

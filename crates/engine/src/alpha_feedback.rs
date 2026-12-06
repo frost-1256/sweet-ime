@@ -637,14 +637,28 @@ mod shared_log {
             let old = std::fs::read_to_string(&path).unwrap_or_default();
             let lines: Vec<&str> = old.lines().collect();
             let kept = lines[lines.len().saturating_sub(KEEP_LINES)..].join("\n");
-            std::fs::write(&path, format!("{kept}\n{line}"))
+            write_log(&path, format!("{kept}\n{line}").as_bytes())
         } else {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)?
-                .write_all(line.as_bytes())
+            let mut options = std::fs::OpenOptions::new();
+            options.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options.open(&path)?.write_all(line.as_bytes())
         }
+    }
+
+    fn write_log(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(path)?.write_all(bytes)
     }
 }
 

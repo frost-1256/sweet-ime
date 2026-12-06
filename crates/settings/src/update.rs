@@ -21,6 +21,8 @@ const MANIFEST: &str = "SHA256SUMS";
 const MANIFEST_SIG: &str = "SHA256SUMS.sig";
 const MANIFEST_P384: &str = "SHA256SUMS.p384";
 const MANIFEST_MLDSA: &str = "SHA256SUMS.mldsa";
+/// The largest installer or archive the updater downloads.
+const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
 /// The release asset that updates this platform.
 pub fn installer() -> String {
     #[cfg(windows)]
@@ -307,6 +309,8 @@ fn get(url: &str) -> Result<Vec<u8>, String> {
         "=https",
         "--max-time",
         "20",
+        "--max-filesize",
+        "8388608",
         "-H",
         "Accept: application/vnd.github+json",
         "-H",
@@ -551,6 +555,11 @@ fn download(asset: &Asset, dest: &Path, manifest: Option<&Manifest>) -> Result<P
             .map_err(|e| format!("更新用フォルダーを作れません: {e}"))?;
     }
     let _ = std::fs::remove_file(dest);
+    let max = if asset.size == 0 {
+        MAX_INSTALLER_BYTES
+    } else {
+        asset.size.min(MAX_INSTALLER_BYTES)
+    };
     run(curl()
         .args([
             "-q",
@@ -561,8 +570,10 @@ fn download(asset: &Asset, dest: &Path, manifest: Option<&Manifest>) -> Result<P
             "=https",
             "--max-time",
             "900",
-            "-o",
+            "--max-filesize",
         ])
+        .arg(max.to_string())
+        .arg("-o")
         .arg(dest)
         .arg(&asset.url))?;
     if let Err(e) = verify_asset(asset, dest, manifest) {
