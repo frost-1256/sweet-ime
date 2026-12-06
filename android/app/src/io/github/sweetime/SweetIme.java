@@ -56,11 +56,12 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
     private KeyboardView keyboard;
     private LinearLayout candidateRow;
     private HorizontalScrollView candidateScroll;
-    private LinearLayout hwCandidateRoot;
-    private View hwCandidateDivider;
-    private HorizontalScrollView hwCandidateScroll;
-    private LinearLayout hwCandidateRow;
+    /** The floating candidate window for a hardware keyboard. */
+    private FloatingCandidates hwCandidateRoot;
+    private final android.graphics.Rect floatingRect = new android.graphics.Rect();
     private boolean hardwareCandidates;
+    /** The IME asked to show its window for the floating list (not the app for the soft keys). */
+    private boolean floatingShowRequested;
     private final java.util.HashSet<Integer> consumedKeys = new java.util.HashSet<>();
     private ScrollView expandedScroll;
     private CandidateFlow expandedCandidates;
@@ -463,38 +464,72 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
     }
 
     private View createHardwareCandidates() {
-        Theme t = currentTheme();
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(t.background);
-
-        View divider = new View(this);
-        divider.setBackgroundColor(t.specialKey);
-        root.addView(divider, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1))));
-
-        HorizontalScrollView scroll = new HorizontalScrollView(this);
-        scroll.setHorizontalScrollBarEnabled(false);
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        scroll.addView(row);
-        root.addView(scroll, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
-
-        root.setOnApplyWindowInsetsListener((v, insets) -> {
-            v.setPadding(0, 0, 0, bottomInset(insets));
+        FloatingCandidates floating = new FloatingCandidates(this);
+        // Keep the list above the navigation bar.
+        floating.setOnApplyWindowInsetsListener((v, insets) -> {
+            floating.setBottomInset(bottomInset(insets));
             return insets;
         });
+        hwCandidateRoot = floating;
+        showFloatingCandidates();
+        return floating;
+    }
 
-        hwCandidateRoot = root;
-        hwCandidateDivider = divider;
-        hwCandidateScroll = scroll;
-        hwCandidateRow = row;
-        if (candidateItems.length > 0) {
-            populateCandidateRow(hwCandidateRow, hwCandidateScroll, candidateItems, selectedCandidate,
-                    false, true, -1);
+    /** Shows the current candidates in the floating window, or hides it. */
+    private void showFloatingCandidates() {
+        if (hwCandidateRoot == null) return;
+        hwCandidateRoot.show(candidateItems, selectedCandidate, currentTheme(), displayFont,
+                candidateClickListener);
+    }
+
+    /** Asks the app where its text is, to place the floating window there. */
+    private void requestCursorPosition() {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) return;
+        boolean reported = ic.requestCursorUpdates(
+                InputConnection.CURSOR_UPDATE_IMMEDIATE | InputConnection.CURSOR_UPDATE_MONITOR);
+        if (!reported && hwCandidateRoot != null) hwCandidateRoot.clearAnchor();
+    }
+
+    @Override
+    public void onUpdateCursorAnchorInfo(android.view.inputmethod.CursorAnchorInfo info) {
+        super.onUpdateCursorAnchorInfo(info);
+        if (!hardwareCandidates || hwCandidateRoot == null) return;
+        float[] point = null;
+        int start = info.getComposingTextStart();
+        android.graphics.RectF bounds = start >= 0 ? info.getCharacterBounds(start) : null;
+        if (bounds != null) {
+            point = new float[] {bounds.left, bounds.top, bounds.left, bounds.bottom};
+        } else if (!Float.isNaN(info.getInsertionMarkerHorizontal())) {
+            float x = info.getInsertionMarkerHorizontal();
+            point = new float[] {x, info.getInsertionMarkerTop(), x, info.getInsertionMarkerBottom()};
         }
-        return root;
+        if (point == null) {
+            hwCandidateRoot.clearAnchor();
+            return;
+        }
+        // From the editor's coordinates to the screen's.
+        info.getMatrix().mapPoints(point);
+        hwCandidateRoot.setAnchor(point[0], point[1], point[3]);
+    }
+
+    @Override
+    public void onComputeInsets(Insets outInsets) {
+        super.onComputeInsets(outInsets);
+        if (!hardwareCandidates || hwCandidateRoot == null || !hwCandidateRoot.isShown()) return;
+        // The floating window covers the screen without resizing the app,
+        // and only the list takes touches.
+        View decor = getWindow().getWindow().getDecorView();
+        int[] window = new int[2];
+        int[] view = new int[2];
+        decor.getLocationInWindow(window);
+        hwCandidateRoot.getLocationInWindow(view);
+        outInsets.contentTopInsets = decor.getHeight();
+        outInsets.visibleTopInsets = decor.getHeight();
+        outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION;
+        hwCandidateRoot.panelRect(floatingRect);
+        floatingRect.offset(view[0] - window[0], view[1] - window[1]);
+        outInsets.touchableRegion.set(floatingRect);
     }
 
     private void setInputLayout() {
@@ -516,8 +551,60 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
         // requested, and a later request from here is dropped as a
         // duplicate. Accept it with nothing shown (no height), so the
         // candidate row can appear as soon as there are candidates.
+        if (floatingShowRequested) {
+            // This IME's own request for the floating list.
+            floatingShowRequested = false;
+            return true;
+        }
         if (!softKeysShown()) return true;
+        // The soft keys can show again (the field was tapped after Back, or
+        // the hardware keyboard was disconnected): leave the floating list.
+        leaveHardwareCandidates();
         return super.onShowInputRequested(flags, configChange);
+    }
+
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration config) {
+        super.onConfigurationChanged(config);
+        // A hardware keyboard was disconnected while the floating list was up.
+        if (hardwareCandidates && softKeysShown()) {
+            leaveHardwareCandidates();
+            updateInputViewShown();
+        }
+    }
+
+    /** Back to the soft keyboard from the floating candidate list. */
+    private void leaveHardwareCandidates() {
+        if (!hardwareCandidates) return;
+        hardwareCandidates = false;
+        stopCursorUpdates();
+        if (hwCandidateRoot != null) hwCandidateRoot.hidePanel();
+        setInputLayout();
+    }
+
+    /**
+     * Closes the window, for the soft keys next time. Hardware mode lasts
+     * until onWindowHidden: onFinishInputView would otherwise treat this as
+     * the soft keys closing and commit the text being typed.
+     */
+    private void closeFloatingWindow() {
+        stopCursorUpdates();
+        if (hwCandidateRoot != null) hwCandidateRoot.hidePanel();
+        requestHideSelf(0);
+    }
+
+    /** Stops the app's reports of where its text is. */
+    private void stopCursorUpdates() {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic != null) ic.requestCursorUpdates(0);
+    }
+
+    @Override
+    protected void dump(java.io.FileDescriptor fd, java.io.PrintWriter out, String[] args) {
+        super.dump(fd, out, args);
+        // Read by android/tests/smoke.sh.
+        out.println("  floatingCandidates=" + (hardwareCandidates && hwCandidateRoot != null
+                ? hwCandidateRoot.describe() : "off"));
     }
 
     /** Whether Android shows the soft keys (no hardware keyboard, or set to show them anyway). */
@@ -545,7 +632,9 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
         super.onWindowHidden();
         // The candidate-only window stays across a change of editor and ends
         // only when the window closes.
+        if (hardwareCandidates) stopCursorUpdates();
         hardwareCandidates = false;
+        floatingShowRequested = false;
         // A hidden keyboard keeps only the shared, memory-mapped model
         // weights, as an application in the background does on Windows.
         Native.releaseMemory();
@@ -569,11 +658,7 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
             expandButton.invalidate();
             refreshCandidateRowTheme(candidateRow);
         }
-        if (hwCandidateRoot != null) {
-            hwCandidateRoot.setBackgroundColor(t.background);
-            if (hwCandidateDivider != null) hwCandidateDivider.setBackgroundColor(t.specialKey);
-            refreshCandidateRowTheme(hwCandidateRow);
-        }
+        if (hardwareCandidates) showFloatingCandidates();
     }
 
     private void refreshCandidateRowTheme(LinearLayout row) {
@@ -648,10 +733,6 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
         displayFont = ImeFont.selected(this);
         cloudEnabled = Prefs.flag(this, Prefs.SIMEJI_CLOUD, false)
                 || Prefs.flag(this, Prefs.GOOGLE_CLOUD, false);
-        if (hwCandidateRoot != null) {
-            hwCandidateRoot.setBackgroundColor(theme.background);
-            if (hwCandidateDivider != null) hwCandidateDivider.setBackgroundColor(theme.specialKey);
-        }
         if (ctx != 0) {
             Native.reloadOptions(ctx);
             Native.reset(ctx);
@@ -702,11 +783,15 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
         hidingInput = false;
         setInputLayout();
         if (hardwareCandidates) {
-            populateCandidateRow(hwCandidateRow, hwCandidateScroll, candidateItems, selectedCandidate,
-                    false, true, -1);
-            // A new editor starts with no candidates: close the row without
-            // showing the soft keys.
-            if (candidateItems.length == 0) requestHideSelf(0);
+            // A new editor starts with no candidates. Without soft keys the
+            // window stays, so the navigation bar and the app's layout do not
+            // change as words are typed and committed.
+            showFloatingCandidates();
+            if (candidateItems.length == 0 && softKeysShown()) {
+                closeFloatingWindow();
+            } else {
+                requestCursorPosition();
+            }
             return;
         }
         cloudEnabled = Prefs.flag(this, Prefs.SIMEJI_CLOUD, false)
@@ -1726,20 +1811,28 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
             populateCandidateRow(candidateRow, candidateScroll, items, selected, true, newItems, prevSelected);
         }
         if (hardwareCandidates) {
-            if (hwCandidateRow != null) {
-                populateCandidateRow(hwCandidateRow, hwCandidateScroll, items, selected,
-                        false, newItems, prevSelected);
-            }
-            if (items.length == 0) requestHideSelf(0);
+            showFloatingCandidates();
+            // Without soft keys, hiding the list keeps the window, so the
+            // navigation bar and the app's layout stay as they are while words
+            // are committed. When the soft keys can show (after Back, or set to
+            // show with a hardware keyboard), close it: the app does not ask
+            // again for a window it counts as shown, so tapping the field
+            // would not bring the keys back.
+            if (items.length == 0 && softKeysShown()) closeFloatingWindow();
         } else if (items.length > 0 && (!isShowInputRequested() || !softKeysShown())) {
-            // Use the input window for this row so Android's IME insets
-            // controller shows its surface even with no soft keys. With a
-            // hardware keyboard the window may already be up and empty
-            // (onShowInputRequested): show the row in it.
+            // Float the candidates next to the text in the input window, so
+            // Android's IME insets controller shows its surface even with no
+            // soft keys. With a hardware keyboard the window may already be up
+            // and empty (onShowInputRequested): show them in it.
             hardwareCandidates = true;
             setInputLayout();
-            if (!isShowInputRequested()) requestShowSelf(0);
+            requestCursorPosition();
+            if (!isShowInputRequested()) {
+                floatingShowRequested = true;
+                requestShowSelf(0);
+            }
             updateInputViewShown();
+            showFloatingCandidates();
         }
     }
 }
