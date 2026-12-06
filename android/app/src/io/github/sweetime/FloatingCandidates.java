@@ -135,6 +135,19 @@ final class FloatingCandidates extends FrameLayout {
         requestLayout();
     }
 
+    /** The list's state on screen, for dumpsys: its bounds and the center of its first row. */
+    String describe() {
+        if (!showing() || panel.getChildCount() == 0) return "hidden";
+        int[] at = new int[2];
+        panel.getLocationOnScreen(at);
+        View first = panel.getChildAt(0);
+        int[] row = new int[2];
+        first.getLocationOnScreen(row);
+        return "shown rect=[" + at[0] + "," + at[1] + "][" + (at[0] + panel.getWidth()) + ","
+                + (at[1] + panel.getHeight()) + "] first=" + (row[0] + first.getWidth() / 2) + ","
+                + (row[1] + first.getHeight() / 2);
+    }
+
     /** The list's bounds in this view, or an empty rect when it is hidden. */
     void panelRect(Rect out) {
         if (!showing()) {

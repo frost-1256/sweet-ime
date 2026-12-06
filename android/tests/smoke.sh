@@ -83,9 +83,9 @@ wait_for_state 'mInputShown=true' input_method
 wait_for_state 'mCursorCandStart=0 mCursorCandEnd=[1-9]' input_method
 adb shell input keyevent KEYCODE_ENTER
 wait_for_state 'mCursorCandStart=-1 mCursorCandEnd=-1' input_method
-# The floating candidate window hides its list but stays, so the navigation
-# bar and the app's layout do not change between words.
-wait_for_state 'mInputShown=true' input_method
+# The soft keys can show here (Back closed them), so the window closes and a
+# tap on the field brings the keys back.
+wait_for_state 'mInputShown=false' input_method
 
 adb shell uiautomator dump /sdcard/sweet-ime-smoke.xml
 adb shell cat /sdcard/sweet-ime-smoke.xml | python3 -c '
@@ -106,9 +106,6 @@ printf '%s\n' 'Sweet IME converted and committed physical keyboard input'
 # Phones hide the soft keys while a hardware keyboard is attached. The field
 # still asks for the IME, which shows no keys and then the candidate row once
 # there are candidates. CI gives the emulator a hardware keyboard for this.
-# Close the window left from the pass above, so this pass starts fresh.
-adb shell input keyevent KEYCODE_BACK
-wait_for_state 'mInputShown=false' input_method
 adb shell settings put secure show_ime_with_hard_keyboard 0
 adb shell input tap "$x" "$y"
 wait_for_state 'mShowInputRequested=true' input_method
@@ -117,9 +114,29 @@ adb shell input keyevent KEYCODE_MOVE_END
 adb shell input keyevent KEYCODE_K KEYCODE_A KEYCODE_I KEYCODE_G KEYCODE_I
 wait_for_state 'mCursorCandStart=[0-9]+ mCursorCandEnd=[1-9]' input_method
 wait_for_state 'mIsInputViewShown=true' input_method
+wait_for_state 'floatingCandidates=shown' input_method
+# The candidates float next to the text: the app keeps its size.
+ime_top() {
+    adb shell dumpsys window | grep -m1 'type=ime frame' | sed -E 's/.*frame=\[[0-9]+,([0-9]+)\].*/\1/' | tr -d '\r'
+}
+top_typing=$(ime_top)
 adb shell input keyevent KEYCODE_SPACE
-adb shell input keyevent KEYCODE_ENTER
+adb shell input keyevent KEYCODE_SPACE
+wait_for_state 'floatingCandidates=shown' input_method
+top_converting=$(ime_top)
+if [[ -z "$top_typing" || "$top_typing" != "$top_converting" ]]; then
+    printf 'The IME resized the app: top %s while typing, %s while converting\n' \
+        "$top_typing" "$top_converting" >&2
+    exit 1
+fi
+# Tap the first candidate in the floating list.
+first=$(adb shell dumpsys input_method | tr -d '\r' | sed -nE 's/.*floatingCandidates=shown .* first=([0-9]+),([0-9]+).*/\1 \2/p' | head -n 1)
+read -r fx fy <<< "$first"
+adb shell input tap "$fx" "$fy"
 wait_for_state 'mCursorCandStart=-1 mCursorCandEnd=-1' input_method
+# Without soft keys the window stays between words, so the navigation bar
+# and the app's layout do not change.
+wait_for_state 'mInputShown=true' input_method
 
 adb shell uiautomator dump /sdcard/sweet-ime-smoke.xml
 adb shell cat /sdcard/sweet-ime-smoke.xml | python3 -c '
