@@ -582,9 +582,14 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
         setInputLayout();
     }
 
-    /** Leaves the floating list and closes the window, for the soft keys next time. */
+    /**
+     * Closes the window, for the soft keys next time. Hardware mode lasts
+     * until onWindowHidden: onFinishInputView would otherwise treat this as
+     * the soft keys closing and commit the text being typed.
+     */
     private void closeFloatingWindow() {
-        leaveHardwareCandidates();
+        stopCursorUpdates();
+        if (hwCandidateRoot != null) hwCandidateRoot.hidePanel();
         requestHideSelf(0);
     }
 
