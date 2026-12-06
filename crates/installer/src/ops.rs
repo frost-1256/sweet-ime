@@ -317,6 +317,8 @@ pub fn register_uninstall(target: &Path) -> Result<()> {
         ("InstallLocation", Value::Str(t.clone())),
         ("DisplayIcon", Value::Str(format!("{t}\\sweet-settings.exe"))),
         ("UninstallString", Value::Str(format!("\"{t}\\uninstall.exe\" --uninstall"))),
+        // Package managers such as winget run this one to uninstall unattended.
+        ("QuietUninstallString", Value::Str(format!("\"{t}\\uninstall.exe\" --uninstall --silent"))),
         ("NoModify", Value::Dword(1)),
         ("NoRepair", Value::Dword(1)),
         ("EstimatedSize", Value::Dword((dir_size(target) / 1024) as u32)),
