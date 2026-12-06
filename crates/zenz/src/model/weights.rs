@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 
-use super::{Config, Layer, Model, R, Store, q8cache};
+use super::{Arch, Config, Layer, Model, R, Store, q8cache};
 
 pub(super) fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
@@ -47,29 +47,47 @@ fn layer_sizes(cfg: &Config) -> io::Result<[usize; 12]> {
     let e = cfg.n_embd;
     if e == 0
         || cfg.n_head == 0
+        || cfg.n_kv_head == 0
         || !e.is_multiple_of(cfg.n_head)
+        || !cfg.n_head.is_multiple_of(cfg.n_kv_head)
+        || cfg.n_ff == 0
         || cfg.n_positions == 0
         || cfg.vocab_size == 0
     {
         return Err(invalid("invalid model dimensions"));
     }
-    let attn = product(3, e)?;
-    let ff = product(4, e)?;
-    let ff_weights = product(e, ff)?;
-    Ok([
-        e,
-        e,
-        product(e, attn)?,
-        attn,
-        product(e, e)?,
-        e,
-        e,
-        e,
-        ff_weights,
-        ff,
-        ff_weights,
-        e,
-    ])
+    let qkv_dim = cfg.qkv_dim();
+    let fc_out = cfg.fc_out_dim();
+    match cfg.arch {
+        Arch::Gpt2 => Ok([
+            e,
+            e,
+            product(e, qkv_dim)?,
+            qkv_dim,
+            product(e, e)?,
+            e,
+            e,
+            e,
+            product(e, fc_out)?,
+            fc_out,
+            product(cfg.n_ff, e)?,
+            e,
+        ]),
+        Arch::Llama => Ok([
+            e,
+            0,
+            product(e, qkv_dim)?,
+            0,
+            product(e, e)?,
+            0,
+            e,
+            0,
+            product(e, fc_out)?,
+            0,
+            product(cfg.n_ff, e)?,
+            0,
+        ]),
+    }
 }
 
 /// Upper bounds for a packed or Hugging Face model. A tiny file must not be
@@ -91,15 +109,31 @@ pub(super) fn checked_config(cfg: &Config) -> io::Result<()> {
         || cfg.vocab_size == 0
         || cfg.vocab_size > MAX_VOCAB
         || cfg.n_head == 0
+        || cfg.n_kv_head == 0
         || !cfg.n_embd.is_multiple_of(cfg.n_head)
+        || !cfg.n_head.is_multiple_of(cfg.n_kv_head)
+        || cfg.n_ff == 0
     {
         return Err(invalid("model dimensions out of range"));
     }
     let e = cfg.n_embd;
+    let hd = e / cfg.n_head;
+    if cfg.arch == Arch::Llama && (cfg.rope_dim == 0 || cfg.rope_dim > hd || cfg.rope_dim % 2 != 0)
+    {
+        return Err(invalid("invalid llama rope dimensions"));
+    }
     let embed = product(cfg.vocab_size, e)?;
-    let layer = product(12, product(e, e)?)?;
+    let layer = product(e, cfg.qkv_dim())?
+        .checked_add(product(e, e)?)
+        .and_then(|n| n.checked_add(product(e, cfg.fc_out_dim()).ok()?))
+        .and_then(|n| n.checked_add(product(cfg.n_ff, e).ok()?))
+        .ok_or_else(|| invalid("model size out of range"))?;
     let layers = product(cfg.n_layer, layer)?;
-    let positions = product(cfg.n_positions, e)?;
+    let positions = if cfg.arch == Arch::Gpt2 {
+        product(cfg.n_positions, e)?
+    } else {
+        0
+    };
     let total = embed
         .checked_mul(2)
         .and_then(|n| n.checked_add(layers))
@@ -230,13 +264,22 @@ impl Model {
                 .ok_or_else(|| invalid(format!("config {k}")))
                 .and_then(model_size)
         };
+        let n_embd = get("n_embd")?;
+        let n_head = get("n_head")?;
         let cfg = Config {
-            n_embd: get("n_embd")?,
-            n_head: get("n_head")?,
+            arch: Arch::Gpt2,
+            n_embd,
+            n_head,
+            n_kv_head: n_head,
+            n_ff: product(4, n_embd)?,
             n_layer: get("n_layer")?,
             n_positions: get("n_positions")?,
             vocab_size: get("vocab_size")?,
             eps: cfg_json["layer_norm_epsilon"].as_f64().unwrap_or(1e-5) as f32,
+            rope_theta: 0.0,
+            rope_dim: 0,
+            bos_token_id: None,
+            eos_token_id: None,
         };
         checked_config(&cfg)?;
         let layer_sizes = layer_sizes(&cfg)?;
@@ -320,11 +363,31 @@ impl Model {
             .into_iter()
             .map(|(n, r)| (n, serde_json::json!([r.start, r.end])))
             .collect();
-        let header = serde_json::json!({
+        let mut header = serde_json::json!({
             "n_embd": c.n_embd, "n_head": c.n_head, "n_layer": c.n_layer,
             "n_positions": c.n_positions, "vocab_size": c.vocab_size, "eps": c.eps,
             "tensors": tensors, "vocab": vocab_json, "merges": merges_txt,
         });
+        if c.arch == Arch::Llama {
+            let obj = header.as_object_mut().unwrap();
+            obj.insert("arch".to_string(), serde_json::json!("llama"));
+            obj.insert("n_kv_head".to_string(), serde_json::json!(c.n_kv_head));
+            obj.insert("n_ff".to_string(), serde_json::json!(c.n_ff));
+            obj.insert("rope_theta".to_string(), serde_json::json!(c.rope_theta));
+            obj.insert("rope_dim".to_string(), serde_json::json!(c.rope_dim));
+        }
+        if let Some(bos) = c.bos_token_id {
+            header
+                .as_object_mut()
+                .unwrap()
+                .insert("bos_token_id".to_string(), serde_json::json!(bos));
+        }
+        if let Some(eos) = c.eos_token_id {
+            header
+                .as_object_mut()
+                .unwrap()
+                .insert("eos_token_id".to_string(), serde_json::json!(eos));
+        }
         let hb = serde_json::to_vec(&header).map_err(|e| invalid(e.to_string()))?;
         let mut buf = Vec::new();
         buf.extend_from_slice(SWZ_MAGIC);
@@ -374,13 +437,59 @@ impl Model {
                 .ok_or_else(|| invalid(format!("header {k}")))
                 .and_then(model_size)
         };
+        let arch = match hdr["arch"].as_str() {
+            None | Some("gpt2") => Arch::Gpt2,
+            Some("llama") => Arch::Llama,
+            Some(other) => return Err(invalid(format!("unsupported .swz architecture {other}"))),
+        };
+        let n_embd = g("n_embd")?;
+        let n_head = g("n_head")?;
+        let n_kv_head = match hdr["n_kv_head"].as_u64() {
+            Some(v) => model_size(v)?,
+            None => n_head,
+        };
+        let n_ff = match hdr["n_ff"].as_u64() {
+            Some(v) => model_size(v)?,
+            None => product(4, n_embd)?,
+        };
+        let rope_dim = match hdr["rope_dim"].as_u64() {
+            Some(v) => model_size(v)?,
+            None if arch == Arch::Llama && n_head > 0 => n_embd / n_head,
+            None => 0,
+        };
+        let vocab_size = g("vocab_size")?;
+        let bos_token_id = hdr["bos_token_id"]
+            .as_u64()
+            .map(|id| {
+                u32::try_from(id)
+                    .ok()
+                    .filter(|&v| (v as usize) < vocab_size)
+                    .ok_or_else(|| invalid("bos_token_id out of vocab range"))
+            })
+            .transpose()?;
+        let eos_token_id = hdr["eos_token_id"]
+            .as_u64()
+            .map(|id| {
+                u32::try_from(id)
+                    .ok()
+                    .filter(|&v| (v as usize) < vocab_size)
+                    .ok_or_else(|| invalid("eos_token_id out of vocab range"))
+            })
+            .transpose()?;
         let cfg = Config {
-            n_embd: g("n_embd")?,
-            n_head: g("n_head")?,
+            arch,
+            n_embd,
+            n_head,
+            n_kv_head,
+            n_ff,
             n_layer: g("n_layer")?,
             n_positions: g("n_positions")?,
-            vocab_size: g("vocab_size")?,
+            vocab_size,
             eps: hdr["eps"].as_f64().unwrap_or(1e-5) as f32,
+            rope_theta: hdr["rope_theta"].as_f64().unwrap_or(10_000.0) as f32,
+            rope_dim,
+            bos_token_id,
+            eos_token_id,
         };
         checked_config(&cfg)?;
         let e = cfg.n_embd;
@@ -396,9 +505,16 @@ impl Model {
         let embed = product(e, cfg.vocab_size)?;
         let wte = r("wte", embed)?;
         let wte_t = r("wte_t", embed)?;
-        let wpe = r("wpe", product(e, cfg.n_positions)?)?;
+        let wpe = r(
+            "wpe",
+            if arch == Arch::Gpt2 {
+                product(e, cfg.n_positions)?
+            } else {
+                0
+            },
+        )?;
         let lnf_w = r("lnf_w", e)?;
-        let lnf_b = r("lnf_b", e)?;
+        let lnf_b = r("lnf_b", if arch == Arch::Gpt2 { e } else { 0 })?;
         let mut layers = Vec::new();
         for i in 0..cfg.n_layer {
             let rs: Vec<R> = LAYER_TENSORS
@@ -452,12 +568,19 @@ mod tests {
     #[test]
     fn rejects_a_zero_layer_config() {
         let cfg = crate::model::Config {
+            arch: crate::model::Arch::Gpt2,
             n_embd: 4,
             n_head: 2,
+            n_kv_head: 2,
+            n_ff: 16,
             n_layer: 0,
             n_positions: 2,
             vocab_size: 2,
             eps: 1e-5,
+            rope_theta: 0.0,
+            rope_dim: 0,
+            bos_token_id: None,
+            eos_token_id: None,
         };
         assert!(super::checked_config(&cfg).is_err());
     }

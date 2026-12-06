@@ -533,6 +533,147 @@ impl QuantizedRows {
         }
     }
 
+    /// Fused RMSNorm + int8 activation quantization for LLaMA blocks.
+    pub fn quantize_rms_norm(
+        &mut self,
+        x: &[f32],
+        w: &[f32],
+        eps: f32,
+        m: usize,
+        e: usize,
+    ) {
+        assert!(m.checked_mul(e).is_some_and(|len| x.len() >= len));
+        assert!(w.len() >= e);
+        let k_pad = padded_k(e);
+        let groups = k_pad / GROUP;
+        let (Some(q_len), Some(s_len)) = (m.checked_mul(k_pad), m.checked_mul(groups)) else {
+            panic!("activation buffer is too large");
+        };
+        self.k_pad = k_pad;
+        self.groups = groups;
+        self.rows = m;
+        if self.q.len() < q_len {
+            self.q.resize(q_len, 0);
+        }
+        if self.scales.len() < s_len {
+            self.scales.resize(s_len, 0.0);
+        }
+        let q = &mut self.q[..q_len];
+        let scales = &mut self.scales[..s_len];
+        let w = &w[..e];
+        let run_row = |xr: &[f32], qr: &mut [i8], sr: &mut [f32], tmp: &mut [f32]| {
+            rms_norm_dispatch(xr, w, eps, tmp);
+            quantize_dispatch(tmp, 1, e, k_pad, qr, sr);
+        };
+        if m >= 16 && !sweet_engine::system_load::state().high_memory {
+            use rayon::prelude::*;
+            let rows_per_chunk = (m / pool().current_num_threads().max(1)).max(4);
+            q.par_chunks_mut(rows_per_chunk * k_pad)
+                .zip(scales.par_chunks_mut(rows_per_chunk * groups))
+                .enumerate()
+                .for_each(|(ci, (qc, sc))| {
+                    let r0 = ci * rows_per_chunk;
+                    let rm = qc.len() / k_pad;
+                    let mut stack_buf = [0.0f32; 1024];
+                    let mut heap_buf = Vec::new();
+                    let tmp: &mut [f32] = if e <= stack_buf.len() {
+                        &mut stack_buf[..e]
+                    } else {
+                        heap_buf.resize(e, 0.0);
+                        &mut heap_buf
+                    };
+                    for r in 0..rm {
+                        run_row(
+                            &x[(r0 + r) * e..(r0 + r + 1) * e],
+                            &mut qc[r * k_pad..(r + 1) * k_pad],
+                            &mut sc[r * groups..(r + 1) * groups],
+                            tmp,
+                        );
+                    }
+                });
+        } else {
+            let mut stack_buf = [0.0f32; 1024];
+            let mut heap_buf = Vec::new();
+            let tmp: &mut [f32] = if e <= stack_buf.len() {
+                &mut stack_buf[..e]
+            } else {
+                heap_buf.resize(e, 0.0);
+                &mut heap_buf
+            };
+            for r in 0..m {
+                run_row(
+                    &x[r * e..(r + 1) * e],
+                    &mut q[r * k_pad..(r + 1) * k_pad],
+                    &mut scales[r * groups..(r + 1) * groups],
+                    tmp,
+                );
+            }
+        }
+    }
+
+    /// Fused SwiGLU (`silu(gate) * up`) + int8 activation quantization for LLaMA
+    /// blocks. `gate_up` has layout `[m, 2 * n_ff]` where each row holds `gate`
+    /// in `0..n_ff` and `up` in `n_ff..2*n_ff`.
+    pub fn quantize_swiglu(&mut self, gate_up: &mut [f32], m: usize, n_ff: usize) {
+        let stride = 2 * n_ff;
+        assert!(m.checked_mul(stride).is_some_and(|len| gate_up.len() >= len));
+        let k_pad = padded_k(n_ff);
+        let groups = k_pad / GROUP;
+        let (Some(q_len), Some(s_len)) = (m.checked_mul(k_pad), m.checked_mul(groups)) else {
+            panic!("activation buffer is too large");
+        };
+        self.k_pad = k_pad;
+        self.groups = groups;
+        self.rows = m;
+        if self.q.len() < q_len {
+            self.q.resize(q_len, 0);
+        }
+        if self.scales.len() < s_len {
+            self.scales.resize(s_len, 0.0);
+        }
+        let q = &mut self.q[..q_len];
+        let scales = &mut self.scales[..s_len];
+        let gate_up = &mut gate_up[..m * stride];
+        if m >= 8 && m * n_ff >= 16_384 && !sweet_engine::system_load::state().high_memory {
+            use rayon::prelude::*;
+            let rows_per_chunk = (m / pool().current_num_threads().max(1)).max(2);
+            gate_up
+                .par_chunks_mut(rows_per_chunk * stride)
+                .zip(q.par_chunks_mut(rows_per_chunk * k_pad))
+                .zip(scales.par_chunks_mut(rows_per_chunk * groups))
+                .for_each(|((fc, qc), sc)| {
+                    let rm = qc.len() / k_pad;
+                    for r in 0..rm {
+                        let row = &mut fc[r * stride..(r + 1) * stride];
+                        let (gate, up) = row.split_at_mut(n_ff);
+                        swiglu_row_f32(gate, up);
+                        quantize_dispatch(
+                            gate,
+                            1,
+                            n_ff,
+                            k_pad,
+                            &mut qc[r * k_pad..(r + 1) * k_pad],
+                            &mut sc[r * groups..(r + 1) * groups],
+                        );
+                    }
+                });
+        } else {
+            for r in 0..m {
+                let row = &mut gate_up[r * stride..(r + 1) * stride];
+                let (gate, up) = row.split_at_mut(n_ff);
+                swiglu_row_f32(gate, up);
+                quantize_dispatch(
+                    gate,
+                    1,
+                    n_ff,
+                    k_pad,
+                    &mut q[r * k_pad..(r + 1) * k_pad],
+                    &mut scales[r * groups..(r + 1) * groups],
+                );
+            }
+        }
+    }
+
     pub(crate) fn trim(&mut self, max_q: usize, max_s: usize) {
         if self.q.capacity() > max_q {
             self.q.clear();
@@ -3977,6 +4118,324 @@ unsafe fn layer_norm_avx2(x: &[f32], w: &[f32], b: &[f32], eps: f32, out: &mut [
     }
 }
 
+/// In-place `gate[i] = silu(gate[i]) * up[i]` where `silu(x) = x / (1 + exp(-x))`.
+fn swiglu_row_f32(gate: &mut [f32], up: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        unsafe { swiglu_row_avx2(gate, up) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { swiglu_row_neon(gate, up) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    for (g, &u) in gate.iter_mut().zip(up) {
+        *g = (*g / (1.0 + (-*g).exp())) * u;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn swiglu_row_avx2(gate: &mut [f32], up: &[f32]) {
+    use std::arch::x86_64::*;
+    let len = gate.len().min(up.len());
+    let gp = gate.as_mut_ptr();
+    let up_p = up.as_ptr();
+    let one = _mm256_set1_ps(1.0);
+    let neg_zero = _mm256_set1_ps(-0.0);
+    let mut i = 0;
+    unsafe {
+        while i + 16 <= len {
+            let g0 = _mm256_loadu_ps(gp.add(i));
+            let g1 = _mm256_loadu_ps(gp.add(i + 8));
+            let u0 = _mm256_loadu_ps(up_p.add(i));
+            let u1 = _mm256_loadu_ps(up_p.add(i + 8));
+            let e0 = exp_ps_avx2(_mm256_xor_ps(g0, neg_zero));
+            let e1 = exp_ps_avx2(_mm256_xor_ps(g1, neg_zero));
+            let s0 = _mm256_div_ps(g0, _mm256_add_ps(one, e0));
+            let s1 = _mm256_div_ps(g1, _mm256_add_ps(one, e1));
+            _mm256_storeu_ps(gp.add(i), _mm256_mul_ps(s0, u0));
+            _mm256_storeu_ps(gp.add(i + 8), _mm256_mul_ps(s1, u1));
+            i += 16;
+        }
+        while i + 8 <= len {
+            let g0 = _mm256_loadu_ps(gp.add(i));
+            let u0 = _mm256_loadu_ps(up_p.add(i));
+            let e0 = exp_ps_avx2(_mm256_xor_ps(g0, neg_zero));
+            let s0 = _mm256_div_ps(g0, _mm256_add_ps(one, e0));
+            _mm256_storeu_ps(gp.add(i), _mm256_mul_ps(s0, u0));
+            i += 8;
+        }
+        while i < len {
+            let g = *gp.add(i);
+            *gp.add(i) = (g / (1.0 + (-g).exp())) * *up_p.add(i);
+            i += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn swiglu_row_neon(gate: &mut [f32], up: &[f32]) {
+    use std::arch::aarch64::*;
+    let len = gate.len().min(up.len());
+    let gp = gate.as_mut_ptr();
+    let up_p = up.as_ptr();
+    let one = vdupq_n_f32(1.0);
+    let mut i = 0;
+    unsafe {
+        while i + 4 <= len {
+            let g = vld1q_f32(gp.add(i));
+            let u = vld1q_f32(up_p.add(i));
+            let e = exp_ps_neon(vnegq_f32(g));
+            let s = vdivq_f32(g, vaddq_f32(one, e));
+            vst1q_f32(gp.add(i), vmulq_f32(s, u));
+            i += 4;
+        }
+        while i < len {
+            let g = *gp.add(i);
+            *gp.add(i) = (g / (1.0 + (-g).exp())) * *up_p.add(i);
+            i += 1;
+        }
+    }
+}
+
+#[inline]
+fn rms_norm_dispatch(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        unsafe { rms_norm_avx2(x, w, eps, out) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { rms_norm_neon(x, w, eps, out) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    {
+        let e = w.len();
+        let ms = x.iter().map(|v| v * v).sum::<f32>() / e as f32;
+        let inv = 1.0 / (ms + eps).sqrt();
+        for i in 0..e {
+            out[i] = x[i] * inv * w[i];
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn rms_norm_avx2(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let e = w.len();
+    let xp = x.as_ptr();
+    let wp = w.as_ptr();
+    let op = out.as_mut_ptr();
+    unsafe {
+        let mut s0 = _mm256_setzero_ps();
+        let mut s1 = _mm256_setzero_ps();
+        let mut i = 0;
+        while i + 16 <= e {
+            let v0 = _mm256_loadu_ps(xp.add(i));
+            let v1 = _mm256_loadu_ps(xp.add(i + 8));
+            s0 = _mm256_fmadd_ps(v0, v0, s0);
+            s1 = _mm256_fmadd_ps(v1, v1, s1);
+            i += 16;
+        }
+        s0 = _mm256_add_ps(s0, s1);
+        while i + 8 <= e {
+            let v0 = _mm256_loadu_ps(xp.add(i));
+            s0 = _mm256_fmadd_ps(v0, v0, s0);
+            i += 8;
+        }
+        let mut sq_sum = hsum256_ps(s0);
+        while i < e {
+            let v = *xp.add(i);
+            sq_sum += v * v;
+            i += 1;
+        }
+        let inv = 1.0 / (sq_sum / e as f32 + eps).sqrt();
+        let vinv = _mm256_set1_ps(inv);
+        let mut i = 0;
+        while i + 16 <= e {
+            let y0 = _mm256_mul_ps(
+                _mm256_mul_ps(_mm256_loadu_ps(xp.add(i)), vinv),
+                _mm256_loadu_ps(wp.add(i)),
+            );
+            let y1 = _mm256_mul_ps(
+                _mm256_mul_ps(_mm256_loadu_ps(xp.add(i + 8)), vinv),
+                _mm256_loadu_ps(wp.add(i + 8)),
+            );
+            _mm256_storeu_ps(op.add(i), y0);
+            _mm256_storeu_ps(op.add(i + 8), y1);
+            i += 16;
+        }
+        while i + 8 <= e {
+            let y0 = _mm256_mul_ps(
+                _mm256_mul_ps(_mm256_loadu_ps(xp.add(i)), vinv),
+                _mm256_loadu_ps(wp.add(i)),
+            );
+            _mm256_storeu_ps(op.add(i), y0);
+            i += 8;
+        }
+        while i < e {
+            *op.add(i) = *xp.add(i) * inv * *wp.add(i);
+            i += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn rms_norm_neon(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
+    use std::arch::aarch64::*;
+    let e = w.len();
+    let xp = x.as_ptr();
+    let wp = w.as_ptr();
+    let op = out.as_mut_ptr();
+    unsafe {
+        let mut s0 = vdupq_n_f32(0.0);
+        let mut s1 = vdupq_n_f32(0.0);
+        let mut i = 0;
+        while i + 8 <= e {
+            let v0 = vld1q_f32(xp.add(i));
+            let v1 = vld1q_f32(xp.add(i + 4));
+            s0 = vfmaq_f32(s0, v0, v0);
+            s1 = vfmaq_f32(s1, v1, v1);
+            i += 8;
+        }
+        s0 = vaddq_f32(s0, s1);
+        while i + 4 <= e {
+            let v0 = vld1q_f32(xp.add(i));
+            s0 = vfmaq_f32(s0, v0, v0);
+            i += 4;
+        }
+        let mut sq_sum = vaddvq_f32(s0);
+        while i < e {
+            let v = *xp.add(i);
+            sq_sum += v * v;
+            i += 1;
+        }
+        let inv = 1.0 / (sq_sum / e as f32 + eps).sqrt();
+        let vinv = vdupq_n_f32(inv);
+        let mut i = 0;
+        while i + 4 <= e {
+            let y = vmulq_f32(vmulq_f32(vld1q_f32(xp.add(i)), vinv), vld1q_f32(wp.add(i)));
+            vst1q_f32(op.add(i), y);
+            i += 4;
+        }
+        while i < e {
+            *op.add(i) = *xp.add(i) * inv * *wp.add(i);
+            i += 1;
+        }
+    }
+}
+
+/// Applies interleaved (LLaMA GGUF) RoPE in-place to `n_head` heads of width `hd`.
+pub(crate) fn apply_rope_interleaved_f32(
+    buf: &mut [f32],
+    n_head: usize,
+    hd: usize,
+    rope_dim: usize,
+    pos: usize,
+    theta: f32,
+) {
+    let pairs = (rope_dim.min(hd)) / 2;
+    if pairs == 0 {
+        return;
+    }
+    let pos_f = pos as f32;
+    let inv_dim = -2.0 / rope_dim as f32;
+    let mut cos_stack = [0.0f32; 64];
+    let mut sin_stack = [0.0f32; 64];
+    let mut cos_heap = Vec::new();
+    let mut sin_heap = Vec::new();
+    let (cos_tab, sin_tab): (&mut [f32], &mut [f32]) = if pairs <= cos_stack.len() {
+        (&mut cos_stack[..pairs], &mut sin_stack[..pairs])
+    } else {
+        cos_heap.resize(pairs, 0.0);
+        sin_heap.resize(pairs, 0.0);
+        (&mut cos_heap, &mut sin_heap)
+    };
+    for p in 0..pairs {
+        let angle = pos_f * theta.powf(p as f32 * inv_dim);
+        let (s, c) = angle.sin_cos();
+        cos_tab[p] = c;
+        sin_tab[p] = s;
+    }
+    for h in 0..n_head {
+        let head = &mut buf[h * hd..h * hd + pairs * 2];
+        for p in 0..pairs {
+            let x0 = head[2 * p];
+            let x1 = head[2 * p + 1];
+            let c = cos_tab[p];
+            let s = sin_tab[p];
+            head[2 * p] = x0 * c - x1 * s;
+            head[2 * p + 1] = x0 * s + x1 * c;
+        }
+    }
+}
+
+/// Multi-head / grouped-query attention for one token row `i` when
+/// `n_kv_head < nh`. `qkv` has row stride `qkv_dim = e + 2 * kv_dim`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attention_row_gqa_f32(
+    qkv: &[f32],
+    kc: &[f32],
+    vc: &[f32],
+    anc_i: &[usize],
+    past: usize,
+    e: usize,
+    nh: usize,
+    n_kv_head: usize,
+    hd: usize,
+    scale: f32,
+    i: usize,
+    att_row: &mut [f32],
+    row_scores: &mut [f32],
+) {
+    let kv_dim = n_kv_head * hd;
+    let qkv_dim = e + 2 * kv_dim;
+    let group_size = nh / n_kv_head;
+    let n_ctx = past + anc_i.len();
+    for hh in 0..nh {
+        let q_off = hh * hd;
+        let kv_off = (hh / group_size) * hd;
+        let q = &qkv[i * qkv_dim + q_off..][..hd];
+        let mut mx = f32::NEG_INFINITY;
+        for j in 0..past {
+            let s = dot_f32(q, &kc[j * kv_dim + kv_off..][..hd]) * scale;
+            row_scores[j] = s;
+            mx = mx.max(s);
+        }
+        for (t, &anc) in anc_i.iter().enumerate() {
+            let s = dot_f32(q, &qkv[anc * qkv_dim + e + kv_off..][..hd]) * scale;
+            row_scores[past + t] = s;
+            mx = mx.max(s);
+        }
+        let mut sum = 0f32;
+        for s in &mut row_scores[..n_ctx] {
+            *s = (*s - mx).exp();
+            sum += *s;
+        }
+        let inv = sum.recip();
+        let out = &mut att_row[q_off..][..hd];
+        out.fill(0.0);
+        for j in 0..past {
+            axpy_f32(out, &vc[j * kv_dim + kv_off..][..hd], row_scores[j] * inv);
+        }
+        for (t, &anc) in anc_i.iter().enumerate() {
+            axpy_f32(
+                out,
+                &qkv[anc * qkv_dim + e + kv_dim + kv_off..][..hd],
+                row_scores[past + t] * inv,
+            );
+        }
+    }
+}
+
 /// Computes multi-head attention for a single token row `i`, dispatching SIMD
 /// once per row instead of on every head/key dot product.
 #[allow(clippy::too_many_arguments)]
@@ -4547,6 +5006,47 @@ mod tests {
             for i in 0..67 {
                 let want = (xr[i] - mean) * inv * w_ln[i] + b_ln[i];
                 assert!((or[i] - want).abs() < 1e-4, "ln[{row},{i}]: {} vs {want}", or[i]);
+            }
+        }
+
+        // Verify RMSNorm, SwiGLU, and interleaved RoPE against scalar references.
+        let mut out_rms = vec![0f32; 67];
+        rms_norm_dispatch(&x_ln[..67], &w_ln, 1e-6, &mut out_rms);
+        let ms = x_ln[..67].iter().map(|v| v * v).sum::<f32>() / 67.0;
+        let inv_rms = 1.0 / (ms + 1e-6).sqrt();
+        for i in 0..67 {
+            let want = x_ln[i] * inv_rms * w_ln[i];
+            assert!(
+                (out_rms[i] - want).abs() < 1e-4,
+                "rms[{i}]: {} vs {want}",
+                out_rms[i]
+            );
+        }
+
+        let mut sw_gate: Vec<f32> = (0..67).map(|i| (i as f32 - 33.0) * 0.2).collect();
+        let sw_up: Vec<f32> = (0..67).map(|i| ((i * 5 % 17) as f32 - 8.0) * 0.15).collect();
+        let sw_orig = sw_gate.clone();
+        swiglu_row_f32(&mut sw_gate, &sw_up);
+        for i in 0..67 {
+            let want = (sw_orig[i] / (1.0 + (-sw_orig[i]).exp())) * sw_up[i];
+            assert!(
+                (sw_gate[i] - want).abs() < 2e-5,
+                "swiglu[{i}]: {} vs {want}",
+                sw_gate[i]
+            );
+        }
+
+        let mut rope_buf = vec![1.0f32, 0.0, 0.0, 1.0, 2.0, -1.0, 0.5, 0.5];
+        let rope_orig = rope_buf.clone();
+        apply_rope_interleaved_f32(&mut rope_buf, 2, 4, 4, 3, 10_000.0);
+        for h in 0..2 {
+            for p in 0..2 {
+                let angle = 3.0f32 * 10_000.0f32.powf(-((2 * p) as f32) / 4.0);
+                let (s, c) = angle.sin_cos();
+                let x0 = rope_orig[h * 4 + 2 * p];
+                let x1 = rope_orig[h * 4 + 2 * p + 1];
+                assert!((rope_buf[h * 4 + 2 * p] - (x0 * c - x1 * s)).abs() < 1e-6);
+                assert!((rope_buf[h * 4 + 2 * p + 1] - (x0 * s + x1 * c)).abs() < 1e-6);
             }
         }
     }
