@@ -271,62 +271,78 @@ impl Tokenizer {
         }
         // Intrusive doubly-linked list + cached adjacent pair ranks: each merge
         // updates at most two neighbor pairs instead of rescanning the whole
-        // piece in O(L) HashMap lookups and shifting the Vec.
-        let mut prev: Vec<usize> = (0..n).map(|i| i.wrapping_sub(1)).collect();
-        let mut next: Vec<usize> = (0..n).map(|i| if i + 1 < n { i + 1 } else { usize::MAX }).collect();
+        // piece in O(L) HashMap lookups and shifting the Vec. Use stack
+        // storage for typical pieces (<= 64 bytes) to avoid heap allocations.
+        const STACK_CAP: usize = 64;
+        const NONE: u32 = u32::MAX;
+        let mut stack_prev = [NONE; STACK_CAP];
+        let mut stack_next = [NONE; STACK_CAP];
+        let mut stack_pairs = [(u32::MAX, 0u32); STACK_CAP];
+        let mut heap_prev = Vec::new();
+        let mut heap_next = Vec::new();
+        let mut heap_pairs = Vec::new();
+        let (prev, next, pairs): (&mut [u32], &mut [u32], &mut [(u32, u32)]) = if n <= STACK_CAP {
+            (&mut stack_prev[..n], &mut stack_next[..n], &mut stack_pairs[..n])
+        } else {
+            heap_prev.resize(n, NONE);
+            heap_next.resize(n, NONE);
+            heap_pairs.resize(n, (u32::MAX, 0));
+            (&mut heap_prev, &mut heap_next, &mut heap_pairs)
+        };
         let lookup = |l: u32, r: u32| -> (u32, u32) {
             if l == MISSING_ID || r == MISSING_ID {
                 return (u32::MAX, 0);
             }
             self.merges.get(&(l, r)).copied().unwrap_or((u32::MAX, 0))
         };
-        let mut pairs: Vec<(u32, u32)> = (0..n)
-            .map(|i| {
-                let nx = next[i];
-                if nx == usize::MAX {
-                    (u32::MAX, 0)
-                } else {
-                    lookup(parts[i], parts[nx])
-                }
-            })
-            .collect();
+        for i in 0..n {
+            prev[i] = if i == 0 { NONE } else { (i - 1) as u32 };
+            next[i] = if i + 1 < n { (i + 1) as u32 } else { NONE };
+        }
+        for i in 0..n - 1 {
+            pairs[i] = lookup(parts[i], parts[i + 1]);
+        }
+        pairs[n - 1] = (u32::MAX, 0);
         loop {
             let mut best_rank = u32::MAX;
-            let mut best_idx = usize::MAX;
+            let mut best_idx = NONE;
             let mut best_merged = 0u32;
-            let mut cur = 0usize;
-            while cur != usize::MAX {
-                let (rank, merged) = pairs[cur];
+            let mut cur = 0u32;
+            while cur != NONE {
+                let ci = cur as usize;
+                let (rank, merged) = pairs[ci];
                 if rank < best_rank {
                     best_rank = rank;
                     best_idx = cur;
                     best_merged = merged;
                 }
-                cur = next[cur];
+                cur = next[ci];
             }
             if best_rank == u32::MAX {
                 break;
             }
-            let r_idx = next[best_idx];
+            let bi = best_idx as usize;
+            let r_idx = next[bi] as usize;
             let rr_idx = next[r_idx];
-            parts[best_idx] = best_merged;
-            next[best_idx] = rr_idx;
-            if rr_idx != usize::MAX {
-                prev[rr_idx] = best_idx;
-                pairs[best_idx] = lookup(best_merged, parts[rr_idx]);
+            parts[bi] = best_merged;
+            next[bi] = rr_idx;
+            if rr_idx != NONE {
+                prev[rr_idx as usize] = best_idx;
+                pairs[bi] = lookup(best_merged, parts[rr_idx as usize]);
             } else {
-                pairs[best_idx] = (u32::MAX, 0);
+                pairs[bi] = (u32::MAX, 0);
             }
-            let l_idx = prev[best_idx];
-            if l_idx != usize::MAX {
-                pairs[l_idx] = lookup(parts[l_idx], best_merged);
+            let l_idx = prev[bi];
+            if l_idx != NONE {
+                pairs[l_idx as usize] = lookup(parts[l_idx as usize], best_merged);
             }
         }
-        let mut cur = 0usize;
-        while cur != usize::MAX {
-            let id = parts[cur];
+        let mut cur = 0u32;
+        while cur != NONE {
+            let ci = cur as usize;
+            let id = parts[ci];
             out.push(if id == MISSING_ID { 0 } else { id });
-            cur = next[cur];
+            cur = next[ci];
         }
     }
 

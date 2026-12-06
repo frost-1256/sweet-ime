@@ -28,6 +28,15 @@ pub const MAX_CONTEXT_CHARS: usize = 40;
 struct PrefixCache {
     tokens: Vec<u32>,
     kv: KvCache,
+    /// Greedy next token `(token, log_prob)` predicted from `tokens.last()`
+    /// when `tokens` ends at a complete prompt (including `OUTPUT_TAG`).
+    next_greedy: Option<(u32, f32)>,
+    /// Candidate `(tokens_without_eos, exact_abs_score)` already proven during
+    /// `score_tokens` to equal the model's exact greedy output (followed by EOS).
+    greedy_match: Option<(Vec<u32>, f32)>,
+    /// Exact absolute log-probabilities (including EOS) of candidates evaluated
+    /// during `score_tokens` with `check_greedy = true`.
+    cand_scores: Vec<(Vec<u32>, f32)>,
 }
 
 pub struct Zenz {
@@ -82,7 +91,7 @@ impl Zenz {
 
     fn load_with_cache(path: impl AsRef<Path>, cache: Option<&Path>) -> io::Result<Self> {
         let path = path.as_ref();
-        let (model, vocab, merges) = if path.is_file() {
+        let (mut model, vocab, merges) = if path.is_file() {
             let mut magic = [0u8; 4];
             let is_gguf = std::fs::File::open(path)
                 .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic))
@@ -100,6 +109,7 @@ impl Zenz {
                 std::fs::read_to_string(path.join("merges.txt"))?,
             )
         };
+        model.compact_owned();
         let add_bos = model.cfg.arch == model::Arch::Llama;
         let mut tokenizer =
             Tokenizer::from_strings_with_limit(&vocab, &merges, model.cfg.vocab_size)?;
@@ -171,10 +181,12 @@ impl Zenz {
     }
 
     pub fn encode_prompt(&self, prompt: &str) -> Vec<u32> {
-        let mut ids = self.tokenizer.encode(prompt);
+        let mut ids = Vec::with_capacity(prompt.len() / 2 + 4);
         if self.add_bos {
-            ids.insert(0, self.tokenizer.bos);
+            ids.push(self.tokenizer.bos);
         }
+        let mut parts = Vec::new();
+        self.tokenizer.encode_into(prompt, &mut ids, &mut parts);
         ids
     }
 
@@ -215,9 +227,9 @@ impl Zenz {
         draft_ids: &[u32],
     ) -> String {
         let cancel = sweet_engine::cancel::current();
-        let (out, _) = kernels::pool().install(|| {
+        let (out, _, _, _) = kernels::pool().install(|| {
             model::in_pool_with(cancel, || {
-                self.generate_tokens_scored(ids, max_tokens, draft_ids, false)
+                self.generate_tokens_scored(ids, max_tokens, draft_ids, false, None, None, None)
             })
         });
         self.tokenizer.decode(&out)
@@ -228,31 +240,76 @@ impl Zenz {
         ids: &[u32],
         max_tokens: usize,
         draft_ids: &[u32],
-    ) -> (Vec<u32>, Option<f32>, String) {
+        known_draft_score: Option<f32>,
+        min_margin: Option<f32>,
+        max_chars: Option<usize>,
+    ) -> (Vec<u32>, Option<f32>, Option<f32>, bool, String) {
         let cancel = sweet_engine::cancel::current();
-        let (out, score) = kernels::pool().install(|| {
+        let (out, score, draft_score, pruned) = kernels::pool().install(|| {
             model::in_pool_with(cancel, || {
-                self.generate_tokens_scored(ids, max_tokens, draft_ids, true)
+                self.generate_tokens_scored(
+                    ids,
+                    max_tokens,
+                    draft_ids,
+                    true,
+                    known_draft_score,
+                    min_margin,
+                    max_chars,
+                )
             })
         });
-        let text = self.tokenizer.decode(&out);
-        (out, score, text)
+        let text = if pruned {
+            String::new()
+        } else {
+            self.tokenizer.decode(&out)
+        };
+        (out, score, draft_score, pruned, text)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn generate_tokens_scored(
         &self,
         ids: &[u32],
         max_tokens: usize,
         draft_ids: &[u32],
         track_score: bool,
-    ) -> (Vec<u32>, Option<f32>) {
+        known_draft_score: Option<f32>,
+        min_margin: Option<f32>,
+        max_chars: Option<usize>,
+    ) -> (Vec<u32>, Option<f32>, Option<f32>, bool) {
         let eos = self.tokenizer.eos;
         let cached = self
             .prefix_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        let (mut cache, reuse) = match cached {
+        let v = self.model.cfg.vocab_size;
+        let greedy = |logits: &[f32]| -> (u32, f32) {
+            let (tok, mx) = model::argmax_with_max(logits);
+            let lp = if track_score {
+                model::log_prob_at_max(logits, mx)
+            } else {
+                0.0
+            };
+            (tok as u32, lp)
+        };
+        let mut out = Vec::new();
+        let mut total_score = 0.0f32;
+        let mut draft_score: Option<f32> = known_draft_score;
+        let mut hit_eos = false;
+        let mut pruned = false;
+        // Position in `draft_ids` that the output is expected to continue with.
+        let mut at = 0;
+        let (mut cache, reuse, cached_first) = match cached {
+            Some(mut entry) if entry.tokens == ids && entry.kv.len == ids.len() => {
+                if let Some(fg) = entry.next_greedy {
+                    (entry.kv, ids.len(), Some(fg))
+                } else {
+                    let reuse = ids.len().saturating_sub(1);
+                    entry.kv.truncate(reuse);
+                    (entry.kv, reuse, None)
+                }
+            }
             Some(mut entry) => {
                 let common = entry
                     .tokens
@@ -260,35 +317,144 @@ impl Zenz {
                     .zip(&ids[..ids.len().saturating_sub(1)])
                     .take_while(|(a, b)| a == b)
                     .count();
-                if common > 0 {
-                    entry.kv.truncate(common);
-                    (entry.kv, common)
-                } else {
-                    (self.model.new_cache(), 0)
-                }
+                entry.kv.truncate(common);
+                (entry.kv, common, None)
             }
-            None => (self.model.new_cache(), 0),
+            None => (self.model.new_cache(), 0, None),
         };
-        let v = self.model.cfg.vocab_size;
-        let greedy = |logits: &[f32]| -> (u32, f32) {
-            let tok = model::argmax(logits);
-            let lp = if track_score {
-                model::log_prob(logits, tok)
+        let (first_next, first_next_lp, mut next, mut next_lp, prefill_done) =
+            if let Some((t, lp)) = cached_first {
+                (t, lp, t, lp, false)
+            } else if !draft_ids.is_empty() && max_tokens > 1 {
+                // Fuse the uncached prompt tail (including `OUTPUT_TAG`) and the
+                // draft tokens into a single forward pass: this eliminates a
+                // standalone 1-token `OUTPUT_TAG` pass and yields the exact
+                // `draft_score` even if token 0 diverges.
+                let spec = &draft_ids[..draft_ids.len().min(max_tokens)];
+                let tail_p = ids.len() - reuse;
+                let mut combined = Vec::with_capacity(tail_p + spec.len());
+                combined.extend_from_slice(&ids[reuse..]);
+                combined.extend_from_slice(spec);
+                let score_full_draft =
+                    track_score && spec.len() == draft_ids.len() && !spec.contains(&eos);
+                let (fn_tok, fn_lp, kept, spec_score, spec_eos, cont, cont_lp, full_draft_lp) =
+                    self.model
+                        .forward_with_from(&combined, &mut cache, tail_p - 1, |rows| {
+                            let (first_tok, first_lp) = greedy(&rows[..v]);
+                            let n = spec.len();
+                            let mut sc = 0.0f32;
+                            let mut mismatch: Option<(usize, f32, u32, f32)> = None;
+                            if first_tok != spec[0] {
+                                mismatch = Some((0, 0.0, first_tok, first_lp));
+                            } else {
+                                sc = first_lp;
+                                if spec[0] == eos {
+                                    return (first_tok, first_lp, 1, sc, true, eos, 0.0, None);
+                                }
+                                for (i, &token) in spec.iter().enumerate().skip(1) {
+                                    let row = &rows[i * v..(i + 1) * v];
+                                    let (predicted, lp) = greedy(row);
+                                    if predicted != token {
+                                        mismatch = Some((i, sc, predicted, lp));
+                                        break;
+                                    }
+                                    sc += lp;
+                                    if token == eos {
+                                        return (
+                                            first_tok,
+                                            first_lp,
+                                            i + 1,
+                                            sc,
+                                            true,
+                                            eos,
+                                            0.0,
+                                            None,
+                                        );
+                                    }
+                                }
+                            }
+                            let full_draft_lp = if score_full_draft {
+                                let matched = mismatch.map_or(n, |(i, _, _, _)| i);
+                                let mut dsc = sc;
+                                for i in matched..n {
+                                    let row = &rows[i * v..(i + 1) * v];
+                                    dsc += model::log_prob(row, spec[i] as usize);
+                                }
+                                dsc += model::log_prob(&rows[n * v..(n + 1) * v], eos as usize);
+                                Some(dsc)
+                            } else {
+                                None
+                            };
+                            if let Some((i, msc, predicted, lp)) = mismatch {
+                                return (
+                                    first_tok,
+                                    first_lp,
+                                    i,
+                                    msc,
+                                    false,
+                                    predicted,
+                                    lp,
+                                    full_draft_lp,
+                                );
+                            }
+                            if spec[n - 1] == eos {
+                                (first_tok, first_lp, n, sc, true, eos, 0.0, full_draft_lp)
+                            } else if n == max_tokens {
+                                (first_tok, first_lp, n, sc, false, eos, 0.0, full_draft_lp)
+                            } else {
+                                let (predicted, lp) = greedy(&rows[n * v..(n + 1) * v]);
+                                (
+                                    first_tok,
+                                    first_lp,
+                                    n,
+                                    sc,
+                                    false,
+                                    predicted,
+                                    lp,
+                                    full_draft_lp,
+                                )
+                            }
+                        });
+                if full_draft_lp.is_some() {
+                    draft_score = full_draft_lp;
+                }
+                total_score += spec_score;
+                let done = spec_eos || spec[..kept].contains(&eos);
+                if spec_eos {
+                    hit_eos = true;
+                }
+                out.extend(spec[..kept].iter().copied().filter(|&t| t != eos));
+                cache.truncate(ids.len() + kept);
+                at = kept;
+                (fn_tok, fn_lp, cont, cont_lp, done)
             } else {
-                0.0
+                let (t, lp) =
+                    self.model
+                        .forward_with(&ids[reuse..], &mut cache, false, greedy);
+                (t, lp, t, lp, false)
             };
-            (tok as u32, lp)
-        };
-        let (mut next, mut next_lp) =
-            self.model.forward_with(&ids[reuse..], &mut cache, false, greedy);
-        let prompt_cache_len = ids.len().saturating_sub(1);
-        let mut out = Vec::new();
-        let mut total_score = 0.0f32;
-        let mut hit_eos = false;
-        // Position in `draft_ids` that the output is expected to continue with.
-        let mut at = 0;
+        let prompt_cache_len = ids.len();
         let cancelled = sweet_engine::cancel::is_cancelled;
-        while out.len() < max_tokens {
+        // Exact branch-and-bound: every token log-probability is <= 0, so once
+        // `total_score` drops below `draft_score + min_margin`, the finished
+        // generation can never beat the draft by `min_margin`.
+        let mut score_floor = draft_score
+            .zip(min_margin)
+            .map(|(ds, m)| ds + m - 0.01);
+        while !prefill_done && out.len() < max_tokens {
+            if let Some(floor) = score_floor
+                && total_score + next_lp <= floor
+            {
+                pruned = true;
+                break;
+            }
+            if let Some(limit) = max_chars
+                && out.len() > limit
+                && self.tokenizer.decode(&out).trim().chars().count() > limit
+            {
+                pruned = true;
+                break;
+            }
             if next == eos {
                 total_score += next_lp;
                 hit_eos = true;
@@ -303,47 +469,82 @@ impl Zenz {
                 break;
             }
             if draft_ids.get(at) != Some(&next) {
-                out.push(next);
-                total_score += next_lp;
-                // Resynchronize after a replaced word: the draft usually
-                // continues after the next occurrence of this token.
+                // Resynchronize immediately: if `next` appears later in
+                // `draft_ids`, jump `at` there so this token and the following
+                // draft tokens are verified together in one batch pass instead
+                // of paying a standalone 1-token forward first.
                 if let Some(i) = draft_ids[at.min(draft_ids.len())..]
                     .iter()
                     .position(|&t| t == next)
                 {
-                    at += i + 1;
+                    at += i;
+                } else {
+                    out.push(next);
+                    total_score += next_lp;
+                    let (t, lp) = self.model.forward_with(&[next], &mut cache, false, greedy);
+                    next = t;
+                    next_lp = lp;
+                    continue;
                 }
-                let (t, lp) = self.model.forward_with(&[next], &mut cache, false, greedy);
-                next = t;
-                next_lp = lp;
-                continue;
             }
             let spec = &draft_ids[at..draft_ids.len().min(at + max_tokens - out.len())];
+            // When verifying the entire draft from position 0, the forward pass
+            // produces logits for every draft token, so we can compute the exact
+            // full-draft log-probability without a second scoring pass.
+            let score_full_draft = track_score
+                && at == 0
+                && out.is_empty()
+                && spec.len() == draft_ids.len()
+                && !spec.contains(&eos);
             let base = cache.len;
-            let (kept, spec_score, spec_eos, continuation, cont_lp) =
+            let (kept, spec_score, spec_eos, continuation, cont_lp, full_draft_lp) =
                 self.model.forward_with(spec, &mut cache, true, |rows| {
                     // The first token was already selected by the previous pass.
                     let mut sc = next_lp;
+                    let mut mismatch: Option<(usize, f32, u32, f32)> = None;
                     for (i, &token) in spec.iter().enumerate().skip(1) {
-                        let (predicted, lp) = greedy(&rows[(i - 1) * v..i * v]);
+                        let row = &rows[(i - 1) * v..i * v];
+                        let (predicted, lp) = greedy(row);
                         if predicted != token {
-                            return (i, sc, false, predicted, lp);
+                            mismatch = Some((i, sc, predicted, lp));
+                            break;
                         }
                         sc += lp;
                         if token == eos {
-                            return (i + 1, sc, true, eos, 0.0);
+                            return (i + 1, sc, true, eos, 0.0, None);
                         }
                     }
                     let n = spec.len();
+                    let full_draft_lp = if score_full_draft {
+                        let matched = mismatch.map_or(n, |(i, _, _, _)| i);
+                        let mut dsc = sc;
+                        for i in matched..n {
+                            let row = &rows[(i - 1) * v..i * v];
+                            dsc += model::log_prob(row, spec[i] as usize);
+                        }
+                        dsc += model::log_prob(&rows[(n - 1) * v..n * v], eos as usize);
+                        Some(dsc)
+                    } else {
+                        None
+                    };
+                    if let Some((i, msc, predicted, lp)) = mismatch {
+                        return (i, msc, false, predicted, lp, full_draft_lp);
+                    }
                     if spec[n - 1] == eos {
-                        (n, sc, true, eos, 0.0)
+                        (n, sc, true, eos, 0.0, full_draft_lp)
                     } else if out.len() + n == max_tokens {
-                        (n, sc, false, eos, 0.0)
+                        (n, sc, false, eos, 0.0, full_draft_lp)
                     } else {
                         let (predicted, lp) = greedy(&rows[(n - 1) * v..n * v]);
-                        (n, sc, false, predicted, lp)
+                        (n, sc, false, predicted, lp, full_draft_lp)
                     }
                 });
+            if full_draft_lp.is_some() {
+                draft_score = full_draft_lp;
+                score_floor = draft_score
+                    .zip(min_margin)
+                    .map(|(ds, m)| ds + m - 0.01);
+            }
             total_score += spec_score;
             let done = spec_eos || spec[..kept].contains(&eos);
             if spec_eos {
@@ -368,10 +569,42 @@ impl Zenz {
             *self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(PrefixCache {
                 tokens: ids[..prompt_cache_len].to_vec(),
                 kv: cache,
+                next_greedy: track_score.then_some((first_next, first_next_lp)),
+                greedy_match: None,
+                cand_scores: Vec::new(),
             });
         }
-        let score = (track_score && hit_eos && !cancelled()).then_some(total_score);
-        (out, score)
+        let score = (track_score && hit_eos && !pruned && !cancelled()).then_some(total_score);
+        let draft_score = (!cancelled()).then_some(draft_score).flatten();
+        (out, score, draft_score, pruned)
+    }
+
+    /// Looks up any cached greedy-output proof and cached exact candidate score
+    /// for `draft_ids` produced by a preceding `score_tokens` on `prompt_ids`.
+    fn cached_greedy_and_draft(
+        &self,
+        prompt_ids: &[u32],
+        draft_ids: &[u32],
+        max_tokens: usize,
+    ) -> (Option<(Vec<u32>, f32)>, Option<f32>) {
+        let guard = self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.as_ref() else {
+            return (None, None);
+        };
+        if entry.tokens != prompt_ids {
+            return (None, None);
+        }
+        let gm = entry
+            .greedy_match
+            .as_ref()
+            .filter(|(toks, _)| toks.len() < max_tokens)
+            .cloned();
+        let ds = entry
+            .cand_scores
+            .iter()
+            .find(|(toks, _)| toks.as_slice() == draft_ids)
+            .map(|(_, sc)| *sc);
+        (gm, ds)
     }
 
     /// Log-probability of each candidate (plus the end-of-sequence token)
@@ -382,6 +615,16 @@ impl Zenz {
     }
 
     fn score_candidates(&self, prompt: &str, candidates: &[String], relative: bool) -> Vec<f32> {
+        self.score_candidates_opt(prompt, candidates, relative, false)
+    }
+
+    fn score_candidates_opt(
+        &self,
+        prompt: &str,
+        candidates: &[String],
+        relative: bool,
+        check_greedy: bool,
+    ) -> Vec<f32> {
         let mut parts = Vec::new();
         let mut ids = Vec::with_capacity(prompt.len() / 2 + 4);
         if self.add_bos {
@@ -397,10 +640,16 @@ impl Zenz {
                 v
             })
             .collect();
-        self.score_tokens(ids, &toks, relative)
+        self.score_tokens(ids, &toks, relative, check_greedy)
     }
 
-    fn score_tokens(&self, mut ids: Vec<u32>, toks: &[Vec<u32>], relative: bool) -> Vec<f32> {
+    fn score_tokens(
+        &self,
+        mut ids: Vec<u32>,
+        toks: &[Vec<u32>],
+        relative: bool,
+        check_greedy: bool,
+    ) -> Vec<f32> {
         let prompt_len = ids.len();
         // Shared prefix tokens contribute the same log-probability to every
         // candidate. Keep them in the prompt and skip their vocabulary projections.
@@ -425,9 +674,15 @@ impl Zenz {
         if p == 0 {
             return vec![f32::NEG_INFINITY; toks.len()];
         }
-        // Cache up to `prompt_len - 1` (everything before the output tag, which
-        // stays identical as the user types additional characters or re-scores).
-        let cacheable_len = prompt_len.saturating_sub(1);
+        // Cache the full prompt including `OUTPUT_TAG` so an immediate
+        // follow-up `generate` on the same prompt reuses all prompt KV states
+        // and the first greedy prediction.
+        let cacheable_len = prompt_len;
+        let max_reuse_prefix = if check_greedy {
+            prompt_len.saturating_sub(1)
+        } else {
+            p - 1
+        };
         let cached = self
             .prefix_cache
             .lock()
@@ -438,15 +693,11 @@ impl Zenz {
                 let common = entry
                     .tokens
                     .iter()
-                    .zip(&ids[..p - 1])
+                    .zip(&ids[..max_reuse_prefix])
                     .take_while(|(a, b)| a == b)
                     .count();
-                if common > 0 {
-                    entry.kv.truncate(common);
-                    (entry.kv, common)
-                } else {
-                    (self.model.new_cache(), 0)
-                }
+                entry.kv.truncate(common);
+                (entry.kv, common)
             }
             None => (self.model.new_cache(), 0),
         };
@@ -476,9 +727,18 @@ impl Zenz {
         let save_kv_prefix = cacheable_len.saturating_sub(reuse);
         let v = self.model.cfg.vocab_size;
         let eos = self.tokenizer.eos as usize;
-        // Logits are only needed from the last prompt token on.
-        let from = tail_p - 1;
-        let scores = self.model.forward_tree_caching_with(
+        let prompt_last_node = (prompt_len - 1).saturating_sub(reuse);
+        // Logits are normally only needed from the last shared/prompt token on.
+        // When `check_greedy` is set, also include `OUTPUT_TAG` and the shared
+        // prefix so we can check whether any candidate is already the model's
+        // exact greedy output (eliminating a follow-up `generate` pass).
+        let from = if check_greedy {
+            prompt_last_node
+        } else {
+            tail_p - 1
+        };
+        let capture_first_greedy = check_greedy || (shared == 0 && p == prompt_len);
+        let (scores, next_greedy, greedy_match, cand_scores) = self.model.forward_tree_caching_with(
             &nodes,
             &parents,
             &mut cache,
@@ -496,6 +756,14 @@ impl Zenz {
                 } else {
                     logits.chunks_exact(v).map(model::log_normalizer).collect()
                 };
+                let first_greedy = if capture_first_greedy && prompt_last_node >= from && !normalizers.is_empty() {
+                    let first_row = row(prompt_last_node);
+                    let (tok, _) = model::argmax_with_max(first_row);
+                    let (mx, log_sum) = normalizers[prompt_last_node - from];
+                    Some((tok as u32, first_row[tok] - mx - log_sum))
+                } else {
+                    None
+                };
                 let log_prob = |i, token| {
                     let (mx, log_sum) = normalizers[i - from];
                     row(i)[token] - mx - log_sum
@@ -506,22 +774,91 @@ impl Zenz {
                     let par = parents[i].expect("candidate nodes have a parent");
                     cum[i] = cum[par] + log_prob(par, nodes[i] as usize);
                 }
-                ends.iter()
+                let scores: Vec<f32> = ends
+                    .iter()
                     .map(|&end| {
                         let end = end.expect("non-empty prompt");
                         cum[end] + log_prob(end, eos)
                     })
-                    .collect()
+                    .collect();
+                // When `check_greedy` is set, compute the shared prefix log-prob
+                // so we have exact absolute scores for every candidate, and check
+                // if any candidate path matches greedy decoding at every step
+                // (including trailing EOS) in O(1) per node.
+                let (greedy_match, cand_scores) = if check_greedy && !normalizers.is_empty() {
+                    let mut shared_lp = 0.0f32;
+                    for step in 0..shared {
+                        let par = prompt_last_node + step;
+                        let tok = nodes[par + 1] as usize;
+                        shared_lp += log_prob(par, tok);
+                    }
+                    let cand_scores: Vec<(Vec<u32>, f32)> = toks
+                        .iter()
+                        .zip(&scores)
+                        .map(|(t, &sc)| (t.clone(), sc + shared_lp))
+                        .collect();
+                    let is_strict_argmax = |node_idx: usize, tok: usize| -> bool {
+                        let r = row(node_idx);
+                        let mx = normalizers[node_idx - from].0;
+                        r[tok] == mx && r[..tok].iter().all(|&x| x < mx)
+                    };
+                    // First verify the shared prefix (if any) from OUTPUT_TAG.
+                    let mut shared_ok = true;
+                    for step in 0..shared {
+                        let par = prompt_last_node + step;
+                        let tok = nodes[par + 1] as usize;
+                        if tok == eos || !is_strict_argmax(par, tok) {
+                            shared_ok = false;
+                            break;
+                        }
+                    }
+                    let greedy_match = if shared_ok {
+                        let mut node_ok = vec![false; nodes.len()];
+                        node_ok[tail_p - 1] = true;
+                        for i in tail_p..nodes.len() {
+                            let par = parents[i].expect("candidate nodes have a parent");
+                            if node_ok[par] {
+                                let tok = nodes[i] as usize;
+                                if tok != eos && is_strict_argmax(par, tok) {
+                                    node_ok[i] = true;
+                                }
+                            }
+                        }
+                        ends.iter().enumerate().find_map(|(ci, &end)| {
+                            let end = end?;
+                            (node_ok[end] && is_strict_argmax(end, eos))
+                                .then(|| (toks[ci].clone(), scores[ci] + shared_lp))
+                        })
+                    } else {
+                        None
+                    };
+                    (greedy_match, cand_scores)
+                } else {
+                    (None, Vec::new())
+                };
+                (scores, first_greedy, greedy_match, cand_scores)
             },
         );
         if sweet_engine::system_load::state().high_memory {
             *self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
         } else if cache.len > 0 && !sweet_engine::cancel::is_cancelled() {
-            let cached_len = cache.len.min(ids.len());
+            let cached_len = cache.len.min(prompt_len);
+            cache.truncate(cached_len);
             cache.trim_to(64 * self.model.cfg.n_embd);
             *self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(PrefixCache {
                 tokens: ids[..cached_len].to_vec(),
                 kv: cache,
+                next_greedy: (cached_len == prompt_len)
+                    .then_some(next_greedy)
+                    .flatten(),
+                greedy_match: (cached_len == prompt_len)
+                    .then_some(greedy_match)
+                    .flatten(),
+                cand_scores: if cached_len == prompt_len {
+                    cand_scores
+                } else {
+                    Vec::new()
+                },
             });
         }
         scores
@@ -636,12 +973,7 @@ fn respells(lattice: &str, other: &str) -> bool {
         'ァ'..='ヶ' => char::from_u32(u32::from(c) - 0x60).unwrap_or(c),
         c => c,
     };
-    lattice != other
-        && lattice.chars().count() == other.chars().count()
-        && lattice
-            .chars()
-            .map(hiragana)
-            .eq(other.chars().map(hiragana))
+    lattice != other && lattice.chars().map(hiragana).eq(other.chars().map(hiragana))
 }
 
 /// Readings shorter than this, in characters, rarely hold more than one
@@ -650,18 +982,24 @@ const SHORT_READING_CHARS: usize = 16;
 
 /// Whether `generated` writes kanji where it departs from `best`.
 fn changes_kanji(best: &str, generated: &str) -> bool {
-    let a: Vec<char> = best.chars().collect();
-    let b: Vec<char> = generated.chars().collect();
-    let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
-    let suffix = a[prefix..]
-        .iter()
-        .rev()
-        .zip(b[prefix..].iter().rev())
+    let prefix_bytes: usize = best
+        .chars()
+        .zip(generated.chars())
         .take_while(|(x, y)| x == y)
-        .count();
-    b[prefix..b.len() - suffix]
-        .iter()
-        .any(|&c| matches!(c, '一'..='鿿' | '々'))
+        .map(|(x, _)| x.len_utf8())
+        .sum();
+    let best_rest = &best[prefix_bytes..];
+    let gen_rest = &generated[prefix_bytes..];
+    let suffix_bytes: usize = best_rest
+        .chars()
+        .rev()
+        .zip(gen_rest.chars().rev())
+        .take_while(|(x, y)| x == y)
+        .map(|(x, _)| x.len_utf8())
+        .sum();
+    gen_rest[..gen_rest.len() - suffix_bytes]
+        .chars()
+        .any(|c| matches!(c, '一'..='鿿' | '々'))
 }
 
 fn is_protected_word(w: &sweet_engine::Word) -> bool {
@@ -754,7 +1092,16 @@ impl sweet_engine::Reranker for ZenzReranker {
         }
         let prompt = Zenz::prompt(reading, left_context);
         let surfaces: Vec<String> = eligible.iter().map(|&i| cands[i].surface()).collect();
-        let scores = self.zenz.score_candidates(&prompt, &surfaces, true);
+        let reading_chars = reading.chars().count();
+        let check_greedy = (self.generate_min_chars..=self.generate_max_chars)
+            .contains(&reading_chars)
+            && !reading
+                .bytes()
+                .any(|b| b.is_ascii_alphabetic() || b.is_ascii_digit())
+            && repeated.is_none();
+        let scores = self
+            .zenz
+            .score_candidates_opt(&prompt, &surfaces, true, check_greedy);
         if sweet_engine::cancel::is_cancelled() {
             return None;
         }
@@ -775,13 +1122,15 @@ impl sweet_engine::Reranker for ZenzReranker {
             None if mid_sentence => (2.7, self.mix.min(0.20)),
             None => (2.7, self.mix),
         };
-        let rank = |i: usize| {
-            let candidate = &cands[eligible[i]];
-            scores[i]
-                - effective_mix * candidate.cost as f32 / 500.0
-                - repetition_weight * repetitions(candidate) as f32
-        };
-        let best = (0..eligible.len()).max_by(|&a, &b| rank(a).total_cmp(&rank(b)))?;
+        let ranks: Vec<f32> = (0..eligible.len())
+            .map(|i| {
+                let candidate = &cands[eligible[i]];
+                scores[i]
+                    - effective_mix * candidate.cost as f32 / 500.0
+                    - repetition_weight * repetitions(candidate) as f32
+            })
+            .collect();
+        let best = (0..eligible.len()).max_by(|&a, &b| ranks[a].total_cmp(&ranks[b]))?;
         // When continuing mid-sentence, the lattice cannot see `left_context`,
         // so let zenz break ties without requiring an extra override margin.
         let mut effective_override = if mid_sentence {
@@ -795,7 +1144,7 @@ impl sweet_engine::Reranker for ZenzReranker {
         if best != 0 && respells(&surfaces[0], &surfaces[best]) {
             effective_override += self.script_margin;
         }
-        if best != 0 && rank(best) < rank(0) + effective_override {
+        if best != 0 && ranks[best] < ranks[0] + effective_override {
             return Some(eligible[0]);
         }
         Some(eligible[best])
@@ -840,10 +1189,38 @@ impl sweet_engine::Reranker for ZenzReranker {
         if prompt_ids.is_empty() {
             return None;
         }
+        let generate_margin = if reading_chars >= LONG_READING_CHARS {
+            self.generate_margin_long
+        } else {
+            self.generate_margin
+        };
+        let min_margin = generate_margin.min(self.generate_spelled_margin);
         let draft_ids = self.zenz.tokenizer.encode(&normalize(&best_surface));
-        let (raw_ids, raw_score, decoded) = self
-            .zenz
-            .decode_with_draft_tokens_scored(&prompt_ids, max_tokens, &draft_ids);
+        // If `choose()` just proved that the model's exact greedy output for
+        // this prompt is one of the scored candidates, reuse that result and
+        // its exact score directly without running any generation forward pass.
+        let (cached_gm, cached_draft_score) =
+            self.zenz
+                .cached_greedy_and_draft(&prompt_ids, &draft_ids, max_tokens);
+        let (raw_ids, raw_score, draft_score, decoded) = if let Some((gm_ids, gm_score)) = cached_gm
+        {
+            let decoded = self.zenz.tokenizer.decode(&gm_ids);
+            (gm_ids, Some(gm_score), cached_draft_score, decoded)
+        } else {
+            let (raw_ids, raw_score, ds, pruned, decoded) =
+                self.zenz.decode_with_draft_tokens_scored(
+                    &prompt_ids,
+                    max_tokens,
+                    &draft_ids,
+                    cached_draft_score,
+                    Some(min_margin),
+                    Some(reading_chars + 2),
+                );
+            if pruned {
+                return None;
+            }
+            (raw_ids, raw_score, ds.or(cached_draft_score), decoded)
+        };
         let generated = unify_digit_width(decoded.trim());
         if sweet_engine::cancel::is_cancelled() {
             return None;
@@ -870,18 +1247,23 @@ impl sweet_engine::Reranker for ZenzReranker {
         let (best_score, generated_score) = if generated_ids == raw_ids
             && let Some(gen_score) = raw_score
         {
-            let scores = self.zenz.score_tokens(prompt_ids, &[draft_ids], false);
-            if sweet_engine::cancel::is_cancelled() {
-                return None;
-            }
-            let [best_score] = scores.as_slice() else {
-                return None;
+            let best_score = if let Some(ds) = draft_score {
+                ds
+            } else {
+                let scores = self.zenz.score_tokens(prompt_ids, &[draft_ids], false, false);
+                if sweet_engine::cancel::is_cancelled() {
+                    return None;
+                }
+                let [best_score] = scores.as_slice() else {
+                    return None;
+                };
+                *best_score
             };
-            (*best_score, gen_score)
+            (best_score, gen_score)
         } else {
             let scores = self
                 .zenz
-                .score_tokens(prompt_ids, &[draft_ids, generated_ids], true);
+                .score_tokens(prompt_ids, &[draft_ids, generated_ids], true, false);
             if sweet_engine::cancel::is_cancelled() {
                 return None;
             }
@@ -892,16 +1274,6 @@ impl sweet_engine::Reranker for ZenzReranker {
         };
         let (best_score, generated_score) = (&best_score, &generated_score);
         // Skip the lattice search if neither margin could accept this score.
-        // Long readings have several ambiguous spans and rarely a dictionary
-        // candidate that spells the intended sentence, so a model generation is
-        // worth accepting on weaker evidence; short readings keep the stronger
-        // margin that protects correct dictionary words.
-        let generate_margin = if reading_chars >= LONG_READING_CHARS {
-            self.generate_margin_long
-        } else {
-            self.generate_margin
-        };
-        let min_margin = generate_margin.min(self.generate_spelled_margin);
         if *generated_score <= *best_score + min_margin {
             return None;
         }

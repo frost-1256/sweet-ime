@@ -340,16 +340,47 @@ pub fn emoji_candidates(reading: &str) -> Vec<String> {
 
 const EMOJI_SHORTCODES: &str = include_str!("emoji_shortcodes.tsv");
 
-fn shortcode_table() -> &'static std::collections::HashMap<&'static str, &'static str> {
-    static TABLE: std::sync::OnceLock<std::collections::HashMap<&'static str, &'static str>> =
-        std::sync::OnceLock::new();
-    TABLE.get_or_init(|| {
-        EMOJI_SHORTCODES
-            .lines()
-            .filter(|l| !l.starts_with('#'))
-            .filter_map(|l| l.split_once('\t'))
-            .collect()
-    })
+/// Binary-searches `EMOJI_SHORTCODES` (sorted by shortcode name) directly in
+/// `.rodata`, avoiding a ~200 KB per-process `HashMap` heap allocation.
+fn lookup_shortcode(name: &str) -> Option<&'static str> {
+    let bytes = EMOJI_SHORTCODES.as_bytes();
+    let len = bytes.len();
+    let mut lo = 0usize;
+    let mut hi = len;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        // Move to the start of the line containing `mid`.
+        let mut line_start = mid;
+        while line_start > lo && bytes[line_start - 1] != b'\n' {
+            line_start -= 1;
+        }
+        // Skip comment or empty lines (comments only appear at the top of the file).
+        let mut line_end = line_start;
+        while line_end < len && bytes[line_end] != b'\n' {
+            line_end += 1;
+        }
+        let next_line = (line_end + 1).min(len);
+        let line = EMOJI_SHORTCODES[line_start..line_end].trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') {
+            lo = next_line;
+            continue;
+        }
+        let Some((key, val)) = line.split_once('\t') else {
+            lo = next_line;
+            continue;
+        };
+        match key.cmp(name) {
+            std::cmp::Ordering::Equal => return Some(val),
+            std::cmp::Ordering::Less => lo = next_line,
+            std::cmp::Ordering::Greater => {
+                if line_start == lo {
+                    return None;
+                }
+                hi = line_start;
+            }
+        }
+    }
+    None
 }
 
 /// Whether `c` can be part of an emoji shortcode name (`hugging_face`, `+1`).
@@ -360,7 +391,7 @@ pub fn is_shortcode_char(c: char) -> bool {
 /// The emoji for a whole shortcode reading (`:hugging_face:` -> 🤗).
 pub fn emoji_shortcode(reading: &str) -> Option<&'static str> {
     let name = reading.strip_prefix(':')?.strip_suffix(':')?;
-    shortcode_table().get(name).copied()
+    lookup_shortcode(name)
 }
 
 /// Finds the shortcodes in `text`: the closed `:name:` spans (start, end)

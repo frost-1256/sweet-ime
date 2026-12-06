@@ -3,8 +3,9 @@
 use std::sync::Mutex;
 
 use crate::kernels::{
-    GROUP, Q8Matrix, QuantizedRows, apply_rope_interleaved_f32, attention_row_f32,
-    attention_row_gqa_f32, log_normalizer_f32, matmul_q8_prequantized,
+    GROUP, Q8Matrix, QuantizedRows, apply_rope_interleaved_f32, argmax_with_max_f32,
+    attention_row_f32, attention_row_gqa_f32, log_normalizer_f32, log_sum_exp_with_max_f32,
+    matmul_q8_prequantized, matmul_q8_prequantized_blocks,
 };
 
 mod gguf;
@@ -47,6 +48,13 @@ impl ForwardScratch {
             self.anc_data.clear();
             self.anc_data.shrink_to(4096);
         }
+        let anc_cap = if e == 0 { 0 } else { 256 };
+        if self.anc_ranges.capacity() > anc_cap {
+            self.anc_ranges.clear();
+            self.anc_ranges.shrink_to(anc_cap);
+        }
+        let score_cap = if e == 0 { 0 } else { 512 };
+        trim_buf(&mut self.scores, score_cap);
     }
 }
 
@@ -289,6 +297,63 @@ impl Model {
         }
     }
 
+    /// Releases the f32 weight matrices from an owned parameter store after
+    /// INT8 quantization, keeping only the embeddings, LayerNorm parameters,
+    /// and biases needed at inference time. Does nothing for memory-mapped
+    /// stores.
+    pub(crate) fn compact_owned(&mut self) {
+        let Store::Owned(old) = &self.store else {
+            return;
+        };
+        let total = self.wte.len()
+            + self.wpe.len()
+            + self.lnf_w.len()
+            + self.lnf_b.len()
+            + self
+                .layers
+                .iter()
+                .map(|l| {
+                    l.ln1_w.len()
+                        + l.ln1_b.len()
+                        + l.attn_b.len()
+                        + l.proj_b.len()
+                        + l.ln2_w.len()
+                        + l.ln2_b.len()
+                        + l.fc_b.len()
+                        + l.fc2_b.len()
+                })
+                .sum::<usize>();
+        if total >= old.len() {
+            return;
+        }
+        let mut compact = Vec::with_capacity(total);
+        let mut take = |r: &mut R| {
+            let start = compact.len();
+            compact.extend_from_slice(&old[r.clone()]);
+            *r = start..compact.len();
+        };
+        take(&mut self.wte);
+        self.wte_t = 0..0;
+        take(&mut self.wpe);
+        for l in &mut self.layers {
+            take(&mut l.ln1_w);
+            take(&mut l.ln1_b);
+            l.attn_w = 0..0;
+            take(&mut l.attn_b);
+            l.proj_w = 0..0;
+            take(&mut l.proj_b);
+            take(&mut l.ln2_w);
+            take(&mut l.ln2_b);
+            l.fc_w = 0..0;
+            take(&mut l.fc_b);
+            l.fc2_w = 0..0;
+            take(&mut l.fc2_b);
+        }
+        take(&mut self.lnf_w);
+        take(&mut self.lnf_b);
+        self.store = Store::Owned(compact);
+    }
+
     pub fn new_cache(&self) -> KvCache {
         KvCache { k: vec![Vec::new(); self.cfg.n_layer], v: vec![Vec::new(); self.cfg.n_layer], len: 0 }
     }
@@ -308,13 +373,24 @@ impl Model {
         consume: impl FnOnce(&[f32]) -> T + Send,
     ) -> T {
         let from = if want_all { 0 } else { tokens.len().saturating_sub(1) };
+        self.forward_with_from(tokens, cache, from, consume)
+    }
+
+    /// Like [`Self::forward_with`], computing logits only from `logits_from` on.
+    pub(crate) fn forward_with_from<T: Send>(
+        &self,
+        tokens: &[u32],
+        cache: &mut KvCache,
+        logits_from: usize,
+        consume: impl FnOnce(&[f32]) -> T + Send,
+    ) -> T {
         if crate::kernels::pool().current_thread_index().is_some() {
-            self.forward_impl(tokens, None, cache, tokens.len(), from, consume)
+            self.forward_impl(tokens, None, cache, tokens.len(), logits_from, consume)
         } else {
             let cancel = sweet_engine::cancel::current();
             crate::kernels::pool().install(|| {
                 in_pool_with(cancel, || {
-                    self.forward_impl(tokens, None, cache, tokens.len(), from, consume)
+                    self.forward_impl(tokens, None, cache, tokens.len(), logits_from, consume)
                 })
             })
         }
@@ -469,15 +545,63 @@ impl Model {
                     break;
                 }
                 let l = self.view(d, lr);
-                if is_llama {
+                // All rows supply keys and values. In the final layer, only
+                // the rows whose logits are requested need queries, attention
+                // output, and the feed-forward network.
+                let start = if li + 1 == self.layers.len() {
+                    t - rows
+                } else {
+                    0
+                };
+                let active = t - start;
+                if start > 0 && e.is_multiple_of(16) && qkv_dim.is_multiple_of(16) {
+                    let q_blocks = e / 16;
+                    let total_blocks = qkv_dim / 16;
+                    let attn_bias = (!is_llama).then_some(l.attn_b);
+                    if is_llama {
+                        act.quantize_rms_norm(&x[..start * e], l.ln1_w, eps, start, e);
+                    } else {
+                        act.quantize_layer_norm(&x[..start * e], l.ln1_w, l.ln1_b, eps, start, e);
+                    }
+                    matmul_q8_prequantized_blocks(
+                        act,
+                        &ql.attn_w,
+                        attn_bias,
+                        &mut qkv[..start * qkv_dim],
+                        start,
+                        q_blocks,
+                        total_blocks,
+                        false,
+                    );
+                    if is_llama {
+                        act.quantize_rms_norm(&x[start * e..], l.ln1_w, eps, active, e);
+                    } else {
+                        act.quantize_layer_norm(&x[start * e..], l.ln1_w, l.ln1_b, eps, active, e);
+                    }
+                    matmul_q8_prequantized(
+                        act,
+                        &ql.attn_w,
+                        attn_bias,
+                        &mut qkv[start * qkv_dim..],
+                        active,
+                        false,
+                    );
+                } else if is_llama {
                     act.quantize_rms_norm(x, l.ln1_w, eps, t, e);
                     matmul_q8_prequantized(act, &ql.attn_w, None, qkv, t, false);
+                } else {
+                    act.quantize_layer_norm(x, l.ln1_w, l.ln1_b, eps, t, e);
+                    matmul_q8_prequantized(act, &ql.attn_w, Some(l.attn_b), qkv, t, false);
+                }
+                if is_llama {
                     for i in 0..t {
                         let (as_, ae) = anc_ranges[i];
                         let pos = past + (ae - as_) - 1;
                         let row = &mut qkv[i * qkv_dim..(i + 1) * qkv_dim];
                         let (q_slice, kv_slice) = row.split_at_mut(e);
-                        apply_rope_interleaved_f32(q_slice, nh, hd, rope_dim, pos, rope_theta);
+                        if i >= start {
+                            apply_rope_interleaved_f32(q_slice, nh, hd, rope_dim, pos, rope_theta);
+                        }
                         apply_rope_interleaved_f32(
                             &mut kv_slice[..kv_dim],
                             nkv,
@@ -487,19 +611,7 @@ impl Model {
                             rope_theta,
                         );
                     }
-                } else {
-                    act.quantize_layer_norm(x, l.ln1_w, l.ln1_b, eps, t, e);
-                    matmul_q8_prequantized(act, &ql.attn_w, Some(l.attn_b), qkv, t, false);
                 }
-                // All rows supply keys and values. In the final layer, only
-                // the rows whose logits are requested need attention output
-                // and the feed-forward network.
-                let start = if li + 1 == self.layers.len() {
-                    t - rows
-                } else {
-                    0
-                };
-                let active = t - start;
                 let att = &mut att[..active * e];
                 {
                     let kc = &cache.k[li];
@@ -541,7 +653,7 @@ impl Model {
                             );
                         }
                     };
-                    if active >= 16 {
+                    if active >= 8 && active * max_ctx >= 256 {
                         use rayon::prelude::*;
                         if max_ctx <= 256 {
                             att.par_chunks_exact_mut(e)
@@ -658,18 +770,15 @@ pub(crate) fn log_normalizer(logits: &[f32]) -> (f32, f32) {
 }
 
 pub fn argmax(logits: &[f32]) -> usize {
-    let Some(&first) = logits.first() else {
-        return 0;
-    };
-    let mut best = 0;
-    let mut best_val = first;
-    for (i, &v) in logits.iter().enumerate().skip(1) {
-        if v > best_val {
-            best = i;
-            best_val = v;
-        }
-    }
-    best
+    argmax_with_max_f32(logits).0
+}
+
+pub(crate) fn argmax_with_max(logits: &[f32]) -> (usize, f32) {
+    argmax_with_max_f32(logits)
+}
+
+pub(crate) fn log_prob_at_max(logits: &[f32], max_val: f32) -> f32 {
+    -log_sum_exp_with_max_f32(logits, max_val)
 }
 
 #[cfg(test)]

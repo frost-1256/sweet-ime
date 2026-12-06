@@ -4,7 +4,7 @@
 //!
 //! Line format: `reading \t surface \t lid \t rid \t count \t last_used_unix`
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -25,7 +25,11 @@ pub struct Learned {
 #[derive(Default)]
 pub struct UserHistory {
     entries: BTreeMap<String, Vec<Learned>>,
+    /// Total number of `Learned` items across all readings.
+    total_entries: usize,
     max_reading_len: usize,
+    /// Maximum byte length of any learned reading starting with each first char.
+    max_len_by_first: HashMap<char, usize>,
     path: Option<PathBuf>,
     mtime: Option<SystemTime>,
     /// The file exists but could not be read, so it must not be saved over.
@@ -39,19 +43,17 @@ pub struct UserHistory {
 
 /// A history line: `reading \t surface \t lid \t rid \t count \t last`.
 fn parse_line(line: &str) -> Option<(&str, Learned)> {
-    let f: Vec<&str> = line.splitn(6, '\t').collect();
-    if f.len() < 6 {
-        return None;
-    }
-    let (Ok(lid), Ok(rid), Ok(count), Ok(last)) =
-        (f[2].parse(), f[3].parse(), f[4].parse(), f[5].parse())
-    else {
-        return None;
-    };
+    let mut f = line.splitn(6, '\t');
+    let reading = f.next()?;
+    let surface = f.next()?;
+    let lid = f.next()?.parse().ok()?;
+    let rid = f.next()?.parse().ok()?;
+    let count = f.next()?.parse().ok()?;
+    let last = f.next()?.parse().ok()?;
     Some((
-        f[0],
+        reading,
         Learned {
-            surface: f[1].to_string(),
+            surface: surface.to_string(),
             lid,
             rid,
             count,
@@ -85,7 +87,23 @@ impl UserHistory {
     }
 
     pub fn len(&self) -> usize {
-        self.entries.values().map(Vec::len).sum()
+        self.total_entries
+    }
+
+    fn rebuild_stats(&mut self) {
+        self.total_entries = 0;
+        self.max_reading_len = 0;
+        self.max_len_by_first.clear();
+        for (reading, v) in &mut self.entries {
+            v.shrink_to_fit();
+            self.total_entries += v.len();
+            self.max_reading_len = self.max_reading_len.max(reading.len());
+            if let Some(first) = reading.chars().next() {
+                let entry = self.max_len_by_first.entry(first).or_insert(0);
+                *entry = (*entry).max(reading.len());
+            }
+        }
+        self.max_len_by_first.shrink_to_fit();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -136,7 +154,9 @@ impl UserHistory {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 if self.mtime.take().is_some() || self.unreadable {
                     self.entries.clear();
+                    self.total_entries = 0;
                     self.max_reading_len = 0;
+                    self.max_len_by_first.clear();
                     self.unreadable = false;
                 }
                 return;
@@ -155,7 +175,9 @@ impl UserHistory {
             // if it had already been gone when metadata ran.
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 self.entries.clear();
+                self.total_entries = 0;
                 self.max_reading_len = 0;
+                self.max_len_by_first.clear();
                 self.mtime = None;
                 self.unreadable = false;
                 return;
@@ -166,16 +188,18 @@ impl UserHistory {
             }
         };
         self.entries.clear();
+        self.total_entries = 0;
         self.max_reading_len = 0;
+        self.max_len_by_first.clear();
         for (reading, e) in text.lines().filter_map(parse_line) {
             let v = self.entries.entry(reading.to_string()).or_default();
             v.retain(|x| x.surface != e.surface);
             v.push(e);
-            self.max_reading_len = self.max_reading_len.max(reading.len());
         }
         for v in self.entries.values_mut() {
             v.sort_by(|a, b| b.last.cmp(&a.last));
         }
+        self.rebuild_stats();
         self.evict();
         self.unreadable = false;
         self.mtime = mtime;
@@ -223,12 +247,19 @@ impl UserHistory {
 
     fn insert(&mut self, reading: &str, e: Learned) {
         self.max_reading_len = self.max_reading_len.max(reading.len());
+        if let Some(first) = reading.chars().next() {
+            let entry = self.max_len_by_first.entry(first).or_insert(0);
+            *entry = (*entry).max(reading.len());
+        }
         let v = self.entries.entry(reading.to_string()).or_default();
+        let before = v.len();
         v.retain(|x| x.surface != e.surface);
         // Newest first; on equal timestamps the just-inserted entry wins
         // because the sort is stable.
         v.insert(0, e);
         v.sort_by(|a, b| b.last.cmp(&a.last));
+        v.shrink_to_fit();
+        self.total_entries = self.total_entries + v.len() - before;
     }
 
     /// Records that the user chose `surface` for `reading`.
@@ -266,9 +297,13 @@ impl UserHistory {
     pub fn forget(&mut self, reading: &str, surface: &str) {
         self.reload_if_changed();
         if let Some(v) = self.entries.get_mut(reading) {
+            let before = v.len();
             v.retain(|x| x.surface != surface);
+            self.total_entries -= before - v.len();
             if v.is_empty() {
                 self.entries.remove(reading);
+            } else {
+                v.shrink_to_fit();
             }
             let _ = self.save();
         }
@@ -288,25 +323,25 @@ impl UserHistory {
         self.entries.retain(|_, v| !v.is_empty());
         // Entries with the same timestamp all survive the cutoff above; trim
         // whole readings until the count fits.
-        let mut n = self.len();
-        if n <= MAX_ENTRIES {
-            return;
-        }
-        let mut keys: Vec<(u64, String)> = self
-            .entries
-            .iter()
-            .map(|(reading, v)| (v.first().map_or(0, |e| e.last), reading.clone()))
-            .collect();
-        keys.sort_unstable();
-        for (_, reading) in keys {
-            if n <= MAX_ENTRIES {
-                break;
+        let mut n: usize = self.entries.values().map(Vec::len).sum();
+        if n > MAX_ENTRIES {
+            let mut keys: Vec<(u64, String)> = self
+                .entries
+                .iter()
+                .map(|(reading, v)| (v.first().map_or(0, |e| e.last), reading.clone()))
+                .collect();
+            keys.sort_unstable();
+            for (_, reading) in keys {
+                if n <= MAX_ENTRIES {
+                    break;
+                }
+                if let Some(v) = self.entries.get(&reading) {
+                    n -= v.len();
+                    self.entries.remove(&reading);
+                }
             }
-            if let Some(v) = self.entries.get(&reading) {
-                n -= v.len();
-                self.entries.remove(&reading);
-            }
         }
+        self.rebuild_stats();
     }
 
     fn save(&mut self) -> io::Result<()> {
@@ -319,7 +354,7 @@ impl UserHistory {
                 "the learning history could not be read",
             ));
         }
-        let mut text = String::new();
+        let mut text = String::with_capacity(self.total_entries * 48);
         for (reading, v) in &self.entries {
             for e in v {
                 writeln!(
@@ -363,6 +398,7 @@ impl UserHistory {
             v.retain(|e| e.last < cutoff);
         }
         self.entries.retain(|_, v| !v.is_empty());
+        self.rebuild_stats();
         let removed = before - self.len();
         if removed > 0 {
             self.save()?;
@@ -389,7 +425,9 @@ impl UserHistory {
             self.mtime = Self::file_mtime(path);
         }
         self.entries.clear();
+        self.total_entries = 0;
         self.max_reading_len = 0;
+        self.max_len_by_first.clear();
         self.unreadable = false;
         Ok(())
     }
@@ -419,9 +457,15 @@ impl UserHistory {
         if self.entries.is_empty() {
             return;
         }
+        let Some(first) = text.chars().next() else {
+            return;
+        };
+        let Some(&max_len) = self.max_len_by_first.get(&first) else {
+            return;
+        };
         for (i, c) in text.char_indices() {
             let end = i + c.len_utf8();
-            if end > self.max_reading_len {
+            if end > max_len {
                 break;
             }
             if let Some(v) = self.entries.get(&text[..end]) {

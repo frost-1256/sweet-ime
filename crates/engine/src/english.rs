@@ -381,30 +381,61 @@ fn marked_spellings() -> &'static [(String, &'static str)] {
     })
 }
 
+fn marked_spellings_split() -> (&'static [(String, &'static str)], &'static [(String, &'static str)]) {
+    static SPLIT: OnceLock<(Vec<(String, &'static str)>, Vec<(String, &'static str)>)> =
+        OnceLock::new();
+    let (non_ascii, ascii) = SPLIT.get_or_init(|| {
+        let mut non_ascii = Vec::new();
+        let mut ascii = Vec::new();
+        for (reading, spelling) in marked_spellings() {
+            if reading
+                .bytes()
+                .any(|b| b.is_ascii_alphanumeric() || b.is_ascii_punctuation())
+            {
+                ascii.push((reading.clone(), *spelling));
+            } else {
+                non_ascii.push((reading.clone(), *spelling));
+            }
+        }
+        (non_ascii, ascii)
+    });
+    (non_ascii, ascii)
+}
+
 pub(crate) fn marked_spelling_matches(
     text: &str,
 ) -> impl Iterator<Item = (usize, usize, &'static str)> {
-    let marked = text
+    let has_ascii_mark = text
         .bytes()
-        .any(|b| b.is_ascii_digit() || b.is_ascii_punctuation())
-        || text.contains(['。', '．', 'ー', '・']);
-    let spellings = if marked { marked_spellings() } else { &[] };
+        .any(|b| b.is_ascii_digit() || b.is_ascii_punctuation());
+    let has_jp_mark = text.contains(['。', '．', 'ー', '・']);
+    if !has_ascii_mark && !has_jp_mark {
+        return Vec::new().into_iter();
+    }
+    let has_ascii = has_ascii_mark || text.bytes().any(|b| b.is_ascii_alphanumeric());
     // The readings use 、 and 。; offsets into `text` stay the same.
     let canonical = romaji::canonical_punctuation(text);
-    let matches: Vec<_> = spellings
-        .iter()
-        .flat_map(|(reading, spelling)| {
-            let text = &*canonical;
-            text.match_indices(reading.as_str())
-                .filter_map(move |(start, _)| {
-                    let end = start + reading.len();
-                    let in_identifier = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
-                    (!text[..start].ends_with(in_identifier)
-                        && !text[end..].starts_with(in_identifier))
-                    .then_some((start, end, *spelling))
-                })
-        })
-        .collect();
+    let (non_ascii, ascii) = marked_spellings_split();
+    let slices: [&[(String, &'static str)]; 2] = if has_ascii {
+        [non_ascii, ascii]
+    } else {
+        [non_ascii, &[]]
+    };
+    let mut matches = Vec::new();
+    let text = &*canonical;
+    let in_identifier = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+    for slice in slices {
+        for (reading, spelling) in slice {
+            for (start, _) in text.match_indices(reading.as_str()) {
+                let end = start + reading.len();
+                if !text[..start].ends_with(in_identifier)
+                    && !text[end..].starts_with(in_identifier)
+                {
+                    matches.push((start, end, *spelling));
+                }
+            }
+        }
+    }
     matches.into_iter()
 }
 

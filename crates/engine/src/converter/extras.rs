@@ -930,6 +930,15 @@ impl Converter {
         if h.is_empty() {
             return;
         }
+        // Lock the user dictionary at most once per conversion instead of on
+        // every learned prefix hit.
+        let user_dict = (!self.private_mode()).then(|| self.user_dict());
+        let is_abbr = |reading: &str, surface: &str| {
+            user_dict.as_ref().is_some_and(|u| {
+                u.lookup(reading)
+                    .any(|w| w.surface == surface && crate::user_dict::is_abbreviation(&w.pos))
+            })
+        };
         let pos_count = self.dict.pos_count();
         let current_pos = |id: u16| {
             if usize::from(id) < pos_count {
@@ -959,7 +968,7 @@ impl Converter {
             for &(l, e) in hits.iter() {
                 // An abbreviation picked from a candidate list is learned
                 // like any word, but must stay out of longer conversions.
-                if self.is_abbreviation(&text[pos..pos + l], &e.surface) {
+                if is_abbr(&text[pos..pos + l], &e.surface) {
                     continue;
                 }
                 let bonus = if l < longest {
