@@ -2761,6 +2761,7 @@ fn lattice_collocation_rules_pick_natural_homophones() {
         ("せいさんきのう", "生産機能"),
         ("かんじょうをはらう", "勘定を払う"),
         ("きょうかいにいく", "教会に行く"),
+        ("とかい", "都会"),
     ] {
         let got = c.convert_best(reading, &[], "")[0].surface();
         assert_eq!(got, want, "{reading}");
