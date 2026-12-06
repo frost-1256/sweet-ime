@@ -494,14 +494,25 @@ fn download(asset: &Asset, dest: &Path, manifest: Option<&Manifest>) -> Result<P
 }
 
 /// Starts the downloaded installer in update mode. It asks for administrator
-/// rights itself.
+/// rights itself. The read-only lock stays held until the setup exits: the
+/// elevated run reads the file after the prompt, so a process that can write
+/// the folder must not replace it between verification and that read.
 #[cfg(windows)]
-fn launch(installer: &Path) -> Result<(), String> {
-    std::process::Command::new(installer)
+fn launch(installer: &Path, lock: std::fs::File, expected: &str) -> Result<(), String> {
+    let mut child = std::process::Command::new(installer)
         .arg("--update")
+        .arg("--expected-sha256")
+        .arg(expected)
         .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("インストーラーを起動できません: {e}"))
+        .map_err(|e| format!("インストーラーを起動できません: {e}"))?;
+    std::thread::Builder::new()
+        .name("sweet-ime-update-lock".into())
+        .spawn(move || {
+            let _lock = lock;
+            let _ = child.wait();
+        })
+        .map_err(|e| format!("インストーラーを起動できません: {e}"))?;
+    Ok(())
 }
 
 /// Creates the private folder that receives a downloaded archive. The
@@ -1221,21 +1232,25 @@ impl Updater {
             Event::Downloaded(Err(e)) => State::Failed(e),
             #[cfg(windows)]
             Event::Downloaded(Ok((path, manifest))) => {
-                // Keep a read-only share lock (`FILE_SHARE_READ`) on the
-                // verified installer while `launch` spawns it so another
-                // process cannot swap or delete the file in the window between
-                // verification and `CreateProcess`.
-                let locked = match &self.state {
+                // The hash comes from the signed release manifest. The
+                // installer checks it again after the prompt, through the
+                // handle opened at its start, so a process that can still
+                // write the file cannot change what gets installed. The lock
+                // stays held until the setup exits.
+                let result = match &self.state {
                     State::Downloading(r) => r
                         .installer
                         .as_ref()
                         .ok_or_else(|| "このリリースにはインストーラーがありません".to_string())
                         .and_then(|asset| {
-                            verify_and_lock_windows_asset(asset, &path, manifest.as_ref())
+                            let want = expected_hash(asset, manifest.as_ref())?;
+                            let lock =
+                                verify_and_lock_windows_asset(asset, &path, manifest.as_ref())?;
+                            launch(&path, lock, &want)
                         }),
                     _ => Err("ダウンロード状態が不正です".into()),
                 };
-                match locked.and_then(|_lock| launch(&path)) {
+                match result {
                     Ok(()) => State::Launched,
                     Err(e) => State::Failed(e),
                 }

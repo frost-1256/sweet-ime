@@ -68,6 +68,23 @@ impl Options {
     }
 }
 
+/// The arguments for the elevated run. `--log <path>` is dropped: the path
+/// was chosen before the administrator prompt, and an elevated write must not
+/// follow it. The unelevated process keeps its own log.
+pub fn elevated_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        if args[i].eq_ignore_ascii_case("--log") {
+            i += 2;
+            continue;
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    out
+}
+
 /// Joins arguments into one command line that `CommandLineToArgvW` (and
 /// Rust's `std::env::args`) splits back into the same arguments.
 pub fn command_line(args: &[String]) -> String {
@@ -144,6 +161,18 @@ mod tests {
     fn log_without_a_path_is_ignored() {
         assert_eq!(Options::parse(&args(&["--log"])).log, None);
         assert_eq!(Options::parse(&args(&["--log", "--silent"])).log, None);
+    }
+
+    #[test]
+    fn elevated_arguments_drop_the_log_path() {
+        let got = elevated_args(&args(&[
+            "--silent",
+            "--log",
+            r"C:\Temp\winget log\setup.log",
+            "--update",
+        ]));
+        assert_eq!(got, args(&["--silent", "--update"]));
+        assert!(elevated_args(&args(&["--log"])).is_empty());
     }
 
     #[test]
