@@ -69,17 +69,19 @@ pub(crate) fn submit(
 
 fn curl() -> Command {
     #[cfg(windows)]
-    {
+    let mut command = {
         use std::os::windows::process::CommandExt;
         let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
         let mut command = Command::new(std::path::PathBuf::from(root).join("System32/curl.exe"));
         command.creation_flags(0x0800_0000);
         command
-    }
+    };
     #[cfg(target_os = "macos")]
-    return Command::new("/usr/bin/curl");
+    let mut command = Command::new("/usr/bin/curl");
     #[cfg(not(any(windows, target_os = "macos")))]
-    Command::new(option_env!("SWEET_IME_CURL").unwrap_or("curl"))
+    let mut command = Command::new(option_env!("SWEET_IME_CURL").unwrap_or("curl"));
+    crate::net::secure_curl(&mut command);
+    command
 }
 
 fn lookup(reading: &str) -> Option<Vec<String>> {

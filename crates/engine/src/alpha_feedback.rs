@@ -535,6 +535,7 @@ fn system_post(url: &str, body: &str) -> io::Result<()> {
             "/dev/null",
         )
     };
+    crate::net::secure_curl(&mut command);
     let mut child = command
         .args([
             "--disable",

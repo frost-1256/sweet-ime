@@ -191,7 +191,7 @@ fn system_command(name: &str) -> std::process::Command {
 
 fn curl() -> std::process::Command {
     #[cfg(windows)]
-    {
+    let mut command = {
         use std::os::windows::process::CommandExt;
         // The system copy, not whatever is first on the PATH.
         let root = std::env::var_os("SystemRoot")
@@ -200,11 +200,13 @@ fn curl() -> std::process::Command {
         let mut c = std::process::Command::new(root.join(r"System32\curl.exe"));
         c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         c
-    }
+    };
     #[cfg(target_os = "macos")]
-    return std::process::Command::new("/usr/bin/curl");
+    let mut command = std::process::Command::new("/usr/bin/curl");
     #[cfg(not(any(windows, target_os = "macos")))]
-    system_command("curl")
+    let mut command = system_command("curl");
+    sweet_engine::net::secure_curl(&mut command);
+    command
 }
 
 fn run(c: &mut std::process::Command) -> Result<Vec<u8>, String> {

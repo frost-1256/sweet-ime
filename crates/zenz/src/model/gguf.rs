@@ -6,13 +6,15 @@
 //! explicit error.
 
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 
 use super::weights::{checked_config, f16_to_f32, invalid, layer_from};
 use super::{Arch, Config, Model, R, Store};
 
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
+/// A model larger than this is refused before its bytes are allocated.
+const MAX_GGUF_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Maximum nesting depth accepted for metadata arrays.
 const MAX_META_DEPTH: u32 = 8;
 /// GGML supports at most four tensor dimensions.
@@ -453,8 +455,20 @@ impl Model {
     /// into `.swz`. Big-endian GGUF files are rejected.
     pub fn load_gguf(path: impl AsRef<Path>) -> io::Result<(Self, String, String)> {
         // Read an owned snapshot so concurrent writers cannot change the
-        // bytes while they are parsed.
-        let bytes = std::fs::read(path.as_ref())?;
+        // bytes while they are parsed. Check the size first so a sparse or
+        // enormous file cannot abort the process in the allocator.
+        let mut file = std::fs::File::open(path.as_ref())?;
+        let len = file.metadata()?.len();
+        if len > MAX_GGUF_BYTES {
+            return Err(invalid("GGUF model is too large"));
+        }
+        let len = usize::try_from(len).map_err(|_| invalid("GGUF model is too large"))?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(len)
+            .map_err(|_| invalid("GGUF model is too large"))?;
+        bytes.resize(len, 0);
+        file.read_exact(&mut bytes)?;
         Self::load_gguf_bytes(&bytes)
     }
 

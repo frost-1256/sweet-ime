@@ -26,6 +26,9 @@ pub const EXTERNAL_WORD_COST: i16 = 3500;
 /// File name extension of compiled lexicons.
 pub const EXTENSION: &str = "dict";
 
+/// The largest external dictionary this app opens (64 MiB).
+const MAX_LEXICON_BYTES: u64 = 64 * 1024 * 1024;
+
 /// An opened lexicon whose POS ids are mapped to the system dictionary.
 pub struct ExternalDictionary {
     name: String,
@@ -42,8 +45,27 @@ pub(crate) struct ExternalWord<'a> {
 }
 
 impl ExternalDictionary {
-    /// Opens the lexicon at `path` for `system`'s POS ids.
+    /// Opens the lexicon at `path` for `system`'s POS ids. A lexicon is a
+    /// downloaded or shared file: limit its size, reject panics from the
+    /// structure checks, and never let a malformed file crash a lookup.
     pub fn open(path: &Path, system: &Dictionary) -> io::Result<Self> {
+        let size = std::fs::metadata(path)?.len();
+        if size > MAX_LEXICON_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "external dictionary is too large",
+            ));
+        }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::open_inner(path, system)))
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "external dictionary is invalid",
+                )
+            })?
+    }
+
+    fn open_inner(path: &Path, system: &Dictionary) -> io::Result<Self> {
         let lexicon = Dictionary::open(path)?;
         if !lexicon.is_lexicon() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "not an external dictionary"));
