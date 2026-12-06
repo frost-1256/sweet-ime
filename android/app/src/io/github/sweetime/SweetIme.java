@@ -561,6 +561,14 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
 
     @Override
     public boolean onEvaluateFullscreenMode() {
+        // Tablets and other large screens keep the app visible in landscape,
+        // as Gboard and the AOSP keyboard do; only phones use the extract editor.
+        if (getResources().getConfiguration().smallestScreenWidthDp >= 600) return false;
+        // A field that asks for no extract editor would get a fullscreen
+        // window with nothing in it: the app is not resized, and the field
+        // stays behind the keys (Discord).
+        EditorInfo attr = getCurrentInputEditorInfo();
+        if (attr != null && (attr.imeOptions & EditorInfo.IME_FLAG_NO_EXTRACT_UI) != 0) return false;
         // The candidate row for a hardware keyboard, or the empty window
         // before it, must not open the landscape extract editor.
         return !hardwareCandidates && softKeysShown() && super.onEvaluateFullscreenMode();
