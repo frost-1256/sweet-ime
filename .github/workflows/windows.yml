@@ -20,6 +20,8 @@ env:
   MOZC_REF: 1527a4cd1217cec4611cd4bc8d46f8c66ea79e6a
   # Ed25519 public key for the signed SHA256SUMS; empty disables manifest checks.
   SWEET_IME_MANIFEST_PUBKEY: ${{ vars.SWEET_IME_MANIFEST_PUBKEY }}
+  # P-384 public key for the classical half of SHA256SUMS.
+  SWEET_IME_P384_PUBKEY: ${{ vars.SWEET_IME_P384_PUBKEY }}
   # ML-DSA-65 public key for the post-quantum half of SHA256SUMS.
   SWEET_IME_MLDSA_PUBKEY: ${{ vars.SWEET_IME_MLDSA_PUBKEY }}
 
@@ -678,6 +680,24 @@ jobs:
           cargo run --release --locked -p sweet-sign -- verify pub.mldsa manifest.mldsa-input manifest.mldsa-sig
           echo "ML-DSA signing key and public key match"
 
+      - name: Sign and verify a test checksum with P-384
+        env:
+          P384_SIGNING_KEY: ${{ secrets.SWEET_IME_P384_SIGNING_KEY }}
+          P384_PUBKEY: ${{ vars.SWEET_IME_P384_PUBKEY }}
+        run: |
+          set -euo pipefail
+          test -n "$P384_SIGNING_KEY" || { echo "::error::SWEET_IME_P384_SIGNING_KEY is not set"; exit 1; }
+          test -n "$P384_PUBKEY" || { echo "::error::SWEET_IME_P384_PUBKEY is not set"; exit 1; }
+          printf 'test\n' > manifest.p384-input
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          chmod 600 "$key"
+          printf '%s' "$P384_SIGNING_KEY" > "$key"
+          printf '%s' "$P384_PUBKEY" > pub.p384
+          cargo run --release --locked -p sweet-sign -- p384-sign "$key" manifest.p384-input manifest.p384-sig
+          cargo run --release --locked -p sweet-sign -- p384-verify pub.p384 manifest.p384-input manifest.p384-sig
+          echo "P-384 signing key and public key match"
+
   release:
     name: Publish GitHub Release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -706,13 +726,17 @@ jobs:
       - name: Require the release signing keys
         env:
           MANIFEST_PUBKEY: ${{ vars.SWEET_IME_MANIFEST_PUBKEY }}
+          P384_PUBKEY: ${{ vars.SWEET_IME_P384_PUBKEY }}
           MLDSA_PUBKEY: ${{ vars.SWEET_IME_MLDSA_PUBKEY }}
           SIGNING_KEY: ${{ secrets.SWEET_IME_SIGNING_KEY }}
+          P384_SIGNING_KEY: ${{ secrets.SWEET_IME_P384_SIGNING_KEY }}
           MLDSA_SIGNING_KEY: ${{ secrets.SWEET_IME_MLDSA_SIGNING_KEY }}
         run: |
           test -n "$MANIFEST_PUBKEY" || { echo "::error::SWEET_IME_MANIFEST_PUBKEY is not set"; exit 1; }
+          test -n "$P384_PUBKEY" || { echo "::error::SWEET_IME_P384_PUBKEY is not set"; exit 1; }
           test -n "$MLDSA_PUBKEY" || { echo "::error::SWEET_IME_MLDSA_PUBKEY is not set"; exit 1; }
           test -n "$SIGNING_KEY" || { echo "::error::SWEET_IME_SIGNING_KEY is not set"; exit 1; }
+          test -n "$P384_SIGNING_KEY" || { echo "::error::SWEET_IME_P384_SIGNING_KEY is not set"; exit 1; }
           test -n "$MLDSA_SIGNING_KEY" || { echo "::error::SWEET_IME_MLDSA_SIGNING_KEY is not set"; exit 1; }
 
       - name: Install Rust
@@ -775,6 +799,20 @@ jobs:
           printf '%s' "$MLDSA_SIGNING_KEY" > "$key"
           cargo run --release --locked -p sweet-sign -- sign "$key" out/SHA256SUMS out/SHA256SUMS.mldsa
 
+      - name: Sign the checksums with P-384
+        env:
+          P384_SIGNING_KEY: ${{ secrets.SWEET_IME_P384_SIGNING_KEY }}
+        run: |
+          if [ -z "$P384_SIGNING_KEY" ]; then
+            echo "::error::SWEET_IME_P384_SIGNING_KEY is not set"
+            exit 1
+          fi
+          key=$(mktemp)
+          chmod 600 "$key"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$P384_SIGNING_KEY" > "$key"
+          cargo run --release --locked -p sweet-sign -- p384-sign "$key" out/SHA256SUMS out/SHA256SUMS.p384
+
       # Record where and how each package was built, so users can check a
       # download with `gh attestation verify <file> --repo frost-1256/sweet-ime`.
       - name: Attest the build provenance of the release packages
@@ -789,6 +827,7 @@ jobs:
             out/SHA256SUMS
             out/SHA256SUMS.bundle
             out/SHA256SUMS.sig
+            out/SHA256SUMS.p384
             out/SHA256SUMS.mldsa
 
       - name: Attach the release packages
@@ -806,6 +845,7 @@ jobs:
             out/SHA256SUMS
             out/SHA256SUMS.bundle
             out/SHA256SUMS.sig
+            out/SHA256SUMS.p384
             out/SHA256SUMS.mldsa
           )
           tag_ref="refs/tags/$RELEASE_TAG"

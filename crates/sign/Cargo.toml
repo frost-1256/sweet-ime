@@ -8,3 +8,4 @@ description = "Hybrid release-manifest signatures for Sweet IME"
 [dependencies]
 base64 = "0.22"
 ml-dsa = "0.1.2"
+p384 = "0.14.0"
