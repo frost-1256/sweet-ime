@@ -1027,13 +1027,12 @@ impl sweet_engine::Reranker for ZenzReranker {
         // Longer readings can have several independent ambiguous spans.
         const LONG_READING_CHARS: usize = 16;
         const VERY_LONG_READING_CHARS: usize = 24;
-        if reading.chars().nth(VERY_LONG_READING_CHARS - 1).is_some() {
-            return self.n_very_long;
-        }
         if is_mid_sentence(left_context) {
             return self.n;
         }
-        if reading.chars().nth(LONG_READING_CHARS - 1).is_some() {
+        if reading.chars().nth(VERY_LONG_READING_CHARS - 1).is_some() {
+            self.n_very_long
+        } else if reading.chars().nth(LONG_READING_CHARS - 1).is_some() {
             self.n_without_context
         } else {
             self.n

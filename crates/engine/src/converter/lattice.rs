@@ -686,7 +686,12 @@ fn context_bonus(before: &str, reading: &str, after: &str, surface: &str) -> i32
             || before.ends_with("けいひを")
             || before.ends_with("りょうきんを")
             || before.ends_with("だいきんを")
-            || after.starts_with("き"))
+            || after == "き"
+            || after.starts_with("きを")
+            || after.starts_with("きで")
+            || after.starts_with("きに")
+            || after.starts_with("きが")
+            || after.starts_with("きは"))
     {
         2400
     } else if reading == "かんじょう"

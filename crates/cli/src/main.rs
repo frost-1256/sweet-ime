@@ -354,7 +354,11 @@ fn dump_lattice(conv: &Converter, path: Option<&str>) -> Result<()> {
             .collect();
         let chars = reading.chars().count();
         let has_context = !context.trim().is_empty();
-        let n = if has_context {
+        let mid_sentence = !context.trim_end().is_empty()
+            && !context
+                .trim_end()
+                .ends_with(['。', '．', '！', '？', '.', '!', '?']);
+        let n = if mid_sentence {
             8
         } else if chars >= 24 {
             20
@@ -364,10 +368,6 @@ fn dump_lattice(conv: &Converter, path: Option<&str>) -> Result<()> {
             8
         };
         let cost_window = if has_context { 3200 } else { 2000 };
-        let mid_sentence = !context.trim_end().is_empty()
-            && !context
-                .trim_end()
-                .ends_with(['。', '！', '？', '.', '!', '?']);
         // Match the reranker's settings, including the SWEET_* overrides.
         let env_f32 = |name: &str, default: f32| {
             std::env::var(name)
@@ -376,7 +376,13 @@ fn dump_lattice(conv: &Converter, path: Option<&str>) -> Result<()> {
                 .unwrap_or(default)
         };
         let mix = env_f32("SWEET_MIX", 0.70);
-        let effective_mix = if mid_sentence { mix.min(0.20) } else { mix };
+        let effective_mix = if mid_sentence {
+            mix.min(0.20)
+        } else if chars <= 3 {
+            mix.max(0.85)
+        } else {
+            mix
+        };
         let override_margin = if mid_sentence {
             0.0
         } else {
