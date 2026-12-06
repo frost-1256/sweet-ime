@@ -925,7 +925,7 @@ impl ZenzReranker {
             n_very_long: 20,
             mix,
             override_margin: 0.35,
-            script_margin: 1.0,
+            script_margin: 0.5,
             generate_min_chars: 10,
             generate_margin,
             generate_margin_long,

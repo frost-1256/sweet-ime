@@ -1400,17 +1400,64 @@ impl Converter {
                                 .is_some_and(|f| f.starts_with("動詞") || f.starts_with("形容詞")))
                 })
             };
-            // の joins a noun of two or more characters: 最悪の|事態, but
-            // not 叩きの|めす (召す), and 男の子 and 目の前 stay words.
+            let is_noun_or_adv_noun = |id: u16| {
+                self.dict.pos_class(id) == PosClass::Noun
+                    || self
+                        .dict
+                        .feature(id)
+                        .is_some_and(|f| f.starts_with("名詞,副詞可能"))
+            };
+            let is_adverbial_noun = |id: u16| {
+                self.dict
+                    .feature(id)
+                    .is_some_and(|f| f.starts_with("名詞,副詞可能"))
+            };
+            // の joins a noun of two or more characters (最悪の|事態, 会議の|時間),
+            // or a one-character temporal noun after a multi-character noun
+            // (明日の|朝, 今日の|夜), while keeping lexicalized compounds such
+            // as 男の子, 目の前, 世の中, and 叩きのめす whole.
             let no_before_noun = segs.windows(2).all(|pair| {
                 pair[0].words.last().is_none_or(|w| w.surface != "の")
                     || pair[1].words.first().is_some_and(|w| {
-                        self.dict.pos_class(w.lid) == PosClass::Noun
-                            && w.surface.chars().nth(1).is_some()
+                        if !is_noun_or_adv_noun(w.lid) {
+                            return false;
+                        }
+                        if w.surface.chars().nth(1).is_some() {
+                            return true;
+                        }
+                        let head_multi = pair[0].words.len() >= 2
+                            && pair[0].words[pair[0].words.len() - 2]
+                                .surface
+                                .chars()
+                                .nth(1)
+                                .is_some();
+                        head_multi
+                            && (is_adverbial_noun(w.lid)
+                                || matches!(w.surface.as_str(), "春" | "夏" | "秋" | "冬"))
+                            && !matches!(
+                                w.surface.as_str(),
+                                "前" | "後" | "中" | "上" | "下" | "内" | "外" | "間"
+                            )
                     })
             });
-            if segs.len() >= 2
-                && segs[..segs.len() - 1].iter().all(ends_in_particle)
+            let starts_with_predicate = |s: &Segment| {
+                s.words.first().is_some_and(|w| {
+                    self.dict.pos_class(w.lid) == PosClass::Content
+                        && self
+                            .dict
+                            .feature(w.lid)
+                            .is_some_and(|f| f.starts_with("動詞") || f.starts_with("形容詞"))
+                })
+            };
+            // Every boundary before the last segment is either after a particle
+            // (虫を|退治, 会議の|時間) or a clause boundary before a verb/adjective
+            // in a multi-segment phrase (他に|案|ある).
+            let valid_boundaries = segs.len() >= 2
+                && ends_in_particle(&segs[0])
+                && segs.windows(2).all(|pair| {
+                    ends_in_particle(&pair[0]) || starts_with_predicate(&pair[1])
+                });
+            if valid_boundaries
                 && segs[1..].iter().all(starts_with_word)
                 && no_before_noun
             {
@@ -1517,7 +1564,7 @@ impl Converter {
 
     /// Group words into bunsetsu. If `boundaries` is non-empty the segments
     /// are exactly the given spans.
-    fn segment(&self, mut words: Vec<Word>, boundaries: &[usize]) -> Vec<Segment> {
+    pub(super) fn segment(&self, mut words: Vec<Word>, boundaries: &[usize]) -> Vec<Segment> {
         ascii_hyphens(&mut words);
         let mut segs: Vec<Segment> = Vec::new();
         let mut prev_class = PosClass::Boundary;
@@ -1527,16 +1574,53 @@ impl Converter {
         let fixed_until = boundaries.iter().copied().max().unwrap_or(0);
         let katakana_char = |c: char| matches!(c, 'ァ'..='ヺ' | 'ー');
         let mut prev_ends_katakana = false;
+        let mut prev_is_sahen = false;
         for w in words {
+            let feature = self.dict.feature(w.lid).unwrap_or("");
             let mut class = self.dict.pos_class(w.lid);
             // の and ん before です (申し訳ないのですが) attach like particles.
-            if matches!(w.surface.as_str(), "の" | "ん")
-                && self
-                    .dict
-                    .feature(w.lid)
-                    .is_some_and(|f| f.starts_with("名詞,非自立"))
-            {
+            if matches!(w.surface.as_str(), "の" | "ん") && feature.starts_with("名詞,非自立") {
                 class = PosClass::Functional;
+            }
+            // Kana-only na-adjective stems (あと, だめ, すき, らく) do not form
+            // compound nouns with a following noun (あと|サイズ, not あとサイズ).
+            if class == PosClass::Noun
+                && feature.starts_with("名詞,形容動詞語幹")
+                && !kanji_or_katakana(&w.surface)
+            {
+                class = PosClass::Content;
+            }
+            // Compound-noun tails tagged as adverbial nouns (開館時間, 提出期限)
+            // attach to the preceding noun while staying separate at clause start.
+            let is_compound_adv_noun = prev_class == PosClass::Noun
+                && feature.starts_with("名詞,副詞可能")
+                && matches!(
+                    w.surface.as_str(),
+                    "時間"
+                        | "期間"
+                        | "時期"
+                        | "日時"
+                        | "時刻"
+                        | "日程"
+                        | "期限"
+                        | "当日"
+                        | "翌日"
+                        | "前日"
+                        | "以前"
+                        | "以降"
+                        | "以内"
+                        | "以上"
+                        | "以下"
+                        | "全体"
+                        | "一部"
+                        | "前後"
+                        | "左右"
+                        | "上下"
+                        | "程度"
+                        | "次第"
+                );
+            if is_compound_adv_noun {
+                class = PosClass::Noun;
             }
             // A katakana word read as one-character pieces (テ, ー, ブ, ル)
             // stays one word; whole katakana words (ビール, ワーイ) do not join.
@@ -1559,13 +1643,31 @@ impl Converter {
                             w.surface.as_str(),
                             "し" | "す" | "する" | "すれ" | "しろ" | "せよ" | "さ" | "せ"
                         );
-                        prev_class != PosClass::Prefix && !(is_suru && prev_class == PosClass::Noun)
+                        let is_dekiru = prev_is_sahen
+                            && matches!(
+                                w.surface.as_str(),
+                                "でき"
+                                    | "できる"
+                                    | "できれ"
+                                    | "できろ"
+                                    | "できよ"
+                                    | "出来"
+                                    | "出来る"
+                                    | "出来れ"
+                                    | "出来ろ"
+                                    | "出来よ"
+                            )
+                            && feature.starts_with("動詞,自立");
+                        prev_class != PosClass::Prefix
+                            && !(is_suru && prev_class == PosClass::Noun)
+                            && !is_dekiru
                     }
                     PosClass::Prefix | PosClass::Boundary => true,
                 }
             };
             pos += w.reading.len();
             prev_class = class;
+            prev_is_sahen = feature.starts_with("名詞,サ変接続");
             prev_ends_katakana = w.surface.chars().next_back().is_some_and(katakana_char);
             if start_new || segs.is_empty() {
                 segs.push(Segment {

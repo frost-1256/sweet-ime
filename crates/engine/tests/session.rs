@@ -2713,6 +2713,21 @@ fn space_conversion_splits_dictionary_phrases_into_bunsetsu() {
         ("あいてをたたきのめす", "相手を|叩きのめす"),
         ("ごはんをたべながらテレビをみる", "ご飯を|食べながら|テレビを|見る"),
         ("そうじきをかける", "掃除機を|かける"),
+        // の-phrases before adverbial/seasonal nouns split while lexicalized
+        // compounds stay whole.
+        ("かいぎのじかんがへんこうになりました", "会議の|時間が|変更に|なりました"),
+        ("あしたのあさまでにしりょうをまとめておきます", "明日の|朝までに|資料を|まとめておきます"),
+        ("きょうのよるにあおう", "今日の|夜に|会おう"),
+        ("ことしのなつはあつい", "今年の|夏は|暑い"),
+        ("おとこのこがはしる", "男の子が|走る"),
+        // Compound-noun tails tagged as adverbial nouns stay joined to the
+        // preceding noun, and sahen nouns join with potential できる.
+        ("ぎゃらりーのかいかんじかん", "ギャラリーの|開館時間"),
+        ("せいかくにへんかんできる", "正確に|変換できる"),
+        ("あたらしいともだちできるかな", "新しい|友達|できるかな"),
+        ("あんぜんたいさくをする", "安全対策を|する"),
+        // Multi-segment dictionary phrases with a clause boundary split cleanly.
+        ("ほかにあんある", "他に|案|ある"),
     ] {
         let mut s = plain();
         type_str(&mut s, &c, reading);

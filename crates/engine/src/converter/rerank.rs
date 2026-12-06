@@ -103,15 +103,15 @@ const RERANK_CROSSOVER: usize = 2;
 
 /// Combines two candidates that each differ from `base` in disjoint byte
 /// regions by taking `a`'s words in `ra`, `b`'s words in `rb`, and `base`'s
-/// words everywhere else. Returns the combined surface if the spans align on
+/// words everywhere else. Returns the combined words if the spans align on
 /// word boundaries.
-fn crossover_surface(
+fn crossover_words(
     base: &Conversion,
     a: &Conversion,
     ra: (usize, usize),
     b: &Conversion,
     rb: (usize, usize),
-) -> Option<String> {
+) -> Option<Vec<Word>> {
     let (first_c, first_r, second_c, second_r) = if ra.1 <= rb.0 {
         (a, ra, b, rb)
     } else if rb.1 <= ra.0 {
@@ -119,11 +119,10 @@ fn crossover_surface(
     } else {
         return None;
     };
-    let slice_surface = |c: &Conversion, from: usize, to: usize| -> Option<String> {
+    let slice_words = |c: &Conversion, from: usize, to: usize, out: &mut Vec<Word>| -> bool {
         if from == to {
-            return Some(String::new());
+            return true;
         }
-        let mut out = String::new();
         let mut pos = from;
         for (start, end, word) in spans(c) {
             if end <= from {
@@ -133,29 +132,38 @@ fn crossover_surface(
                 break;
             }
             if start != pos || end > to {
-                return None;
+                return false;
             }
-            out.push_str(&word.surface);
+            out.push(word.clone());
             pos = end;
         }
-        (pos == to).then_some(out)
+        pos == to
     };
     let total_len: usize = spans(base).last().map_or(0, |(_, end, _)| end);
-    let mut s = slice_surface(base, 0, first_r.0)?;
-    s.push_str(&slice_surface(first_c, first_r.0, first_r.1)?);
-    s.push_str(&slice_surface(base, first_r.1, second_r.0)?);
-    s.push_str(&slice_surface(second_c, second_r.0, second_r.1)?);
-    s.push_str(&slice_surface(base, second_r.1, total_len)?);
-    Some(s)
+    let mut words = Vec::new();
+    if !slice_words(base, 0, first_r.0, &mut words)
+        || !slice_words(first_c, first_r.0, first_r.1, &mut words)
+        || !slice_words(base, first_r.1, second_r.0, &mut words)
+        || !slice_words(second_c, second_r.0, second_r.1, &mut words)
+        || !slice_words(base, second_r.1, total_len, &mut words)
+    {
+        return None;
+    }
+    Some(words)
 }
 
 /// The reranker's candidates from the cost-ordered `pool`: the `n` best,
 /// then up to [`RERANK_EXTRA`] cheapest alternatives that differ from the
 /// best in a part of the reading none of those does, plus up to
-/// [`RERANK_CROSSOVER`] pool candidates that combine two disjoint single-region
+/// [`RERANK_CROSSOVER`] candidates that combine two disjoint single-region
 /// alternatives (so multi-ambiguity sentences like 講座/口座 + 解説/開設 don't
-/// drop the joint fix).
-fn diverse(pool: &[Conversion], n: usize) -> Vec<Conversion> {
+/// drop the joint fix even when the combined path falls outside the N-best pool).
+fn diverse(
+    conv: &Converter,
+    pool: &[Conversion],
+    n: usize,
+    boundaries: &[usize],
+) -> Vec<Conversion> {
     if pool.len() <= n {
         return pool.to_vec();
     }
@@ -189,7 +197,10 @@ fn diverse(pool: &[Conversion], n: usize) -> Vec<Conversion> {
             picked.push(i);
         }
     }
-    // Look for pool candidates that combine two disjoint single-region changes.
+    let mut out: Vec<Conversion> = picked.iter().map(|&i| pool[i].clone()).collect();
+    // Combine two disjoint single-region changes: prefer the exact pool entry
+    // when present, otherwise synthesize the combined path directly so long
+    // sentences with multiple ambiguities don't lose the joint fix.
     let mut added_crossovers = 0;
     'outer: for i in 0..region_sources.len() {
         for j in (i + 1)..region_sources.len() {
@@ -198,10 +209,11 @@ fn diverse(pool: &[Conversion], n: usize) -> Vec<Conversion> {
             }
             let (ia, ra) = region_sources[i];
             let (ib, rb) = region_sources[j];
-            let Some(target) = crossover_surface(&pool[0], &pool[ia], ra, &pool[ib], rb) else {
+            let Some(words) = crossover_words(&pool[0], &pool[ia], ra, &pool[ib], rb) else {
                 continue;
             };
-            if picked.iter().any(|&idx| has_surface(&pool[idx], &target)) {
+            let target: String = words.iter().map(|w| w.surface.as_str()).collect();
+            if out.iter().any(|c| has_surface(c, &target)) {
                 continue;
             }
             if let Some(found) = pool
@@ -216,11 +228,30 @@ fn diverse(pool: &[Conversion], n: usize) -> Vec<Conversion> {
                 .map(|(idx, _)| idx)
             {
                 picked.push(found);
+                out.push(pool[found].clone());
                 added_crossovers += 1;
+            } else {
+                let mut cost = 0i32;
+                let mut prev_rid = 0u16;
+                for w in &words {
+                    cost = cost
+                        .saturating_add(conv.dict.connection(prev_rid, w.lid))
+                        .saturating_add(w.cost);
+                    prev_rid = w.rid;
+                }
+                cost = cost.saturating_add(conv.dict.connection(prev_rid, 0));
+                let segments = conv.segment(words, boundaries);
+                let synthesized = Conversion { segments, cost };
+                if keeps_personal_words(&synthesized, &personal)
+                    && !out.iter().any(|c| has_surface(c, &target))
+                {
+                    out.push(synthesized);
+                    added_crossovers += 1;
+                }
             }
         }
     }
-    picked.into_iter().map(|i| pool[i].clone()).collect()
+    out
 }
 
 fn homophone_pool(
@@ -340,7 +371,7 @@ impl Converter {
                 .as_ref()
                 .is_some_and(|r| r.repeated_homophones());
             let pool = self.convert_pool(text, boundaries, normal, expand);
-            let mut candidates = diverse(&pool[..normal.min(pool.len())], n);
+            let mut candidates = diverse(self, &pool[..normal.min(pool.len())], n, boundaries);
             if expand
                 && let Some((reading, count)) =
                     pool.first().and_then(Conversion::repeated_kanji_reading)
@@ -875,6 +906,27 @@ mod tests {
             "the fixture must spell a family name followed by a given name"
         );
         assert!(!conv.adds_lone_given_name(&full, &other));
+    }
+
+    #[test]
+    fn diverse_synthesizes_crossover_when_combined_path_is_outside_pool() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/system.dict");
+        let Ok(dict) = crate::Dictionary::open(path) else {
+            return;
+        };
+        let conv = Converter::new(dict);
+        let reading = "こうざをかいせつした";
+        let base = conv.spell(reading, "講座を解説した").unwrap();
+        let fix_a = conv.spell(reading, "口座を解説した").unwrap();
+        let fix_b = conv.spell(reading, "講座を開設した").unwrap();
+        // Pool omits the joint fix "口座を開設した", yet diverse() must synthesize it.
+        let pool = vec![base, fix_a, fix_b];
+        let picked = diverse(&conv, &pool, 2, &[]);
+        assert!(
+            picked.iter().any(|c| c.surface() == "口座を開設した"),
+            "expected synthesized crossover in {:?}",
+            picked.iter().map(Conversion::surface).collect::<Vec<_>>()
+        );
     }
 }
 
