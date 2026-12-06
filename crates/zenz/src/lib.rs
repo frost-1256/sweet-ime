@@ -1125,6 +1125,9 @@ impl sweet_engine::Reranker for ZenzReranker {
             // lattice is blind to it while zenz sees it directly, so let zenz
             // carry more weight.
             None if mid_sentence => (2.7, self.mix.min(0.20)),
+            // Very short standalone readings (1-3 kana) carry little context,
+            // so lean slightly more on dictionary frequency.
+            None if reading_chars <= 3 => (2.7, self.mix.max(0.85)),
             None => (2.7, self.mix),
         };
         let ranks: Vec<f32> = (0..eligible.len())

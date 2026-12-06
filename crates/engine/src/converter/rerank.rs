@@ -152,9 +152,14 @@ fn crossover_words(
     Some(words)
 }
 
-/// The reranker's candidates from the cost-ordered `pool`: the `n` best,
-/// then up to [`RERANK_EXTRA`] cheapest alternatives that differ from the
-/// best in a part of the reading none of those does, plus up to
+/// Maximum number of alternatives for the same byte span placed in the primary
+/// `n` reranker slots before deferring to other regions. When a reading has
+/// only one ambiguous span, deferred candidates still fill the remaining slots.
+const MAX_PER_REGION: usize = 4;
+
+/// The reranker's candidates from the cost-ordered `pool`: up to `n` best
+/// candidates without letting one ambiguous span monopolize all slots, then up
+/// to [`RERANK_EXTRA`] cheapest alternatives for uncovered regions, plus up to
 /// [`RERANK_CROSSOVER`] candidates that combine two disjoint single-region
 /// alternatives (so multi-ambiguity sentences like 講座/口座 + 解説/開設 don't
 /// drop the joint fix even when the combined path falls outside the N-best pool).
@@ -176,24 +181,54 @@ fn diverse(
         let first = diff.next()?;
         Some((first.0, diff.last().unwrap_or(first).1))
     };
-    // Only alternatives the model can use should occupy a region.
-    let mut region_sources: Vec<(usize, (usize, usize))> = pool[1..n]
-        .iter()
-        .enumerate()
-        .filter(|(_, candidate)| keeps_personal_words(candidate, &personal))
-        .filter_map(|(idx, candidate)| Some((idx + 1, region(candidate)?)))
-        .collect();
     let (extra_limit, crossover_limit) = if n >= 16 {
         (RERANK_EXTRA * 2, RERANK_CROSSOVER * 2)
     } else {
         (RERANK_EXTRA, RERANK_CROSSOVER)
     };
-    let mut picked: Vec<usize> = (0..n).collect();
-    for (i, c) in pool.iter().enumerate().skip(n) {
+    // Fill the primary `n` slots in cost order, deferring candidates beyond
+    // `MAX_PER_REGION` for the same span so a single high-fanout homophone
+    // cannot crowd out alternatives in another clause.
+    let mut picked: Vec<usize> = Vec::with_capacity(n + extra_limit);
+    picked.push(0);
+    let mut deferred: Vec<usize> = Vec::new();
+    let mut region_counts: Vec<((usize, usize), usize)> = Vec::new();
+    let mut region_sources: Vec<(usize, (usize, usize))> = Vec::new();
+    for (i, c) in pool.iter().enumerate().skip(1) {
+        if picked.len() >= n {
+            break;
+        }
+        let r = keeps_personal_words(c, &personal).then(|| region(c)).flatten();
+        if let Some(span) = r {
+            if let Some((_, count)) = region_counts.iter_mut().find(|(s, _)| *s == span) {
+                if *count >= MAX_PER_REGION {
+                    deferred.push(i);
+                    continue;
+                }
+                *count += 1;
+            } else {
+                region_counts.push((span, 1));
+            }
+            region_sources.push((i, span));
+        }
+        picked.push(i);
+    }
+    for i in deferred {
+        if picked.len() >= n {
+            break;
+        }
+        if keeps_personal_words(&pool[i], &personal)
+            && let Some(span) = region(&pool[i])
+        {
+            region_sources.push((i, span));
+        }
+        picked.push(i);
+    }
+    for (i, c) in pool.iter().enumerate().skip(1) {
         if picked.len() >= n + extra_limit {
             break;
         }
-        if !keeps_personal_words(c, &personal) {
+        if picked.contains(&i) || !keeps_personal_words(c, &personal) {
             continue;
         }
         let Some(r) = region(c) else { continue };
@@ -224,7 +259,7 @@ fn diverse(
             if let Some(found) = pool
                 .iter()
                 .enumerate()
-                .skip(n)
+                .skip(1)
                 .find(|(idx, c)| {
                     !picked.contains(idx)
                         && keeps_personal_words(c, &personal)
@@ -931,6 +966,40 @@ mod tests {
             picked.iter().any(|c| c.surface() == "口座を開設した"),
             "expected synthesized crossover in {:?}",
             picked.iter().map(Conversion::surface).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn diverse_prevents_one_region_from_monopolizing_primary_slots() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/system.dict");
+        let Ok(dict) = crate::Dictionary::open(path) else {
+            return;
+        };
+        let conv = Converter::new(dict);
+        let reading = "こうせいをかいせつする";
+        let base = conv.spell(reading, "構成を解説する").unwrap();
+        // 5 alternatives all changing the first word, followed by 2 changing the second word.
+        let mut pool = vec![base];
+        for s in [
+            "校正を解説する",
+            "更生を解説する",
+            "厚生を解説する",
+            "公正を解説する",
+            "攻勢を解説する",
+            "構成を開設する",
+            "構成を回折する",
+        ] {
+            if let Some(c) = conv.spell(reading, s) {
+                pool.push(c);
+            }
+        }
+        // With n=6, MAX_PER_REGION=4 defers the 5th first-word variant so the
+        // second-word alternative enters the primary slots.
+        let picked = diverse(&conv, &pool, 6, &[]);
+        assert!(
+            picked[..6].iter().any(|c| c.surface() == "構成を開設する"),
+            "expected second-region candidate in primary slots: {:?}",
+            picked[..6].iter().map(Conversion::surface).collect::<Vec<_>>()
         );
     }
 }
