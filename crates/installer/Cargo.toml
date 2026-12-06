@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 sweet-ui = { path = "../ui" }
 miniz_oxide = "0.9"
+sha2 = "0.11.1"
 
 [dependencies.windows]
 version = "0.62"

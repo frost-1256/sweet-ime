@@ -149,7 +149,11 @@ fn tensor_range(value: &serde_json::Value) -> Option<R> {
     let [start, end] = value.as_array()?.as_slice() else {
         return None;
     };
-    Some(usize::try_from(start.as_u64()?).ok()?..usize::try_from(end.as_u64()?).ok()?)
+    let start = usize::try_from(start.as_u64()?).ok()?;
+    let end = usize::try_from(end.as_u64()?).ok()?;
+    // A reversed range has len() == 0, which would pass a zero-sized tensor
+    // check and then panic when the range is sliced.
+    (start <= end).then_some(start..end)
 }
 
 fn load_tensors(path: &Path) -> io::Result<HashMap<String, (Vec<usize>, Vec<f32>)>> {
@@ -583,6 +587,12 @@ mod tests {
             eos_token_id: None,
         };
         assert!(super::checked_config(&cfg).is_err());
+    }
+
+    #[test]
+    fn rejects_reversed_tensor_ranges() {
+        assert!(super::tensor_range(&serde_json::json!([100, 50])).is_none());
+        assert_eq!(super::tensor_range(&serde_json::json!([0, 10])), Some(0..10));
     }
 
     #[test]

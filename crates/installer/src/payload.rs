@@ -12,6 +12,9 @@
 
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+use sha2::{Digest, Sha256};
 
 const PAYLOAD_MAGIC: &[u8; 8] = b"SWPAY001";
 const FOOTER_MAGIC: &[u8; 8] = b"SWSETUP1";
@@ -23,6 +26,125 @@ pub struct Entry {
 
 fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
+}
+
+/// This program's file, opened once in `main` and kept for the life of the
+/// process. `relaunch_elevated` starts another copy of this exe after a UAC
+/// prompt, and the elevated copy reads its payload through this handle rather
+/// than a path that another process could replace meanwhile. The handle is
+/// opened with `FILE_SHARE_READ` only, so writes, deletes and renames fail
+/// while it is held.
+static SELF: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
+
+/// The bytes read by [`verify`], used by every later read so a writer cannot
+/// change the file between the checksum check and the payload parse.
+static VERIFIED: OnceLock<Vec<u8>> = OnceLock::new();
+
+fn open_self_file() -> io::Result<std::fs::File> {
+    let path = std::env::current_exe()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x1;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::File::open(path)
+    }
+}
+
+/// Opens this program once and keeps the handle. Call first thing in `main`,
+/// before arguments are handled: every later payload read then uses the same
+/// file even if the path is replaced.
+pub fn lock_self() -> io::Result<()> {
+    if SELF.get().is_some() {
+        return Ok(());
+    }
+    let _ = SELF.set(Mutex::new(Some(open_self_file()?)));
+    Ok(())
+}
+
+/// Releases the handle from [`lock_self`]. The uninstaller runs from the
+/// folder it deletes, and Windows refuses to rename `uninstall.exe` while
+/// this handle is open. Call it once the payload is verified and no further
+/// self reads are needed; later payload reads then fail instead of reopening
+/// the path.
+pub fn unlock_self() {
+    if let Some(file) = SELF.get() {
+        *file.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// Runs `f` on this program's file, positioned at the start. Falls back to a
+/// fresh open when `lock_self` was not called (tests and tools).
+fn with_self<T>(f: impl FnOnce(&mut std::fs::File) -> io::Result<T>) -> io::Result<T> {
+    match SELF.get() {
+        Some(file) => {
+            let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
+            let file = file
+                .as_mut()
+                .ok_or_else(|| io::Error::other("the setup file was released"))?;
+            file.seek(SeekFrom::Start(0))?;
+            f(file)
+        }
+        None => {
+            let mut file = open_self_file()?;
+            f(&mut file)
+        }
+    }
+}
+
+/// Reads this program once and checks its whole-file SHA-256 against
+/// `expected` (lowercase or uppercase hex), as the settings app passes from
+/// the signed release manifest. The bytes are kept for later reads, so a
+/// process that can still write the file cannot change what we install after
+/// the check.
+pub fn verify(expected: Option<&str>) -> io::Result<()> {
+    let bytes = with_self(|f| {
+        let mut bytes = Vec::new();
+        f.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })?;
+    if let Some(want) = expected {
+        let want = want.trim();
+        let hex = hex_sha256(&bytes);
+        if hex.len() != want.len() || !hex.eq_ignore_ascii_case(want) {
+            return Err(invalid("installer checksum mismatch"));
+        }
+    }
+    let _ = VERIFIED.set(bytes);
+    Ok(())
+}
+
+fn self_bytes() -> io::Result<Vec<u8>> {
+    with_self_bytes(|bytes| Ok(bytes.to_vec()))
+}
+
+/// Runs `f` on the verified bytes without copying the whole image. The
+/// installer builds are large, and `has_payload` is called on every repaint.
+fn with_self_bytes<T>(f: impl FnOnce(&[u8]) -> io::Result<T>) -> io::Result<T> {
+    match VERIFIED.get() {
+        Some(bytes) => f(bytes),
+        None => with_self(|file| {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            f(&bytes)
+        }),
+    }
+}
+
+fn hex_sha256(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
@@ -72,44 +194,36 @@ pub fn bundle(dir: &Path, out: &Path) -> io::Result<()> {
     w.flush()
 }
 
-/// (offset, length) of the payload in this exe, if bundled.
-fn locate(f: &mut std::fs::File) -> io::Result<Option<(u64, u64)>> {
-    let len = f.seek(SeekFrom::End(0))?;
+/// (offset, length) of the payload in this exe's bytes, if bundled.
+fn locate_bytes(bytes: &[u8]) -> io::Result<Option<(usize, usize)>> {
+    let len = bytes.len();
     if len < 16 {
         return Ok(None);
     }
-    f.seek(SeekFrom::End(-16))?;
-    let mut tail = [0u8; 16];
-    f.read_exact(&mut tail)?;
+    let tail = &bytes[len - 16..];
     if &tail[8..] != FOOTER_MAGIC {
         return Ok(None);
     }
     let plen = u64::from_le_bytes(tail[..8].try_into().unwrap());
-    let start = len
+    let start = (len as u64)
         .checked_sub(16 + plen)
         .ok_or_else(|| invalid("payload length"))?;
-    Ok(Some((start, plen)))
+    Ok(Some((start as usize, plen as usize)))
 }
 
 /// This exe's bytes without any payload.
 pub fn plain_exe() -> io::Result<Vec<u8>> {
-    let mut f = std::fs::File::open(std::env::current_exe()?)?;
-    let end = match locate(&mut f)? {
+    let bytes = self_bytes()?;
+    let end = match locate_bytes(&bytes)? {
         Some((start, _)) => start,
-        None => f.seek(SeekFrom::End(0))?,
+        None => bytes.len(),
     };
-    let mut buf = vec![0u8; end as usize];
-    f.seek(SeekFrom::Start(0))?;
-    f.read_exact(&mut buf)?;
-    Ok(buf)
+    Ok(bytes[..end].to_vec())
 }
 
 /// Whether this exe carries files to install.
 pub fn has_payload() -> bool {
-    std::env::current_exe()
-        .and_then(std::fs::File::open)
-        .and_then(|mut f| locate(&mut f))
-        .is_ok_and(|p| p.is_some())
+    with_self_bytes(|bytes| Ok(locate_bytes(bytes)?.is_some())).unwrap_or(false)
 }
 
 /// A payload name must be a plain relative path: no absolute paths, `..`,
@@ -138,39 +252,41 @@ fn take<'a>(data: &'a [u8], pos: &mut usize, n: usize) -> io::Result<&'a [u8]> {
 
 /// Reads and decompresses the payload.
 pub fn read() -> io::Result<Vec<Entry>> {
-    let mut f = std::fs::File::open(std::env::current_exe()?)?;
-    let (start, len) = locate(&mut f)?.ok_or_else(|| invalid("no payload"))?;
-    let mut p = vec![0u8; len as usize];
-    f.seek(SeekFrom::Start(start))?;
-    f.read_exact(&mut p)?;
-    if p.len() < 12 || &p[..8] != PAYLOAD_MAGIC {
-        return Err(invalid("bad payload"));
-    }
-    let count = u32::from_le_bytes(p[8..12].try_into().unwrap()) as usize;
-    // Each entry needs at least 18 bytes (name length, size, compressed
-    // length, and the name/data themselves). Reject a count that cannot fit
-    // before reserving memory for it.
-    if count > (p.len() - 12) / 18 {
-        return Err(invalid("bad payload entry count"));
-    }
-    let mut pos = 12;
-    let mut out = Vec::new();
-    out.try_reserve(count)
-        .map_err(|_| invalid("payload entry count too large"))?;
-    for _ in 0..count {
-        let nlen = u16::from_le_bytes(take(&p, &mut pos, 2)?.try_into().unwrap()) as usize;
-        let name = String::from_utf8(take(&p, &mut pos, nlen)?.to_vec())
-            .map_err(|_| invalid("name"))?;
-        let size = u64::from_le_bytes(take(&p, &mut pos, 8)?.try_into().unwrap()) as usize;
-        let clen = u64::from_le_bytes(take(&p, &mut pos, 8)?.try_into().unwrap()) as usize;
-        let data = miniz_oxide::inflate::decompress_to_vec_with_limit(take(&p, &mut pos, clen)?, size)
-            .map_err(|_| invalid("corrupt file data"))?;
-        if data.len() != size || !valid_name(&name) {
-            return Err(invalid("corrupt payload entry"));
+    with_self_bytes(|bytes| {
+        let (start, len) = locate_bytes(bytes)?.ok_or_else(|| invalid("no payload"))?;
+        let p = bytes
+            .get(start..start + len)
+            .ok_or_else(|| invalid("truncated payload"))?;
+        if p.len() < 12 || &p[..8] != PAYLOAD_MAGIC {
+            return Err(invalid("bad payload"));
         }
-        out.push(Entry { name, data });
-    }
-    Ok(out)
+        let count = u32::from_le_bytes(p[8..12].try_into().unwrap()) as usize;
+        // Each entry needs at least 18 bytes (name length, size, compressed
+        // length, and the name/data themselves). Reject a count that cannot fit
+        // before reserving memory for it.
+        if count > (p.len() - 12) / 18 {
+            return Err(invalid("bad payload entry count"));
+        }
+        let mut pos = 12;
+        let mut out = Vec::new();
+        out.try_reserve(count)
+            .map_err(|_| invalid("payload entry count too large"))?;
+        for _ in 0..count {
+            let nlen = u16::from_le_bytes(take(p, &mut pos, 2)?.try_into().unwrap()) as usize;
+            let name = String::from_utf8(take(p, &mut pos, nlen)?.to_vec())
+                .map_err(|_| invalid("name"))?;
+            let size = u64::from_le_bytes(take(p, &mut pos, 8)?.try_into().unwrap()) as usize;
+            let clen = u64::from_le_bytes(take(p, &mut pos, 8)?.try_into().unwrap()) as usize;
+            let data =
+                miniz_oxide::inflate::decompress_to_vec_with_limit(take(p, &mut pos, clen)?, size)
+                    .map_err(|_| invalid("corrupt file data"))?;
+            if data.len() != size || !valid_name(&name) {
+                return Err(invalid("corrupt payload entry"));
+            }
+            out.push(Entry { name, data });
+        }
+        Ok(out)
+    })
 }
 
 #[cfg(test)]
@@ -196,5 +312,14 @@ mod tests {
         let mut pos = 0;
         assert_eq!(take(&data, &mut pos, 2).unwrap(), &[0, 0]);
         assert_eq!(pos, 2);
+    }
+
+    #[test]
+    fn locks_this_exe_for_reading() {
+        lock_self().unwrap();
+        assert!(!plain_exe().unwrap().is_empty());
+        // The test binary has no payload, but the read goes through the same
+        // locked handle.
+        assert!(read().is_err());
     }
 }

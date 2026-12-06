@@ -12,6 +12,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Maximum number of remembered entries (least recently used are dropped).
 const MAX_ENTRIES: usize = 20_000;
+/// Maximum entries remembered for one reading. A crafted history file can
+/// otherwise make loading quadratic.
+const MAX_PER_READING: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Learned {
@@ -192,12 +195,15 @@ impl UserHistory {
         self.max_reading_len = 0;
         self.max_len_by_first.clear();
         for (reading, e) in text.lines().filter_map(parse_line) {
-            let v = self.entries.entry(reading.to_string()).or_default();
-            v.retain(|x| x.surface != e.surface);
-            v.push(e);
+            self.entries.entry(reading.to_string()).or_default().push(e);
         }
         for v in self.entries.values_mut() {
+            // Sort once per reading, then keep the newest 64. Retaining on
+            // every line was quadratic for a crafted file with one reading.
             v.sort_by(|a, b| b.last.cmp(&a.last));
+            v.dedup_by(|a, b| a.surface == b.surface);
+            v.truncate(MAX_PER_READING);
+            v.shrink_to_fit();
         }
         self.rebuild_stats();
         self.evict();
@@ -258,8 +264,8 @@ impl UserHistory {
         // because the sort is stable.
         v.insert(0, e);
         v.sort_by(|a, b| b.last.cmp(&a.last));
-        v.shrink_to_fit();
-        self.total_entries = self.total_entries + v.len() - before;
+        v.truncate(MAX_PER_READING);
+        self.total_entries = self.total_entries.saturating_sub(before) + v.len();
     }
 
     /// Records that the user chose `surface` for `reading`.
@@ -501,6 +507,30 @@ mod tests {
         });
         assert_eq!(seen.len(), 2);
         assert!(seen.iter().all(|(l, _)| *l == "きしゃ".len()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn caps_the_history_for_one_reading() {
+        let mut h = UserHistory::new();
+        for i in 0..(MAX_PER_READING + 20) {
+            h.learn("よみ", &format!("語{i}"), 0, 0);
+        }
+        assert_eq!(h.all().len(), MAX_PER_READING);
+    }
+
+    #[test]
+    fn loading_caps_one_reading_without_scanning_per_line() {
+        let dir = std::env::temp_dir().join(format!("sweet-ime-cap-load-{}", std::process::id()));
+        let path = dir.join("history.tsv");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut text = String::new();
+        for i in 0..100 {
+            text.push_str(&format!("よみ\t語{i}\t0\t0\t1\t{i}\n"));
+        }
+        std::fs::write(&path, text).unwrap();
+        let mut h = UserHistory::with_file(&path);
+        assert_eq!(h.all().len(), MAX_PER_READING);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

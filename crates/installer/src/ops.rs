@@ -398,7 +398,18 @@ pub fn remove_files(target: &Path) -> bool {
         let Ok(rd) = std::fs::read_dir(dir) else { return };
         for e in rd.flatten() {
             let p = e.path();
-            if p.is_dir() {
+            // A junction or symbolic link is removed itself, never what it
+            // points at: uninstall runs elevated and a low-privileged user can
+            // create links under the user data folder.
+            let link = std::fs::symlink_metadata(&p)
+                .map(|m| is_link(&m))
+                .unwrap_or(false);
+            if link {
+                if std::fs::remove_file(&p).is_err() && std::fs::remove_dir(&p).is_err() {
+                    *all_gone = false;
+                    delete_later(&p);
+                }
+            } else if p.is_dir() {
                 walk(&p, all_gone);
             } else if std::fs::remove_file(&p).is_err() {
                 *all_gone = false;
@@ -412,6 +423,22 @@ pub fn remove_files(target: &Path) -> bool {
     }
     walk(target, &mut all_gone);
     all_gone
+}
+
+/// Whether the directory entry is a symbolic link or a mount point (junction).
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        if ft.is_symlink_dir() || ft.is_symlink_file() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Moves a file that is in use (`uninstall.exe` itself, a DLL loaded in a
@@ -501,6 +528,28 @@ mod tests {
         save_shortcut(&lnk, &dir.join("sweet-settings.exe"), &dir).unwrap();
         assert!(lnk.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_files_does_not_follow_directory_links() {
+        let dir = temp("links");
+        let target = temp("links-target");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("keep.txt"), b"keep").unwrap();
+        let link = dir.join("link");
+        // Creating links needs Developer Mode or elevation on Windows; skip
+        // where it is not available.
+        if std::os::windows::fs::symlink_dir(&target, &link).is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&target);
+            return;
+        }
+        std::fs::write(dir.join("file.txt"), b"x").unwrap();
+        assert!(remove_files(&dir));
+        assert!(target.join("keep.txt").exists());
+        assert!(!dir.exists());
+        let _ = std::fs::remove_dir_all(&target);
     }
 
     #[test]

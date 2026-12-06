@@ -1,0 +1,81 @@
+name: Check release signing keys
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: stable
+
+jobs:
+  signing-check:
+    name: Check release signing key
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Sign and verify a test checksum with Ed25519
+        env:
+          SIGNING_KEY: ${{ secrets.SWEET_IME_SIGNING_KEY }}
+          MANIFEST_PUBKEY: ${{ vars.SWEET_IME_MANIFEST_PUBKEY }}
+        run: |
+          set -euo pipefail
+          test -n "$SIGNING_KEY" || { echo "::error::SWEET_IME_SIGNING_KEY is not set"; exit 1; }
+          test -n "$MANIFEST_PUBKEY" || { echo "::error::SWEET_IME_MANIFEST_PUBKEY is not set"; exit 1; }
+          printf 'test\n' > SHA256SUMS
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$SIGNING_KEY" > "$key"
+          openssl pkeyutl -sign -rawin -inkey "$key" -in SHA256SUMS -out SHA256SUMS.sig.bin
+          base64 -w0 SHA256SUMS.sig.bin > SHA256SUMS.sig
+          printf '%s' "$MANIFEST_PUBKEY" | base64 -d > pub.raw
+          test "$(wc -c < pub.raw)" -eq 32 || { echo "::error::public key is not 32 bytes"; exit 1; }
+          { printf '\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00'; cat pub.raw; } > pub.der
+          openssl pkey -pubin -inform DER -in pub.der -out pub.pem
+          openssl pkeyutl -verify -pubin -inkey pub.pem -rawin -in SHA256SUMS -sigfile SHA256SUMS.sig.bin
+          echo "Ed25519 signing key and public key match"
+
+      - name: Sign and verify a test checksum with ML-DSA
+        env:
+          MLDSA_SIGNING_KEY: ${{ secrets.SWEET_IME_MLDSA_SIGNING_KEY }}
+          MLDSA_PUBKEY: ${{ vars.SWEET_IME_MLDSA_PUBKEY }}
+        run: |
+          set -euo pipefail
+          test -n "$MLDSA_SIGNING_KEY" || { echo "::error::SWEET_IME_MLDSA_SIGNING_KEY is not set"; exit 1; }
+          test -n "$MLDSA_PUBKEY" || { echo "::error::SWEET_IME_MLDSA_PUBKEY is not set"; exit 1; }
+          printf 'test\n' > manifest.mldsa-input
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          chmod 600 "$key"
+          printf '%s' "$MLDSA_SIGNING_KEY" > "$key"
+          printf '%s' "$MLDSA_PUBKEY" > pub.mldsa
+          cargo run --release --locked -p sweet-sign -- sign "$key" manifest.mldsa-input manifest.mldsa-sig
+          cargo run --release --locked -p sweet-sign -- verify pub.mldsa manifest.mldsa-input manifest.mldsa-sig
+          echo "ML-DSA signing key and public key match"
+
+      - name: Sign and verify a test checksum with P-384
+        env:
+          P384_SIGNING_KEY: ${{ secrets.SWEET_IME_P384_SIGNING_KEY }}
+          P384_PUBKEY: ${{ vars.SWEET_IME_P384_PUBKEY }}
+        run: |
+          set -euo pipefail
+          test -n "$P384_SIGNING_KEY" || { echo "::error::SWEET_IME_P384_SIGNING_KEY is not set"; exit 1; }
+          test -n "$P384_PUBKEY" || { echo "::error::SWEET_IME_P384_PUBKEY is not set"; exit 1; }
+          printf 'test\n' > manifest.p384-input
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          chmod 600 "$key"
+          printf '%s' "$P384_SIGNING_KEY" > "$key"
+          printf '%s' "$P384_PUBKEY" > pub.p384
+          cargo run --release --locked -p sweet-sign -- p384-sign "$key" manifest.p384-input manifest.p384-sig
+          cargo run --release --locked -p sweet-sign -- p384-verify pub.p384 manifest.p384-input manifest.p384-sig
+          echo "P-384 signing key and public key match"

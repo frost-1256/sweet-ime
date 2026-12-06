@@ -15,9 +15,14 @@ use sweet_engine::paths;
 use sweet_ui::eframe::egui;
 
 const REPO: &str = "frost-1256/sweet-ime";
-/// The signed checksum list and its Ed25519 signature in each release.
+/// The signed checksum list, its Ed25519 signature and its ML-DSA-65
+/// signature in each release.
 const MANIFEST: &str = "SHA256SUMS";
 const MANIFEST_SIG: &str = "SHA256SUMS.sig";
+const MANIFEST_P384: &str = "SHA256SUMS.p384";
+const MANIFEST_MLDSA: &str = "SHA256SUMS.mldsa";
+/// The largest installer or archive the updater downloads.
+const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
 /// The release asset that updates this platform.
 pub fn installer() -> String {
     #[cfg(windows)]
@@ -173,22 +178,9 @@ fn is_prerelease(version: &str) -> bool {
     version.split('+').next().unwrap_or_default().contains('-')
 }
 
-/// Runs a system tool from `/usr/bin` or `/bin`, never from a user-writable
-/// directory ahead of it on `PATH` when a system copy exists.
-#[cfg(not(any(windows, target_os = "macos")))]
-fn system_command(name: &str) -> std::process::Command {
-    for dir in ["/usr/bin", "/bin"] {
-        let path = Path::new(dir).join(name);
-        if path.exists() {
-            return std::process::Command::new(path);
-        }
-    }
-    std::process::Command::new(name)
-}
-
 fn curl() -> std::process::Command {
     #[cfg(windows)]
-    {
+    let mut command = {
         use std::os::windows::process::CommandExt;
         // The system copy, not whatever is first on the PATH.
         let root = std::env::var_os("SystemRoot")
@@ -197,11 +189,13 @@ fn curl() -> std::process::Command {
         let mut c = std::process::Command::new(root.join(r"System32\curl.exe"));
         c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         c
-    }
+    };
     #[cfg(target_os = "macos")]
-    return std::process::Command::new("/usr/bin/curl");
+    let mut command = std::process::Command::new("/usr/bin/curl");
     #[cfg(not(any(windows, target_os = "macos")))]
-    system_command("curl")
+    let mut command = crate::system::curl();
+    sweet_engine::net::secure_curl(&mut command);
+    command
 }
 
 fn run(c: &mut std::process::Command) -> Result<Vec<u8>, String> {
@@ -251,6 +245,9 @@ fn release_from(v: &serde_json::Value) -> Result<Release, String> {
     let tag = v["tag_name"]
         .as_str()
         .ok_or("応答にバージョンがありません")?;
+    if !valid_tag(tag) {
+        return Err("リリースのタグが不正です".into());
+    }
     let name = installer();
     let expected_url = format!("https://github.com/{REPO}/releases/download/{tag}/{name}");
     let installer = v["assets"].as_array().into_iter().flatten().find_map(|a| {
@@ -274,6 +271,33 @@ fn release_from(v: &serde_json::Value) -> Result<Release, String> {
         notes: v["body"].as_str().unwrap_or("").trim().to_string(),
         page: v["html_url"].as_str().unwrap_or("").to_string(),
         installer,
+    })
+}
+
+/// A release tag that is safe to put in a URL and a file name: `vX.Y.Z` with
+/// an optional `-pre.release` suffix. The version is never used as a path
+/// component any more, but the tag still builds the download URL.
+fn valid_tag(tag: &str) -> bool {
+    let rest = tag.strip_prefix('v').unwrap_or(tag);
+    let (core, pre) = match rest.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (rest, None),
+    };
+    let mut parts = core.split('.');
+    let (Some(major), Some(minor), Some(patch), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let numeric = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    if !numeric(major) || !numeric(minor) || !numeric(patch) {
+        return false;
+    }
+    pre.is_none_or(|pre| {
+        !pre.is_empty()
+            && pre
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
     })
 }
 
@@ -302,6 +326,8 @@ fn get(url: &str) -> Result<Vec<u8>, String> {
         "=https",
         "--max-time",
         "20",
+        "--max-filesize",
+        "8388608",
         "-H",
         "Accept: application/vnd.github+json",
         "-H",
@@ -362,18 +388,92 @@ fn manifest_key() -> Option<&'static str> {
     option_env!("SWEET_IME_MANIFEST_PUBKEY").filter(|key| !key.is_empty())
 }
 
-/// Downloads and verifies `SHA256SUMS` and its signature for `tag`.
+/// The ML-DSA-65 public key (base64) compiled into the updater, if any.
+fn mldsa_key() -> Option<&'static str> {
+    option_env!("SWEET_IME_MLDSA_PUBKEY").filter(|key| !key.is_empty())
+}
+
+/// The P-384 public key (base64, uncompressed SEC1 point) compiled into the
+/// updater, if any.
+fn p384_key() -> Option<&'static str> {
+    option_env!("SWEET_IME_P384_PUBKEY").filter(|key| !key.is_empty())
+}
+
+/// Whether this build expects a signed manifest. With any key configured a
+/// release without the matching signatures is refused, never silently checked
+/// against the GitHub API digest alone.
+fn manifest_keys_configured() -> bool {
+    manifest_key().is_some() || p384_key().is_some() || mldsa_key().is_some()
+}
+
+/// Downloads and verifies `SHA256SUMS` and its signatures for `tag`.
 ///
-/// `None` means this build has no key, or the release does not publish a
-/// manifest. A build with a key then refuses to install (`verify_asset`), so a
-/// missing or invalid signature cannot silently fall back to an API digest.
+/// Both configured signatures must verify: Ed25519 (classical) and ML-DSA-65
+/// (post-quantum). `None` means this build has no key, or the release does not
+/// publish a manifest. A build with a key then refuses to install
+/// (`verify_asset`), so a missing or invalid signature cannot silently fall
+/// back to an API digest.
 fn fetch_manifest(tag: &str) -> Option<Manifest> {
-    let key = manifest_key()?;
+    let ed25519 = manifest_key();
+    let p384 = p384_key();
+    let mldsa = mldsa_key();
+    if ed25519.is_none() && p384.is_none() && mldsa.is_none() {
+        return None;
+    }
     let base = format!("https://github.com/{REPO}/releases/download/{tag}");
     let data = get(&format!("{base}/{MANIFEST}")).ok()?;
-    let signature = String::from_utf8(get(&format!("{base}/{MANIFEST_SIG}")).ok()?).ok()?;
-    verify_manifest(key, &data, &signature).ok()?;
+    let ed_sig = match ed25519 {
+        Some(_) => Some(String::from_utf8(get(&format!("{base}/{MANIFEST_SIG}")).ok()?).ok()?),
+        None => None,
+    };
+    let p384_sig = match p384 {
+        Some(_) => Some(String::from_utf8(get(&format!("{base}/{MANIFEST_P384}")).ok()?).ok()?),
+        None => None,
+    };
+    let ml_sig = match mldsa {
+        Some(_) => Some(String::from_utf8(get(&format!("{base}/{MANIFEST_MLDSA}")).ok()?).ok()?),
+        None => None,
+    };
+    verify_manifest_signatures(
+        ed25519,
+        p384,
+        mldsa,
+        &data,
+        ed_sig.as_deref(),
+        p384_sig.as_deref(),
+        ml_sig.as_deref(),
+    )
+    .ok()?;
     parse_manifest(tag, &String::from_utf8(data).ok()?)
+}
+
+/// Verifies every configured signature. Each must be present and valid when
+/// its public key is compiled in; a missing half is an error, never a silent
+/// fallback.
+fn verify_manifest_signatures(
+    ed25519: Option<&str>,
+    p384: Option<&str>,
+    mldsa: Option<&str>,
+    data: &[u8],
+    ed25519_signature: Option<&str>,
+    p384_signature: Option<&str>,
+    mldsa_signature: Option<&str>,
+) -> Result<(), String> {
+    if let Some(key) = ed25519 {
+        let signature = ed25519_signature.ok_or_else(|| "Ed25519 署名がありません".to_string())?;
+        verify_manifest(key, data, signature)?;
+    }
+    if let Some(key) = p384 {
+        let signature = p384_signature.ok_or_else(|| "P-384 署名がありません".to_string())?;
+        let key = sweet_sign::decode_p384_public_key(key)?;
+        sweet_sign::p384_verify(&key, data, signature)?;
+    }
+    if let Some(key) = mldsa {
+        let signature = mldsa_signature.ok_or_else(|| "ML-DSA 署名がありません".to_string())?;
+        let key = sweet_sign::decode_public_key(key)?;
+        sweet_sign::verify(&key, data, signature)?;
+    }
+    Ok(())
 }
 
 fn verify_manifest(public_key: &str, data: &[u8], signature: &str) -> Result<(), String> {
@@ -406,7 +506,7 @@ fn expected_hash(asset: &Asset, manifest: Option<&Manifest>) -> Result<String, S
             .get(&asset.name)
             .cloned()
             .ok_or_else(|| "署名マニフェストにこのファイルがありません".to_string())
-    } else if manifest_key().is_some() {
+    } else if manifest_keys_configured() {
         Err("このリリースには署名マニフェストがないため検証できません".into())
     } else {
         asset.sha256.clone().ok_or_else(|| {
@@ -472,6 +572,11 @@ fn download(asset: &Asset, dest: &Path, manifest: Option<&Manifest>) -> Result<P
             .map_err(|e| format!("更新用フォルダーを作れません: {e}"))?;
     }
     let _ = std::fs::remove_file(dest);
+    let max = if asset.size == 0 {
+        MAX_INSTALLER_BYTES
+    } else {
+        asset.size.min(MAX_INSTALLER_BYTES)
+    };
     run(curl()
         .args([
             "-q",
@@ -482,8 +587,10 @@ fn download(asset: &Asset, dest: &Path, manifest: Option<&Manifest>) -> Result<P
             "=https",
             "--max-time",
             "900",
-            "-o",
+            "--max-filesize",
         ])
+        .arg(max.to_string())
+        .arg("-o")
         .arg(dest)
         .arg(&asset.url))?;
     if let Err(e) = verify_asset(asset, dest, manifest) {
@@ -494,14 +601,25 @@ fn download(asset: &Asset, dest: &Path, manifest: Option<&Manifest>) -> Result<P
 }
 
 /// Starts the downloaded installer in update mode. It asks for administrator
-/// rights itself.
+/// rights itself. The read-only lock stays held until the setup exits: the
+/// elevated run reads the file after the prompt, so a process that can write
+/// the folder must not replace it between verification and that read.
 #[cfg(windows)]
-fn launch(installer: &Path) -> Result<(), String> {
-    std::process::Command::new(installer)
+fn launch(installer: &Path, lock: std::fs::File, expected: &str) -> Result<(), String> {
+    let mut child = std::process::Command::new(installer)
         .arg("--update")
+        .arg("--expected-sha256")
+        .arg(expected)
         .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("インストーラーを起動できません: {e}"))
+        .map_err(|e| format!("インストーラーを起動できません: {e}"))?;
+    std::thread::Builder::new()
+        .name("sweet-ime-update-lock".into())
+        .spawn(move || {
+            let _lock = lock;
+            let _ = child.wait();
+        })
+        .map_err(|e| format!("インストーラーを起動できません: {e}"))?;
+    Ok(())
 }
 
 /// Creates the private folder that receives a downloaded archive. The
@@ -758,7 +876,7 @@ fn run_linux_install(
         // copy is in a directory this user can write to, so the privileged
         // step must not trust anything unpacked there.
         let helper = linux_update_helper();
-        let output = system_command("pkexec")
+        let output = crate::system::command("pkexec")
             .args(["/bin/sh", "-c", helper.as_str(), "sweet-ime-update"])
             .arg(&archive)
             .arg(&expected)
@@ -781,7 +899,7 @@ fn run_linux_install(
             return Ok(());
         }
         // Reload fcitx5 if it is already running. IBus users reload at sign-in.
-        let fcitx_running = system_command("dbus-send")
+        let fcitx_running = crate::system::command("dbus-send")
             .args([
                 "--session",
                 "--print-reply=literal",
@@ -795,7 +913,7 @@ fn run_linux_install(
                 output.status.success() && output.stdout.trim_ascii() == b"boolean true"
             });
         if fcitx_running {
-            let _ = system_command("fcitx5")
+            let _ = crate::system::command("fcitx5")
                 .args(["-r", "-d"])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -840,7 +958,7 @@ pub fn try_pkexec() -> Result<(), String> {
         .into_iter()
         .find(|path| Path::new(path).exists())
         .ok_or("true コマンドが見つかりません")?;
-    let status = std::process::Command::new("pkexec")
+    let status = crate::system::command("pkexec")
         .arg(program)
         .stdin(std::process::Stdio::null())
         .status()
@@ -857,7 +975,7 @@ pub fn try_pkexec() -> Result<(), String> {
 #[cfg(not(any(windows, target_os = "macos")))]
 pub fn linux_diagnostics() -> Vec<(&'static str, Result<String, String>)> {
     let version = |program: &str| {
-        system_command(program)
+        crate::system::command(program)
             .arg("--version")
             .stdin(std::process::Stdio::null())
             .output()
@@ -923,7 +1041,7 @@ pub fn notify(r: &Release) -> Option<NotifyChoice> {
         current()
     );
     let base = || {
-        let mut c = system_command("notify-send");
+        let mut c = crate::system::command("notify-send");
         c.args(["--app-name=Sweet IME", "--icon=sweet-ime"]);
         c.stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
@@ -976,6 +1094,33 @@ fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// An unpredictable, per-update staging folder in the temporary directory.
+/// The name must not be guessable: another local user on a shared `/tmp`
+/// could otherwise pre-create it and redirect the download.
+fn staging_dir() -> std::path::PathBuf {
+    use std::hash::{BuildHasher, Hasher};
+    let random = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    std::env::temp_dir().join(format!("sweet-ime-update-{random:016x}"))
+}
+
+/// Creates the staging folder, failing if anything already exists at the
+/// path. On Unix only the user can enter it.
+fn create_staging_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::DirBuilder::new().create(dir)
+    }
 }
 
 impl Remembered {
@@ -1147,14 +1292,12 @@ impl Updater {
         };
         let r = r.clone();
         let tag = r.tag.clone();
-        #[cfg(windows)]
-        let dest = std::env::temp_dir()
-            .join(format!("sweet-ime-update-{}-{}", std::process::id(), now()))
-            .join(format!("SweetIME-Setup-{}.exe", r.version));
-        #[cfg(not(windows))]
-        let dest = std::env::temp_dir()
-            .join(format!("sweet-ime-update-{}-{}", std::process::id(), now()))
-            .join(installer());
+        let dir = staging_dir();
+        if let Err(e) = create_staging_dir(&dir) {
+            self.state = State::Failed(format!("更新用フォルダーを作れません: {e}"));
+            return;
+        }
+        let dest = dir.join(installer());
         self.download_path = Some((dest.clone(), asset.size));
         let (tx, rx) = channel();
         let ctx2 = ctx.clone();
@@ -1221,21 +1364,25 @@ impl Updater {
             Event::Downloaded(Err(e)) => State::Failed(e),
             #[cfg(windows)]
             Event::Downloaded(Ok((path, manifest))) => {
-                // Keep a read-only share lock (`FILE_SHARE_READ`) on the
-                // verified installer while `launch` spawns it so another
-                // process cannot swap or delete the file in the window between
-                // verification and `CreateProcess`.
-                let locked = match &self.state {
+                // The hash comes from the signed release manifest. The
+                // installer checks it again after the prompt, through the
+                // handle opened at its start, so a process that can still
+                // write the file cannot change what gets installed. The lock
+                // stays held until the setup exits.
+                let result = match &self.state {
                     State::Downloading(r) => r
                         .installer
                         .as_ref()
                         .ok_or_else(|| "このリリースにはインストーラーがありません".to_string())
                         .and_then(|asset| {
-                            verify_and_lock_windows_asset(asset, &path, manifest.as_ref())
+                            let want = expected_hash(asset, manifest.as_ref())?;
+                            let lock =
+                                verify_and_lock_windows_asset(asset, &path, manifest.as_ref())?;
+                            launch(&path, lock, &want)
                         }),
                     _ => Err("ダウンロード状態が不正です".into()),
                 };
-                match locked.and_then(|_lock| launch(&path)) {
+                match result {
                     Ok(()) => State::Launched,
                     Err(e) => State::Failed(e),
                 }
@@ -1268,6 +1415,30 @@ mod tests {
         updater.poll(&ctx);
         assert!(matches!(updater.state, State::Failed(_)));
         assert!(!updater.busy());
+    }
+
+    #[test]
+    fn staging_directory_names_are_unpredictable_and_fresh() {
+        let a = staging_dir();
+        let b = staging_dir();
+        assert_ne!(a, b);
+        assert_eq!(a.parent(), Some(std::env::temp_dir().as_path()));
+        // Creating it twice must not reuse an existing directory.
+        let _ = std::fs::remove_dir(&a);
+        create_staging_dir(&a).unwrap();
+        assert!(create_staging_dir(&a).is_err());
+        let _ = std::fs::remove_dir(&a);
+    }
+
+    #[test]
+    fn rejects_unsafe_release_tags() {
+        assert!(valid_tag("v1.2.3"));
+        assert!(valid_tag("1.2.3-beta.1"));
+        assert!(!valid_tag("v1.2"));
+        assert!(!valid_tag("v1.2.3/../../x"));
+        assert!(!valid_tag("v1.2.3\\x"));
+        assert!(!valid_tag("v1.2.3:stream"));
+        assert!(!valid_tag("v1.2.3-alpha/../../x"));
     }
 
     #[test]
@@ -1431,6 +1602,92 @@ mod tests {
         let signature = engine.encode(signature);
         assert!(verify_manifest(&public_key, b"", &signature).is_ok());
         assert!(verify_manifest(&public_key, b"x", &signature).is_err());
+    }
+
+    #[test]
+    fn verifies_an_mldsa_manifest_signature() {
+        let seed = sweet_sign::generate_seed();
+        let public_key = sweet_sign::public_key_for_seed(&seed);
+        let data = b"# sweet-ime-release v1.2.3\n";
+        let signature = sweet_sign::sign(&seed, data);
+        let key = sweet_sign::decode_public_key(&public_key).unwrap();
+        assert!(sweet_sign::verify(&key, data, &signature).is_ok());
+        assert!(sweet_sign::verify(&key, b"# sweet-ime-release v1.2.4\n", &signature).is_err());
+    }
+
+    #[test]
+    fn requires_all_configured_manifest_signatures() {
+        use base64::Engine as _;
+        use ed25519_dalek::Signer as _;
+        let engine = base64::engine::general_purpose::STANDARD;
+        let ed = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let ed_pub = engine.encode(ed.verifying_key().to_bytes());
+        let ed_sig = engine.encode(ed.sign(b"manifest").to_bytes());
+        let (p384_secret, p384_pub) = sweet_sign::p384_generate();
+        let p384_sig = sweet_sign::p384_sign(&p384_secret, b"manifest").unwrap();
+        let seed = sweet_sign::generate_seed();
+        let ml_pub = sweet_sign::public_key_for_seed(&seed);
+        let ml_sig = sweet_sign::sign(&seed, b"manifest");
+        assert!(
+            verify_manifest_signatures(
+                Some(&ed_pub),
+                Some(&p384_pub),
+                Some(&ml_pub),
+                b"manifest",
+                Some(&ed_sig),
+                Some(&p384_sig),
+                Some(&ml_sig)
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_manifest_signatures(
+                Some(&ed_pub),
+                Some(&p384_pub),
+                Some(&ml_pub),
+                b"manifest",
+                Some(&ed_sig),
+                None,
+                Some(&ml_sig)
+            )
+            .is_err()
+        );
+        assert!(
+            verify_manifest_signatures(
+                Some(&ed_pub),
+                Some(&p384_pub),
+                Some(&ml_pub),
+                b"manifest",
+                Some(&ed_sig),
+                Some(&p384_sig),
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            verify_manifest_signatures(
+                Some(&ed_pub),
+                Some(&p384_pub),
+                Some(&ml_pub),
+                b"manifest",
+                None,
+                Some(&p384_sig),
+                Some(&ml_sig)
+            )
+            .is_err()
+        );
+        assert!(
+            verify_manifest_signatures(
+                Some(&ed_pub),
+                Some(&p384_pub),
+                Some(&ml_pub),
+                b"other",
+                Some(&ed_sig),
+                Some(&p384_sig),
+                Some(&ml_sig)
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -50,7 +50,34 @@ use workflow::{
 };
 
 fn main() {
+    // Read the payload through a handle opened before anything else: a
+    // process that can write this folder must not be able to swap the file
+    // between verification and an elevated run's payload read.
+    if let Err(e) = payload::lock_self() {
+        eprintln!("cannot open this program: {e}");
+        std::process::exit(1);
+    }
     let args: Vec<String> = std::env::args().collect();
+    // The settings app passes the hash from the signed release manifest, so
+    // the elevated run installs exactly the file it verified, even if another
+    // process still holds a write handle on it.
+    let expected = match args
+        .iter()
+        .position(|a| a.eq_ignore_ascii_case("--expected-sha256"))
+    {
+        Some(i) => match args.get(i + 1) {
+            Some(value) => Some(value.as_str()),
+            None => {
+                eprintln!("--expected-sha256 needs a value");
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
+    if let Err(e) = payload::verify(expected) {
+        eprintln!("installer verification failed: {e}");
+        std::process::exit(1);
+    }
     if args.get(1).map(String::as_str) == Some("--bundle") {
         let (Some(dir), Some(out)) = (args.get(2), args.get(3)) else {
             eprintln!("usage: sweet-setup --bundle <dir> <out.exe>");
@@ -222,7 +249,10 @@ fn relaunch_elevated(args: &[String], log: Option<&Log>) -> i32 {
         return EXIT_FAILED;
     };
     let file = HSTRING::from(exe.as_os_str());
-    let params = HSTRING::from(cli::command_line(args));
+    // The elevated run must not follow a log path chosen before the prompt:
+    // a low-privileged process could have put a link or a startup script
+    // there. The unelevated process keeps its own log.
+    let params = HSTRING::from(cli::command_line(&cli::elevated_args(args)));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,

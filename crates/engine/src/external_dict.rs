@@ -12,7 +12,7 @@
 //! (`reading \t word \t part of speech`), which also reads the exports of
 //! Mozc, Google Japanese Input and Microsoft IME.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
@@ -25,6 +25,9 @@ pub const EXTERNAL_WORD_COST: i16 = 3500;
 
 /// File name extension of compiled lexicons.
 pub const EXTENSION: &str = "dict";
+
+/// The largest external dictionary this app opens (64 MiB).
+const MAX_LEXICON_BYTES: u64 = 64 * 1024 * 1024;
 
 /// An opened lexicon whose POS ids are mapped to the system dictionary.
 pub struct ExternalDictionary {
@@ -42,11 +45,36 @@ pub(crate) struct ExternalWord<'a> {
 }
 
 impl ExternalDictionary {
-    /// Opens the lexicon at `path` for `system`'s POS ids.
+    /// Opens the lexicon at `path` for `system`'s POS ids. A lexicon is a
+    /// downloaded or shared file: limit its size, reject panics from the
+    /// structure checks, and never let a malformed file crash a lookup.
     pub fn open(path: &Path, system: &Dictionary) -> io::Result<Self> {
+        let size = std::fs::metadata(path)?.len();
+        if size > MAX_LEXICON_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "external dictionary is too large",
+            ));
+        }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::open_inner(path, system)))
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "external dictionary is invalid",
+                )
+            })?
+    }
+
+    fn open_inner(path: &Path, system: &Dictionary) -> io::Result<Self> {
         let lexicon = Dictionary::open(path)?;
         if !lexicon.is_lexicon() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "not an external dictionary"));
+        }
+        let mut by_feature: HashMap<&str, u16> = HashMap::new();
+        for id in 0..system.pos_count() {
+            if let Some(feature) = system.feature(id as u16) {
+                by_feature.entry(feature).or_insert(id as u16);
+            }
         }
         let ids = (0..lexicon.pos_count())
             .map(|id| {
@@ -54,7 +82,12 @@ impl ExternalDictionary {
                 if feature.is_empty() {
                     return None;
                 }
-                Some(system.pos_id(feature).unwrap_or_else(|| system.unknown_id()))
+                Some(
+                    by_feature
+                        .get(feature)
+                        .copied()
+                        .unwrap_or_else(|| system.unknown_id()),
+                )
             })
             .collect();
         Ok(Self {

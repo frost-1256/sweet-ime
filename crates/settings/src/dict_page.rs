@@ -10,6 +10,9 @@ use sweet_engine::user_dict::{DEFAULT_POS, POS, UserWord};
 use sweet_engine::{UserDictionary, paths};
 use sweet_ui::{card_frame, eframe};
 
+/// The largest dictionary file imported through the settings app.
+const MAX_IMPORT_BYTES: u64 = 64 * 1024 * 1024;
+
 pub struct DictPage {
     dict: Option<UserDictionary>,
     reading: String,
@@ -376,6 +379,13 @@ impl DictPage {
 /// Copies a compiled lexicon, or compiles a word list, into the
 /// dictionaries folder under the file's name.
 fn add_external(dir: &Path, source: &Path) -> (String, bool) {
+    match std::fs::metadata(source) {
+        Ok(meta) if meta.len() > MAX_IMPORT_BYTES => {
+            return ("辞書ファイルが大きすぎます。".to_owned(), false);
+        }
+        Err(e) => return (format!("読み込めませんでした: {e}"), false),
+        _ => {}
+    }
     let bytes = match std::fs::read(source) {
         Ok(bytes) => bytes,
         Err(e) => return (format!("読み込めませんでした: {e}"), false),

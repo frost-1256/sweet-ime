@@ -16,4 +16,8 @@
 .env.*
 .wrangler/
 sweet-ime-signing*
+mldsa.seed
+mldsa.pub
+p384.key
+p384.pub
 /SECURITY-AUDIT.md

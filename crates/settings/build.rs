@@ -1,5 +1,32 @@
 fn main() {
+    check_release_keys();
     embed_icon("sweet-ime.ico");
+}
+
+/// A release build must embed all manifest public keys. Otherwise the updater
+/// would silently fall back to the GitHub API digest. The release workflow
+/// sets `SWEET_IME_RELEASE=1` for tag builds.
+fn check_release_keys() {
+    for key in [
+        "SWEET_IME_RELEASE",
+        "SWEET_IME_MANIFEST_PUBKEY",
+        "SWEET_IME_P384_PUBKEY",
+        "SWEET_IME_MLDSA_PUBKEY",
+    ] {
+        println!("cargo:rerun-if-env-changed={key}");
+    }
+    if std::env::var("SWEET_IME_RELEASE").as_deref() != Ok("1") {
+        return;
+    }
+    for key in [
+        "SWEET_IME_MANIFEST_PUBKEY",
+        "SWEET_IME_P384_PUBKEY",
+        "SWEET_IME_MLDSA_PUBKEY",
+    ] {
+        if std::env::var(key).map_or(true, |value| value.is_empty()) {
+            panic!("{key} must be set for a release build");
+        }
+    }
 }
 
 /// Embeds `assets/icon/<name>` as icon resource 1 in Windows builds.

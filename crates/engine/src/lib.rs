@@ -11,6 +11,7 @@ pub mod external_dict;
 pub mod keymap;
 pub mod learning;
 pub mod live;
+pub mod net;
 pub mod number;
 pub mod paths;
 pub mod reports;

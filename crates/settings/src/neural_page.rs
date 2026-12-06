@@ -877,7 +877,7 @@ fn start_download(
     };
     #[cfg(not(windows))]
     let mut command = {
-        let mut c = std::process::Command::new("sh");
+        let mut c = crate::system::command("sh");
         c.arg(&script).arg(target.repo()).arg(out_path);
         if let Some(file) = target.gguf_file() {
             c.arg(file);

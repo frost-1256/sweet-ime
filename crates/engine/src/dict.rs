@@ -24,6 +24,7 @@
 //! feature section. Its POS ids index its own feature table, which is mapped
 //! to the system dictionary's ids by feature when the lexicon is opened.
 
+use fst::Streamer;
 use fst::raw::Output;
 use memmap2::Mmap;
 use std::fs::File;
@@ -206,7 +207,15 @@ fn invalid(msg: &str) -> io::Error {
 }
 
 impl Dictionary {
+    /// Opens a dictionary or lexicon file. A panic from a malformed index is
+    /// returned as an error instead of unwinding into the host process.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::open_checked(path)))
+            .map_err(|_| invalid("dictionary panicked"))?
+    }
+
+    fn open_checked(path: &Path) -> io::Result<Self> {
         let file = File::open(path)?;
         // SAFETY: the dictionary file is treated as read-only and must not be
         // modified while mapped; all offsets are bounds-checked below.
@@ -267,7 +276,12 @@ impl Dictionary {
             return Err(invalid("truncated dictionary index"));
         }
         let version = rd_u64(fst_bytes, 0);
-        let footer = if version >= 3 { 20 } else { 16 };
+        // The compiler writes FST version 3 or newer. An older version has no
+        // checksum and can hide a corrupted node behind a fake version.
+        if version < 3 {
+            return Err(invalid("old dictionary index version"));
+        }
+        let footer = 20;
         let root = rd_u64(fst_bytes, fst_len - footer + 8);
         let valid_root = if root == 0 {
             fst_len == 16 + footer
@@ -279,8 +293,16 @@ impl Dictionary {
         }
         let fst = fst::Map::new(Bytes(map.clone(), fst_off, fst_len))
             .map_err(|e| invalid(&e.to_string()))?;
-        if version >= 3 {
-            fst.as_fst().verify().map_err(|e| invalid(&e.to_string()))?;
+        fst.as_fst().verify().map_err(|e| invalid(&e.to_string()))?;
+        if lexicon {
+            // The CRC does not cover node addresses. Walk every key so a
+            // crafted lexicon panics here (caught) instead of during a lookup
+            // in the host process.
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut stream = fst.stream();
+                while stream.next().is_some() {}
+            }))
+            .map_err(|_| invalid("invalid dictionary index"))?;
         }
         let mut pos_meta = Vec::with_capacity(dim);
         let feat_offs: Box<[u32]> = if feat_off != 0 {
@@ -392,9 +414,13 @@ impl Dictionary {
     #[inline]
     pub(crate) fn connection_row_le(&self, rid: u16) -> Option<&[i16]> {
         #[cfg(target_endian = "little")]
-        if !self.lexicon {
-            let start = self.conn_off + rid as usize * self.dim * 2;
-            let bytes = self.map.get(start..start + self.dim * 2)?;
+        if !self.lexicon && usize::from(rid) < self.dim {
+            let start = usize::from(rid)
+                .checked_mul(self.dim)?
+                .checked_mul(2)?
+                .checked_add(self.conn_off)?;
+            let len = self.dim.checked_mul(2)?;
+            let bytes = self.map.get(start..start.checked_add(len)?)?;
             if (bytes.as_ptr() as usize) % std::mem::align_of::<i16>() == 0 {
                 // SAFETY: length is `self.dim * 2` bytes, pointer is aligned to `i16`,
                 // and target endianness matches the little-endian dictionary layout.
@@ -770,6 +796,9 @@ fn write_dictionary(
                 strings.extend_from_slice(e.surface.as_bytes());
                 o
             });
+            if e.surface.len() > usize::from(u16::MAX) {
+                return Err(invalid("dictionary surface too long"));
+            }
             ent_bytes.extend_from_slice(&e.lid.to_le_bytes());
             ent_bytes.extend_from_slice(&e.rid.to_le_bytes());
             ent_bytes.extend_from_slice(&e.cost.to_le_bytes());
@@ -828,4 +857,38 @@ fn write_dictionary(
     }
     buf[72..80].copy_from_slice(&(feat_off as u64).to_le_bytes());
     out.write_all(&buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_an_old_dictionary_index_version() {
+        let mut bytes = Vec::new();
+        build_lexicon(
+            &mut bytes,
+            vec![SourceEntry {
+                reading: "あ".into(),
+                lid: 0,
+                rid: 0,
+                cost: 0,
+                surface: "亜".into(),
+            }],
+            &["名詞,一般,*,*,*,*,*".into()],
+        )
+        .unwrap();
+        // The FST starts at HEADER_LEN and its first u64 is the version.
+        bytes[HEADER_LEN] = 2;
+
+        let path =
+            std::env::temp_dir().join(format!("sweet-ime-old-fst-{}.dict", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let error = match Dictionary::open(&path) {
+            Ok(_) => panic!("an old dictionary index version was accepted"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("old dictionary index version"));
+        let _ = std::fs::remove_file(&path);
+    }
 }

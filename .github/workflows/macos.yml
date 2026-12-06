@@ -10,7 +10,11 @@ permissions:
 env:
   RUSTUP_TOOLCHAIN: stable
   MOZC_REF: 1527a4cd1217cec4611cd4bc8d46f8c66ea79e6a
+  # Tag builds must embed all three public keys, like the Windows build.
+  SWEET_IME_RELEASE: ${{ github.ref_type == 'tag' && '1' || '' }}
   SWEET_IME_MANIFEST_PUBKEY: ${{ vars.SWEET_IME_MANIFEST_PUBKEY }}
+  SWEET_IME_P384_PUBKEY: ${{ vars.SWEET_IME_P384_PUBKEY }}
+  SWEET_IME_MLDSA_PUBKEY: ${{ vars.SWEET_IME_MLDSA_PUBKEY }}
 
 jobs:
   package:
