@@ -20,6 +20,8 @@ env:
   MOZC_REF: 1527a4cd1217cec4611cd4bc8d46f8c66ea79e6a
   # Ed25519 public key for the signed SHA256SUMS; empty disables manifest checks.
   SWEET_IME_MANIFEST_PUBKEY: ${{ vars.SWEET_IME_MANIFEST_PUBKEY }}
+  # ML-DSA-65 public key for the post-quantum half of SHA256SUMS.
+  SWEET_IME_MLDSA_PUBKEY: ${{ vars.SWEET_IME_MLDSA_PUBKEY }}
 
 jobs:
   changes:
@@ -630,7 +632,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     environment: release
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -654,6 +656,27 @@ jobs:
           openssl pkey -pubin -inform DER -in pub.der -out pub.pem
           openssl pkeyutl -verify -pubin -inkey pub.pem -rawin -in SHA256SUMS -sigfile SHA256SUMS.sig.bin
           echo "signing key and public key match"
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Sign and verify a test checksum with ML-DSA
+        env:
+          MLDSA_SIGNING_KEY: ${{ secrets.SWEET_IME_MLDSA_SIGNING_KEY }}
+          MLDSA_PUBKEY: ${{ vars.SWEET_IME_MLDSA_PUBKEY }}
+        run: |
+          set -euo pipefail
+          test -n "$MLDSA_SIGNING_KEY" || { echo "::error::SWEET_IME_MLDSA_SIGNING_KEY is not set"; exit 1; }
+          test -n "$MLDSA_PUBKEY" || { echo "::error::SWEET_IME_MLDSA_PUBKEY is not set"; exit 1; }
+          printf 'test\n' > manifest.mldsa-input
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          chmod 600 "$key"
+          printf '%s' "$MLDSA_SIGNING_KEY" > "$key"
+          printf '%s' "$MLDSA_PUBKEY" > pub.mldsa
+          cargo run --release --locked -p sweet-sign -- sign "$key" manifest.mldsa-input manifest.mldsa-sig
+          cargo run --release --locked -p sweet-sign -- verify pub.mldsa manifest.mldsa-input manifest.mldsa-sig
+          echo "ML-DSA signing key and public key match"
 
   release:
     name: Publish GitHub Release
@@ -679,6 +702,21 @@ jobs:
             echo "::error::$RELEASE_TAG must point to a commit in main history."
             exit 1
           fi
+
+      - name: Require the release signing keys
+        env:
+          MANIFEST_PUBKEY: ${{ vars.SWEET_IME_MANIFEST_PUBKEY }}
+          MLDSA_PUBKEY: ${{ vars.SWEET_IME_MLDSA_PUBKEY }}
+          SIGNING_KEY: ${{ secrets.SWEET_IME_SIGNING_KEY }}
+          MLDSA_SIGNING_KEY: ${{ secrets.SWEET_IME_MLDSA_SIGNING_KEY }}
+        run: |
+          test -n "$MANIFEST_PUBKEY" || { echo "::error::SWEET_IME_MANIFEST_PUBKEY is not set"; exit 1; }
+          test -n "$MLDSA_PUBKEY" || { echo "::error::SWEET_IME_MLDSA_PUBKEY is not set"; exit 1; }
+          test -n "$SIGNING_KEY" || { echo "::error::SWEET_IME_SIGNING_KEY is not set"; exit 1; }
+          test -n "$MLDSA_SIGNING_KEY" || { echo "::error::SWEET_IME_MLDSA_SIGNING_KEY is not set"; exit 1; }
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
 
       - name: Download release packages in parallel
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -709,7 +747,6 @@ jobs:
         run: cosign sign-blob --yes --bundle out/SHA256SUMS.bundle out/SHA256SUMS
 
       - name: Sign the checksums with the release key
-        if: ${{ vars.SWEET_IME_MANIFEST_PUBKEY != '' }}
         env:
           SIGNING_KEY: ${{ secrets.SWEET_IME_SIGNING_KEY }}
         run: |
@@ -718,10 +755,25 @@ jobs:
             exit 1
           fi
           key=$(mktemp)
+          chmod 600 "$key"
           printf '%s' "$SIGNING_KEY" > "$key"
           openssl pkeyutl -sign -rawin -inkey "$key" -in out/SHA256SUMS -out out/SHA256SUMS.sig.bin
           base64 -w0 out/SHA256SUMS.sig.bin > out/SHA256SUMS.sig
           rm -f "$key" out/SHA256SUMS.sig.bin
+
+      - name: Sign the checksums with ML-DSA
+        env:
+          MLDSA_SIGNING_KEY: ${{ secrets.SWEET_IME_MLDSA_SIGNING_KEY }}
+        run: |
+          if [ -z "$MLDSA_SIGNING_KEY" ]; then
+            echo "::error::SWEET_IME_MLDSA_SIGNING_KEY is not set"
+            exit 1
+          fi
+          key=$(mktemp)
+          chmod 600 "$key"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$MLDSA_SIGNING_KEY" > "$key"
+          cargo run --release --locked -p sweet-sign -- sign "$key" out/SHA256SUMS out/SHA256SUMS.mldsa
 
       # Record where and how each package was built, so users can check a
       # download with `gh attestation verify <file> --repo frost-1256/sweet-ime`.
@@ -736,6 +788,8 @@ jobs:
             out/SweetIME-Linux-aarch64.tar.gz
             out/SHA256SUMS
             out/SHA256SUMS.bundle
+            out/SHA256SUMS.sig
+            out/SHA256SUMS.mldsa
 
       - name: Attach the release packages
         env:
@@ -751,11 +805,9 @@ jobs:
             out/SweetIME-Linux-aarch64.tar.gz
             out/SHA256SUMS
             out/SHA256SUMS.bundle
+            out/SHA256SUMS.sig
+            out/SHA256SUMS.mldsa
           )
-          # The signature is optional until the public-key variable is set.
-          if [ -f out/SHA256SUMS.sig ]; then
-            files+=(out/SHA256SUMS.sig)
-          fi
           tag_ref="refs/tags/$RELEASE_TAG"
           notes=""
           if [[ "$(git cat-file -t "$tag_ref")" == tag ]]; then

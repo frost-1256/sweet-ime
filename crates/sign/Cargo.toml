@@ -1,0 +1,10 @@
+[package]
+name = "sweet-sign"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Hybrid release-manifest signatures for Sweet IME"
+
+[dependencies]
+base64 = "0.22"
+ml-dsa = "0.1.2"

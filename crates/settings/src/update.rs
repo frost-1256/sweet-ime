@@ -15,9 +15,11 @@ use sweet_engine::paths;
 use sweet_ui::eframe::egui;
 
 const REPO: &str = "frost-1256/sweet-ime";
-/// The signed checksum list and its Ed25519 signature in each release.
+/// The signed checksum list, its Ed25519 signature and its ML-DSA-65
+/// signature in each release.
 const MANIFEST: &str = "SHA256SUMS";
 const MANIFEST_SIG: &str = "SHA256SUMS.sig";
+const MANIFEST_MLDSA: &str = "SHA256SUMS.mldsa";
 /// The release asset that updates this platform.
 pub fn installer() -> String {
     #[cfg(windows)]
@@ -362,18 +364,65 @@ fn manifest_key() -> Option<&'static str> {
     option_env!("SWEET_IME_MANIFEST_PUBKEY").filter(|key| !key.is_empty())
 }
 
-/// Downloads and verifies `SHA256SUMS` and its signature for `tag`.
+/// The ML-DSA-65 public key (base64) compiled into the updater, if any.
+fn mldsa_key() -> Option<&'static str> {
+    option_env!("SWEET_IME_MLDSA_PUBKEY").filter(|key| !key.is_empty())
+}
+
+/// Whether this build expects a signed manifest. With either key configured a
+/// release without the matching signatures is refused, never silently checked
+/// against the GitHub API digest alone.
+fn manifest_keys_configured() -> bool {
+    manifest_key().is_some() || mldsa_key().is_some()
+}
+
+/// Downloads and verifies `SHA256SUMS` and its signatures for `tag`.
 ///
-/// `None` means this build has no key, or the release does not publish a
-/// manifest. A build with a key then refuses to install (`verify_asset`), so a
-/// missing or invalid signature cannot silently fall back to an API digest.
+/// Both configured signatures must verify: Ed25519 (classical) and ML-DSA-65
+/// (post-quantum). `None` means this build has no key, or the release does not
+/// publish a manifest. A build with a key then refuses to install
+/// (`verify_asset`), so a missing or invalid signature cannot silently fall
+/// back to an API digest.
 fn fetch_manifest(tag: &str) -> Option<Manifest> {
-    let key = manifest_key()?;
+    let ed25519 = manifest_key();
+    let mldsa = mldsa_key();
+    if ed25519.is_none() && mldsa.is_none() {
+        return None;
+    }
     let base = format!("https://github.com/{REPO}/releases/download/{tag}");
     let data = get(&format!("{base}/{MANIFEST}")).ok()?;
-    let signature = String::from_utf8(get(&format!("{base}/{MANIFEST_SIG}")).ok()?).ok()?;
-    verify_manifest(key, &data, &signature).ok()?;
+    let ed_sig = match ed25519 {
+        Some(_) => Some(String::from_utf8(get(&format!("{base}/{MANIFEST_SIG}")).ok()?).ok()?),
+        None => None,
+    };
+    let ml_sig = match mldsa {
+        Some(_) => Some(String::from_utf8(get(&format!("{base}/{MANIFEST_MLDSA}")).ok()?).ok()?),
+        None => None,
+    };
+    verify_manifest_signatures(ed25519, mldsa, &data, ed_sig.as_deref(), ml_sig.as_deref()).ok()?;
     parse_manifest(tag, &String::from_utf8(data).ok()?)
+}
+
+/// Verifies every configured signature. Both must be present and valid when
+/// both public keys are compiled in; a missing half is an error, never a
+/// silent fallback.
+fn verify_manifest_signatures(
+    ed25519: Option<&str>,
+    mldsa: Option<&str>,
+    data: &[u8],
+    ed25519_signature: Option<&str>,
+    mldsa_signature: Option<&str>,
+) -> Result<(), String> {
+    if let Some(key) = ed25519 {
+        let signature = ed25519_signature.ok_or_else(|| "Ed25519 署名がありません".to_string())?;
+        verify_manifest(key, data, signature)?;
+    }
+    if let Some(key) = mldsa {
+        let signature = mldsa_signature.ok_or_else(|| "ML-DSA 署名がありません".to_string())?;
+        let key = sweet_sign::decode_public_key(key)?;
+        sweet_sign::verify(&key, data, signature)?;
+    }
+    Ok(())
 }
 
 fn verify_manifest(public_key: &str, data: &[u8], signature: &str) -> Result<(), String> {
@@ -406,7 +455,7 @@ fn expected_hash(asset: &Asset, manifest: Option<&Manifest>) -> Result<String, S
             .get(&asset.name)
             .cloned()
             .ok_or_else(|| "署名マニフェストにこのファイルがありません".to_string())
-    } else if manifest_key().is_some() {
+    } else if manifest_keys_configured() {
         Err("このリリースには署名マニフェストがないため検証できません".into())
     } else {
         asset.sha256.clone().ok_or_else(|| {
@@ -1446,6 +1495,70 @@ mod tests {
         let signature = engine.encode(signature);
         assert!(verify_manifest(&public_key, b"", &signature).is_ok());
         assert!(verify_manifest(&public_key, b"x", &signature).is_err());
+    }
+
+    #[test]
+    fn verifies_an_mldsa_manifest_signature() {
+        let seed = sweet_sign::generate_seed();
+        let public_key = sweet_sign::public_key_for_seed(&seed);
+        let data = b"# sweet-ime-release v1.2.3\n";
+        let signature = sweet_sign::sign(&seed, data);
+        let key = sweet_sign::decode_public_key(&public_key).unwrap();
+        assert!(sweet_sign::verify(&key, data, &signature).is_ok());
+        assert!(sweet_sign::verify(&key, b"# sweet-ime-release v1.2.4\n", &signature).is_err());
+    }
+
+    #[test]
+    fn requires_both_manifest_signatures_when_both_keys_are_set() {
+        use base64::Engine as _;
+        use ed25519_dalek::Signer as _;
+        let engine = base64::engine::general_purpose::STANDARD;
+        let ed = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let ed_pub = engine.encode(ed.verifying_key().to_bytes());
+        let ed_sig = engine.encode(ed.sign(b"manifest").to_bytes());
+        let seed = sweet_sign::generate_seed();
+        let ml_pub = sweet_sign::public_key_for_seed(&seed);
+        let ml_sig = sweet_sign::sign(&seed, b"manifest");
+        assert!(
+            verify_manifest_signatures(
+                Some(&ed_pub),
+                Some(&ml_pub),
+                b"manifest",
+                Some(&ed_sig),
+                Some(&ml_sig)
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_manifest_signatures(
+                Some(&ed_pub),
+                Some(&ml_pub),
+                b"manifest",
+                Some(&ed_sig),
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            verify_manifest_signatures(
+                Some(&ed_pub),
+                Some(&ml_pub),
+                b"manifest",
+                None,
+                Some(&ml_sig)
+            )
+            .is_err()
+        );
+        assert!(
+            verify_manifest_signatures(
+                Some(&ed_pub),
+                Some(&ml_pub),
+                b"other",
+                Some(&ed_sig),
+                Some(&ml_sig)
+            )
+            .is_err()
+        );
     }
 
     #[test]
