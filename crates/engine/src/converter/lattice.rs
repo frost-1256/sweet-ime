@@ -556,6 +556,161 @@ fn context_bonus(before: &str, reading: &str, after: &str, surface: &str) -> i32
         && (before.ends_with("よみにくい") || before.ends_with("よみやすい"))
     {
         1500
+    } else if reading == "じしん"
+        && surface == "自信"
+        && (after.starts_with("がある")
+            || after.starts_with("がない")
+            || after.starts_with("をも")
+            || after.starts_with("にな")
+            || after.starts_with("をつけ")
+            || after.starts_with("をなく")
+            || after.starts_with("をうしな"))
+    {
+        1400
+    } else if reading == "せいど"
+        && surface == "精度"
+        && (after.starts_with("をたか")
+            || after.starts_with("をあげ")
+            || after.starts_with("があが")
+            || after.starts_with("がたか")
+            || after.starts_with("がひく")
+            || after.starts_with("がおち")
+            || after.starts_with("をかいぜん")
+            || after.starts_with("をこうじょう")
+            || after.starts_with("がよ")
+            || after.starts_with("がわる"))
+    {
+        1400
+    } else if surface.starts_with('負')
+        && reading.starts_with('お')
+        && (before.ends_with("せきにんを")
+            || before.ends_with("きずを")
+            || before.ends_with("ふたんを")
+            || before.ends_with("ぎむを")
+            || before.ends_with("しゃっきんを")
+            || before.ends_with("けがを"))
+    {
+        1400
+    } else if surface.starts_with('応')
+        && reading.starts_with("こたえ")
+        && (before.ends_with("きたいに")
+            || before.ends_with("ようぼうに")
+            || before.ends_with("ようきゅうに")
+            || before.ends_with("こえに")
+            || before.ends_with("しんらいに")
+            || before.ends_with("ねがいに"))
+    {
+        1400
+    } else if surface.starts_with('効')
+        && reading.starts_with('き')
+        && (before.ends_with("くすりが")
+            || before.ends_with("くすりも")
+            || before.ends_with("くすりは")
+            || before.ends_with("くーらーが")
+            || before.ends_with("えあこんが")
+            || before.ends_with("れいぼうが")
+            || before.ends_with("だんぼうが")
+            || before.ends_with("まほうが")
+            || before.ends_with("こうかが"))
+    {
+        1400
+    } else if surface.starts_with('利')
+        && reading.starts_with('き')
+        && (before.ends_with("ぶれーきが")
+            || before.ends_with("ぶれーきも")
+            || before.ends_with("ゆうずうが")
+            || before.ends_with("きが"))
+    {
+        2400
+    } else if surface.starts_with('聴')
+        && reading.starts_with('き')
+        && (before.ends_with("おんがくを")
+            || before.ends_with("きょくを")
+            || before.ends_with("らじおを")
+            || before.ends_with("うたを"))
+    {
+        1600
+    } else if surface.starts_with('計')
+        && reading.starts_with("はか")
+        && (before.ends_with("じかんを")
+            || before.ends_with("おんどを")
+            || before.ends_with("たいおんを")
+            || before.ends_with("たいむを"))
+    {
+        2400
+    } else if surface.starts_with('量')
+        && reading.starts_with("はか")
+        && (before.ends_with("たいじゅうを")
+            || before.ends_with("おもさを")
+            || before.ends_with("ぶんりょうを")
+            || before.ends_with("ようりょうを"))
+    {
+        2400
+    } else if surface.starts_with('測')
+        && reading.starts_with("はか")
+        && (before.ends_with("きょりを")
+            || before.ends_with("たかさを")
+            || before.ends_with("ながさを")
+            || before.ends_with("めんせきを")
+            || before.ends_with("すいしんを")
+            || before.ends_with("しりょくを")
+            || before.ends_with("けつあつを")
+            || before.ends_with("しんちょうを"))
+    {
+        2400
+    } else if reading == "しゅうしゅう"
+        && surface == "収拾"
+        && (after.starts_with("がつか") || after.starts_with("がつく") || after.starts_with("をはか"))
+    {
+        2600
+    } else if surface.starts_with('納')
+        && reading.starts_with("おさめ")
+        && (before.ends_with("ぜいきんを")
+            || before.ends_with("かいひを")
+            || before.ends_with("がくひを")
+            || before.ends_with("じゅぎょうりょうを")
+            || before.ends_with("ねんぐを"))
+    {
+        2000
+    } else if surface.starts_with('修')
+        && reading.starts_with("おさめ")
+        && (before.ends_with("がくもんを")
+            || before.ends_with("かていを")
+            || before.ends_with("たんいを"))
+    {
+        2400
+    } else if reading == "せいさん"
+        && surface == "精算"
+        && (before.ends_with("かいけいを")
+            || before.ends_with("こうつうひを")
+            || before.ends_with("けいひを")
+            || before.ends_with("りょうきんを")
+            || before.ends_with("だいきんを")
+            || after == "き"
+            || after.starts_with("きを")
+            || after.starts_with("きで")
+            || after.starts_with("きに")
+            || after.starts_with("きが")
+            || after.starts_with("きは"))
+    {
+        2400
+    } else if reading == "かんじょう"
+        && surface == "勘定"
+        && (after.starts_with("をはら")
+            || after.starts_with("をおねがい")
+            || after.starts_with("をすま")
+            || before.ends_with("お"))
+    {
+        2600
+    } else if reading == "きょうかい"
+        && surface == "教会"
+        && (after.starts_with("にいく")
+            || after.starts_with("にいっ")
+            || after.starts_with("へいく")
+            || after.starts_with("のかね")
+            || after.starts_with("でけっこん"))
+    {
+        1400
     } else {
         0
     }
@@ -709,20 +864,22 @@ impl Converter {
             // rules for each dictionary entry at an unrelated position.
             let has_context_rule = match c {
                 'え' => rest.starts_with("えん"),
+                'お' => true,
                 'か' => {
                     rest.starts_with("かみ")
                         || rest.starts_with("かぜ")
                         || rest.starts_with("かいせつ")
                         || rest.starts_with("かんじ")
                 }
-                'は' => rest.starts_with("はし"),
+                'は' => rest.starts_with("はし") || rest.starts_with("はか"),
                 'わ' => rest.starts_with("わた"),
                 'つ' => rest.starts_with("つく") || rest.starts_with("つい"),
                 'い' => rest.starts_with("いれ") || rest.starts_with("いじょう"),
-                'き' => rest.starts_with("きかい"),
+                'き' => true,
                 'ま' => rest.starts_with("まんしゃ"),
-                'こ' => rest.starts_with("こうざ"),
-                'し' => rest.starts_with("しよう"),
+                'こ' => rest.starts_with("こうざ") || rest.starts_with("こたえ"),
+                'し' => rest.starts_with("しよう") || rest.starts_with("しゅうしゅう"),
+                'せ' => rest.starts_with("せいど") || rest.starts_with("せいさん"),
                 'ほ' => rest.starts_with("ほうてい"),
                 'も' => rest.starts_with("もと"),
                 'ふ' | 'や' | 'と' | 'じ' => true,
@@ -1400,17 +1557,64 @@ impl Converter {
                                 .is_some_and(|f| f.starts_with("動詞") || f.starts_with("形容詞")))
                 })
             };
-            // の joins a noun of two or more characters: 最悪の|事態, but
-            // not 叩きの|めす (召す), and 男の子 and 目の前 stay words.
+            let is_noun_or_adv_noun = |id: u16| {
+                self.dict.pos_class(id) == PosClass::Noun
+                    || self
+                        .dict
+                        .feature(id)
+                        .is_some_and(|f| f.starts_with("名詞,副詞可能"))
+            };
+            let is_adverbial_noun = |id: u16| {
+                self.dict
+                    .feature(id)
+                    .is_some_and(|f| f.starts_with("名詞,副詞可能"))
+            };
+            // の joins a noun of two or more characters (最悪の|事態, 会議の|時間),
+            // or a one-character temporal noun after a multi-character noun
+            // (明日の|朝, 今日の|夜), while keeping lexicalized compounds such
+            // as 男の子, 目の前, 世の中, and 叩きのめす whole.
             let no_before_noun = segs.windows(2).all(|pair| {
                 pair[0].words.last().is_none_or(|w| w.surface != "の")
                     || pair[1].words.first().is_some_and(|w| {
-                        self.dict.pos_class(w.lid) == PosClass::Noun
-                            && w.surface.chars().nth(1).is_some()
+                        if !is_noun_or_adv_noun(w.lid) {
+                            return false;
+                        }
+                        if w.surface.chars().nth(1).is_some() {
+                            return true;
+                        }
+                        let head_multi = pair[0].words.len() >= 2
+                            && pair[0].words[pair[0].words.len() - 2]
+                                .surface
+                                .chars()
+                                .nth(1)
+                                .is_some();
+                        head_multi
+                            && (is_adverbial_noun(w.lid)
+                                || matches!(w.surface.as_str(), "春" | "夏" | "秋" | "冬"))
+                            && !matches!(
+                                w.surface.as_str(),
+                                "前" | "後" | "中" | "上" | "下" | "内" | "外" | "間"
+                            )
                     })
             });
-            if segs.len() >= 2
-                && segs[..segs.len() - 1].iter().all(ends_in_particle)
+            let starts_with_predicate = |s: &Segment| {
+                s.words.first().is_some_and(|w| {
+                    self.dict.pos_class(w.lid) == PosClass::Content
+                        && self
+                            .dict
+                            .feature(w.lid)
+                            .is_some_and(|f| f.starts_with("動詞") || f.starts_with("形容詞"))
+                })
+            };
+            // Every boundary before the last segment is either after a particle
+            // (虫を|退治, 会議の|時間) or a clause boundary before a verb/adjective
+            // in a multi-segment phrase (他に|案|ある).
+            let valid_boundaries = segs.len() >= 2
+                && ends_in_particle(&segs[0])
+                && segs.windows(2).all(|pair| {
+                    ends_in_particle(&pair[0]) || starts_with_predicate(&pair[1])
+                });
+            if valid_boundaries
                 && segs[1..].iter().all(starts_with_word)
                 && no_before_noun
             {
@@ -1517,7 +1721,7 @@ impl Converter {
 
     /// Group words into bunsetsu. If `boundaries` is non-empty the segments
     /// are exactly the given spans.
-    fn segment(&self, mut words: Vec<Word>, boundaries: &[usize]) -> Vec<Segment> {
+    pub(super) fn segment(&self, mut words: Vec<Word>, boundaries: &[usize]) -> Vec<Segment> {
         ascii_hyphens(&mut words);
         let mut segs: Vec<Segment> = Vec::new();
         let mut prev_class = PosClass::Boundary;
@@ -1527,16 +1731,53 @@ impl Converter {
         let fixed_until = boundaries.iter().copied().max().unwrap_or(0);
         let katakana_char = |c: char| matches!(c, 'ァ'..='ヺ' | 'ー');
         let mut prev_ends_katakana = false;
+        let mut prev_is_sahen = false;
         for w in words {
+            let feature = self.dict.feature(w.lid).unwrap_or("");
             let mut class = self.dict.pos_class(w.lid);
             // の and ん before です (申し訳ないのですが) attach like particles.
-            if matches!(w.surface.as_str(), "の" | "ん")
-                && self
-                    .dict
-                    .feature(w.lid)
-                    .is_some_and(|f| f.starts_with("名詞,非自立"))
-            {
+            if matches!(w.surface.as_str(), "の" | "ん") && feature.starts_with("名詞,非自立") {
                 class = PosClass::Functional;
+            }
+            // Kana-only na-adjective stems (あと, だめ, すき, らく) do not form
+            // compound nouns with a following noun (あと|サイズ, not あとサイズ).
+            if class == PosClass::Noun
+                && feature.starts_with("名詞,形容動詞語幹")
+                && !kanji_or_katakana(&w.surface)
+            {
+                class = PosClass::Content;
+            }
+            // Compound-noun tails tagged as adverbial nouns (開館時間, 提出期限)
+            // attach to the preceding noun while staying separate at clause start.
+            let is_compound_adv_noun = prev_class == PosClass::Noun
+                && feature.starts_with("名詞,副詞可能")
+                && matches!(
+                    w.surface.as_str(),
+                    "時間"
+                        | "期間"
+                        | "時期"
+                        | "日時"
+                        | "時刻"
+                        | "日程"
+                        | "期限"
+                        | "当日"
+                        | "翌日"
+                        | "前日"
+                        | "以前"
+                        | "以降"
+                        | "以内"
+                        | "以上"
+                        | "以下"
+                        | "全体"
+                        | "一部"
+                        | "前後"
+                        | "左右"
+                        | "上下"
+                        | "程度"
+                        | "次第"
+                );
+            if is_compound_adv_noun {
+                class = PosClass::Noun;
             }
             // A katakana word read as one-character pieces (テ, ー, ブ, ル)
             // stays one word; whole katakana words (ビール, ワーイ) do not join.
@@ -1559,13 +1800,31 @@ impl Converter {
                             w.surface.as_str(),
                             "し" | "す" | "する" | "すれ" | "しろ" | "せよ" | "さ" | "せ"
                         );
-                        prev_class != PosClass::Prefix && !(is_suru && prev_class == PosClass::Noun)
+                        let is_dekiru = prev_is_sahen
+                            && matches!(
+                                w.surface.as_str(),
+                                "でき"
+                                    | "できる"
+                                    | "できれ"
+                                    | "できろ"
+                                    | "できよ"
+                                    | "出来"
+                                    | "出来る"
+                                    | "出来れ"
+                                    | "出来ろ"
+                                    | "出来よ"
+                            )
+                            && feature.starts_with("動詞,自立");
+                        prev_class != PosClass::Prefix
+                            && !(is_suru && prev_class == PosClass::Noun)
+                            && !is_dekiru
                     }
                     PosClass::Prefix | PosClass::Boundary => true,
                 }
             };
             pos += w.reading.len();
             prev_class = class;
+            prev_is_sahen = feature.starts_with("名詞,サ変接続");
             prev_ends_katakana = w.surface.chars().next_back().is_some_and(katakana_char);
             if start_new || segs.is_empty() {
                 segs.push(Segment {

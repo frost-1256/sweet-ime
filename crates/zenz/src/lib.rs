@@ -911,12 +911,12 @@ impl ZenzReranker {
         // `override_margin`. Xsmall still needs stronger evidence before its
         // own generation replaces a ranked candidate.
         let cfg = &zenz.model.cfg;
-        let (mix, generate_margin, generate_margin_long, generate_spelled_margin) =
+        let (mix, override_margin, generate_margin, generate_margin_long, generate_spelled_margin) =
             match (cfg.arch, cfg.n_layer, cfg.n_embd, cfg.vocab_size) {
-                (model::Arch::Gpt2, 12, 768, 6000) => (0.70, 1.0, 0.8, 0.8),
-                (model::Arch::Gpt2, 6, 512, 6000) => (0.70, 3.0, 3.0, 2.0),
-                (model::Arch::Llama, _, e, _) if e <= 512 => (0.70, 3.0, 3.0, 2.0),
-                _ => (0.70, 1.0, 0.8, 0.8),
+                (model::Arch::Gpt2, 12, 768, 6000) => (0.70, 0.35, 1.0, 0.8, 0.8),
+                (model::Arch::Gpt2, 6, 512, 6000) => (0.80, 1.00, 3.0, 3.0, 2.0),
+                (model::Arch::Llama, _, e, _) if e <= 512 => (0.70, 0.35, 3.0, 3.0, 2.0),
+                _ => (0.70, 0.35, 1.0, 0.8, 0.8),
             };
         Self {
             zenz,
@@ -924,8 +924,8 @@ impl ZenzReranker {
             n_without_context: 10,
             n_very_long: 20,
             mix,
-            override_margin: 0.35,
-            script_margin: 1.0,
+            override_margin,
+            script_margin: 0.5,
             generate_min_chars: 10,
             generate_margin,
             generate_margin_long,
@@ -1007,6 +1007,13 @@ fn is_protected_word(w: &sweet_engine::Word) -> bool {
         || sweet_engine::english::is_spelling(&w.reading, &w.surface)
 }
 
+/// Whether `left_context` continues the same sentence (non-empty and does not
+/// end with sentence-ending punctuation).
+fn is_mid_sentence(left_context: &str) -> bool {
+    let trimmed = left_context.trim_end();
+    !trimmed.is_empty() && !trimmed.ends_with(['。', '．', '！', '？', '.', '!', '?'])
+}
+
 impl sweet_engine::Reranker for ZenzReranker {
     fn candidates(&self) -> usize {
         self.n
@@ -1020,7 +1027,7 @@ impl sweet_engine::Reranker for ZenzReranker {
         // Longer readings can have several independent ambiguous spans.
         const LONG_READING_CHARS: usize = 16;
         const VERY_LONG_READING_CHARS: usize = 24;
-        if !left_context.trim().is_empty() {
+        if is_mid_sentence(left_context) {
             return self.n;
         }
         if reading.chars().nth(VERY_LONG_READING_CHARS - 1).is_some() {
@@ -1109,10 +1116,7 @@ impl sweet_engine::Reranker for ZenzReranker {
         // where another word is plausible. Keep the original as an option, and
         // reduce lattice cost weight so the lattice's repetition bias does not
         // override distinct homophones.
-        let mid_sentence = !left_context.trim_end().is_empty()
-            && !left_context
-                .trim_end()
-                .ends_with(['。', '．', '！', '？', '.', '!', '?']);
+        let mid_sentence = is_mid_sentence(left_context);
         let (repetition_weight, effective_mix) = match repeated {
             Some((_, count, _)) if count >= 3 => (3.2, self.mix.min(0.12)),
             Some(_) => (2.7, self.mix.min(0.12)),
@@ -1120,6 +1124,9 @@ impl sweet_engine::Reranker for ZenzReranker {
             // lattice is blind to it while zenz sees it directly, so let zenz
             // carry more weight.
             None if mid_sentence => (2.7, self.mix.min(0.20)),
+            // Very short standalone readings (1-3 kana) carry little context,
+            // so lean slightly more on dictionary frequency.
+            None if reading_chars <= 3 => (2.7, self.mix.max(0.85)),
             None => (2.7, self.mix),
         };
         let ranks: Vec<f32> = (0..eligible.len())
@@ -1282,10 +1289,10 @@ impl sweet_engine::Reranker for ZenzReranker {
         // when the model strongly prefers it.
         let margin = match spelled_cost(&generated) {
             Some(cost) => {
-                let mix = if left_context.is_empty() {
-                    self.mix
-                } else {
+                let mix = if is_mid_sentence(left_context) {
                     self.mix.min(0.20)
+                } else {
+                    self.mix
                 };
                 (mix * (cost - best.cost) as f32 / 500.0).max(self.generate_spelled_margin)
             }
@@ -1310,8 +1317,19 @@ impl sweet_engine::Reranker for ZenzReranker {
 
 #[cfg(test)]
 mod tests {
-    use super::{Zenz, ZenzReranker, changes_kanji, respells};
+    use super::{Zenz, ZenzReranker, changes_kanji, is_mid_sentence, respells};
     use sweet_engine::{Converter, Dictionary, Reranker};
+
+    #[test]
+    fn mid_sentence_distinguishes_sentence_boundaries() {
+        assert!(!is_mid_sentence(""));
+        assert!(!is_mid_sentence("   "));
+        assert!(!is_mid_sentence("今日は晴れです。"));
+        assert!(!is_mid_sentence("本当ですか？ "));
+        assert!(!is_mid_sentence("Hello!"));
+        assert!(is_mid_sentence("今日は"));
+        assert!(is_mid_sentence("会議の資料を、"));
+    }
 
     #[test]
     fn changed_kanji_are_found_only_where_the_generation_departs() {

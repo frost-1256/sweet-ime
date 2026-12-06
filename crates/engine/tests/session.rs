@@ -2713,6 +2713,21 @@ fn space_conversion_splits_dictionary_phrases_into_bunsetsu() {
         ("あいてをたたきのめす", "相手を|叩きのめす"),
         ("ごはんをたべながらテレビをみる", "ご飯を|食べながら|テレビを|見る"),
         ("そうじきをかける", "掃除機を|かける"),
+        // の-phrases before adverbial/seasonal nouns split while lexicalized
+        // compounds stay whole.
+        ("かいぎのじかんがへんこうになりました", "会議の|時間が|変更に|なりました"),
+        ("あしたのあさまでにしりょうをまとめておきます", "明日の|朝までに|資料を|まとめておきます"),
+        ("きょうのよるにあおう", "今日の|夜に|会おう"),
+        ("ことしのなつはあつい", "今年の|夏は|暑い"),
+        ("おとこのこがはしる", "男の子が|走る"),
+        // Compound-noun tails tagged as adverbial nouns stay joined to the
+        // preceding noun, and sahen nouns join with potential できる.
+        ("ぎゃらりーのかいかんじかん", "ギャラリーの|開館時間"),
+        ("せいかくにへんかんできる", "正確に|変換できる"),
+        ("あたらしいともだちできるかな", "新しい|友達|できるかな"),
+        ("あんぜんたいさくをする", "安全対策を|する"),
+        // Multi-segment dictionary phrases with a clause boundary split cleanly.
+        ("ほかにあんある", "他に|案|ある"),
     ] {
         let mut s = plain();
         type_str(&mut s, &c, reading);
@@ -2720,6 +2735,35 @@ fn space_conversion_splits_dictionary_phrases_into_bunsetsu() {
         let p = s.preedit();
         let segs: Vec<&str> = p.spans.iter().map(|&(a, b, _)| &p.text[a..b]).collect();
         assert_eq!(segs.join("|"), want, "{reading}");
+    }
+}
+
+#[test]
+fn lattice_collocation_rules_pick_natural_homophones() {
+    let Some(c) = converter() else { return };
+    for (reading, want) in [
+        ("じしんがある", "自信がある"),
+        ("じしんをもっている", "自信を持っている"),
+        ("おおきなじしんがおきた", "大きな地震が起きた"),
+        ("せいどをたかめる", "精度を高める"),
+        ("せきにんをおう", "責任を負う"),
+        ("きたいにこたえる", "期待に応える"),
+        ("くすりがきく", "薬が効く"),
+        ("ぶれーきがきく", "ブレーキが利く"),
+        ("おんがくをきく", "音楽を聴く"),
+        ("じかんをはかる", "時間を計る"),
+        ("たいじゅうをはかる", "体重を量る"),
+        ("きょりをはかる", "距離を測る"),
+        ("しゅうしゅうがつかない", "収拾がつかない"),
+        ("ぜいきんをおさめる", "税金を納める"),
+        ("がくもんをおさめる", "学問を修める"),
+        ("かいけいをせいさんする", "会計を精算する"),
+        ("せいさんきのう", "生産機能"),
+        ("かんじょうをはらう", "勘定を払う"),
+        ("きょうかいにいく", "教会に行く"),
+    ] {
+        let got = c.convert_best(reading, &[], "")[0].surface();
+        assert_eq!(got, want, "{reading}");
     }
 }
 

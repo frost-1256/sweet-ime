@@ -103,15 +103,15 @@ const RERANK_CROSSOVER: usize = 2;
 
 /// Combines two candidates that each differ from `base` in disjoint byte
 /// regions by taking `a`'s words in `ra`, `b`'s words in `rb`, and `base`'s
-/// words everywhere else. Returns the combined surface if the spans align on
+/// words everywhere else. Returns the combined words if the spans align on
 /// word boundaries.
-fn crossover_surface(
+fn crossover_words(
     base: &Conversion,
     a: &Conversion,
     ra: (usize, usize),
     b: &Conversion,
     rb: (usize, usize),
-) -> Option<String> {
+) -> Option<Vec<Word>> {
     let (first_c, first_r, second_c, second_r) = if ra.1 <= rb.0 {
         (a, ra, b, rb)
     } else if rb.1 <= ra.0 {
@@ -119,11 +119,10 @@ fn crossover_surface(
     } else {
         return None;
     };
-    let slice_surface = |c: &Conversion, from: usize, to: usize| -> Option<String> {
+    let slice_words = |c: &Conversion, from: usize, to: usize, out: &mut Vec<Word>| -> bool {
         if from == to {
-            return Some(String::new());
+            return true;
         }
-        let mut out = String::new();
         let mut pos = from;
         for (start, end, word) in spans(c) {
             if end <= from {
@@ -133,29 +132,43 @@ fn crossover_surface(
                 break;
             }
             if start != pos || end > to {
-                return None;
+                return false;
             }
-            out.push_str(&word.surface);
+            out.push(word.clone());
             pos = end;
         }
-        (pos == to).then_some(out)
+        pos == to
     };
     let total_len: usize = spans(base).last().map_or(0, |(_, end, _)| end);
-    let mut s = slice_surface(base, 0, first_r.0)?;
-    s.push_str(&slice_surface(first_c, first_r.0, first_r.1)?);
-    s.push_str(&slice_surface(base, first_r.1, second_r.0)?);
-    s.push_str(&slice_surface(second_c, second_r.0, second_r.1)?);
-    s.push_str(&slice_surface(base, second_r.1, total_len)?);
-    Some(s)
+    let mut words = Vec::new();
+    if !slice_words(base, 0, first_r.0, &mut words)
+        || !slice_words(first_c, first_r.0, first_r.1, &mut words)
+        || !slice_words(base, first_r.1, second_r.0, &mut words)
+        || !slice_words(second_c, second_r.0, second_r.1, &mut words)
+        || !slice_words(base, second_r.1, total_len, &mut words)
+    {
+        return None;
+    }
+    Some(words)
 }
 
-/// The reranker's candidates from the cost-ordered `pool`: the `n` best,
-/// then up to [`RERANK_EXTRA`] cheapest alternatives that differ from the
-/// best in a part of the reading none of those does, plus up to
-/// [`RERANK_CROSSOVER`] pool candidates that combine two disjoint single-region
+/// Maximum number of alternatives for the same byte span placed in the primary
+/// `n` reranker slots before deferring to other regions. When a reading has
+/// only one ambiguous span, deferred candidates still fill the remaining slots.
+const MAX_PER_REGION: usize = 4;
+
+/// The reranker's candidates from the cost-ordered `pool`: up to `n` best
+/// candidates without letting one ambiguous span monopolize all slots, then up
+/// to [`RERANK_EXTRA`] cheapest alternatives for uncovered regions, plus up to
+/// [`RERANK_CROSSOVER`] candidates that combine two disjoint single-region
 /// alternatives (so multi-ambiguity sentences like 講座/口座 + 解説/開設 don't
-/// drop the joint fix).
-fn diverse(pool: &[Conversion], n: usize) -> Vec<Conversion> {
+/// drop the joint fix even when the combined path falls outside the N-best pool).
+fn diverse(
+    conv: &Converter,
+    pool: &[Conversion],
+    n: usize,
+    boundaries: &[usize],
+) -> Vec<Conversion> {
     if pool.len() <= n {
         return pool.to_vec();
     }
@@ -168,19 +181,54 @@ fn diverse(pool: &[Conversion], n: usize) -> Vec<Conversion> {
         let first = diff.next()?;
         Some((first.0, diff.last().unwrap_or(first).1))
     };
-    // Only alternatives the model can use should occupy a region.
-    let mut region_sources: Vec<(usize, (usize, usize))> = pool[1..n]
-        .iter()
-        .enumerate()
-        .filter(|(_, candidate)| keeps_personal_words(candidate, &personal))
-        .filter_map(|(idx, candidate)| Some((idx + 1, region(candidate)?)))
-        .collect();
-    let mut picked: Vec<usize> = (0..n).collect();
-    for (i, c) in pool.iter().enumerate().skip(n) {
-        if picked.len() >= n + RERANK_EXTRA {
+    let (extra_limit, crossover_limit) = if n >= 16 {
+        (RERANK_EXTRA * 2, RERANK_CROSSOVER * 2)
+    } else {
+        (RERANK_EXTRA, RERANK_CROSSOVER)
+    };
+    // Fill the primary `n` slots in cost order, deferring candidates beyond
+    // `MAX_PER_REGION` for the same span so a single high-fanout homophone
+    // cannot crowd out alternatives in another clause.
+    let mut picked: Vec<usize> = Vec::with_capacity(n + extra_limit);
+    picked.push(0);
+    let mut deferred: Vec<usize> = Vec::new();
+    let mut region_counts: Vec<((usize, usize), usize)> = Vec::new();
+    let mut region_sources: Vec<(usize, (usize, usize))> = Vec::new();
+    for (i, c) in pool.iter().enumerate().skip(1) {
+        if picked.len() >= n {
             break;
         }
-        if !keeps_personal_words(c, &personal) {
+        let r = keeps_personal_words(c, &personal).then(|| region(c)).flatten();
+        if let Some(span) = r {
+            if let Some((_, count)) = region_counts.iter_mut().find(|(s, _)| *s == span) {
+                if *count >= MAX_PER_REGION {
+                    deferred.push(i);
+                    continue;
+                }
+                *count += 1;
+            } else {
+                region_counts.push((span, 1));
+            }
+            region_sources.push((i, span));
+        }
+        picked.push(i);
+    }
+    for i in deferred {
+        if picked.len() >= n {
+            break;
+        }
+        if keeps_personal_words(&pool[i], &personal)
+            && let Some(span) = region(&pool[i])
+        {
+            region_sources.push((i, span));
+        }
+        picked.push(i);
+    }
+    for (i, c) in pool.iter().enumerate().skip(1) {
+        if picked.len() >= n + extra_limit {
+            break;
+        }
+        if picked.contains(&i) || !keeps_personal_words(c, &personal) {
             continue;
         }
         let Some(r) = region(c) else { continue };
@@ -189,25 +237,29 @@ fn diverse(pool: &[Conversion], n: usize) -> Vec<Conversion> {
             picked.push(i);
         }
     }
-    // Look for pool candidates that combine two disjoint single-region changes.
+    let mut out: Vec<Conversion> = picked.iter().map(|&i| pool[i].clone()).collect();
+    // Combine two disjoint single-region changes: prefer the exact pool entry
+    // when present, otherwise synthesize the combined path directly so long
+    // sentences with multiple ambiguities don't lose the joint fix.
     let mut added_crossovers = 0;
     'outer: for i in 0..region_sources.len() {
         for j in (i + 1)..region_sources.len() {
-            if added_crossovers >= RERANK_CROSSOVER {
+            if added_crossovers >= crossover_limit {
                 break 'outer;
             }
             let (ia, ra) = region_sources[i];
             let (ib, rb) = region_sources[j];
-            let Some(target) = crossover_surface(&pool[0], &pool[ia], ra, &pool[ib], rb) else {
+            let Some(words) = crossover_words(&pool[0], &pool[ia], ra, &pool[ib], rb) else {
                 continue;
             };
-            if picked.iter().any(|&idx| has_surface(&pool[idx], &target)) {
+            let target: String = words.iter().map(|w| w.surface.as_str()).collect();
+            if out.iter().any(|c| has_surface(c, &target)) {
                 continue;
             }
             if let Some(found) = pool
                 .iter()
                 .enumerate()
-                .skip(n)
+                .skip(1)
                 .find(|(idx, c)| {
                     !picked.contains(idx)
                         && keeps_personal_words(c, &personal)
@@ -216,11 +268,30 @@ fn diverse(pool: &[Conversion], n: usize) -> Vec<Conversion> {
                 .map(|(idx, _)| idx)
             {
                 picked.push(found);
+                out.push(pool[found].clone());
                 added_crossovers += 1;
+            } else {
+                let mut cost = 0i32;
+                let mut prev_rid = 0u16;
+                for w in &words {
+                    cost = cost
+                        .saturating_add(conv.dict.connection(prev_rid, w.lid))
+                        .saturating_add(w.cost);
+                    prev_rid = w.rid;
+                }
+                cost = cost.saturating_add(conv.dict.connection(prev_rid, 0));
+                let segments = conv.segment(words, boundaries);
+                let synthesized = Conversion { segments, cost };
+                if keeps_personal_words(&synthesized, &personal)
+                    && !out.iter().any(|c| has_surface(c, &target))
+                {
+                    out.push(synthesized);
+                    added_crossovers += 1;
+                }
             }
         }
     }
-    picked.into_iter().map(|i| pool[i].clone()).collect()
+    out
 }
 
 fn homophone_pool(
@@ -340,7 +411,7 @@ impl Converter {
                 .as_ref()
                 .is_some_and(|r| r.repeated_homophones());
             let pool = self.convert_pool(text, boundaries, normal, expand);
-            let mut candidates = diverse(&pool[..normal.min(pool.len())], n);
+            let mut candidates = diverse(self, &pool[..normal.min(pool.len())], n, boundaries);
             if expand
                 && let Some((reading, count)) =
                     pool.first().and_then(Conversion::repeated_kanji_reading)
@@ -875,6 +946,61 @@ mod tests {
             "the fixture must spell a family name followed by a given name"
         );
         assert!(!conv.adds_lone_given_name(&full, &other));
+    }
+
+    #[test]
+    fn diverse_synthesizes_crossover_when_combined_path_is_outside_pool() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/system.dict");
+        let Ok(dict) = crate::Dictionary::open(path) else {
+            return;
+        };
+        let conv = Converter::new(dict);
+        let reading = "こうざをかいせつした";
+        let base = conv.spell(reading, "講座を解説した").unwrap();
+        let fix_a = conv.spell(reading, "口座を解説した").unwrap();
+        let fix_b = conv.spell(reading, "講座を開設した").unwrap();
+        // Pool omits the joint fix "口座を開設した", yet diverse() must synthesize it.
+        let pool = vec![base, fix_a, fix_b];
+        let picked = diverse(&conv, &pool, 2, &[]);
+        assert!(
+            picked.iter().any(|c| c.surface() == "口座を開設した"),
+            "expected synthesized crossover in {:?}",
+            picked.iter().map(Conversion::surface).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn diverse_prevents_one_region_from_monopolizing_primary_slots() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/system.dict");
+        let Ok(dict) = crate::Dictionary::open(path) else {
+            return;
+        };
+        let conv = Converter::new(dict);
+        let reading = "こうせいをかいせつする";
+        let base = conv.spell(reading, "構成を解説する").unwrap();
+        // 5 alternatives all changing the first word, followed by 2 changing the second word.
+        let mut pool = vec![base];
+        for s in [
+            "校正を解説する",
+            "更生を解説する",
+            "厚生を解説する",
+            "公正を解説する",
+            "攻勢を解説する",
+            "構成を開設する",
+            "構成を回折する",
+        ] {
+            if let Some(c) = conv.spell(reading, s) {
+                pool.push(c);
+            }
+        }
+        // With n=6, MAX_PER_REGION=4 defers the 5th first-word variant so the
+        // second-word alternative enters the primary slots.
+        let picked = diverse(&conv, &pool, 6, &[]);
+        assert!(
+            picked[..6].iter().any(|c| c.surface() == "構成を開設する"),
+            "expected second-region candidate in primary slots: {:?}",
+            picked[..6].iter().map(Conversion::surface).collect::<Vec<_>>()
+        );
     }
 }
 
