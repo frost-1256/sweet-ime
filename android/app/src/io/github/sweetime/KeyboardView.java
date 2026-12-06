@@ -167,6 +167,8 @@ final class KeyboardView extends View {
     };
     private boolean keyPreview = true;
     private float rowHeightDp = 58;
+    /** Row height of the 12-key flick pages. */
+    private float flickRowHeightDp = 58;
     private float punctuationWidth = 1;
 
     // Swiping on the space bar moves the caret.
@@ -208,15 +210,15 @@ final class KeyboardView extends View {
     /** Applies the keyboard settings. */
     void configure(Theme theme, boolean haptic, boolean sound, boolean kanaFlick, boolean englishFlick,
                    boolean numberRow, boolean keySymbols,
-                   int kanaFlickBrackets, boolean keyPreview, int keyHeight, int symbolWidth) {
+                   int kanaFlickBrackets, boolean keyPreview, int keyHeightDp, int flickKeyHeightDp,
+                   int symbolWidth) {
         this.theme = theme;
         this.haptic = haptic;
         this.sound = sound;
         this.keyPreview = keyPreview;
-        // Gboard-sized by default; low and high step about 8% each way.
-        int newRowHeightDp = keyHeight == 0 ? 53 : keyHeight == 2 ? 64 : 58;
-        boolean layoutChanged = newRowHeightDp != rowHeightDp;
-        rowHeightDp = newRowHeightDp;
+        boolean layoutChanged = keyHeightDp != rowHeightDp || flickKeyHeightDp != flickRowHeightDp;
+        rowHeightDp = keyHeightDp;
+        flickRowHeightDp = flickKeyHeightDp;
         float width = symbolWidth == 0 ? 0.85f : symbolWidth == 2 ? 1.35f : 1f;
         if (kanaFlick != this.kanaFlick || englishFlick != this.englishFlick
                 || numberRow != this.numberRow || keySymbols != this.keySymbols
@@ -474,7 +476,8 @@ final class KeyboardView extends View {
     @Override
     protected void onMeasure(int widthSpec, int heightSpec) {
         int w = MeasureSpec.getSize(widthSpec);
-        int h = (int) (rows.size() * rowHeightDp * density + 8 * density);
+        float row = isFlickPage() ? flickRowHeightDp : rowHeightDp;
+        int h = (int) (rows.size() * row * density + 8 * density);
         setMeasuredDimension(w, h);
     }
 

@@ -473,7 +473,8 @@ public final class SettingsActivity extends Activity {
         layout.addView(prefToggle("数字の欄はテンキー",
                 "電話番号や認証コードなど数字の入力欄では、テンキーで開きます。",
                 Prefs.NUMBER_PAD, true));
-        layout.addView(choice("キーの高さ", new String[] {"低め", "標準", "高め"}, Prefs.KEY_HEIGHT, 1));
+        layout.addView(heightSlider("キーの高さ（QWERTY）", Prefs.KEY_HEIGHT_DP, Prefs.keyHeightDp(this)));
+        layout.addView(heightSlider("キーの高さ（フリック）", Prefs.FLICK_KEY_HEIGHT_DP, Prefs.flickKeyHeightDp(this)));
         layout.addView(choice("QWERTY の句読点キーの幅", new String[] {"細め", "標準", "広め"}, Prefs.PUNCTUATION_WIDTH, 1));
         LinearLayout feedback = card("押したときの反応");
         feedback.addView(prefToggle("キーのプレビュー", "押したキーを大きく表示します。", Prefs.KEY_PREVIEW, true));
@@ -1706,6 +1707,37 @@ public final class SettingsActivity extends Activity {
                     Prefs.keyboard(this).edit().putBoolean(key, on).apply();
                     return true;
                 });
+    }
+
+    /** A slider for the row height in dp, saved as `key`. */
+    private View heightSlider(String title, String key, int current) {
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(0, dp(10), 0, dp(6));
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.addView(text(title, 16, theme.text), new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView value = text(current + "dp", 14, theme.subText);
+        head.addView(value);
+        col.addView(head);
+        android.widget.SeekBar bar = new android.widget.SeekBar(this);
+        bar.setMax(Prefs.MAX_KEY_HEIGHT_DP - Prefs.MIN_KEY_HEIGHT_DP);
+        bar.setProgress(current - Prefs.MIN_KEY_HEIGHT_DP);
+        bar.setProgressTintList(ColorStateList.valueOf(theme.accent));
+        bar.setThumbTintList(ColorStateList.valueOf(theme.accent));
+        bar.setContentDescription(title);
+        bar.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(android.widget.SeekBar s, int progress, boolean user) {
+                int dp = Prefs.MIN_KEY_HEIGHT_DP + progress;
+                value.setText(dp + "dp");
+                if (user) Prefs.keyboard(SettingsActivity.this).edit().putInt(key, dp).apply();
+            }
+            @Override public void onStartTrackingTouch(android.widget.SeekBar s) {}
+            @Override public void onStopTrackingTouch(android.widget.SeekBar s) {}
+        });
+        col.addView(bar);
+        return col;
     }
 
     private View choice(String title, String[] labels, String key, int def) {

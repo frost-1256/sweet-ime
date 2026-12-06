@@ -29,7 +29,14 @@ final class Prefs {
     static final String SIMEJI_CLOUD = "simeji_cloud";
     static final String GOOGLE_CLOUD = "google_cloud";
     /** 0 small, 1 normal, 2 large. */
+    /** The old height choice (0 low, 1 standard, 2 high), read for the defaults below. */
     static final String KEY_HEIGHT = "key_height";
+    /** Row height in dp of the QWERTY and other non-flick pages. */
+    static final String KEY_HEIGHT_DP = "key_height_dp";
+    /** Row height in dp of the 12-key flick pages. */
+    static final String FLICK_KEY_HEIGHT_DP = "flick_key_height_dp";
+    static final int MIN_KEY_HEIGHT_DP = 40;
+    static final int MAX_KEY_HEIGHT_DP = 96;
     static final String PUNCTUATION_WIDTH = "punctuation_width";
     /** 0 system, 1 light, 2 dark. */
     static final String THEME = "theme";
@@ -48,6 +55,24 @@ final class Prefs {
 
     static int number(Context c, String key, int def) {
         return keyboard(c).getInt(key, def);
+    }
+
+    /** The row height the old three-way choice gave (Gboard-sized by default). */
+    private static int legacyKeyHeightDp(Context c) {
+        int choice = number(c, KEY_HEIGHT, 1);
+        return choice == 0 ? 53 : choice == 2 ? 64 : 58;
+    }
+
+    static int keyHeightDp(Context c) {
+        return clampKeyHeight(number(c, KEY_HEIGHT_DP, legacyKeyHeightDp(c)));
+    }
+
+    static int flickKeyHeightDp(Context c) {
+        return clampKeyHeight(number(c, FLICK_KEY_HEIGHT_DP, legacyKeyHeightDp(c)));
+    }
+
+    private static int clampKeyHeight(int dp) {
+        return Math.max(MIN_KEY_HEIGHT_DP, Math.min(MAX_KEY_HEIGHT_DP, dp));
     }
 
     /** The comma and period the punctuation keys enter ("、。"). */
