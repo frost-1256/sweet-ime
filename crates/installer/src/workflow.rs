@@ -186,6 +186,9 @@ pub(super) fn run_install(
 }
 
 pub(super) fn run_uninstall(target: &Path, remove_data: bool, r: &Reporter) {
+    // The setup runs from the folder it removes. Release the self handle so
+    // the uninstaller can rename its own exe out of the way.
+    crate::payload::unlock_self();
     // Best effort: keep going so as much as possible is removed, then report
     // what could not be.
     let mut errors = Vec::new();

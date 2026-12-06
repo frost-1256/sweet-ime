@@ -525,13 +525,16 @@ fn system_post(url: &str, body: &str) -> io::Result<()> {
     };
     #[cfg(not(windows))]
     let (mut command, null) = {
+        let pinned = option_env!("SWEET_IME_CURL").map(Path::new);
         let system = Path::new("/usr/bin/curl");
         (
-            Command::new(if system.exists() {
-                system
-            } else {
-                Path::new("/bin/curl")
-            }),
+            Command::new(pinned.unwrap_or_else(|| {
+                if system.exists() {
+                    system
+                } else {
+                    Path::new("/bin/curl")
+                }
+            })),
             "/dev/null",
         )
     };

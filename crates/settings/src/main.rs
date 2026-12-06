@@ -24,6 +24,7 @@ mod server_autostart;
 mod sidebar;
 #[cfg(windows)]
 mod single_instance;
+mod system;
 #[cfg(not(target_os = "macos"))]
 mod theme_page;
 mod update;

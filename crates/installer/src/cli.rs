@@ -76,7 +76,12 @@ pub fn elevated_args(args: &[String]) -> Vec<String> {
     let mut i = 0;
     while i < args.len() {
         if args[i].eq_ignore_ascii_case("--log") {
-            i += 2;
+            // Only a value that `Options::parse` accepts as the log path is
+            // dropped. A bare `--log --silent` keeps `--silent`.
+            let has_path = args
+                .get(i + 1)
+                .is_some_and(|p| !p.is_empty() && !p.starts_with("--"));
+            i += if has_path { 2 } else { 1 };
             continue;
         }
         out.push(args[i].clone());
@@ -173,6 +178,11 @@ mod tests {
         ]));
         assert_eq!(got, args(&["--silent", "--update"]));
         assert!(elevated_args(&args(&["--log"])).is_empty());
+        // A bare --log must not swallow the next option.
+        assert_eq!(
+            elevated_args(&args(&["--log", "--silent"])),
+            args(&["--silent"])
+        );
     }
 
     #[test]

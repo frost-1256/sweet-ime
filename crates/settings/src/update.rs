@@ -178,31 +178,6 @@ fn is_prerelease(version: &str) -> bool {
     version.split('+').next().unwrap_or_default().contains('-')
 }
 
-/// Runs a system tool from `/usr/bin` or `/bin`, never from a user-writable
-/// directory ahead of it on `PATH` when a system copy exists.
-#[cfg(not(any(windows, target_os = "macos")))]
-fn system_command(name: &str) -> std::process::Command {
-    for dir in ["/usr/bin", "/bin"] {
-        let path = Path::new(dir).join(name);
-        if path.exists() {
-            return std::process::Command::new(path);
-        }
-    }
-    std::process::Command::new(format!("/usr/bin/{name}"))
-}
-
-/// The updater's HTTP client, never resolved through `PATH`.
-#[cfg(not(any(windows, target_os = "macos")))]
-fn system_curl() -> std::process::Command {
-    for dir in ["/usr/bin", "/bin"] {
-        let path = Path::new(dir).join("curl");
-        if path.exists() {
-            return std::process::Command::new(path);
-        }
-    }
-    std::process::Command::new("/usr/bin/curl")
-}
-
 fn curl() -> std::process::Command {
     #[cfg(windows)]
     let mut command = {
@@ -218,7 +193,7 @@ fn curl() -> std::process::Command {
     #[cfg(target_os = "macos")]
     let mut command = std::process::Command::new("/usr/bin/curl");
     #[cfg(not(any(windows, target_os = "macos")))]
-    let mut command = system_curl();
+    let mut command = crate::system::curl();
     sweet_engine::net::secure_curl(&mut command);
     command
 }
@@ -901,7 +876,7 @@ fn run_linux_install(
         // copy is in a directory this user can write to, so the privileged
         // step must not trust anything unpacked there.
         let helper = linux_update_helper();
-        let output = system_command("pkexec")
+        let output = crate::system::command("pkexec")
             .args(["/bin/sh", "-c", helper.as_str(), "sweet-ime-update"])
             .arg(&archive)
             .arg(&expected)
@@ -924,7 +899,7 @@ fn run_linux_install(
             return Ok(());
         }
         // Reload fcitx5 if it is already running. IBus users reload at sign-in.
-        let fcitx_running = system_command("dbus-send")
+        let fcitx_running = crate::system::command("dbus-send")
             .args([
                 "--session",
                 "--print-reply=literal",
@@ -938,7 +913,7 @@ fn run_linux_install(
                 output.status.success() && output.stdout.trim_ascii() == b"boolean true"
             });
         if fcitx_running {
-            let _ = system_command("fcitx5")
+            let _ = crate::system::command("fcitx5")
                 .args(["-r", "-d"])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -983,7 +958,7 @@ pub fn try_pkexec() -> Result<(), String> {
         .into_iter()
         .find(|path| Path::new(path).exists())
         .ok_or("true コマンドが見つかりません")?;
-    let status = system_command("pkexec")
+    let status = crate::system::command("pkexec")
         .arg(program)
         .stdin(std::process::Stdio::null())
         .status()
@@ -1000,7 +975,7 @@ pub fn try_pkexec() -> Result<(), String> {
 #[cfg(not(any(windows, target_os = "macos")))]
 pub fn linux_diagnostics() -> Vec<(&'static str, Result<String, String>)> {
     let version = |program: &str| {
-        system_command(program)
+        crate::system::command(program)
             .arg("--version")
             .stdin(std::process::Stdio::null())
             .output()
@@ -1066,7 +1041,7 @@ pub fn notify(r: &Release) -> Option<NotifyChoice> {
         current()
     );
     let base = || {
-        let mut c = system_command("notify-send");
+        let mut c = crate::system::command("notify-send");
         c.args(["--app-name=Sweet IME", "--icon=sweet-ime"]);
         c.stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());

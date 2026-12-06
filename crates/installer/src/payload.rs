@@ -34,7 +34,7 @@ fn invalid(msg: &str) -> io::Error {
 /// than a path that another process could replace meanwhile. The handle is
 /// opened with `FILE_SHARE_READ` only, so writes, deletes and renames fail
 /// while it is held.
-static SELF: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
+static SELF: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
 
 /// The bytes read by [`verify`], used by every later read so a writer cannot
 /// change the file between the checksum check and the payload parse.
@@ -64,8 +64,19 @@ pub fn lock_self() -> io::Result<()> {
     if SELF.get().is_some() {
         return Ok(());
     }
-    let _ = SELF.set(Mutex::new(open_self_file()?));
+    let _ = SELF.set(Mutex::new(Some(open_self_file()?)));
     Ok(())
+}
+
+/// Releases the handle from [`lock_self`]. The uninstaller runs from the
+/// folder it deletes, and Windows refuses to rename `uninstall.exe` while
+/// this handle is open. Call it once the payload is verified and no further
+/// self reads are needed; later payload reads then fail instead of reopening
+/// the path.
+pub fn unlock_self() {
+    if let Some(file) = SELF.get() {
+        *file.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
 /// Runs `f` on this program's file, positioned at the start. Falls back to a
@@ -74,8 +85,11 @@ fn with_self<T>(f: impl FnOnce(&mut std::fs::File) -> io::Result<T>) -> io::Resu
     match SELF.get() {
         Some(file) => {
             let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
+            let file = file
+                .as_mut()
+                .ok_or_else(|| io::Error::other("the setup file was released"))?;
             file.seek(SeekFrom::Start(0))?;
-            f(&mut file)
+            f(file)
         }
         None => {
             let mut file = open_self_file()?;
@@ -107,12 +121,18 @@ pub fn verify(expected: Option<&str>) -> io::Result<()> {
 }
 
 fn self_bytes() -> io::Result<Vec<u8>> {
+    with_self_bytes(|bytes| Ok(bytes.to_vec()))
+}
+
+/// Runs `f` on the verified bytes without copying the whole image. The
+/// installer builds are large, and `has_payload` is called on every repaint.
+fn with_self_bytes<T>(f: impl FnOnce(&[u8]) -> io::Result<T>) -> io::Result<T> {
     match VERIFIED.get() {
-        Some(bytes) => Ok(bytes.clone()),
-        None => with_self(|f| {
+        Some(bytes) => f(bytes),
+        None => with_self(|file| {
             let mut bytes = Vec::new();
-            f.read_to_end(&mut bytes)?;
-            Ok(bytes)
+            file.read_to_end(&mut bytes)?;
+            f(&bytes)
         }),
     }
 }
@@ -203,7 +223,7 @@ pub fn plain_exe() -> io::Result<Vec<u8>> {
 
 /// Whether this exe carries files to install.
 pub fn has_payload() -> bool {
-    self_bytes().is_ok_and(|bytes| locate_bytes(&bytes).is_ok_and(|p| p.is_some()))
+    with_self_bytes(|bytes| Ok(locate_bytes(bytes)?.is_some())).unwrap_or(false)
 }
 
 /// A payload name must be a plain relative path: no absolute paths, `..`,
@@ -232,40 +252,41 @@ fn take<'a>(data: &'a [u8], pos: &mut usize, n: usize) -> io::Result<&'a [u8]> {
 
 /// Reads and decompresses the payload.
 pub fn read() -> io::Result<Vec<Entry>> {
-    let bytes = self_bytes()?;
-    let (start, len) = locate_bytes(&bytes)?.ok_or_else(|| invalid("no payload"))?;
-    let p = bytes
-        .get(start..start + len)
-        .ok_or_else(|| invalid("truncated payload"))?;
-    if p.len() < 12 || &p[..8] != PAYLOAD_MAGIC {
-        return Err(invalid("bad payload"));
-    }
-    let count = u32::from_le_bytes(p[8..12].try_into().unwrap()) as usize;
-    // Each entry needs at least 18 bytes (name length, size, compressed
-    // length, and the name/data themselves). Reject a count that cannot fit
-    // before reserving memory for it.
-    if count > (p.len() - 12) / 18 {
-        return Err(invalid("bad payload entry count"));
-    }
-    let mut pos = 12;
-    let mut out = Vec::new();
-    out.try_reserve(count)
-        .map_err(|_| invalid("payload entry count too large"))?;
-    for _ in 0..count {
-        let nlen = u16::from_le_bytes(take(p, &mut pos, 2)?.try_into().unwrap()) as usize;
-        let name =
-            String::from_utf8(take(p, &mut pos, nlen)?.to_vec()).map_err(|_| invalid("name"))?;
-        let size = u64::from_le_bytes(take(p, &mut pos, 8)?.try_into().unwrap()) as usize;
-        let clen = u64::from_le_bytes(take(p, &mut pos, 8)?.try_into().unwrap()) as usize;
-        let data =
-            miniz_oxide::inflate::decompress_to_vec_with_limit(take(p, &mut pos, clen)?, size)
-                .map_err(|_| invalid("corrupt file data"))?;
-        if data.len() != size || !valid_name(&name) {
-            return Err(invalid("corrupt payload entry"));
+    with_self_bytes(|bytes| {
+        let (start, len) = locate_bytes(bytes)?.ok_or_else(|| invalid("no payload"))?;
+        let p = bytes
+            .get(start..start + len)
+            .ok_or_else(|| invalid("truncated payload"))?;
+        if p.len() < 12 || &p[..8] != PAYLOAD_MAGIC {
+            return Err(invalid("bad payload"));
         }
-        out.push(Entry { name, data });
-    }
-    Ok(out)
+        let count = u32::from_le_bytes(p[8..12].try_into().unwrap()) as usize;
+        // Each entry needs at least 18 bytes (name length, size, compressed
+        // length, and the name/data themselves). Reject a count that cannot fit
+        // before reserving memory for it.
+        if count > (p.len() - 12) / 18 {
+            return Err(invalid("bad payload entry count"));
+        }
+        let mut pos = 12;
+        let mut out = Vec::new();
+        out.try_reserve(count)
+            .map_err(|_| invalid("payload entry count too large"))?;
+        for _ in 0..count {
+            let nlen = u16::from_le_bytes(take(p, &mut pos, 2)?.try_into().unwrap()) as usize;
+            let name = String::from_utf8(take(p, &mut pos, nlen)?.to_vec())
+                .map_err(|_| invalid("name"))?;
+            let size = u64::from_le_bytes(take(p, &mut pos, 8)?.try_into().unwrap()) as usize;
+            let clen = u64::from_le_bytes(take(p, &mut pos, 8)?.try_into().unwrap()) as usize;
+            let data =
+                miniz_oxide::inflate::decompress_to_vec_with_limit(take(p, &mut pos, clen)?, size)
+                    .map_err(|_| invalid("corrupt file data"))?;
+            if data.len() != size || !valid_name(&name) {
+                return Err(invalid("corrupt payload entry"));
+            }
+            out.push(Entry { name, data });
+        }
+        Ok(out)
+    })
 }
 
 #[cfg(test)]
