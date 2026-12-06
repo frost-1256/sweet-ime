@@ -556,6 +556,156 @@ fn context_bonus(before: &str, reading: &str, after: &str, surface: &str) -> i32
         && (before.ends_with("よみにくい") || before.ends_with("よみやすい"))
     {
         1500
+    } else if reading == "じしん"
+        && surface == "自信"
+        && (after.starts_with("がある")
+            || after.starts_with("がない")
+            || after.starts_with("をも")
+            || after.starts_with("にな")
+            || after.starts_with("をつけ")
+            || after.starts_with("をなく")
+            || after.starts_with("をうしな"))
+    {
+        1400
+    } else if reading == "せいど"
+        && surface == "精度"
+        && (after.starts_with("をたか")
+            || after.starts_with("をあげ")
+            || after.starts_with("があが")
+            || after.starts_with("がたか")
+            || after.starts_with("がひく")
+            || after.starts_with("がおち")
+            || after.starts_with("をかいぜん")
+            || after.starts_with("をこうじょう")
+            || after.starts_with("がよ")
+            || after.starts_with("がわる"))
+    {
+        1400
+    } else if surface.starts_with('負')
+        && reading.starts_with('お')
+        && (before.ends_with("せきにんを")
+            || before.ends_with("きずを")
+            || before.ends_with("ふたんを")
+            || before.ends_with("ぎむを")
+            || before.ends_with("しゃっきんを")
+            || before.ends_with("けがを"))
+    {
+        1400
+    } else if surface.starts_with('応')
+        && reading.starts_with("こたえ")
+        && (before.ends_with("きたいに")
+            || before.ends_with("ようぼうに")
+            || before.ends_with("ようきゅうに")
+            || before.ends_with("こえに")
+            || before.ends_with("しんらいに")
+            || before.ends_with("ねがいに"))
+    {
+        1400
+    } else if surface.starts_with('効')
+        && reading.starts_with('き')
+        && (before.ends_with("くすりが")
+            || before.ends_with("くすりも")
+            || before.ends_with("くすりは")
+            || before.ends_with("くーらーが")
+            || before.ends_with("えあこんが")
+            || before.ends_with("れいぼうが")
+            || before.ends_with("だんぼうが")
+            || before.ends_with("まほうが")
+            || before.ends_with("こうかが"))
+    {
+        1400
+    } else if surface.starts_with('利')
+        && reading.starts_with('き')
+        && (before.ends_with("ぶれーきが")
+            || before.ends_with("ぶれーきも")
+            || before.ends_with("ゆうずうが")
+            || before.ends_with("きが"))
+    {
+        2400
+    } else if surface.starts_with('聴')
+        && reading.starts_with('き')
+        && (before.ends_with("おんがくを")
+            || before.ends_with("きょくを")
+            || before.ends_with("らじおを")
+            || before.ends_with("うたを"))
+    {
+        1600
+    } else if surface.starts_with('計')
+        && reading.starts_with("はか")
+        && (before.ends_with("じかんを")
+            || before.ends_with("おんどを")
+            || before.ends_with("たいおんを")
+            || before.ends_with("たいむを"))
+    {
+        2400
+    } else if surface.starts_with('量')
+        && reading.starts_with("はか")
+        && (before.ends_with("たいじゅうを")
+            || before.ends_with("おもさを")
+            || before.ends_with("ぶんりょうを")
+            || before.ends_with("ようりょうを"))
+    {
+        2400
+    } else if surface.starts_with('測')
+        && reading.starts_with("はか")
+        && (before.ends_with("きょりを")
+            || before.ends_with("たかさを")
+            || before.ends_with("ながさを")
+            || before.ends_with("めんせきを")
+            || before.ends_with("すいしんを")
+            || before.ends_with("しりょくを")
+            || before.ends_with("けつあつを")
+            || before.ends_with("しんちょうを"))
+    {
+        2400
+    } else if reading == "しゅうしゅう"
+        && surface == "収拾"
+        && (after.starts_with("がつか") || after.starts_with("がつく") || after.starts_with("をはか"))
+    {
+        2600
+    } else if surface.starts_with('納')
+        && reading.starts_with("おさめ")
+        && (before.ends_with("ぜいきんを")
+            || before.ends_with("かいひを")
+            || before.ends_with("がくひを")
+            || before.ends_with("じゅぎょうりょうを")
+            || before.ends_with("ねんぐを"))
+    {
+        2000
+    } else if surface.starts_with('修')
+        && reading.starts_with("おさめ")
+        && (before.ends_with("がくもんを")
+            || before.ends_with("かていを")
+            || before.ends_with("たんいを"))
+    {
+        2400
+    } else if reading == "せいさん"
+        && surface == "精算"
+        && (before.ends_with("かいけいを")
+            || before.ends_with("こうつうひを")
+            || before.ends_with("けいひを")
+            || before.ends_with("りょうきんを")
+            || before.ends_with("だいきんを")
+            || after.starts_with("き"))
+    {
+        2400
+    } else if reading == "かんじょう"
+        && surface == "勘定"
+        && (after.starts_with("をはら")
+            || after.starts_with("をおねがい")
+            || after.starts_with("をすま")
+            || before.ends_with("お"))
+    {
+        2600
+    } else if reading == "きょうかい"
+        && surface == "教会"
+        && (after.starts_with("にいく")
+            || after.starts_with("にいっ")
+            || after.starts_with("へいく")
+            || after.starts_with("のかね")
+            || after.starts_with("でけっこん"))
+    {
+        1400
     } else {
         0
     }
@@ -709,20 +859,22 @@ impl Converter {
             // rules for each dictionary entry at an unrelated position.
             let has_context_rule = match c {
                 'え' => rest.starts_with("えん"),
+                'お' => true,
                 'か' => {
                     rest.starts_with("かみ")
                         || rest.starts_with("かぜ")
                         || rest.starts_with("かいせつ")
                         || rest.starts_with("かんじ")
                 }
-                'は' => rest.starts_with("はし"),
+                'は' => rest.starts_with("はし") || rest.starts_with("はか"),
                 'わ' => rest.starts_with("わた"),
                 'つ' => rest.starts_with("つく") || rest.starts_with("つい"),
                 'い' => rest.starts_with("いれ") || rest.starts_with("いじょう"),
-                'き' => rest.starts_with("きかい"),
+                'き' => true,
                 'ま' => rest.starts_with("まんしゃ"),
-                'こ' => rest.starts_with("こうざ"),
-                'し' => rest.starts_with("しよう"),
+                'こ' => rest.starts_with("こうざ") || rest.starts_with("こたえ"),
+                'し' => rest.starts_with("しよう") || rest.starts_with("しゅうしゅう"),
+                'せ' => rest.starts_with("せいど") || rest.starts_with("せいさん"),
                 'ほ' => rest.starts_with("ほうてい"),
                 'も' => rest.starts_with("もと"),
                 'ふ' | 'や' | 'と' | 'じ' => true,

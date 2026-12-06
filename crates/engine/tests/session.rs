@@ -2739,6 +2739,34 @@ fn space_conversion_splits_dictionary_phrases_into_bunsetsu() {
 }
 
 #[test]
+fn lattice_collocation_rules_pick_natural_homophones() {
+    let Some(c) = converter() else { return };
+    for (reading, want) in [
+        ("じしんがある", "自信がある"),
+        ("じしんをもっている", "自信を持っている"),
+        ("おおきなじしんがおきた", "大きな地震が起きた"),
+        ("せいどをたかめる", "精度を高める"),
+        ("せきにんをおう", "責任を負う"),
+        ("きたいにこたえる", "期待に応える"),
+        ("くすりがきく", "薬が効く"),
+        ("ぶれーきがきく", "ブレーキが利く"),
+        ("おんがくをきく", "音楽を聴く"),
+        ("じかんをはかる", "時間を計る"),
+        ("たいじゅうをはかる", "体重を量る"),
+        ("きょりをはかる", "距離を測る"),
+        ("しゅうしゅうがつかない", "収拾がつかない"),
+        ("ぜいきんをおさめる", "税金を納める"),
+        ("がくもんをおさめる", "学問を修める"),
+        ("かいけいをせいさんする", "会計を精算する"),
+        ("かんじょうをはらう", "勘定を払う"),
+        ("きょうかいにいく", "教会に行く"),
+    ] {
+        let got = c.convert_best(reading, &[], "")[0].surface();
+        assert_eq!(got, want, "{reading}");
+    }
+}
+
+#[test]
 fn hyphen_after_english_letters_stays_ascii() {
     let Some(c) = converter() else { return };
     for (input, expected) in [
