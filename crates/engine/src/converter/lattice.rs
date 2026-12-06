@@ -353,7 +353,10 @@ fn bos_particle_penalty(reading: &str, text: &str, surface: &str, class: PosClas
     if reading.len() < text.len()
         && class == PosClass::Functional
         && surface == reading
-        && matches!(surface, "は" | "が" | "を" | "に" | "の" | "へ" | "で" | "も" | "て")
+        && matches!(
+            surface,
+            "は" | "が" | "を" | "に" | "の" | "へ" | "で" | "も" | "て" | "と" | "や"
+        )
     {
         2_000
     } else {
