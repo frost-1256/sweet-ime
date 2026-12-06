@@ -551,12 +551,12 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
         // requested, and a later request from here is dropped as a
         // duplicate. Accept it with nothing shown (no height), so the
         // candidate row can appear as soon as there are candidates.
-        if (!softKeysShown()) return true;
         if (floatingShowRequested) {
             // This IME's own request for the floating list.
             floatingShowRequested = false;
             return true;
         }
+        if (!softKeysShown()) return true;
         // The soft keys can show again (the field was tapped after Back, or
         // the hardware keyboard was disconnected): leave the floating list.
         leaveHardwareCandidates();
