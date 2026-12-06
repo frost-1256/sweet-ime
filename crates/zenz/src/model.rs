@@ -3,7 +3,9 @@
 use std::sync::Mutex;
 
 use crate::kernels::{
-    GROUP, Q8Matrix, QuantizedRows, attention_row_f32, log_normalizer_f32, matmul_q8_prequantized,
+    GROUP, Q8Matrix, QuantizedRows, apply_rope_interleaved_f32, argmax_with_max_f32,
+    attention_row_f32, attention_row_gqa_f32, log_normalizer_f32, log_sum_exp_with_max_f32,
+    matmul_q8_prequantized, matmul_q8_prequantized_blocks,
 };
 
 mod gguf;
@@ -46,6 +48,13 @@ impl ForwardScratch {
             self.anc_data.clear();
             self.anc_data.shrink_to(4096);
         }
+        let anc_cap = if e == 0 { 0 } else { 256 };
+        if self.anc_ranges.capacity() > anc_cap {
+            self.anc_ranges.clear();
+            self.anc_ranges.shrink_to(anc_cap);
+        }
+        let score_cap = if e == 0 { 0 } else { 512 };
+        trim_buf(&mut self.scores, score_cap);
     }
 }
 
@@ -68,14 +77,45 @@ pub(crate) fn release_scratch() {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Arch {
+    #[default]
+    Gpt2,
+    Llama,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
+    pub arch: Arch,
     pub n_embd: usize,
     pub n_head: usize,
+    pub n_kv_head: usize,
+    pub n_ff: usize,
     pub n_layer: usize,
     pub n_positions: usize,
     pub vocab_size: usize,
     pub eps: f32,
+    pub rope_theta: f32,
+    pub rope_dim: usize,
+    pub bos_token_id: Option<u32>,
+    pub eos_token_id: Option<u32>,
+}
+
+impl Config {
+    pub fn kv_dim(&self) -> usize {
+        self.n_kv_head * (self.n_embd / self.n_head)
+    }
+
+    pub fn qkv_dim(&self) -> usize {
+        self.n_embd + 2 * self.kv_dim()
+    }
+
+    pub fn fc_out_dim(&self) -> usize {
+        match self.arch {
+            Arch::Gpt2 => self.n_ff,
+            Arch::Llama => 2 * self.n_ff,
+        }
+    }
 }
 
 type R = std::ops::Range<usize>;
@@ -188,9 +228,11 @@ impl Model {
     /// feed-forward matrices of each layer.
     fn q8_shapes(cfg: &Config) -> Vec<(usize, usize)> {
         let e = cfg.n_embd;
+        let qkv_dim = cfg.qkv_dim();
+        let fc_out = cfg.fc_out_dim();
         let mut shapes = vec![(e, cfg.vocab_size)];
         for _ in 0..cfg.n_layer {
-            shapes.extend([(e, 3 * e), (e, e), (e, 4 * e), (4 * e, e)]);
+            shapes.extend([(e, qkv_dim), (e, e), (e, fc_out), (cfg.n_ff, e)]);
         }
         shapes
     }
@@ -255,6 +297,63 @@ impl Model {
         }
     }
 
+    /// Releases the f32 weight matrices from an owned parameter store after
+    /// INT8 quantization, keeping only the embeddings, LayerNorm parameters,
+    /// and biases needed at inference time. Does nothing for memory-mapped
+    /// stores.
+    pub(crate) fn compact_owned(&mut self) {
+        let Store::Owned(old) = &self.store else {
+            return;
+        };
+        let total = self.wte.len()
+            + self.wpe.len()
+            + self.lnf_w.len()
+            + self.lnf_b.len()
+            + self
+                .layers
+                .iter()
+                .map(|l| {
+                    l.ln1_w.len()
+                        + l.ln1_b.len()
+                        + l.attn_b.len()
+                        + l.proj_b.len()
+                        + l.ln2_w.len()
+                        + l.ln2_b.len()
+                        + l.fc_b.len()
+                        + l.fc2_b.len()
+                })
+                .sum::<usize>();
+        if total >= old.len() {
+            return;
+        }
+        let mut compact = Vec::with_capacity(total);
+        let mut take = |r: &mut R| {
+            let start = compact.len();
+            compact.extend_from_slice(&old[r.clone()]);
+            *r = start..compact.len();
+        };
+        take(&mut self.wte);
+        self.wte_t = 0..0;
+        take(&mut self.wpe);
+        for l in &mut self.layers {
+            take(&mut l.ln1_w);
+            take(&mut l.ln1_b);
+            l.attn_w = 0..0;
+            take(&mut l.attn_b);
+            l.proj_w = 0..0;
+            take(&mut l.proj_b);
+            take(&mut l.ln2_w);
+            take(&mut l.ln2_b);
+            l.fc_w = 0..0;
+            take(&mut l.fc_b);
+            l.fc2_w = 0..0;
+            take(&mut l.fc2_b);
+        }
+        take(&mut self.lnf_w);
+        take(&mut self.lnf_b);
+        self.store = Store::Owned(compact);
+    }
+
     pub fn new_cache(&self) -> KvCache {
         KvCache { k: vec![Vec::new(); self.cfg.n_layer], v: vec![Vec::new(); self.cfg.n_layer], len: 0 }
     }
@@ -274,13 +373,24 @@ impl Model {
         consume: impl FnOnce(&[f32]) -> T + Send,
     ) -> T {
         let from = if want_all { 0 } else { tokens.len().saturating_sub(1) };
+        self.forward_with_from(tokens, cache, from, consume)
+    }
+
+    /// Like [`Self::forward_with`], computing logits only from `logits_from` on.
+    pub(crate) fn forward_with_from<T: Send>(
+        &self,
+        tokens: &[u32],
+        cache: &mut KvCache,
+        logits_from: usize,
+        consume: impl FnOnce(&[f32]) -> T + Send,
+    ) -> T {
         if crate::kernels::pool().current_thread_index().is_some() {
-            self.forward_impl(tokens, None, cache, tokens.len(), from, consume)
+            self.forward_impl(tokens, None, cache, tokens.len(), logits_from, consume)
         } else {
             let cancel = sweet_engine::cancel::current();
             crate::kernels::pool().install(|| {
                 in_pool_with(cancel, || {
-                    self.forward_impl(tokens, None, cache, tokens.len(), from, consume)
+                    self.forward_impl(tokens, None, cache, tokens.len(), logits_from, consume)
                 })
             })
         }
@@ -338,7 +448,22 @@ impl Model {
         logits_from: usize,
         consume: impl FnOnce(&[f32]) -> T,
     ) -> T {
-        let Config { n_embd: e, n_head: nh, eps, vocab_size: vsz, .. } = self.cfg;
+        let Config {
+            arch,
+            n_embd: e,
+            n_head: nh,
+            n_kv_head: nkv,
+            n_ff,
+            eps,
+            vocab_size: vsz,
+            rope_theta,
+            rope_dim,
+            ..
+        } = self.cfg;
+        let is_llama = arch == Arch::Llama;
+        let kv_dim = self.cfg.kv_dim();
+        let qkv_dim = self.cfg.qkv_dim();
+        let fc_out = self.cfg.fc_out_dim();
         let t = tokens.len();
         if t == 0 {
             return consume(&[]);
@@ -393,19 +518,23 @@ impl Model {
             }
             let max_ctx = past + max_depth;
             let x = scratch_prefix(x, t * e);
-            let qkv = scratch_prefix(qkv, t * 3 * e);
+            let qkv = scratch_prefix(qkv, t * qkv_dim);
             let att = scratch_prefix(att, t * e);
-            let ff = scratch_prefix(ff, t * 4 * e);
+            let ff = scratch_prefix(ff, t * fc_out);
             let scores = scratch_prefix(scores, max_ctx);
             let logits = scratch_prefix(logits, rows * vsz);
             for (i, &tok) in tokens.iter().enumerate() {
-                let (as_, ae) = anc_ranges[i];
-                let pos = (past + (ae - as_) - 1).min(self.cfg.n_positions - 1);
                 let te = &wte[tok as usize * e..][..e];
-                let pe = &wpe[pos * e..][..e];
                 let xr = &mut x[i * e..][..e];
-                for j in 0..e {
-                    xr[j] = te[j] + pe[j];
+                if is_llama {
+                    xr.copy_from_slice(te);
+                } else {
+                    let (as_, ae) = anc_ranges[i];
+                    let pos = (past + (ae - as_) - 1).min(self.cfg.n_positions - 1);
+                    let pe = &wpe[pos * e..][..e];
+                    for j in 0..e {
+                        xr[j] = te[j] + pe[j];
+                    }
                 }
             }
             for (li, (lr, ql)) in self.layers.iter().zip(&self.q8_layers).enumerate() {
@@ -416,17 +545,73 @@ impl Model {
                     break;
                 }
                 let l = self.view(d, lr);
-                act.quantize_layer_norm(x, l.ln1_w, l.ln1_b, eps, t, e);
-                matmul_q8_prequantized(act, &ql.attn_w, Some(l.attn_b), qkv, t, false);
                 // All rows supply keys and values. In the final layer, only
-                // the rows whose logits are requested need attention output
-                // and the feed-forward network.
+                // the rows whose logits are requested need queries, attention
+                // output, and the feed-forward network.
                 let start = if li + 1 == self.layers.len() {
                     t - rows
                 } else {
                     0
                 };
                 let active = t - start;
+                if start > 0 && e.is_multiple_of(16) && qkv_dim.is_multiple_of(16) {
+                    let q_blocks = e / 16;
+                    let total_blocks = qkv_dim / 16;
+                    let attn_bias = (!is_llama).then_some(l.attn_b);
+                    if is_llama {
+                        act.quantize_rms_norm(&x[..start * e], l.ln1_w, eps, start, e);
+                    } else {
+                        act.quantize_layer_norm(&x[..start * e], l.ln1_w, l.ln1_b, eps, start, e);
+                    }
+                    matmul_q8_prequantized_blocks(
+                        act,
+                        &ql.attn_w,
+                        attn_bias,
+                        &mut qkv[..start * qkv_dim],
+                        start,
+                        q_blocks,
+                        total_blocks,
+                        false,
+                    );
+                    if is_llama {
+                        act.quantize_rms_norm(&x[start * e..], l.ln1_w, eps, active, e);
+                    } else {
+                        act.quantize_layer_norm(&x[start * e..], l.ln1_w, l.ln1_b, eps, active, e);
+                    }
+                    matmul_q8_prequantized(
+                        act,
+                        &ql.attn_w,
+                        attn_bias,
+                        &mut qkv[start * qkv_dim..],
+                        active,
+                        false,
+                    );
+                } else if is_llama {
+                    act.quantize_rms_norm(x, l.ln1_w, eps, t, e);
+                    matmul_q8_prequantized(act, &ql.attn_w, None, qkv, t, false);
+                } else {
+                    act.quantize_layer_norm(x, l.ln1_w, l.ln1_b, eps, t, e);
+                    matmul_q8_prequantized(act, &ql.attn_w, Some(l.attn_b), qkv, t, false);
+                }
+                if is_llama {
+                    for i in 0..t {
+                        let (as_, ae) = anc_ranges[i];
+                        let pos = past + (ae - as_) - 1;
+                        let row = &mut qkv[i * qkv_dim..(i + 1) * qkv_dim];
+                        let (q_slice, kv_slice) = row.split_at_mut(e);
+                        if i >= start {
+                            apply_rope_interleaved_f32(q_slice, nh, hd, rope_dim, pos, rope_theta);
+                        }
+                        apply_rope_interleaved_f32(
+                            &mut kv_slice[..kv_dim],
+                            nkv,
+                            hd,
+                            rope_dim,
+                            pos,
+                            rope_theta,
+                        );
+                    }
+                }
                 let att = &mut att[..active * e];
                 {
                     let kc = &cache.k[li];
@@ -435,22 +620,40 @@ impl Model {
                     let anc_ranges_ref: &[(usize, usize)] = anc_ranges;
                     let run_row = |i: usize, att_row: &mut [f32], row_scores: &mut [f32]| {
                         let (as_, ae) = anc_ranges_ref[i];
-                        attention_row_f32(
-                            qkv,
-                            kc,
-                            vc,
-                            &anc_data_ref[as_..ae],
-                            past,
-                            e,
-                            nh,
-                            hd,
-                            scale,
-                            i,
-                            att_row,
-                            row_scores,
-                        );
+                        if nkv == nh {
+                            attention_row_f32(
+                                qkv,
+                                kc,
+                                vc,
+                                &anc_data_ref[as_..ae],
+                                past,
+                                e,
+                                nh,
+                                hd,
+                                scale,
+                                i,
+                                att_row,
+                                row_scores,
+                            );
+                        } else {
+                            attention_row_gqa_f32(
+                                qkv,
+                                kc,
+                                vc,
+                                &anc_data_ref[as_..ae],
+                                past,
+                                e,
+                                nh,
+                                nkv,
+                                hd,
+                                scale,
+                                i,
+                                att_row,
+                                row_scores,
+                            );
+                        }
                     };
-                    if active >= 16 {
+                    if active >= 8 && active * max_ctx >= 256 {
                         use rayon::prelude::*;
                         if max_ctx <= 256 {
                             att.par_chunks_exact_mut(e)
@@ -475,33 +678,54 @@ impl Model {
                 }
                 let save_n = save_kv_prefix.min(t);
                 if save_n > 0 {
-                    cache.k[li].reserve(save_n * e);
-                    cache.v[li].reserve(save_n * e);
+                    cache.k[li].reserve(save_n * kv_dim);
+                    cache.v[li].reserve(save_n * kv_dim);
                     for i in 0..save_n {
-                        cache.k[li].extend_from_slice(&qkv[i * 3 * e + e..i * 3 * e + 2 * e]);
-                        cache.v[li].extend_from_slice(&qkv[i * 3 * e + 2 * e..i * 3 * e + 3 * e]);
+                        cache.k[li].extend_from_slice(&qkv[i * qkv_dim + e..i * qkv_dim + e + kv_dim]);
+                        cache.v[li].extend_from_slice(
+                            &qkv[i * qkv_dim + e + kv_dim..i * qkv_dim + e + 2 * kv_dim],
+                        );
                     }
                 }
                 let x = &mut x[start * e..];
-                let ff = &mut ff[..active * 4 * e];
+                let ff = &mut ff[..active * fc_out];
                 act.quantize(att, active, e);
-                matmul_q8_prequantized(act, &ql.proj_w, Some(l.proj_b), x, active, true);
-                act.quantize_layer_norm(x, l.ln2_w, l.ln2_b, eps, active, e);
-                matmul_q8_prequantized(act, &ql.fc_w, Some(l.fc_b), ff, active, false);
-                act.quantize_gelu(ff, active, 4 * e);
-                matmul_q8_prequantized(act, &ql.fc2_w, Some(l.fc2_b), x, active, true);
+                if is_llama {
+                    matmul_q8_prequantized(act, &ql.proj_w, None, x, active, true);
+                    act.quantize_rms_norm(x, l.ln2_w, eps, active, e);
+                    matmul_q8_prequantized(act, &ql.fc_w, None, ff, active, false);
+                    act.quantize_swiglu(ff, active, n_ff);
+                    matmul_q8_prequantized(act, &ql.fc2_w, None, x, active, true);
+                } else {
+                    matmul_q8_prequantized(act, &ql.proj_w, Some(l.proj_b), x, active, true);
+                    act.quantize_layer_norm(x, l.ln2_w, l.ln2_b, eps, active, e);
+                    matmul_q8_prequantized(act, &ql.fc_w, Some(l.fc_b), ff, active, false);
+                    act.quantize_gelu(ff, active, n_ff);
+                    matmul_q8_prequantized(act, &ql.fc2_w, Some(l.fc2_b), x, active, true);
+                }
             }
             if cancelled {
                 // Earlier layers already appended their K/V rows. Restore the
                 // cache to the state before this call so a retry does not
                 // read those abandoned rows as committed history.
                 for layer in 0..cache.k.len() {
-                    cache.k[layer].truncate(past * e);
-                    cache.v[layer].truncate(past * e);
+                    cache.k[layer].truncate(past * kv_dim);
+                    cache.v[layer].truncate(past * kv_dim);
                 }
             } else {
                 let src = &x[(t - rows) * e..];
-                act.quantize_layer_norm(src, &d[self.lnf_w.clone()], &d[self.lnf_b.clone()], eps, rows, e);
+                if is_llama {
+                    act.quantize_rms_norm(src, &d[self.lnf_w.clone()], eps, rows, e);
+                } else {
+                    act.quantize_layer_norm(
+                        src,
+                        &d[self.lnf_w.clone()],
+                        &d[self.lnf_b.clone()],
+                        eps,
+                        rows,
+                        e,
+                    );
+                }
                 matmul_q8_prequantized(act, &self.wte_t_q8, None, logits, rows, false);
             }
             consume(logits)
@@ -546,18 +770,15 @@ pub(crate) fn log_normalizer(logits: &[f32]) -> (f32, f32) {
 }
 
 pub fn argmax(logits: &[f32]) -> usize {
-    let Some(&first) = logits.first() else {
-        return 0;
-    };
-    let mut best = 0;
-    let mut best_val = first;
-    for (i, &v) in logits.iter().enumerate().skip(1) {
-        if v > best_val {
-            best = i;
-            best_val = v;
-        }
-    }
-    best
+    argmax_with_max_f32(logits).0
+}
+
+pub(crate) fn argmax_with_max(logits: &[f32]) -> (usize, f32) {
+    argmax_with_max_f32(logits)
+}
+
+pub(crate) fn log_prob_at_max(logits: &[f32], max_val: f32) -> f32 {
+    -log_sum_exp_with_max_f32(logits, max_val)
 }
 
 #[cfg(test)]

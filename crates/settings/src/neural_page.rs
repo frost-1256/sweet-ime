@@ -615,6 +615,31 @@ fn validate_swz(path: &Path) -> Result<(), String> {
     if e % h != 0 {
         return Err(bad("モデル設定が不正です"));
     }
+    let is_llama = match hdr["arch"].as_str() {
+        None | Some("gpt2") => false,
+        Some("llama") => true,
+        Some(_) => return Err(bad("未対応のアーキテクチャです")),
+    };
+    let n_kv_head = if is_llama {
+        hdr["n_kv_head"].as_u64().unwrap_or(h)
+    } else {
+        h
+    };
+    let n_ff = if is_llama {
+        g("n_ff").ok_or_else(|| bad("モデル設定が不足しています"))?
+    } else {
+        e.checked_mul(4).ok_or_else(|| bad("モデル設定が不正です"))?
+    };
+    if n_kv_head == 0 || h % n_kv_head != 0 {
+        return Err(bad("モデル設定が不正です"));
+    }
+    let kv_dim = (e / h)
+        .checked_mul(n_kv_head)
+        .ok_or_else(|| bad("モデル設定が不正です"))?;
+    let qkv_dim = kv_dim
+        .checked_mul(2)
+        .and_then(|x| x.checked_add(e))
+        .ok_or_else(|| bad("モデル設定が不正です"))?;
     let check = |name: &str, elems: Option<u64>| -> Result<(), String> {
         let a = hdr["tensors"][name]
             .as_array()
@@ -632,28 +657,53 @@ fn validate_swz(path: &Path) -> Result<(), String> {
     };
     check("wte", v.checked_mul(e))?;
     check("wte_t", v.checked_mul(e))?;
-    check("wpe", p.checked_mul(e))?;
+    check("wpe", if is_llama { Some(0) } else { p.checked_mul(e) })?;
     check("lnf_w", Some(e))?;
-    check("lnf_b", Some(e))?;
+    check("lnf_b", Some(if is_llama { 0 } else { e }))?;
     for i in 0..l {
-        for (t, sq, lin) in SWZ_LAYER_TENSORS {
-            let elems = e
-                .checked_mul(e)
-                .and_then(|ee| ee.checked_mul(sq as u64))
-                .and_then(|x| x.checked_add(e * lin as u64));
-            check(&format!("h.{i}.{t}"), elems)?;
+        if is_llama {
+            let llama_layer: [(&str, Option<u64>); 12] = [
+                ("ln_1.weight", Some(e)),
+                ("ln_1.bias", Some(0)),
+                ("attn.c_attn.weight", e.checked_mul(qkv_dim)),
+                ("attn.c_attn.bias", Some(0)),
+                ("attn.c_proj.weight", e.checked_mul(e)),
+                ("attn.c_proj.bias", Some(0)),
+                ("ln_2.weight", Some(e)),
+                ("ln_2.bias", Some(0)),
+                (
+                    "mlp.c_fc.weight",
+                    n_ff.checked_mul(2).and_then(|x| e.checked_mul(x)),
+                ),
+                ("mlp.c_fc.bias", Some(0)),
+                ("mlp.c_proj.weight", n_ff.checked_mul(e)),
+                ("mlp.c_proj.bias", Some(0)),
+            ];
+            for (t, elems) in llama_layer {
+                check(&format!("h.{i}.{t}"), elems)?;
+            }
+        } else {
+            for (t, sq, lin) in SWZ_LAYER_TENSORS {
+                let elems = e
+                    .checked_mul(e)
+                    .and_then(|ee| ee.checked_mul(sq as u64))
+                    .and_then(|x| x.checked_add(e * lin as u64));
+                check(&format!("h.{i}.{t}"), elems)?;
+            }
         }
     }
+    let hdr_bos = hdr["bos_token_id"].as_u64();
+    let hdr_eos = hdr["eos_token_id"].as_u64();
     let vocab_ok = hdr["vocab"]
         .as_str()
         .and_then(|s| serde_json::from_str::<std::collections::HashMap<String, u32>>(s).ok())
         .is_some_and(|m| {
-            // The tokenizer falls back to <s> = 1 and </s> = 2, so those IDs
-            // must be in range even when the vocabulary omits them.
+            let bos_id = hdr_bos.unwrap_or_else(|| u64::from(*m.get("<s>").unwrap_or(&1)));
+            let eos_id = hdr_eos.unwrap_or_else(|| u64::from(*m.get("</s>").unwrap_or(&2)));
             !m.is_empty()
                 && m.values().all(|&id| u64::from(id) < v)
-                && u64::from(*m.get("<s>").unwrap_or(&1)) < v
-                && u64::from(*m.get("</s>").unwrap_or(&2)) < v
+                && bos_id < v
+                && eos_id < v
         });
     if !vocab_ok || hdr["merges"].as_str().is_none() {
         return Err(bad("トークナイザーが壊れています"));
@@ -1326,7 +1376,7 @@ impl App {
             ui.set_width(ui.available_width());
             ui.label(
                 RichText::new(
-                    "ローカルの zenz モデルファイル（.swz、または GPT-2 形式でリトルエンディアンの .gguf）を読み込んで AI 変換に使います。ファイルをこのウィンドウへドラッグ＆ドロップしても指定できます。",
+                    "ローカルの zenz モデルファイル（.swz、または GPT-2 / LLaMA 形式でリトルエンディアンの .gguf）を読み込んで AI 変換に使います。ファイルをこのウィンドウへドラッグ＆ドロップしても指定できます。",
                 )
                 .small()
                 .weak(),

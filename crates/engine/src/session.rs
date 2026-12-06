@@ -960,7 +960,7 @@ impl Session {
             return false;
         }
         if self.conv.is_none()
-            && matches!(
+            && (matches!(
                 key,
                 Key::Backspace
                     | Key::Delete
@@ -971,7 +971,9 @@ impl Session {
                     | Key::Escape
                     | Key::KanaVariant
                     | Key::KanaForm(_)
-            )
+            ) || (self.is_active()
+                && !self.comp.literal
+                && matches!(key, Key::Char(c) if c.is_ascii_lowercase())))
         {
             return self.handle_key(conv, key);
         }

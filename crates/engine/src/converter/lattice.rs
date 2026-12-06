@@ -1,8 +1,8 @@
 //! Lattice construction, Viterbi and N-best search, and bunsetsu segmentation.
 
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
-use std::sync::Mutex;
 
 use crate::dict::PosClass;
 
@@ -11,21 +11,21 @@ use super::{Conversion, Converter, Segment, Word};
 
 const NONE: u32 = u32::MAX;
 
-static VITERBI_SCRATCH: Mutex<Option<ViterbiScratch>> = Mutex::new(None);
+thread_local! {
+    static VITERBI_SCRATCH: RefCell<ViterbiScratch> = RefCell::new(ViterbiScratch::new(0));
+}
 
 fn with_viterbi_scratch<T>(f: impl FnOnce(&mut ViterbiScratch) -> T) -> T {
-    let mut scratch = VITERBI_SCRATCH
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-        .unwrap_or_else(|| ViterbiScratch::new(0));
-    let res = f(&mut scratch);
-    scratch.trim();
-    let mut slot = VITERBI_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
-    if slot.is_none() {
-        *slot = Some(scratch);
-    }
-    res
+    VITERBI_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            let res = f(&mut scratch);
+            scratch.trim();
+            res
+        } else {
+            let mut scratch = ViterbiScratch::new(0);
+            f(&mut scratch)
+        }
+    })
 }
 
 /// Cost of a single-character unknown word (hiragana passthrough).
@@ -58,6 +58,17 @@ struct Lattice<'a> {
 }
 
 impl Lattice<'_> {
+    fn path_matches_surface(&self, path: &[u32], target: &str) -> bool {
+        let mut rest = target;
+        for &id in path {
+            let Some(after) = rest.strip_prefix(self.nodes[id as usize].surface) else {
+                return false;
+            };
+            rest = after;
+        }
+        rest.is_empty()
+    }
+
     fn path_surface(&self, path: &[u32]) -> String {
         let cap: usize = path.iter().map(|&i| self.nodes[i as usize].surface.len()).sum();
         let mut out = String::with_capacity(cap);
@@ -259,19 +270,19 @@ impl CostPrefix {
 }
 
 struct ViterbiScratch {
-    incoming: Vec<(usize, i32)>,
-    outgoing: Vec<(usize, usize)>,
+    incoming: Vec<(u32, i32)>,
+    outgoing: Vec<(u32, u32)>,
     predecessors: Vec<(u16, i32)>,
     successors: Vec<u16>,
     cost_lattice: CostLattice,
-    next_tag: usize,
+    next_tag: u32,
 }
 
 impl ViterbiScratch {
     fn new(pos_count: usize) -> Self {
         Self {
-            incoming: vec![(usize::MAX, i32::MAX); pos_count],
-            outgoing: vec![(usize::MAX, 0); pos_count],
+            incoming: vec![(u32::MAX, i32::MAX); pos_count],
+            outgoing: vec![(u32::MAX, 0); pos_count],
             predecessors: Vec::new(),
             successors: Vec::new(),
             cost_lattice: CostLattice::default(),
@@ -304,18 +315,19 @@ impl ViterbiScratch {
         }
     }
 
-    fn prepare(&mut self, pos_count: usize, span: usize) -> usize {
+    fn prepare(&mut self, pos_count: usize, span: usize) -> u32 {
         if self.incoming.len() < pos_count {
-            self.incoming.resize(pos_count, (usize::MAX, i32::MAX));
-            self.outgoing.resize(pos_count, (usize::MAX, 0));
+            self.incoming.resize(pos_count, (u32::MAX, i32::MAX));
+            self.outgoing.resize(pos_count, (u32::MAX, 0));
         }
-        if self.next_tag.checked_add(span).is_none_or(|end| end == usize::MAX) {
-            self.incoming.fill((usize::MAX, i32::MAX));
-            self.outgoing.fill((usize::MAX, 0));
+        let span_u32 = u32::try_from(span).unwrap_or(u32::MAX);
+        if self.next_tag.checked_add(span_u32).is_none_or(|end| end == u32::MAX) {
+            self.incoming.fill((u32::MAX, i32::MAX));
+            self.outgoing.fill((u32::MAX, 0));
             self.next_tag = 0;
         }
         let first_tag = self.next_tag;
-        self.next_tag += span;
+        self.next_tag += span_u32;
         first_tag
     }
 }
@@ -853,7 +865,7 @@ impl Converter {
             if lat.begin_head[pos] == NONE || lat.end_head[pos] == NONE {
                 continue;
             }
-            let tag = first_tag + pos;
+            let tag = first_tag + pos as u32;
             predecessors.clear();
             let mut id = lat.end_head[pos];
             while id != NONE {
@@ -861,10 +873,10 @@ impl Converter {
                 if prev.best != i32::MAX {
                     let entry = &mut outgoing[prev.rid as usize];
                     if entry.0 == tag {
-                        let best = &mut predecessors[entry.1].1;
+                        let best = &mut predecessors[entry.1 as usize].1;
                         *best = (*best).min(prev.best);
                     } else {
-                        *entry = (tag, predecessors.len());
+                        *entry = (tag, predecessors.len() as u32);
                         predecessors.push((prev.rid, prev.best));
                     }
                 }
@@ -1032,7 +1044,7 @@ impl Converter {
             if lat.begin_head[pos] == NONE && !recording {
                 continue;
             }
-            let tag = first_tag + pos;
+            let tag = first_tag + pos as u32;
             let preds: &[(u16, i32)] = match &mut prefix {
                 CostReuse::From(base, shared) if pos <= *shared => base.preds_at(pos),
                 prefix => {
@@ -1043,10 +1055,10 @@ impl Converter {
                         if prev.best != i32::MAX {
                             let entry = &mut outgoing[prev.rid as usize];
                             if entry.0 == tag {
-                                let best = &mut predecessors[entry.1].1;
+                                let best = &mut predecessors[entry.1 as usize].1;
                                 *best = (*best).min(prev.best);
                             } else {
-                                *entry = (tag, predecessors.len());
+                                *entry = (tag, predecessors.len() as u32);
                                 predecessors.push((prev.rid, prev.best));
                             }
                         }
@@ -1333,14 +1345,22 @@ impl Converter {
         if w.learned || w.user || w.reading.chars().count() < 3 || !kanji_or_katakana(&w.surface) {
             return None;
         }
-        // The particle inside the phrase is written in kana.
-        if !w.surface.chars().skip(1).any(|c| matches!(c, 'ぁ'..='ゖ')) {
+        // The particle inside the phrase must be one of the allowed kana particles.
+        let has_particle_hint = w.surface.chars().skip(1).any(|c| {
+            matches!(
+                c,
+                'を' | 'が' | 'に' | 'で' | 'と' | 'へ' | 'の' | 'は' | 'も' | 'や'
+            )
+        }) || w.surface.contains("から")
+            || w.surface.contains("より")
+            || w.surface.contains("まで");
+        if !has_particle_hint {
             return None;
         }
         let mut lat = self.build_lattice(&w.reading, &[], &[]);
         self.viterbi(&mut lat);
         for (_, path) in self.nbest_paths(&lat, 64) {
-            if path.len() < 2 || lat.path_surface(&path) != w.surface {
+            if path.len() < 2 || !lat.path_matches_surface(&path, &w.surface) {
                 continue;
             }
             let words = self.to_words(&lat, &w.reading, &path);
@@ -1506,7 +1526,7 @@ impl Converter {
         // automatic rules apply.
         let fixed_until = boundaries.iter().copied().max().unwrap_or(0);
         let katakana_char = |c: char| matches!(c, 'ァ'..='ヺ' | 'ー');
-        let mut prev_surface = String::new();
+        let mut prev_ends_katakana = false;
         for w in words {
             let mut class = self.dict.pos_class(w.lid);
             // の and ん before です (申し訳ないのですが) attach like particles.
@@ -1525,7 +1545,7 @@ impl Converter {
                 && chars.next().is_none()
                 && !w.learned
                 && !w.user
-                && prev_surface.ends_with(katakana_char);
+                && prev_ends_katakana;
             let start_new = if boundaries.contains(&pos) {
                 true
             } else if pos < fixed_until || continues_katakana {
@@ -1546,7 +1566,7 @@ impl Converter {
             };
             pos += w.reading.len();
             prev_class = class;
-            prev_surface.clone_from(&w.surface);
+            prev_ends_katakana = w.surface.chars().next_back().is_some_and(katakana_char);
             if start_new || segs.is_empty() {
                 segs.push(Segment {
                     reading: String::new(),
@@ -1706,15 +1726,40 @@ impl Converter {
         } else {
             n
         };
+        let mut surface_buf = String::with_capacity(text.len());
+        let text_has_prolonged = text.contains('ー');
         for (index, (cost, path)) in self.nbest_paths(&lat, maximum * 3).enumerate() {
             if index >= limit * 3 {
                 break;
             }
-            // Compare the surfaces as shown, with ASCII hyphens: a learned
-            // text-input-v3 and the path textーinputーv3 are one candidate.
-            let mut words = self.to_words(&lat, text, &path);
-            ascii_hyphens(&mut words);
-            let surface: String = words.iter().map(|w| w.surface.as_str()).collect();
+            // Fast path: assemble the raw surface into a reusable buffer and
+            // skip duplicate paths before allocating `Word`s and running
+            // `to_words()`. Only fall back when the path could be rewritten by
+            // `ascii_hyphens` (contains both `ー` and an ASCII byte).
+            surface_buf.clear();
+            for &id in &path {
+                surface_buf.push_str(lat.nodes[id as usize].surface);
+            }
+            let maybe_ascii_hyphen = text_has_prolonged
+                && surface_buf.contains('ー')
+                && surface_buf.bytes().any(|b| b.is_ascii_alphanumeric());
+            let (words, surface) = if maybe_ascii_hyphen {
+                // Compare the surfaces as shown, with ASCII hyphens: a learned
+                // text-input-v3 and the path textーinputーv3 are one candidate.
+                let mut words = self.to_words(&lat, text, &path);
+                ascii_hyphens(&mut words);
+                let surface: String = words.iter().map(|w| w.surface.as_str()).collect();
+                if seen.contains(&surface) {
+                    continue;
+                }
+                (words, surface)
+            } else {
+                if seen.contains(&surface_buf) {
+                    continue;
+                }
+                let words = self.to_words(&lat, text, &path);
+                (words, surface_buf.clone())
+            };
             if seen.insert(surface) {
                 let segments = self.segment(words, boundaries);
                 let candidate = Conversion { segments, cost };

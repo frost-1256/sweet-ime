@@ -10,7 +10,7 @@ use std::io;
 use std::path::Path;
 
 use super::weights::{checked_config, f16_to_f32, invalid, layer_from};
-use super::{Config, Model, R, Store};
+use super::{Arch, Config, Model, R, Store};
 
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 /// Maximum nesting depth accepted for metadata arrays.
@@ -481,9 +481,15 @@ impl Model {
         let mut alignment: usize = 32;
         let mut n_embd = None;
         let mut n_head = None;
+        let mut n_kv_head = None;
+        let mut n_ff = None;
         let mut n_layer = None;
         let mut n_positions = None;
         let mut eps = 1e-5f32;
+        let mut rope_theta = 10_000.0f32;
+        let mut rope_dim = None;
+        let mut bos_token_id = None;
+        let mut eos_token_id = None;
         let mut tokens: Option<Vec<String>> = None;
         let mut merges: Option<Vec<String>> = None;
 
@@ -507,41 +513,106 @@ impl Model {
                         usize::try_from(v).map_err(|_| invalid("gguf alignment overflow"))?;
                 }
                 ("general.alignment", _) => return Err(invalid("invalid gguf alignment type")),
-                ("gpt2.embedding_length", MetaValue::Uint(v)) => n_embd = Some(v as usize),
-                ("gpt2.attention.head_count", MetaValue::Uint(v)) => n_head = Some(v as usize),
-                ("gpt2.block_count", MetaValue::Uint(v)) => n_layer = Some(v as usize),
-                ("gpt2.context_length", MetaValue::Uint(v)) => n_positions = Some(v as usize),
-                ("gpt2.attention.layer_norm_epsilon", MetaValue::Float(v)) => eps = v as f32,
+                ("gpt2.embedding_length" | "llama.embedding_length", MetaValue::Uint(v)) => {
+                    n_embd = Some(v as usize)
+                }
+                ("gpt2.attention.head_count" | "llama.attention.head_count", MetaValue::Uint(v)) => {
+                    n_head = Some(v as usize)
+                }
+                ("llama.attention.head_count_kv", MetaValue::Uint(v)) => {
+                    n_kv_head = Some(v as usize)
+                }
+                ("llama.feed_forward_length", MetaValue::Uint(v)) => n_ff = Some(v as usize),
+                ("gpt2.block_count" | "llama.block_count", MetaValue::Uint(v)) => {
+                    n_layer = Some(v as usize)
+                }
+                ("gpt2.context_length" | "llama.context_length", MetaValue::Uint(v)) => {
+                    n_positions = Some(v as usize)
+                }
+                (
+                    "gpt2.attention.layer_norm_epsilon" | "llama.attention.layer_norm_rms_epsilon",
+                    MetaValue::Float(v),
+                ) => eps = v as f32,
+                ("llama.rope.freq_base", MetaValue::Float(v)) => rope_theta = v as f32,
+                ("llama.rope.dimension_count", MetaValue::Uint(v)) => rope_dim = Some(v as usize),
+                ("tokenizer.ggml.bos_token_id", MetaValue::Uint(v)) => {
+                    bos_token_id = u32::try_from(v).ok();
+                }
+                ("tokenizer.ggml.eos_token_id", MetaValue::Uint(v)) => {
+                    eos_token_id = u32::try_from(v).ok();
+                }
                 ("tokenizer.ggml.tokens", MetaValue::StringArray(arr)) => tokens = Some(arr),
                 ("tokenizer.ggml.merges", MetaValue::StringArray(arr)) => merges = Some(arr),
                 _ => {}
             }
         }
 
-        if arch != "gpt2" {
-            return Err(invalid(format!(
-                "unsupported GGUF architecture '{arch}' (only GPT-2 / zenz models are supported)"
-            )));
-        }
+        let arch_kind = match arch.as_str() {
+            "gpt2" => Arch::Gpt2,
+            "llama" => Arch::Llama,
+            _ => {
+                return Err(invalid(format!(
+                    "unsupported GGUF architecture '{arch}' (only GPT-2 and LLaMA models are supported)"
+                )));
+            }
+        };
         let tokens = tokens.ok_or_else(|| invalid("gguf missing tokenizer.ggml.tokens"))?;
         let merges = merges.ok_or_else(|| invalid("gguf missing tokenizer.ggml.merges"))?;
-        let cfg = Config {
-            n_embd: n_embd.ok_or_else(|| invalid("gguf missing gpt2.embedding_length"))?,
-            n_head: n_head.ok_or_else(|| invalid("gguf missing gpt2.attention.head_count"))?,
-            n_layer: n_layer.ok_or_else(|| invalid("gguf missing gpt2.block_count"))?,
-            n_positions: n_positions.ok_or_else(|| invalid("gguf missing gpt2.context_length"))?,
-            vocab_size: tokens.len(),
-            eps,
-        };
-        if cfg.n_embd == 0 || cfg.n_layer == 0 || cfg.n_positions == 0 || cfg.vocab_size == 0 {
+        let n_embd = n_embd.ok_or_else(|| invalid("gguf missing embedding_length"))?;
+        let n_head = n_head.ok_or_else(|| invalid("gguf missing attention.head_count"))?;
+        let n_layer = n_layer.ok_or_else(|| invalid("gguf missing block_count"))?;
+        let n_positions = n_positions.ok_or_else(|| invalid("gguf missing context_length"))?;
+        if n_embd == 0 || n_layer == 0 || n_positions == 0 || tokens.is_empty() {
             return Err(invalid("gguf model dimensions must be positive"));
         }
-        if cfg.n_head == 0 || cfg.n_embd % cfg.n_head != 0 {
+        if n_head == 0 || n_embd % n_head != 0 {
             return Err(invalid(format!(
                 "gguf head count {} must be positive and divide embedding length {}",
-                cfg.n_head, cfg.n_embd
+                n_head, n_embd
             )));
         }
+        let n_kv_head = match arch_kind {
+            Arch::Gpt2 => n_head,
+            Arch::Llama => n_kv_head.unwrap_or(n_head),
+        };
+        let n_ff = match arch_kind {
+            Arch::Gpt2 => n_embd
+                .checked_mul(4)
+                .ok_or_else(|| invalid("gguf feed_forward_length overflow"))?,
+            Arch::Llama => {
+                n_ff.ok_or_else(|| invalid("gguf missing llama.feed_forward_length"))?
+            }
+        };
+        let rope_dim = match arch_kind {
+            Arch::Gpt2 => 0,
+            Arch::Llama => rope_dim.unwrap_or(n_embd / n_head),
+        };
+        let vocab_size = tokens.len();
+        if bos_token_id.is_some_and(|id| id as usize >= vocab_size) {
+            return Err(invalid("gguf bos_token_id out of vocab range"));
+        }
+        if eos_token_id.is_some_and(|id| id as usize >= vocab_size) {
+            return Err(invalid("gguf eos_token_id out of vocab range"));
+        }
+        let cfg = Config {
+            arch: arch_kind,
+            n_embd,
+            n_head,
+            n_kv_head,
+            n_ff,
+            n_layer,
+            n_positions,
+            vocab_size,
+            eps,
+            rope_theta: if arch_kind == Arch::Llama {
+                rope_theta
+            } else {
+                0.0
+            },
+            rope_dim,
+            bos_token_id,
+            eos_token_id,
+        };
         checked_config(&cfg)?;
 
         cur.check_count(tensor_count, MIN_TENSOR_INFO_BYTES)?;
@@ -626,11 +697,16 @@ impl Model {
 
         let (v, e) = (cfg.vocab_size, cfg.n_embd);
         let wte_vals = read_tensor("token_embd.weight", &[e, v], false)?;
-        let wpe_vals = read_tensor("position_embd.weight", &[e, cfg.n_positions], false)?;
         let wte = push_aligned(&wte_vals);
-        let wpe = push_aligned(&wpe_vals);
+        let wpe = if cfg.arch == Arch::Gpt2 {
+            let wpe_vals = read_tensor("position_embd.weight", &[e, cfg.n_positions], false)?;
+            push_aligned(&wpe_vals)
+        } else {
+            0..0
+        };
 
-        let max_layers = infos.len() / 12;
+        let tensors_per_layer = if cfg.arch == Arch::Llama { 9 } else { 12 };
+        let max_layers = infos.len() / tensors_per_layer;
         if cfg.n_layer > max_layers {
             return Err(invalid(format!(
                 "gguf block_count {} exceeds available tensors ({})",
@@ -642,30 +718,91 @@ impl Model {
         layers
             .try_reserve_exact(cfg.n_layer)
             .map_err(|_| invalid("gguf block_count too large"))?;
-        for i in 0..cfg.n_layer {
-            let specs: [(String, Vec<usize>, bool); 12] = [
-                (format!("blk.{i}.attn_norm.weight"), vec![e], false),
-                (format!("blk.{i}.attn_norm.bias"), vec![e], false),
-                (format!("blk.{i}.attn_qkv.weight"), vec![e, 3 * e], true),
-                (format!("blk.{i}.attn_qkv.bias"), vec![3 * e], false),
-                (format!("blk.{i}.attn_output.weight"), vec![e, e], true),
-                (format!("blk.{i}.attn_output.bias"), vec![e], false),
-                (format!("blk.{i}.ffn_norm.weight"), vec![e], false),
-                (format!("blk.{i}.ffn_norm.bias"), vec![e], false),
-                (format!("blk.{i}.ffn_up.weight"), vec![e, 4 * e], true),
-                (format!("blk.{i}.ffn_up.bias"), vec![4 * e], false),
-                (format!("blk.{i}.ffn_down.weight"), vec![4 * e, e], true),
-                (format!("blk.{i}.ffn_down.bias"), vec![e], false),
-            ];
-            let mut ranges = Vec::with_capacity(12);
-            for (name, expected, transpose) in specs {
-                let vals = read_tensor(&name, &expected, transpose)?;
-                ranges.push(push_aligned(&vals));
+        let (lnf_w, lnf_b) = match cfg.arch {
+            Arch::Gpt2 => {
+                for i in 0..cfg.n_layer {
+                    let specs: [(String, Vec<usize>, bool); 12] = [
+                        (format!("blk.{i}.attn_norm.weight"), vec![e], false),
+                        (format!("blk.{i}.attn_norm.bias"), vec![e], false),
+                        (format!("blk.{i}.attn_qkv.weight"), vec![e, 3 * e], true),
+                        (format!("blk.{i}.attn_qkv.bias"), vec![3 * e], false),
+                        (format!("blk.{i}.attn_output.weight"), vec![e, e], true),
+                        (format!("blk.{i}.attn_output.bias"), vec![e], false),
+                        (format!("blk.{i}.ffn_norm.weight"), vec![e], false),
+                        (format!("blk.{i}.ffn_norm.bias"), vec![e], false),
+                        (format!("blk.{i}.ffn_up.weight"), vec![e, 4 * e], true),
+                        (format!("blk.{i}.ffn_up.bias"), vec![4 * e], false),
+                        (format!("blk.{i}.ffn_down.weight"), vec![4 * e, e], true),
+                        (format!("blk.{i}.ffn_down.bias"), vec![e], false),
+                    ];
+                    let mut ranges = Vec::with_capacity(12);
+                    for (name, expected, transpose) in specs {
+                        let vals = read_tensor(&name, &expected, transpose)?;
+                        ranges.push(push_aligned(&vals));
+                    }
+                    layers.push(layer_from(&ranges));
+                }
+                let lnf_w = push_aligned(&read_tensor("output_norm.weight", &[e], false)?);
+                let lnf_b = push_aligned(&read_tensor("output_norm.bias", &[e], false)?);
+                (lnf_w, lnf_b)
             }
-            layers.push(layer_from(&ranges));
-        }
-        let lnf_w = push_aligned(&read_tensor("output_norm.weight", &[e], false)?);
-        let lnf_b = push_aligned(&read_tensor("output_norm.bias", &[e], false)?);
+            Arch::Llama => {
+                let kv_dim = cfg.kv_dim();
+                let qkv_dim = cfg.qkv_dim();
+                let n_ff = cfg.n_ff;
+                for i in 0..cfg.n_layer {
+                    let ln1_w =
+                        push_aligned(&read_tensor(&format!("blk.{i}.attn_norm.weight"), &[e], false)?);
+                    let q = read_tensor(&format!("blk.{i}.attn_q.weight"), &[e, e], true)?;
+                    let k = read_tensor(&format!("blk.{i}.attn_k.weight"), &[e, kv_dim], true)?;
+                    let v_t = read_tensor(&format!("blk.{i}.attn_v.weight"), &[e, kv_dim], true)?;
+                    let mut qkv = Vec::with_capacity(e * qkv_dim);
+                    for r in 0..e {
+                        qkv.extend_from_slice(&q[r * e..(r + 1) * e]);
+                        qkv.extend_from_slice(&k[r * kv_dim..(r + 1) * kv_dim]);
+                        qkv.extend_from_slice(&v_t[r * kv_dim..(r + 1) * kv_dim]);
+                    }
+                    let attn_w = push_aligned(&qkv);
+                    let proj_w = push_aligned(&read_tensor(
+                        &format!("blk.{i}.attn_output.weight"),
+                        &[e, e],
+                        true,
+                    )?);
+                    let ln2_w =
+                        push_aligned(&read_tensor(&format!("blk.{i}.ffn_norm.weight"), &[e], false)?);
+                    let gate = read_tensor(&format!("blk.{i}.ffn_gate.weight"), &[e, n_ff], true)?;
+                    let up = read_tensor(&format!("blk.{i}.ffn_up.weight"), &[e, n_ff], true)?;
+                    let mut gate_up = Vec::with_capacity(e * 2 * n_ff);
+                    for r in 0..e {
+                        gate_up.extend_from_slice(&gate[r * n_ff..(r + 1) * n_ff]);
+                        gate_up.extend_from_slice(&up[r * n_ff..(r + 1) * n_ff]);
+                    }
+                    let fc_w = push_aligned(&gate_up);
+                    let fc2_w = push_aligned(&read_tensor(
+                        &format!("blk.{i}.ffn_down.weight"),
+                        &[n_ff, e],
+                        true,
+                    )?);
+                    let ranges = [
+                        ln1_w,
+                        0..0,
+                        attn_w,
+                        0..0,
+                        proj_w,
+                        0..0,
+                        ln2_w,
+                        0..0,
+                        fc_w,
+                        0..0,
+                        fc2_w,
+                        0..0,
+                    ];
+                    layers.push(layer_from(&ranges));
+                }
+                let lnf_w = push_aligned(&read_tensor("output_norm.weight", &[e], false)?);
+                (lnf_w, 0..0)
+            }
+        };
 
         if infos.contains_key("output.bias") {
             return Err(invalid(
@@ -918,5 +1055,88 @@ mod tests {
             + 4; // skip META_U32
         huge[pos..pos + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(Model::load_gguf_bytes(&huge).is_err());
+    }
+
+    #[test]
+    fn loads_minimal_llama_gqa_gguf_and_packs_to_swz() {
+        let (e, nh, nkv, n_ff, l, p, v) = (8usize, 4usize, 2usize, 12usize, 1usize, 16usize, 4usize);
+        let kv_dim = nkv * (e / nh);
+        let specs: Vec<(&str, Vec<usize>, Vec<f32>)> = vec![
+            (
+                "token_embd.weight",
+                vec![e, v],
+                (0..v * e).map(|i| ((i % 7) as f32 - 3.0) * 0.1).collect(),
+            ),
+            ("blk.0.attn_norm.weight", vec![e], vec![1.0; e]),
+            ("blk.0.attn_q.weight", vec![e, e], vec![0.05; e * e]),
+            ("blk.0.attn_k.weight", vec![e, kv_dim], vec![0.04; e * kv_dim]),
+            ("blk.0.attn_v.weight", vec![e, kv_dim], vec![0.03; e * kv_dim]),
+            ("blk.0.attn_output.weight", vec![e, e], vec![0.02; e * e]),
+            ("blk.0.ffn_norm.weight", vec![e], vec![1.0; e]),
+            ("blk.0.ffn_gate.weight", vec![e, n_ff], vec![0.03; e * n_ff]),
+            ("blk.0.ffn_up.weight", vec![e, n_ff], vec![0.02; e * n_ff]),
+            ("blk.0.ffn_down.weight", vec![n_ff, e], vec![0.04; n_ff * e]),
+            ("output_norm.weight", vec![e], vec![1.0; e]),
+        ];
+        let mut buf = Vec::new();
+        buf.extend_from_slice(GGUF_MAGIC);
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&(specs.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&11u64.to_le_bytes());
+        push_kv_str(&mut buf, "general.architecture", "llama");
+        push_kv_u32(&mut buf, "llama.embedding_length", e as u32);
+        push_kv_u32(&mut buf, "llama.attention.head_count", nh as u32);
+        push_kv_u32(&mut buf, "llama.attention.head_count_kv", nkv as u32);
+        push_kv_u32(&mut buf, "llama.feed_forward_length", n_ff as u32);
+        push_kv_u32(&mut buf, "llama.block_count", l as u32);
+        push_kv_u32(&mut buf, "llama.context_length", p as u32);
+        push_kv_u32(&mut buf, "tokenizer.ggml.bos_token_id", 0);
+        push_kv_u32(&mut buf, "tokenizer.ggml.eos_token_id", 3);
+        push_kv_str_arr(&mut buf, "tokenizer.ggml.tokens", &["<bos>", "a", "b", "<eos>"]);
+        push_kv_str_arr(&mut buf, "tokenizer.ggml.merges", &["a b"]);
+
+        let mut data_section = Vec::new();
+        for (name, dims, vals) in &specs {
+            let offset = data_section.len();
+            push_str(&mut buf, name);
+            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                buf.extend_from_slice(&(d as u64).to_le_bytes());
+            }
+            buf.extend_from_slice(&GGML_TYPE_F32.to_le_bytes());
+            buf.extend_from_slice(&(offset as u64).to_le_bytes());
+            for &x in vals {
+                data_section.extend_from_slice(&x.to_le_bytes());
+            }
+            data_section.resize(data_section.len().div_ceil(32) * 32, 0);
+        }
+        buf.resize(buf.len().div_ceil(32) * 32, 0);
+        buf.extend_from_slice(&data_section);
+
+        let (model, vocab, merges) = Model::load_gguf_bytes(&buf).expect("load llama gguf");
+        assert_eq!(model.cfg.arch, Arch::Llama);
+        assert_eq!(model.cfg.n_kv_head, nkv);
+        assert_eq!(model.cfg.n_ff, n_ff);
+        assert_eq!(model.cfg.bos_token_id, Some(0));
+        assert_eq!(model.cfg.eos_token_id, Some(3));
+        let mut cache = model.new_cache();
+        let logits_gguf = model.forward(&[0, 1, 2], &mut cache, false);
+        assert_eq!(logits_gguf.len(), v);
+        assert!(logits_gguf.iter().all(|x| x.is_finite()));
+
+        let swz_path = std::env::temp_dir().join(format!(
+            "sweet-zenz-llama-test-{}.swz",
+            std::process::id()
+        ));
+        model.pack(&vocab, &merges, &swz_path).expect("pack llama swz");
+        let (packed, _, _) = Model::load_packed(&swz_path, None).expect("load llama swz");
+        let _ = std::fs::remove_file(&swz_path);
+        assert_eq!(packed.cfg.arch, Arch::Llama);
+        assert_eq!(packed.cfg.n_kv_head, nkv);
+        assert_eq!(packed.cfg.bos_token_id, Some(0));
+        assert_eq!(packed.cfg.eos_token_id, Some(3));
+        let mut packed_cache = packed.new_cache();
+        let logits_swz = packed.forward(&[0, 1, 2], &mut packed_cache, false);
+        assert_eq!(logits_gguf, logits_swz);
     }
 }
