@@ -330,6 +330,20 @@ lists at all.
   A UWP conversion re-test is still needed on a clean VM or a normal
   language-switcher hotkey.
 
+### 2026-12-07: v2.0.0-wai-prototype.1 release candidate
+
+- Built both installers. The TSF core is
+  `sweet_tsf_core-2.0.0-wai-prototype.1.dll`.
+- WAI update on the VM: the old broker/core stopped, the versioned core was
+  installed, and the unelevated setup parent started a new broker and
+  AppContainer core.
+- Chrome: normal field converted `konnnitiha`, password field showed ten dots
+  with no candidates, and conversion still worked after twelve seconds idle.
+- UWP is still blocked by the VM's input-method selection: Settings uses
+  Microsoft IME even though the Sweet IME profile is enabled and the language
+  list contains only Sweet IME. This is a VM/input-profile issue to retest on a
+  clean VM, not a TSF build failure.
+
 ## References
 
 - `crates/core-ipc/src/lib.rs`: pipe DACL, frame limits, `CALL_TIMEOUT`,
