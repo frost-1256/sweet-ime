@@ -17,18 +17,187 @@ use sweet_engine::{Conversion, Options, Segment};
 
 /// The largest request or response frame.
 pub const MAX_FRAME: usize = 1 << 20;
-/// Budget for retrying `WouldBlock` reads and writes. Blocking transports do
-/// not hit this; a follow-up should make the transport nonblocking.
+/// Budget for one request. A watchdog cancels blocking I/O on the server or
+/// broker thread when it expires, so a stalled peer cannot hold it forever.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// A client has this long to send a request after connecting. This is shorter
+/// than `CALL_TIMEOUT` so idle connections cannot occupy the broker for long.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// The endpoint file name under the user's data directory.
 const ENDPOINT_FILE: &str = "core-endpoint.json";
 const LOCK_FILE: &str = "core.lock";
+
+/// A hard deadline for one blocking IPC operation on the current thread.
+///
+/// The guard starts a small watchdog thread. If the operation is still
+/// running when the deadline expires, the watchdog calls
+/// `CancelSynchronousIo` on the calling thread. Dropping the guard disarms the
+/// watchdog and joins it, so it can never cancel a later operation.
+#[cfg(windows)]
+pub struct Deadline {
+    cancel: Option<std::sync::mpsc::Sender<()>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    expired: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(windows)]
+impl Deadline {
+    /// Whether the watchdog cancelled the operation.
+    pub fn expired(&self) -> bool {
+        self.expired
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Deadline {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[cfg(windows)]
+pub fn deadline_after(timeout: Duration) -> Deadline {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::IO::CancelSynchronousIo;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThreadId, OpenThread, THREAD_TERMINATE,
+    };
+
+    let expired = Arc::new(AtomicBool::new(false));
+    let thread = unsafe { OpenThread(THREAD_TERMINATE, 0, GetCurrentThreadId()) };
+    if thread.is_null() {
+        return Deadline {
+            cancel: None,
+            worker: None,
+            expired,
+        };
+    }
+    // `HANDLE` is a raw pointer and is not `Send`. Carry it as an integer;
+    // the watchdog owns it and closes it before it exits.
+    let thread = thread as usize;
+    let (cancel, wait) = std::sync::mpsc::channel();
+    let flag = expired.clone();
+    let worker = std::thread::Builder::new()
+        .name("sweet-ime-deadline".into())
+        .spawn(move || {
+            if wait.recv_timeout(timeout).is_err() {
+                flag.store(true, Ordering::Relaxed);
+                unsafe {
+                    let _ = CancelSynchronousIo(thread as HANDLE);
+                }
+            }
+            unsafe {
+                let _ = CloseHandle(thread as HANDLE);
+            }
+        })
+        .ok();
+    Deadline {
+        cancel: Some(cancel),
+        worker,
+        expired,
+    }
+}
+
+/// A deadline for pending overlapped I/O on a named-pipe handle.
+///
+/// `interprocess` opens Windows named pipes in overlapped mode, so
+/// `CancelSynchronousIo` does not reach their reads. `CancelIoEx` does.
+/// The caller must keep the handle open until the guard is dropped.
+#[cfg(windows)]
+pub fn deadline_handle(
+    handle: std::os::windows::io::RawHandle,
+    timeout: Duration,
+) -> Deadline {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::IO::CancelIoEx;
+
+    let expired = Arc::new(AtomicBool::new(false));
+    let handle = handle as usize;
+    let (cancel, wait) = std::sync::mpsc::channel();
+    let flag = expired.clone();
+    let worker = std::thread::Builder::new()
+        .name("sweet-ime-deadline".into())
+        .spawn(move || {
+            if wait.recv_timeout(timeout).is_err() {
+                flag.store(true, Ordering::Relaxed);
+                unsafe {
+                    let _ = CancelIoEx(handle as HANDLE, std::ptr::null());
+                }
+            }
+        })
+        .ok();
+    Deadline {
+        cancel: Some(cancel),
+        worker,
+        expired,
+    }
+}
+
+#[cfg(not(windows))]
+pub struct Deadline;
+
+#[cfg(not(windows))]
+impl Deadline {
+    pub fn expired(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(not(windows))]
+pub fn deadline_after(_: Duration) -> Deadline {
+    Deadline
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Endpoint {
     pub token: String,
     pub server: PathBuf,
 }
+
+/// Why a checked client connection did not reach a trusted server.
+#[derive(Debug)]
+pub enum ConnectError {
+    /// The pipe itself could not be opened.
+    Io(io::Error),
+    /// The server image could not be inspected. This is expected for an
+    /// AppContainer client talking to a medium-IL broker.
+    ImageUnreadable(io::Error),
+    /// The pipe server was inspected and is not the expected executable.
+    ImageMismatch,
+}
+
+impl ConnectError {
+    pub fn into_io(self) -> io::Error {
+        match self {
+            Self::Io(error) | Self::ImageUnreadable(error) => error,
+            Self::ImageMismatch => io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the core pipe belongs to another program",
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) | Self::ImageUnreadable(error) => error.fmt(f),
+            Self::ImageMismatch => f.write_str("the core pipe belongs to another program"),
+        }
+    }
+}
+
+impl std::error::Error for ConnectError {}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct CoreOptions {
@@ -313,6 +482,19 @@ impl Connection {
     pub fn respond(&mut self, response: &Response) -> io::Result<()> {
         write_message(&mut self.stream, response)
     }
+
+    /// The process at the other end of the pipe, when the platform reports it.
+    pub fn peer_pid(&self) -> Option<u32> {
+        use interprocess::local_socket::traits::StreamCommon;
+        let pid = self.stream.peer_creds().ok()?.pid()?;
+        u32::try_from(pid).ok()
+    }
+
+    /// The raw pipe handle, used by `deadline_handle` to cancel pending I/O.
+    #[cfg(windows)]
+    pub fn raw_handle(&self) -> std::os::windows::io::RawHandle {
+        raw_handle(&self.stream)
+    }
 }
 
 pub struct Client {
@@ -324,23 +506,28 @@ impl Client {
         Self::connect_inner(endpoint, true)
     }
 
+    /// Like `connect`, but reports why the image check failed so an
+    /// AppContainer client can fall back only when the broker cannot be
+    /// inspected, never when the image is readable but wrong.
+    #[cfg(windows)]
+    pub fn connect_checked(endpoint: &Endpoint) -> Result<Self, ConnectError> {
+        let stream = open_stream(endpoint).map_err(ConnectError::Io)?;
+        check_server_image(&stream, &endpoint.server)?;
+        Ok(Self { stream })
+    }
+
     /// An AppContainer host may not be allowed to open the medium-IL broker
-    /// process for `check_server_image`. In that case the pipe DACL (the
-    /// broker's `ALL APPLICATION PACKAGES` grant) is the boundary.
+    /// process for `check_server_image`. This skips the check; the caller must
+    /// only use it after `connect_checked` returned `ImageUnreadable`.
     pub fn connect_app_container(endpoint: &Endpoint) -> io::Result<Self> {
         Self::connect_inner(endpoint, false)
     }
 
     fn connect_inner(endpoint: &Endpoint, check_image: bool) -> io::Result<Self> {
-        let name_text = format!("sweet-ime-core-{}", endpoint.token);
-        let name = name_text
-            .as_str()
-            .to_ns_name::<GenericNamespaced>()
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let stream = Stream::connect(name)?;
+        let stream = open_stream(endpoint)?;
         #[cfg(windows)]
         if check_image {
-            check_server_image(&stream, &endpoint.server)?;
+            check_server_image(&stream, &endpoint.server).map_err(ConnectError::into_io)?;
         }
         #[cfg(unix)]
         {
@@ -354,10 +541,35 @@ impl Client {
         Self::connect(&read_endpoint()?)
     }
 
+    /// The raw pipe handle, used by `deadline_handle` to cancel pending I/O.
+    #[cfg(windows)]
+    pub fn raw_handle(&self) -> std::os::windows::io::RawHandle {
+        raw_handle(&self.stream)
+    }
+
     pub fn call(&mut self, request: &Request) -> io::Result<Response> {
         write_message(&mut self.stream, request)?;
         read_message(&mut self.stream)
     }
+}
+
+#[cfg(windows)]
+fn raw_handle(stream: &Stream) -> std::os::windows::io::RawHandle {
+    use std::os::windows::io::{AsHandle, AsRawHandle};
+    match stream {
+        Stream::NamedPipe(pipe) => pipe.as_handle().as_raw_handle(),
+        #[allow(unreachable_patterns)]
+        _ => std::ptr::null_mut(),
+    }
+}
+
+fn open_stream(endpoint: &Endpoint) -> io::Result<Stream> {
+    let name_text = format!("sweet-ime-core-{}", endpoint.token);
+    let name = name_text
+        .as_str()
+        .to_ns_name::<GenericNamespaced>()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    Stream::connect(name)
 }
 
 fn random_token() -> io::Result<String> {
@@ -505,7 +717,7 @@ fn check_peer(stream: &Stream) -> io::Result<()> {
 /// On Windows, the client verifies that the pipe belongs to the image it
 /// expects, not to a squatter that owns the random pipe name.
 #[cfg(windows)]
-fn check_server_image(stream: &Stream, expected: &Path) -> io::Result<()> {
+fn check_server_image(stream: &Stream, expected: &Path) -> Result<(), ConnectError> {
     use interprocess::local_socket::traits::StreamCommon;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
@@ -513,26 +725,29 @@ fn check_server_image(stream: &Stream, expected: &Path) -> io::Result<()> {
     };
 
     let pid = stream
-        .peer_creds()?
+        .peer_creds()
+        .map_err(ConnectError::ImageUnreadable)?
         .pid()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "no core server pid"))?;
+        .ok_or_else(|| {
+            ConnectError::ImageUnreadable(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "no core server pid",
+            ))
+        })?;
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
-        return Err(io::Error::last_os_error());
+        return Err(ConnectError::ImageUnreadable(io::Error::last_os_error()));
     }
     let mut buffer = [0u16; 1024];
     let mut len = buffer.len() as u32;
     let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut len) };
     unsafe { CloseHandle(handle) };
     if ok == 0 {
-        return Err(io::Error::last_os_error());
+        return Err(ConnectError::ImageUnreadable(io::Error::last_os_error()));
     }
     let actual = PathBuf::from(String::from_utf16_lossy(&buffer[..len as usize]));
     if !same_path(&actual, expected) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "the core pipe belongs to another program",
-        ));
+        return Err(ConnectError::ImageMismatch);
     }
     Ok(())
 }
@@ -621,6 +836,48 @@ fn current_user_sid() -> io::Result<String> {
     Ok(sid)
 }
 
+/// Whether `pid` belongs to an AppContainer process. `None` means the process
+/// could not be inspected (for example, an elevated desktop client from a
+/// medium-IL broker); callers must not treat that as an AppContainer.
+#[cfg(windows)]
+pub fn is_app_container_process(pid: u32) -> Option<bool> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TOKEN_QUERY, TokenIsAppContainer,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return None;
+    }
+    let mut token = std::ptr::null_mut();
+    let opened = unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) };
+    unsafe {
+        let _ = CloseHandle(process);
+    }
+    if opened == 0 {
+        return None;
+    }
+    let mut value = 0u32;
+    let mut needed = 0u32;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenIsAppContainer,
+            (&mut value as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+            &mut needed,
+        )
+    };
+    unsafe {
+        let _ = CloseHandle(token);
+    }
+    (ok != 0).then_some(value != 0)
+}
+
 /// The pipe name is stable per user so an AppContainer TIP (whose
 /// `%LOCALAPPDATA%` is redirected) can find it without reading the endpoint
 /// file. The DACL and the server image check are the security boundary.
@@ -691,6 +948,7 @@ mod tests {
         let endpoint = server.endpoint().clone();
         let handle = std::thread::spawn(move || {
             let mut connection = server.accept().unwrap();
+            assert_eq!(connection.peer_pid(), Some(std::process::id()));
             let request = connection.receive().unwrap();
             assert!(matches!(request, Request::Status));
             connection.respond(&Response::Ok).unwrap();
@@ -712,6 +970,138 @@ mod tests {
         let wai = pipe_sddl(sid, true);
         assert!(wai.contains("(A;;GA;;;AC)"));
         assert!(wai.contains("S:(ML;;NW;;;LW)"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_stalled_client_does_not_block_the_next_connection() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sweet-core-ipc-stall-{}-{nanos}",
+            std::process::id()
+        ));
+        let server = Server::bind_in_with_token(&dir, "test-stall").unwrap();
+        let endpoint = server.endpoint().clone();
+        let handle = std::thread::spawn(move || {
+            let mut stalled = server.accept().unwrap();
+            let deadline = deadline_handle(stalled.raw_handle(), Duration::from_millis(100));
+            assert!(stalled.receive().is_err());
+            assert!(deadline.expired());
+            drop(stalled);
+
+            let mut next = server.accept().unwrap();
+            assert!(matches!(next.receive(), Ok(Request::Status)));
+            next.respond(&Response::Ok).unwrap();
+        });
+
+        let stalled = Client::connect(&endpoint).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let mut client = Client::connect(&endpoint).unwrap();
+        assert!(matches!(client.call(&Request::Status), Ok(Response::Ok)));
+        drop(stalled);
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_client_deadline_cancels_a_stalled_response() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sweet-core-ipc-stalled-response-{}-{nanos}",
+            std::process::id()
+        ));
+        let server = Server::bind_in_with_token(&dir, "test-stalled-response").unwrap();
+        let endpoint = server.endpoint().clone();
+        let handle = std::thread::spawn(move || {
+            let mut connection = server.accept().unwrap();
+            assert!(matches!(connection.receive(), Ok(Request::Status)));
+            std::thread::sleep(Duration::from_millis(400));
+            drop(connection);
+        });
+
+        let mut client = Client::connect(&endpoint).unwrap();
+        let deadline = deadline_handle(client.raw_handle(), Duration::from_millis(100));
+        assert!(client.call(&Request::Status).is_err());
+        assert!(deadline.expired());
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn deadline_cancels_a_blocking_anonymous_pipe_read() {
+        use std::os::windows::io::FromRawHandle;
+
+        let mut read = std::ptr::null_mut();
+        let mut write = std::ptr::null_mut();
+        let created = unsafe {
+            windows_sys::Win32::System::Pipes::CreatePipe(
+                &mut read,
+                &mut write,
+                std::ptr::null(),
+                0,
+            )
+        };
+        assert_ne!(created, 0);
+        let mut file = unsafe { std::fs::File::from_raw_handle(read) };
+        let reader = std::thread::spawn(move || {
+            let deadline = deadline_after(Duration::from_millis(100));
+            let mut byte = [0u8; 1];
+            let result = std::io::Read::read(&mut file, &mut byte);
+            assert!(result.is_err());
+            assert!(deadline.expired());
+        });
+        // The write end stays open, so the read blocks until the deadline.
+        std::thread::sleep(Duration::from_millis(300));
+        reader.join().unwrap();
+        unsafe {
+            let _ = windows_sys::Win32::Foundation::CloseHandle(write);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn deadline_expires_and_disarms() {
+        let deadline = deadline_after(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(deadline.expired());
+
+        let deadline = deadline_after(Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!deadline.expired());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checked_connect_rejects_an_image_mismatch() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sweet-core-ipc-mismatch-{}-{nanos}",
+            std::process::id()
+        ));
+        let server = Server::bind_in_with_token(&dir, "test-mismatch").unwrap();
+        let mut endpoint = server.endpoint().clone();
+        endpoint.server = PathBuf::from(r"C:\definitely-not-this\core.exe");
+        let result = Client::connect_checked(&endpoint);
+        assert!(matches!(result, Err(ConnectError::ImageMismatch)));
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn current_process_is_not_an_app_container() {
+        assert_eq!(is_app_container_process(std::process::id()), Some(false));
     }
 
     #[cfg(windows)]

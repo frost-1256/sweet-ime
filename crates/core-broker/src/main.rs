@@ -29,7 +29,10 @@ mod win {
     use std::ptr::{null, null_mut};
     use std::sync::Mutex;
 
-    use sweet_core_ipc::{Request, Response, Server, read_json, write_json};
+    use sweet_core_ipc::{
+        CALL_TIMEOUT, READ_TIMEOUT, Request, Response, Server, deadline_after, deadline_handle,
+        is_app_container_process, read_json, write_json,
+    };
     use widestring::U16CString;
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_SUCCESS, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree,
@@ -80,20 +83,70 @@ mod win {
                 Ok(connection) => connection,
                 Err(_) => continue,
             };
-            let Ok(request) = connection.receive() else {
-                continue;
+            // A client that connects and sends nothing must not hold the
+            // broker. The guard cancels this thread's blocking read.
+            let read_deadline = deadline_handle(connection.raw_handle(), READ_TIMEOUT);
+            let request = match connection.receive() {
+                Ok(request) => request,
+                Err(error) => {
+                    crate::log(&format!("WAI client read: {error}"));
+                    continue;
+                }
             };
+            drop(read_deadline);
+
+            // The pipe DACL grants every AppContainer. The TSF runs inside
+            // the host app, so an AppContainer cannot prove that it is the
+            // TSF; keep the dangerous requests away from that boundary.
+            let app_container = connection
+                .peer_pid()
+                .and_then(is_app_container_process)
+                .unwrap_or(false);
+            if app_container && sensitive_for_app_container(&request) {
+                let write_deadline = deadline_handle(connection.raw_handle(), CALL_TIMEOUT);
+                let _ = connection.respond(&Response::Error(
+                    "this request is not permitted for an AppContainer client".into(),
+                ));
+                drop(write_deadline);
+                crate::log("WAI client: rejected a sensitive request from an AppContainer");
+                continue;
+            }
+
             let shutdown = matches!(request, Request::Shutdown);
+            let core_deadline = deadline_after(CALL_TIMEOUT);
+            let mut replace_core = false;
             let response = {
                 let mut core = core.lock().unwrap_or_else(|e| e.into_inner());
-                core.request(&request)
-                    .unwrap_or_else(|error| Response::Error(format!("WAI core: {error}")))
+                match core.request(&request) {
+                    Ok(response) => response,
+                    Err(error) if core_deadline.expired() => {
+                        replace_core = true;
+                        Response::Error(format!("WAI core timed out: {error}"))
+                    }
+                    Err(error) => Response::Error(format!("WAI core: {error}")),
+                }
             };
+            drop(core_deadline);
+            let write_deadline = deadline_handle(connection.raw_handle(), CALL_TIMEOUT);
             let _ = connection.respond(&response);
+            drop(write_deadline);
+            if replace_core {
+                crate::log("WAI core timed out; restarting it");
+                let mut core = core.lock().unwrap_or_else(|e| e.into_inner());
+                *core = spawn_core()?;
+            }
             if shutdown {
                 return Ok(());
             }
         }
+    }
+
+    /// Requests that an AppContainer must not send. The TSF also sends
+    /// `Learn`; UWP learning is disabled by this policy. `ApplyOptions` stays
+    /// allowed so UWP settings still reach the core; it can only change
+    /// conversion options, not stop the core or write learning data.
+    pub(crate) fn sensitive_for_app_container(request: &Request) -> bool {
+        matches!(request, Request::Shutdown | Request::Learn { .. })
     }
 
     struct Core {
@@ -510,4 +563,61 @@ mod win {
 }
 
 #[cfg(windows)]
+fn log(message: &str) {
+    use std::io::Write;
+
+    #[cfg(debug_assertions)]
+    eprintln!("sweet-core-broker: {message}");
+    let Some(dir) = sweet_engine::paths::data_dir() else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("core-broker.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024) {
+        let _ = std::fs::remove_file(&path);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{message}");
+    }
+}
+
+#[cfg(windows)]
 use win::run;
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::win::sensitive_for_app_container;
+    use sweet_core_ipc::{CoreOptions, Request};
+
+    fn options() -> CoreOptions {
+        CoreOptions {
+            private_mode: false,
+            neural: true,
+            learning: true,
+            english_words: true,
+            english_katakana: true,
+            auto_low_load: false,
+        }
+    }
+
+    #[test]
+    fn app_container_cannot_stop_or_teach_the_core() {
+        assert!(sensitive_for_app_container(&Request::Shutdown));
+        assert!(sensitive_for_app_container(&Request::Learn {
+            reading: "かな".into(),
+            surface: "仮名".into(),
+        }));
+        assert!(!sensitive_for_app_container(&Request::ApplyOptions(options())));
+        assert!(!sensitive_for_app_container(&Request::Hello));
+        assert!(!sensitive_for_app_container(&Request::Status));
+        assert!(!sensitive_for_app_container(&Request::Convert {
+            text: "kana".into(),
+            boundaries: Vec::new(),
+            n: 1,
+        }));
+    }
+}

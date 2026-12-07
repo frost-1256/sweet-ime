@@ -95,15 +95,35 @@ impl RemoteConverter {
         sweet_core_ipc::read_endpoint().ok()
     }
 
-    /// AppContainer hosts may not be allowed to inspect the medium-IL pipe
-    /// server's image; fall back to the pipe DACL for those hosts only.
-    fn connect(endpoint: &Endpoint) -> io::Result<Client> {
-        let connected = Client::connect(endpoint);
+    /// One request with a hard timeout. The broker gives up after
+    /// `CALL_TIMEOUT`; this is slightly longer so the broker's error arrives
+    /// before the client cancels the pipe.
+    fn call(client: &mut Client, request: &Request) -> io::Result<Response> {
         #[cfg(windows)]
-        if connected.is_err() && is_app_container() {
-            return Client::connect_app_container(endpoint);
+        let _deadline =
+            sweet_core_ipc::deadline_handle(client.raw_handle(), Duration::from_secs(6));
+        client.call(request)
+    }
+
+    /// AppContainer hosts may not be allowed to inspect the medium-IL pipe
+    /// server's image; fall back to the pipe DACL only when the image is
+    /// unreadable. A readable but mismatched image must not fall back.
+    fn connect(endpoint: &Endpoint) -> io::Result<Client> {
+        #[cfg(windows)]
+        {
+            use sweet_core_ipc::ConnectError;
+            match Client::connect_checked(endpoint) {
+                Ok(client) => Ok(client),
+                Err(ConnectError::ImageUnreadable(_)) if is_app_container() => {
+                    Client::connect_app_container(endpoint)
+                }
+                Err(error) => Err(error.into_io()),
+            }
         }
-        connected
+        #[cfg(not(windows))]
+        {
+            Client::connect(endpoint)
+        }
     }
 
     /// Asks the core to exit. Used by the prototype tests; the installed
@@ -116,7 +136,7 @@ impl RemoteConverter {
         let mut endpoint = self.endpoint.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(current) = endpoint.as_ref()
             && let Ok(mut client) = Self::connect(current)
-            && let Ok(response) = client.call(request)
+            && let Ok(response) = Self::call(&mut client, request)
         {
             self.available.store(true, Ordering::Relaxed);
             return Some(response);
@@ -124,7 +144,7 @@ impl RemoteConverter {
         *endpoint = self.current_endpoint();
         if let Some(current) = endpoint.as_ref()
             && let Ok(mut client) = Self::connect(current)
-            && let Ok(response) = client.call(request)
+            && let Ok(response) = Self::call(&mut client, request)
         {
             self.available.store(true, Ordering::Relaxed);
             return Some(response);
@@ -140,7 +160,7 @@ impl RemoteConverter {
         while Instant::now() < deadline {
             if let Ok(found) = sweet_core_ipc::read_endpoint()
                 && let Ok(mut client) = Self::connect(&found)
-                && let Ok(response) = client.call(request)
+                && let Ok(response) = Self::call(&mut client, request)
             {
                 *endpoint = Some(found);
                 self.available.store(true, Ordering::Relaxed);

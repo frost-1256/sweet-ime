@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sweet_core_ipc::{
-    Client, Endpoint, Request, Response, Server, default_token, read_endpoint, read_json,
-    write_json,
+    CALL_TIMEOUT, Client, Endpoint, READ_TIMEOUT, Request, Response, Server, deadline_after,
+    default_token, read_endpoint, read_json, write_json,
 };
 use sweet_engine::{Converter, ConverterApi, Dictionary, Options, paths};
 
@@ -158,18 +158,38 @@ fn log(message: &str) {
     let _ = writeln!(file, "{secs} {message}");
 }
 
+/// Windows named pipes use overlapped I/O, so the handle deadline is the one
+/// that can cancel a read or write. Other platforms keep the no-op guard.
+#[cfg(windows)]
+fn pipe_deadline(
+    connection: &sweet_core_ipc::Connection,
+    timeout: Duration,
+) -> sweet_core_ipc::Deadline {
+    sweet_core_ipc::deadline_handle(connection.raw_handle(), timeout)
+}
+
+#[cfg(not(windows))]
+fn pipe_deadline(_: &sweet_core_ipc::Connection, timeout: Duration) -> sweet_core_ipc::Deadline {
+    deadline_after(timeout)
+}
+
 fn serve_pipe(server: Server, converter: &Arc<Converter>) {
     loop {
         let mut connection = match server.accept() {
             Ok(connection) => connection,
             Err(_) => continue,
         };
-        let Ok(request) = connection.receive() else {
-            continue;
+        let read_deadline = pipe_deadline(&connection, READ_TIMEOUT);
+        let request = match connection.receive() {
+            Ok(request) => request,
+            Err(_) => continue,
         };
+        drop(read_deadline);
         let shutdown = matches!(request, Request::Shutdown);
         let response = handle_guarded(converter, request);
+        let write_deadline = pipe_deadline(&connection, CALL_TIMEOUT);
         let _ = connection.respond(&response);
+        drop(write_deadline);
         if shutdown {
             log("shutdown by client");
             break;
@@ -183,6 +203,8 @@ fn serve_stdio(converter: &Arc<Converter>) {
     let stdout = std::io::stdout();
     let mut output = stdout.lock();
     loop {
+        // The broker owns the other end and may be idle between keystrokes;
+        // a read deadline here would shut down an idle core.
         let request: Request = match read_json(&mut input) {
             Ok(request) => request,
             Err(_) => {
@@ -192,7 +214,10 @@ fn serve_stdio(converter: &Arc<Converter>) {
         };
         let shutdown = matches!(request, Request::Shutdown);
         let response = handle_guarded(converter, request);
-        if write_json(&mut output, &response).is_err() || shutdown {
+        let write_deadline = deadline_after(CALL_TIMEOUT);
+        let written = write_json(&mut output, &response);
+        drop(write_deadline);
+        if written.is_err() || shutdown {
             log("stdio shutdown");
             return;
         }
