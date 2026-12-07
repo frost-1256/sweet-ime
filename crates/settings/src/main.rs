@@ -663,8 +663,12 @@ impl eframe::App for App {
                             );
                             setting_divider(ui);
                             #[cfg(windows)]
-                            let details = "候補の行間と区切り線を調整します。";
-                            #[cfg(not(windows))]
+                            let details =
+                                "候補の行間、区切り線、文字の太さ、アクセントバーを調整します。";
+                            #[cfg(target_os = "linux")]
+                            let details =
+                                "候補の行間、区切り線、文字の太さ、アクセントバー、角丸、枠線、影を調整します。";
+                            #[cfg(not(any(windows, target_os = "linux")))]
                             let details = "候補の行間、区切り線、角丸、枠線、影を調整します。";
                             sweet_ui::disclosure_row(ui, "candidate_window_details", "詳細設定", details, |ui| {
                                 setting_row(
@@ -681,12 +685,14 @@ impl eframe::App for App {
                                     },
                                 );
                                 setting_divider(ui);
-                                #[cfg(target_os = "linux")]
-                                setting_row(
-                                    ui,
-                                    "文字の太さ",
-                                    "候補ウィンドウの文字の太さです。フォント自体の指定は fcitx5 の設定に従います。",
-                                    |ui| {
+                                #[cfg(any(windows, target_os = "linux"))]
+                                {
+                                    let note = if cfg!(windows) {
+                                        "候補ウィンドウの文字の太さです。フォント自体は「候補のフォント」の設定に従います。"
+                                    } else {
+                                        "候補ウィンドウの文字の太さです。フォント自体の指定は fcitx5 の設定に従います。"
+                                    };
+                                    setting_row(ui, "文字の太さ", note, |ui| {
                                         use sweet_engine::CandidateFontWeight;
                                         let options = CandidateFontWeight::ALL.map(|s| {
                                             let label = match s {
@@ -716,21 +722,21 @@ impl eframe::App for App {
                                             });
                                         display_changed |=
                                             self.opts.candidate_font_weight != before;
-                                    },
-                                );
-                                #[cfg(target_os = "linux")]
+                                    });
+                                }
+                                #[cfg(any(windows, target_os = "linux"))]
                                 setting_divider(ui);
-                                #[cfg(target_os = "linux")]
+                                #[cfg(any(windows, target_os = "linux"))]
                                 setting_row(
                                     ui,
                                     "選択行のアクセントバー",
-                                    "選択中の候補の左（横並びでは下）にアクセント色のバーを表示します。色はテーマのアクセント色です。",
+                                    "選択中の候補の左にアクセント色のバーを表示します。色はテーマのアクセント色です。",
                                     |ui| {
                                         display_changed |=
                                             toggle(ui, &mut self.opts.candidate_accent_bar).changed();
                                     },
                                 );
-                                #[cfg(target_os = "linux")]
+                                #[cfg(any(windows, target_os = "linux"))]
                                 if self.opts.candidate_accent_bar {
                                     setting_divider(ui);
                                     setting_row(
@@ -747,7 +753,7 @@ impl eframe::App for App {
                                         },
                                     );
                                 }
-                                #[cfg(target_os = "linux")]
+                                #[cfg(any(windows, target_os = "linux"))]
                                 setting_divider(ui);
                                 #[cfg(target_os = "linux")]
                                 setting_row(
