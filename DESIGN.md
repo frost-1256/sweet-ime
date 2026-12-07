@@ -81,6 +81,7 @@ Sweet IME の見た目の基準です。設定アプリと候補ウィンドウ�
 |---|---|
 | ウィンドウの角 | Windows の丸い角（`DWMWCP_ROUND`） |
 | 文字の大きさ | 16 |
+| 文字の太さ | `candidate_font_weight`（既定 current = 候補は通常、番号と補足は従来の semi-bold）。Light / Normal / Medium / Semibold / Bold は候補・番号・補足すべてに適用 |
 | 行の高さ | 32 |
 | 行の間隔 | 行の高さのまま。`candidate_row_gap`（0〜16、既定 2.0）から 2.0 を引いた分だけ行と行の間を広げる（2.0 未満では狭める） |
 | 候補どうしの区切り線 | 表示しない。`candidate_separator` で表示するときは、行と行の間の中央に太さ 1（デバイスピクセルの整数倍に丸める）、左右に 8 内側、枠線の色を不透明度 0.5 で描く |
@@ -90,7 +91,7 @@ Sweet IME の見た目の基準です。設定アプリと候補ウィンドウ�
 | 最小の幅 | 140 |
 | フッター（`1 / 9`、`Tab`）の高さ | 24 |
 | 選択行 | 上下に 2 内側、角丸 4 |
-| 選択のバー | 幅 3、上下に 9 内側、角丸 1.5、アクセントカラー |
+| 選択のバー | `candidate_accent_bar` が on のとき、幅 `candidate_accent_bar_width`（1.0〜8.0、既定 3.0）、上下に 9 内側、角丸は幅の半分、アクセントカラー |
 | ゲーミングモードの枠線 | 端から 2.5 内側、角丸 8、太さ 2.3（外側に光のぼかし） |
 
 ## 候補ウィンドウ（Linux / fcitx5）
@@ -107,11 +108,12 @@ Sweet IME の見た目の基準です。設定アプリと候補ウィンドウ�
 | 行の間隔（縦並び） | 2.0 | `candidate_row_gap`（0〜16、0.1 刻み） |
 | 候補どうしの区切り線（縦並び） | 表示しない | `candidate_separator`（on / off）。表示するときは行間の中央に太さ 1、枠線の色を不透明度 0.5 で描く |
 | 番号ラベルのスタイル（縦並び） | そのまま（「1. 」） | `candidate_number_label_style`（current / bracket / circled / hidden）。hidden のときは幅の計算からも除く |
-| 選択のバー | 幅 3、角丸 1.5 | なし |
+| 選択のバー | 幅 3、角丸 1.5 | `candidate_accent_bar`（on / off、既定 on）と `candidate_accent_bar_width`（1.0〜8.0、既定 3.0）。色はテーマのアクセント色、角丸は太さの半分 |
 | 最小の幅 | 148 | なし |
 | 影のための余白 | 6 | なし |
 | 入力モードの表示 | 上下 4、左右 8 の余白 | なし |
 | 行の上下の余白 | 6 | ユーザーテーマの `panel_padding`（2〜18） |
+| 文字の太さ | フォント指定のまま | `candidate_font_weight`（current / light / normal / medium / semibold / bold）。Pango のウェイトとして候補・読み・番号・補足に適用する |
 
 ## 候補ウィンドウ（macOS）
 

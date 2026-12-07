@@ -669,8 +669,12 @@ impl eframe::App for App {
                             );
                             setting_divider(ui);
                             #[cfg(windows)]
-                            let details = "候補の行間と区切り線を調整します。";
-                            #[cfg(not(windows))]
+                            let details =
+                                "候補の行間、区切り線、文字の太さ、アクセントバーを調整します。";
+                            #[cfg(target_os = "linux")]
+                            let details =
+                                "候補の行間、区切り線、文字の太さ、アクセントバー、角丸、枠線、影を調整します。";
+                            #[cfg(not(any(windows, target_os = "linux")))]
                             let details = "候補の行間、区切り線、角丸、枠線、影を調整します。";
                             sweet_ui::disclosure_row(ui, "candidate_window_details", "詳細設定", details, |ui| {
                                 setting_row(
@@ -686,6 +690,78 @@ impl eframe::App for App {
                                         }
                                     },
                                 );
+                                setting_divider(ui);
+                                #[cfg(any(windows, target_os = "linux"))]
+                                {
+                                    let note = if cfg!(windows) {
+                                        "候補ウィンドウの文字の太さです。候補の行のフォントは「候補のフォント」、番号・フッター・入力プレビューは Segoe UI Variable Text を使います。"
+                                    } else {
+                                        "候補ウィンドウの文字の太さです。フォント自体の指定は fcitx5 の設定に従います。"
+                                    };
+                                    setting_row(ui, "文字の太さ", note, |ui| {
+                                        use sweet_engine::CandidateFontWeight;
+                                        let options = CandidateFontWeight::ALL.map(|s| {
+                                            let label = match s {
+                                                CandidateFontWeight::Current => "フォントに従う",
+                                                CandidateFontWeight::Light => "細い",
+                                                CandidateFontWeight::Normal => "標準",
+                                                CandidateFontWeight::Medium => "中",
+                                                CandidateFontWeight::Semibold => "やや太い",
+                                                CandidateFontWeight::Bold => "太い",
+                                            };
+                                            (s, label)
+                                        });
+                                        let before = self.opts.candidate_font_weight;
+                                        let selected = options
+                                            .iter()
+                                            .find(|(s, _)| *s == before)
+                                            .map_or("", |(_, label)| *label);
+                                        sweet_ui::dropdown(ui, "candidate_font_weight", selected)
+                                            .show_ui(ui, |ui| {
+                                                for (s, label) in options {
+                                                    ui.selectable_value(
+                                                        &mut self.opts.candidate_font_weight,
+                                                        s,
+                                                        label,
+                                                    );
+                                                }
+                                            });
+                                        display_changed |=
+                                            self.opts.candidate_font_weight != before;
+                                    });
+                                }
+                                #[cfg(any(windows, target_os = "linux"))]
+                                setting_divider(ui);
+                                #[cfg(any(windows, target_os = "linux"))]
+                                {
+                                    let note = if cfg!(windows) {
+                                        "選択中の候補の左にアクセント色のバーを表示します。色はテーマのアクセント色です。"
+                                    } else {
+                                        "選択中の候補の左（横並びでは下）にアクセント色のバーを表示します。色はテーマのアクセント色です。"
+                                    };
+                                    setting_row(ui, "選択行のアクセントバー", note, |ui| {
+                                        display_changed |=
+                                            toggle(ui, &mut self.opts.candidate_accent_bar).changed();
+                                    });
+                                }
+                                #[cfg(any(windows, target_os = "linux"))]
+                                if self.opts.candidate_accent_bar {
+                                    setting_divider(ui);
+                                    setting_row(
+                                        ui,
+                                        "アクセントバーの太さ",
+                                        "アクセントバーの太さです（1.0〜8.0px）。",
+                                        |ui| {
+                                            let mut width =
+                                                self.opts.candidate_accent_bar_width as f32 / 10.0;
+                                            if sweet_ui::slider(ui, egui::Slider::new(&mut width, 1.0..=8.0).step_by(0.1).suffix("px")).changed() {
+                                                self.opts.candidate_accent_bar_width = (width * 10.0).round() as u16;
+                                                display_changed = true;
+                                            }
+                                        },
+                                    );
+                                }
+                                #[cfg(any(windows, target_os = "linux"))]
                                 setting_divider(ui);
                                 #[cfg(target_os = "linux")]
                                 setting_row(

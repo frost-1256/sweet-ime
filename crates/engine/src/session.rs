@@ -15,7 +15,9 @@ mod url;
 
 use conversion::{Converting, SegState};
 use live::{LiveConversion, LiveTypo};
-pub use options::{AnimationSpeed, CandidateNumberLabelStyle, Options, PunctuationStyle};
+pub use options::{
+    AnimationSpeed, CandidateFontWeight, CandidateNumberLabelStyle, Options, PunctuationStyle,
+};
 
 const MIN_KANA_TYPO_KEYS: usize = 8;
 const KANA_TYPO_MARGIN: i32 = 3200;

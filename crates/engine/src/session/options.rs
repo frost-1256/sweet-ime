@@ -72,6 +72,57 @@ impl CandidateNumberLabelStyle {
     }
 }
 
+/// The font weight used for the candidate window's text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CandidateFontWeight {
+    /// Whatever weight the configured font string specifies.
+    #[default]
+    Current,
+    Light,
+    Normal,
+    Medium,
+    Semibold,
+    Bold,
+}
+
+impl CandidateFontWeight {
+    pub const ALL: [Self; 6] = [
+        Self::Current,
+        Self::Light,
+        Self::Normal,
+        Self::Medium,
+        Self::Semibold,
+        Self::Bold,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::Light => "light",
+            Self::Normal => "normal",
+            Self::Medium => "medium",
+            Self::Semibold => "semibold",
+            Self::Bold => "bold",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.id() == id.trim())
+    }
+
+    /// The Pango weight value, or 0 for Current (no override).
+    pub fn pango_weight(self) -> u32 {
+        match self {
+            Self::Current => 0,
+            Self::Light => 300,
+            Self::Normal => 400,
+            Self::Medium => 500,
+            Self::Semibold => 600,
+            Self::Bold => 700,
+        }
+    }
+}
+
 /// User-facing behaviour switches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
@@ -123,6 +174,12 @@ pub struct Options {
     pub candidate_separator: bool,
     /// How the number label in front of each candidate is shown.
     pub candidate_number_label_style: CandidateNumberLabelStyle,
+    /// Font weight of the candidate window's text.
+    pub candidate_font_weight: CandidateFontWeight,
+    /// Show the accent bar on the selected candidate row (it is part of the current look).
+    pub candidate_accent_bar: bool,
+    /// Width of the accent bar, in tenths of a pixel (10..=80; config 1.0..=8.0).
+    pub candidate_accent_bar_width: u16,
     /// Border width of the fcitx5 candidate window, in tenths of a pixel (5..=30; config 0.5..=3.0).
     pub candidate_border_width: u16,
     /// Strength of the fcitx5 candidate window's drop shadow, in percent (0..=200; 100 is the default).
@@ -181,6 +238,9 @@ impl Default for Options {
             candidate_row_gap: 20,
             candidate_separator: false,
             candidate_number_label_style: CandidateNumberLabelStyle::Current,
+            candidate_font_weight: CandidateFontWeight::Current,
+            candidate_accent_bar: true,
+            candidate_accent_bar_width: 30,
             candidate_border_width: 10,
             candidate_shadow: 100,
             candidate_gaming_border_width: 18,
@@ -269,6 +329,15 @@ impl Options {
                     o.candidate_number_label_style =
                         CandidateNumberLabelStyle::from_id(v).unwrap_or_default()
                 }
+                "candidate_font_weight" => {
+                    o.candidate_font_weight = CandidateFontWeight::from_id(v).unwrap_or_default()
+                }
+                "candidate_accent_bar" => o.candidate_accent_bar = on,
+                "candidate_accent_bar_width" => {
+                    if let Some(x) = v.trim().parse::<f32>().ok().filter(|x| x.is_finite()) {
+                        o.candidate_accent_bar_width = (x * 10.0).round().clamp(10.0, 80.0) as u16;
+                    }
+                }
                 "candidate_border_width" => {
                     if let Some(x) = v.trim().parse::<f32>().ok().filter(|x| x.is_finite()) {
                         o.candidate_border_width = (x * 10.0).round().clamp(5.0, 30.0) as u16;
@@ -336,6 +405,9 @@ impl Options {
              candidate_row_gap = {}
              candidate_separator = {}
              candidate_number_label_style = {}
+             candidate_font_weight = {}
+             candidate_accent_bar = {}
+             candidate_accent_bar_width = {}
              candidate_border_width = {}
              candidate_shadow = {}
              candidate_gaming_border_width = {}
@@ -372,6 +444,9 @@ impl Options {
             self.candidate_row_gap as f32 / 10.0,
             b(self.candidate_separator),
             self.candidate_number_label_style.id(),
+            self.candidate_font_weight.id(),
+            b(self.candidate_accent_bar),
+            self.candidate_accent_bar_width as f32 / 10.0,
             self.candidate_border_width as f32 / 10.0,
             self.candidate_shadow as f32 / 100.0,
             self.candidate_gaming_border_width as f32 / 10.0,
@@ -429,6 +504,9 @@ mod tests {
             candidate_row_gap: 45,
             candidate_separator: true,
             candidate_number_label_style: super::CandidateNumberLabelStyle::Bracket,
+            candidate_font_weight: super::CandidateFontWeight::Bold,
+            candidate_accent_bar: false,
+            candidate_accent_bar_width: 45,
             candidate_border_width: 20,
             candidate_shadow: 50,
             candidate_gaming_border_width: 25,
@@ -523,6 +601,31 @@ mod tests {
         assert_eq!(
             Options::parse("candidate_number_label_style = bogus").candidate_number_label_style,
             super::CandidateNumberLabelStyle::Current
+        );
+        assert_eq!(
+            Options::parse("").candidate_font_weight,
+            super::CandidateFontWeight::Current
+        );
+        assert_eq!(
+            Options::parse("candidate_font_weight = bold")
+                .candidate_font_weight
+                .pango_weight(),
+            700
+        );
+        assert_eq!(
+            Options::parse("candidate_font_weight = bogus").candidate_font_weight,
+            super::CandidateFontWeight::Current
+        );
+        assert!(Options::parse("").candidate_accent_bar);
+        assert!(!Options::parse("candidate_accent_bar = off").candidate_accent_bar);
+        assert_eq!(Options::parse("").candidate_accent_bar_width, 30);
+        assert_eq!(
+            Options::parse("candidate_accent_bar_width = 99").candidate_accent_bar_width,
+            80
+        );
+        assert_eq!(
+            Options::parse("candidate_accent_bar_width = 0").candidate_accent_bar_width,
+            10
         );
         assert!(Options::parse("candidate_separator = true").candidate_separator);
         assert!(!Options::parse("candidate_separator = false").candidate_separator);
