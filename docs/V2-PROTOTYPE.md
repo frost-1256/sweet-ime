@@ -92,9 +92,13 @@ cannot use it. Use the WAI build:
   directory, so the AppContainer host can load the TSF DLL and read the
   dictionary.
 - An AppContainer host may not be allowed to open the medium-IL broker process
-  for the image check. In that case the client falls back to the pipe DACL
-  after the check fails. This is a weaker identity check than on the desktop
-  and is a prototype trade-off.
+  for the image check. The client falls back to the pipe DACL only when the
+  image is unreadable; a readable but mismatched image is rejected. This is
+  still a weaker identity check than on the desktop and is a prototype
+  trade-off.
+- The broker rejects `Shutdown` and `Learn` from AppContainer clients.
+  Conversion works, but UWP learning is disabled. `ApplyOptions` is still
+  allowed so UWP settings reach the core.
 - `GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT` is already registered, and the candidate
   window is owned by the host window (`ITfContextView::GetWnd`).
 
@@ -118,9 +122,12 @@ The TSF checks the field before taking a key:
   `IS_PASSWORD`, and marks the focused TSF document with
   `GUID_COMPARTMENT_KEYBOARD_DISABLED` and `GUID_COMPARTMENT_EMPTYCONTEXT`.
   The service follows document focus with `ITfThreadMgrEventSink` and
-  `ITfThreadMgr::GetFocus()->GetTop()`, reads both compartments from that
-  context, and advises `ITfCompartmentEventSink` so a composition ends as soon
-  as the disabled document takes focus. This covers Chrome, Edge and Electron.
+  `ITfThreadMgr::GetFocus()->GetTop()`, reads
+  `GUID_COMPARTMENT_KEYBOARD_DISABLED` from that context, and advises
+  `ITfCompartmentEventSink` so a composition ends as soon as the disabled
+  document takes focus. This covers Chrome, Edge and Electron.
+  `GUID_COMPARTMENT_EMPTYCONTEXT` is logged but is not a password signal by
+  itself: Windows 11 UWP fields also set it while they are empty.
 - `IS_PRIVATE` (a private browser window) is different: Japanese conversion
   still works, but nothing is learned or reported.
 - The lock screen, sign-in UI, UAC and other secure desktops are detected from
@@ -157,6 +164,10 @@ dictionary/model data; it only forwards frames.
 A WAI-hosted TSF cannot spawn a medium-IL broker (an AppContainer can only
 create AppContainer children). Start `sweet-core-broker.exe` at login with a
 medium-IL startup task or Run key. Desktop apps can still spawn it on demand.
+After an update, the installer starts the selected core from its unelevated
+parent, so a UWP host works immediately instead of only after the next sign-in.
+An install that is already elevated has no such parent; the Run key starts the
+core at the next sign-in.
 When the core is unavailable inside an AppContainer, the TSF stays read-only
 (no conversion) instead of falling back to a per-app in-process core in the
 virtualized AppData store.
@@ -176,11 +187,14 @@ virtualized AppData store.
 - The endpoint file contains the token and server path. On Windows the token is
   a SHA-256 of `SweetIME.Core` + the user SID; on Unix it is 128 random bits.
 
-The transport is still blocking on both platforms: `CALL_TIMEOUT` is only
-checked when a read or write returns `WouldBlock`, which the current streams do
-not. A peer that connects and stalls can hold the server or broker until the
-connection closes. A follow-up should switch to nonblocking or overlapped I/O
-with a hard timeout. The DACL and the one-user lock are the current boundary.
+The server and broker wrap each blocking step in a hard deadline. Windows
+named pipes use overlapped I/O, so `deadline_handle` calls `CancelIoEx` on the
+pipe handle; anonymous pipes use `deadline_after` and `CancelSynchronousIo`.
+A client has 2 seconds to send a request, an operation has 5 seconds, and the
+client cancels after 6 seconds. A timed-out broker core is killed and restarted;
+a timed-out client connection is dropped. The old `WouldBlock` retry loop
+remains for nonblocking transports. The DACL and the one-user lock are still
+the boundary.
 
 ## History encryption
 
@@ -244,8 +258,11 @@ the TSF unit tests cover the scope classification and lock-screen process list.
 - A non-elevated desktop app still falls back to the in-process converter if
   the core cannot be started (for example, a broken installation). The
   settings app shows that the core is stopped.
-- The uninstaller stops the core of the user running it; another user still
-  signed in keeps their own core until sign-out.
+- The uninstaller force-stops other users' cores with `taskkill`; their pending
+  history is not flushed.
+- A same-user medium-IL process can still squat the broker pipe for an
+  AppContainer client. The fallback is only used when the image is unreadable;
+  a readable mismatch is rejected.
 - The wire protocol has no cancellation token; live conversion over IPC runs to
   completion.
 - One connection per request; no persistent multiplexed pipe.

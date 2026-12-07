@@ -15,9 +15,9 @@ pre-release. See the release milestone section below.
 | Priority | Item | Area | Status |
 |---|---|---|---|
 | P0 | Chrome / Electron password fields | TSF input gate | Done (VM validated) |
-| P0 | IPC hard timeout and broker liveness | core-ipc / broker | Open |
-| P0 | AppContainer trust boundary | core-client / broker | Open |
-| P0 | Multi-user uninstall and file replacement | installer | Open |
+| P0 | IPC hard timeout and broker liveness | core-ipc / broker | Done (VM validated) |
+| P0 | AppContainer trust boundary | core-client / broker | Done (UWP re-test pending) |
+| P0 | Multi-user uninstall and file replacement | installer | Done (multi-user test pending) |
 | P1 | Cancellation for live conversion | core-ipc / core | Open |
 | P1 | Persistent connection / multiplexing | core-ipc / client | Measure first |
 | P2 | Remote core on fcitx5 / IBus, macOS, Android | platform frontends | Roadmap |
@@ -38,12 +38,14 @@ are not reliable on the Chromium key path.
 
 **Fix direction.**
 
-- Read the compartments from the document that
+- Read `GUID_COMPARTMENT_KEYBOARD_DISABLED` from the document that
   `ITfThreadMgr::GetFocus()->GetTop()` returns, not only from the context passed
   to a key callback. Chromium may deliver the key with the previous or a null
-  context.
+  context. `GUID_COMPARTMENT_EMPTYCONTEXT` is logged but is not a password
+  signal by itself: empty Windows 11 UWP fields set it too.
 - Advise `ITfCompartmentEventSink` on both compartments for the focused context,
-  so a change hides an existing composition immediately.
+  so a change hides an existing composition immediately; only
+  keyboard-disabled changes the gate.
 - Keep the UIA `IsPassword` check as a cached, off-thread fallback for hosts that
   do not expose context compartments. Never call UIA on the TSF thread.
 - Reset the cache on focus and compartment changes.
@@ -84,16 +86,18 @@ accept() -> receive() -> core.request() -> respond()
 `WouldBlock`; blocking pipe handles never do. The broker cannot accept another
 connection while one client or one core call is stuck.
 
-**Fix direction.**
+**Implemented.**
 
-- Short term: accept on the main thread and handle each connection on a worker
-  with a hard deadline. Cancel with `CancelSynchronousIo` or close the handle.
-- Proper fix: overlapped named-pipe I/O with `OVERLAPPED`,
-  `WaitForSingleObject`, and `CancelIoEx`.
-- Client: never block the TSF UI thread on a core call. Use a worker plus a
-  cache, return an empty result on timeout, and reconnect or restart the broker.
-- Add a watchdog that terminates and restarts a broker or core that misses its
-  deadline.
+- `deadline_handle` cancels pending overlapped named-pipe I/O with `CancelIoEx`.
+  `deadline_after` cancels synchronous anonymous-pipe I/O with
+  `CancelSynchronousIo`.
+- A client has `READ_TIMEOUT` (2 seconds) to send a request. One operation has
+  `CALL_TIMEOUT` (5 seconds). The client cancels after 6 seconds.
+- A timed-out broker core is killed and restarted. A timed-out client
+  connection is dropped, and the broker accepts the next one.
+- Tests cover a stalled client, a stalled response, and cancellation of an
+  anonymous-pipe read. The VM log showed `os error 995` (operation aborted) for
+  the stalled client.
 
 **Acceptance.**
 
@@ -109,9 +113,9 @@ This is a local denial-of-service issue, not only an accidental-hang issue.
 ### 3. AppContainer trust boundary
 
 **Symptom.** An AppContainer client cannot open the medium-IL broker process for
-the image check. `RemoteConverter::connect` falls back to
-`Client::connect_app_container`, which skips the image check. The fallback
-currently runs on any connect error, including an image mismatch.
+the image check. `RemoteConverter::connect` used to fall back to
+`Client::connect_app_container`, which skips the image check, on any connect
+error, including an image mismatch.
 
 **Risk.**
 
@@ -119,24 +123,21 @@ currently runs on any connect error, including an image mismatch.
   it. A low-IL squatter is visible to the AppContainer client and should be
   rejected; a medium-IL squatter is not visible and remains a residual risk.
 - The pipe DACL grants every AppContainer, and the broker does not authenticate
-  the client. A malicious UWP app can send `Shutdown`, `Learn`, or
+  the client. A malicious UWP app could send `Shutdown`, `Learn`, or
   `ApplyOptions`, or simply exhaust the broker.
 
-**Fix direction.**
+**Implemented.**
 
-- Return a typed error from `check_server_image` and fall back only when the
-  image cannot be inspected (for example, `OpenProcess` returns access denied).
-  Do not fall back when the image path was read and does not match.
-- Identify AppContainer clients in the broker with
-  `GetNamedPipeClientProcessId` + `TokenIsAppContainer`. Reject sensitive
-  requests (`Shutdown`, `Learn`, `ApplyOptions`) from AppContainer clients, or
-  require explicit user consent for learning.
-- Start the broker at sign-in to reduce the squatting window.
-- Consider a random per-install token stored in a location readable by the user
-  and AppContainers. This reduces blind squatting but does not stop a targeted
-  same-user attacker.
-- Longer term, use a SYSTEM service or another attested component if full
-  desktop-parity server verification is required.
+- `check_server_image` returns a typed `ConnectError`: `ImageUnreadable` or
+  `ImageMismatch`. The AppContainer fallback is used only for
+  `ImageUnreadable`; a readable but mismatched image is rejected.
+- The broker finds the client PID with `Connection::peer_pid` and checks
+  `TokenIsAppContainer`. It rejects `Shutdown` and `Learn` from AppContainer
+  clients. `ApplyOptions` is allowed so UWP settings still reach the core.
+- The installer starts the broker after an update, not only at sign-in.
+- Tests cover the image-mismatch error and the AppContainer request policy.
+  The UWP conversion re-test is pending because the test VM's input-method
+  selection is currently stuck on Microsoft IME.
 
 **Acceptance.**
 
@@ -153,21 +154,25 @@ currently runs on any connect error, including an image mismatch.
 signed-in user keeps a broker and core running, with DLLs and the dictionary
 mapped, until that user signs out.
 
-**Fix direction.**
+**Implemented.**
 
-- Enumerate active sessions with `WTSEnumerateSessions`, obtain each user token
-  with `WTSQueryUserToken`, and run `sweet-core-server.exe --shutdown` as that
-  user with `CreateProcessAsUser`.
-- Or schedule deletion with `MoveFileEx(..., DELAY_UNTIL_REBOOT)` and tell the
-  user that a restart is required.
-- Or register a per-user sign-out task that stops the core.
+- The current user still gets a graceful `sweet-core-server.exe --shutdown`, so
+  pending history is flushed.
+- The elevated installer then runs `taskkill /F /IM sweet-core-broker.exe` and
+  `taskkill /F /IM sweet-core-server.exe` to reach cores in other sessions.
+  This is a force stop; their pending history is not flushed.
+- After an update, the unelevated setup parent starts the new core so the WAI
+  broker is running immediately instead of only at the next sign-in.
+- A fully graceful multi-user stop with `WTSEnumerateSessions`,
+  `WTSQueryUserToken` and `CreateProcessAsUser` remains future work.
 
 **Acceptance.**
 
 - Install, update, and uninstall succeed with more than one user signed in.
 - No orphaned broker or core remains after uninstall.
 - No file-in-use error when replacing the TSF DLLs or the dictionary.
-- The graceful shutdown path runs so pending history writes are flushed.
+- The current user's graceful shutdown runs so pending history writes are
+  flushed; other users are force-stopped.
 
 ## P1: quality work
 
@@ -292,6 +297,38 @@ lists at all.
 - `cargo test --locked --workspace --all-targets -- --test-threads=1` passes
   after the `sweet-core-ipc` round-trip test uses a test-only pipe token. The
   production token collides with a live installed core on a developer machine.
+
+### 2026-12-07: IPC timeouts and broker liveness
+
+- A PowerShell named-pipe client connected to the running WAI broker and sent
+  nothing. Chrome still converted while the client was connected.
+- `%LOCALAPPDATA%\SweetIME\core-broker.log` showed
+  `WAI client read: ... (os error 995)` (operation aborted), confirming the
+  read deadline dropped the stalled connection.
+- The core idled for more than 12 seconds and then converted normally; the
+  stdio read in the AppContainer core has no idle deadline.
+- Unit tests cover a stalled client, a stalled response, and cancellation of an
+  anonymous-pipe read.
+
+### 2026-12-07: installer lifecycle
+
+- A WAI update on the VM stopped the old broker/core and installed
+  `sweet_tsf_core-p0-test3.dll`; the unelevated setup parent started the new
+  broker and AppContainer core immediately.
+- `core.txt` named the new core and the broker/core processes were running in
+  the same session after the update.
+- Multi-user uninstall was not exercised with two signed-in users.
+
+### 2026-12-07: UWP follow-up
+
+- Treating `GUID_COMPARTMENT_EMPTYCONTEXT` alone as a password was a
+  regression: Windows 11 UWP fields set it while empty. Only
+  `GUID_COMPARTMENT_KEYBOARD_DISABLED` is the password signal now.
+- The Settings search box accepts ASCII again after the fix.
+- The VM's input-method selection stayed on Microsoft IME even after the
+  language list was reduced to Sweet IME and the profile was confirmed enabled.
+  A UWP conversion re-test is still needed on a clean VM or a normal
+  language-switcher hotkey.
 
 ## References
 
