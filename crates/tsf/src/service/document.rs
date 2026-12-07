@@ -195,6 +195,13 @@ fn classify_scopes(scopes: &[InputScope]) -> FieldKind {
     }
 }
 
+/// Whether a context with these compartment values refuses keyboard input.
+/// Chromium sets both compartments on the TSF context it creates for an
+/// `<input type="password">`; either one means keys must pass through.
+pub(super) fn compartments_disable_input(disabled: i32, empty: i32) -> bool {
+    disabled != 0 || empty != 0
+}
+
 /// Whether the field at the selection is a password / PIN or a private
 /// browser window (nothing there is learned).
 pub(super) fn private_field(ctx: &ITfContext, ec: u32) -> Result<bool> {
@@ -247,6 +254,15 @@ fn feedback_requires_explicit_non_sensitive_input_scopes() {
     assert!(!feedback_scopes(&[IS_DEFAULT, IS_PASSWORD]));
     assert!(!feedback_scopes(&[IS_PRIVATE]));
     assert!(!feedback_scopes(&[IS_ALPHANUMERIC_PIN_SET]));
+}
+
+#[cfg(test)]
+#[test]
+fn disabled_and_empty_context_compartments_pass_keys_through() {
+    assert!(compartments_disable_input(1, 0));
+    assert!(compartments_disable_input(0, 1));
+    assert!(compartments_disable_input(1, 1));
+    assert!(!compartments_disable_input(0, 0));
 }
 
 #[cfg(test)]

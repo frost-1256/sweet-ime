@@ -13,6 +13,7 @@ use windows::Win32::System::Com::{
     IClassFactory, IDataObject,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardState, MAPVK_VK_TO_VSC, MapVirtualKeyW, SetKeyboardState, VK_CAPITAL, VK_SHIFT,
 };
@@ -412,6 +413,18 @@ fn check(name: &str, got: String, want: &str, fails: &mut u32) {
     }
 }
 
+/// Sets a context compartment, as Chromium does for a password document.
+fn set_context_compartment(ctx: &ITfContext, tid: u32, guid: &GUID, value: i32) -> Result<()> {
+    let mgr: ITfCompartmentMgr = ctx
+        .cast()
+        .inspect_err(|e| eprintln!("compartment manager: {e:?}"))?;
+    let compartment = unsafe { mgr.GetCompartment(guid) }
+        .inspect_err(|e| eprintln!("GetCompartment: {e:?}"))?;
+    let value = VARIANT::from(value);
+    unsafe { compartment.SetValue(tid, &value) }
+        .inspect_err(|e| eprintln!("SetValue: {e:?}"))
+}
+
 /// The entry point DLL (`sweet_tsf.dll`) switches a running text service
 /// to the core that `core.txt` names when the thread gets focus again.
 unsafe fn hot_swap(tm: &ITfThreadMgr, tid: u32, core: &str, appdata: &std::path::Path, fails: &mut u32) -> Result<()> {
@@ -532,6 +545,28 @@ fn main() -> Result<()> {
     };
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        // A console host can leave Shift/Ctrl latched for this thread, and
+        // ToUnicode would then apply the modifier to every key. The harness
+        // starts from a clean keyboard state (per-thread, system-wide state
+        // is untouched).
+        let mut keyboard = [0u8; 256];
+        if GetKeyboardState(&mut keyboard).is_ok() {
+            for vk in [
+                0x10,
+                0x11,
+                0x12,
+                0xA0,
+                0xA1,
+                0xA2,
+                0xA3,
+                0xA4,
+                0xA5,
+                VK_CAPITAL.0 as usize,
+            ] {
+                keyboard[vk] = 0;
+            }
+            let _ = SetKeyboardState(&keyboard);
+        }
         let module = LoadLibraryW(&HSTRING::from(dll.as_str()))?;
         TESTED_MODULE.store(module.0 as isize, std::sync::atomic::Ordering::Relaxed);
         let proc = GetProcAddress(module, s!("DllGetClassObject")).expect("DllGetClassObject");
@@ -734,6 +769,72 @@ fn main() -> Result<()> {
             );
             h.key(0x1B);
             h.key(0x1B);
+
+            // Chromium maps an <input type="password"> to IS_PRIVATE in the
+            // TSF input scope, so the scope alone cannot distinguish it from
+            // a private window. Its document context carries the
+            // keyboard-disabled and empty-context compartments instead; those
+            // must take precedence over IS_PRIVATE.
+            h.clear();
+            wait_hidden();
+            h.store.input_scope.set(IS_PRIVATE);
+            set_context_compartment(&h.ctx, tid, &GUID_COMPARTMENT_KEYBOARD_DISABLED, 1)?;
+            set_context_compartment(&h.ctx, tid, &GUID_COMPARTMENT_EMPTYCONTEXT, 1)?;
+            {
+                use windows::Win32::UI::TextServices::ITfThreadFocusSink;
+                let focus: ITfThreadFocusSink = tip.cast()?;
+                focus.OnSetThreadFocus()?;
+            }
+            let eaten = h.key(0x4B); // K
+            wait_hidden();
+            check(
+                "disabled context passes keys through",
+                eaten.to_string(),
+                "false",
+                &mut fails,
+            );
+            check("disabled context composes nothing", h.text(), "", &mut fails);
+            check(
+                "disabled context shows no candidates",
+                visible().to_string(),
+                "false",
+                &mut fails,
+            );
+
+            // The compartment also becomes disabled while a composition is
+            // running (focus moved from a text field to a password field).
+            set_context_compartment(&h.ctx, tid, &GUID_COMPARTMENT_KEYBOARD_DISABLED, 0)?;
+            set_context_compartment(&h.ctx, tid, &GUID_COMPARTMENT_EMPTYCONTEXT, 0)?;
+            {
+                use windows::Win32::UI::TextServices::ITfThreadFocusSink;
+                let focus: ITfThreadFocusSink = tip.cast()?;
+                focus.OnSetThreadFocus()?;
+            }
+            h.clear();
+            h.type_str("k");
+            check("private scope composes", h.text(), "k", &mut fails);
+            set_context_compartment(&h.ctx, tid, &GUID_COMPARTMENT_KEYBOARD_DISABLED, 1)?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            while h.text() != "" && std::time::Instant::now() < deadline {
+                pump();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            check("disabled context ends the composition", h.text(), "", &mut fails);
+            let eaten = h.key(0x4B);
+            check(
+                "disabled context passes through after composing",
+                eaten.to_string(),
+                "false",
+                &mut fails,
+            );
+            set_context_compartment(&h.ctx, tid, &GUID_COMPARTMENT_KEYBOARD_DISABLED, 0)?;
+            set_context_compartment(&h.ctx, tid, &GUID_COMPARTMENT_EMPTYCONTEXT, 0)?;
+            {
+                use windows::Win32::UI::TextServices::ITfThreadFocusSink;
+                let focus: ITfThreadFocusSink = tip.cast()?;
+                focus.OnSetThreadFocus()?;
+            }
+
             h.store.input_scope.set(IS_DEFAULT);
             {
                 use windows::Win32::UI::TextServices::ITfThreadFocusSink;

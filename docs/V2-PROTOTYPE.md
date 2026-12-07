@@ -114,6 +114,13 @@ The TSF checks the field before taking a key:
   `Edit` / `RichEdit` controls with `ES_PASSWORD` or `EM_GETPASSWORDCHAR`, pass
   keys straight through. Nothing is composed, shown in the candidate window,
   learned, or sent as feedback.
+- Chromium reports `<input type="password">` as `IS_PRIVATE`, not
+  `IS_PASSWORD`, and marks the focused TSF document with
+  `GUID_COMPARTMENT_KEYBOARD_DISABLED` and `GUID_COMPARTMENT_EMPTYCONTEXT`.
+  The service follows document focus with `ITfThreadMgrEventSink` and
+  `ITfThreadMgr::GetFocus()->GetTop()`, reads both compartments from that
+  context, and advises `ITfCompartmentEventSink` so a composition ends as soon
+  as the disabled document takes focus. This covers Chrome, Edge and Electron.
 - `IS_PRIVATE` (a private browser window) is different: Japanese conversion
   still works, but nothing is learned or reported.
 - The lock screen, sign-in UI, UAC and other secure desktops are detected from
@@ -122,9 +129,13 @@ The TSF checks the field before taking a key:
   not load the dictionary or model when activated there.
 
 The input-scope lookup runs in a synchronous edit session with a short cache.
-A custom control that does not report a password scope or a standard edit
-style cannot be recognized; the first key after a focus change can race the
-lookup on hosts that change fields without a layout notification.
+For hosts that expose neither an input scope nor context compartments, a
+Chromium-family window is probed through UI Automation's
+`UIA_IsPasswordPropertyId` on a dedicated MTA worker thread. The TSF thread
+reads the cached answer and never calls UIA itself. A custom control that hides
+its password state from all of these signals cannot be recognized; the first
+key after a focus change can race the lookup on hosts that change fields
+without a layout notification.
 
 ## WAI mode
 

@@ -19,6 +19,7 @@ mod password;
 mod pixels;
 mod service;
 mod taskbar_menu;
+mod uia;
 
 use std::ffi::c_void;
 use std::path::PathBuf;

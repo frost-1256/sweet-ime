@@ -12,16 +12,18 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetFocus};
 use windows::Win32::UI::TextServices::{
-    CLSID_TF_CategoryMgr, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, IEnumTfDisplayAttributeInfo,
-    ITfCategoryMgr, ITfCompartmentEventSink, ITfCompartmentEventSink_Impl, ITfCompartmentMgr,
-    ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext, ITfContextView,
+    CLSID_TF_CategoryMgr, GUID_COMPARTMENT_EMPTYCONTEXT, GUID_COMPARTMENT_KEYBOARD_DISABLED,
+    GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, IEnumTfDisplayAttributeInfo, ITfCategoryMgr,
+    ITfCompartmentEventSink, ITfCompartmentEventSink_Impl, ITfCompartmentMgr, ITfComposition,
+    ITfCompositionSink, ITfCompositionSink_Impl, ITfContext, ITfContextView,
     ITfDisplayAttributeInfo, ITfDisplayAttributeProvider, ITfDisplayAttributeProvider_Impl,
-    ITfFnConfigure, ITfFnConfigure_Impl, ITfFunction, ITfFunction_Impl, ITfKeyEventSink,
-    ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfLangBarItem, ITfLangBarItemMgr, ITfSource,
-    ITfTextInputProcessor, ITfTextInputProcessor_Impl, ITfTextInputProcessorEx,
+    ITfDocumentMgr, ITfFnConfigure, ITfFnConfigure_Impl, ITfFunction, ITfFunction_Impl,
+    ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfLangBarItem, ITfLangBarItemMgr,
+    ITfSource, ITfTextInputProcessor, ITfTextInputProcessor_Impl, ITfTextInputProcessorEx,
     ITfTextInputProcessorEx_Impl, ITfTextLayoutSink, ITfTextLayoutSink_Impl, ITfThreadFocusSink,
-    ITfThreadFocusSink_Impl, ITfThreadMgr, ITfThreadMgrEx, TF_LC_CHANGE, TF_MOD_ALT,
-    TF_MOD_CONTROL, TF_MOD_SHIFT, TF_PRESERVEDKEY, TF_TMF_IMMERSIVEMODE, TfLayoutCode,
+    ITfThreadFocusSink_Impl, ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl,
+    ITfThreadMgrEx, TF_LC_CHANGE, TF_MOD_ALT, TF_MOD_CONTROL, TF_MOD_SHIFT, TF_PRESERVEDKEY,
+    TF_TMF_IMMERSIVEMODE, TfLayoutCode,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowThreadProcessId, IsWindow,
@@ -90,6 +92,23 @@ struct State {
     field_ctx: Option<ITfContext>,
     field_kind: Option<document::FieldKind>,
     field_checked: Option<Instant>,
+    /// The TSF document context that currently has focus. Chromium creates a
+    /// separate document per input type and marks its password document
+    /// keyboard-disabled, so a key event's context is not always enough.
+    focus_ctx: Option<ITfContext>,
+    /// Compartment event sinks advised on `focus_ctx`:
+    /// [keyboard disabled, empty context].
+    focus_sinks: [Option<(ITfSource, u32)>; 2],
+    /// Thread manager event sink cookie (document focus changes).
+    thread_mgr_sink: Option<u32>,
+    /// Cached `(keyboard disabled, empty context)` state of `focus_ctx`.
+    compartment_ctx: Option<ITfContext>,
+    compartment_disabled: Option<bool>,
+    compartment_checked: Option<Instant>,
+    /// Focus generation and target for the UI Automation password fallback.
+    uia_generation: u64,
+    uia_eligible: bool,
+    uia_hwnd: isize,
     /// Focused Win32 control checked for ES_PASSWORD / EM_GETPASSWORDCHAR.
     password_hwnd: isize,
     password_value: bool,
@@ -102,7 +121,7 @@ struct State {
     private_gate: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Gate {
     Open,
     Password,
@@ -120,6 +139,7 @@ pub(crate) fn preserved_guid(i: usize) -> GUID {
     ITfKeyEventSink,
     ITfCompositionSink,
     ITfThreadFocusSink,
+    ITfThreadMgrEventSink,
     ITfTextLayoutSink,
     ITfDisplayAttributeProvider,
     ITfCompartmentEventSink,
@@ -144,7 +164,9 @@ impl TextService {
     /// foreground process.
     fn blocked(&self) -> bool {
         let hwnd = unsafe { GetForegroundWindow() };
-        let st = self.st.borrow_mut();
+        let Ok(st) = self.st.try_borrow() else {
+            return false;
+        };
         if st.blocked_window == hwnd.0 as isize
             && st
                 .blocked_checked
@@ -154,7 +176,9 @@ impl TextService {
         }
         drop(st);
         let blocked = crate::lock_screen::window_is_blocked(hwnd);
-        let mut st = self.st.borrow_mut();
+        let Ok(mut st) = self.st.try_borrow_mut() else {
+            return blocked;
+        };
         st.blocked_window = hwnd.0 as isize;
         st.blocked = blocked;
         st.blocked_checked = Some(Instant::now());
@@ -166,7 +190,9 @@ impl TextService {
         let Some(hwnd) = crate::password::focus_hwnd() else {
             return false;
         };
-        let st = self.st.borrow_mut();
+        let Ok(st) = self.st.try_borrow() else {
+            return false;
+        };
         if st.password_hwnd == hwnd.0 as isize
             && st
                 .password_checked
@@ -176,7 +202,9 @@ impl TextService {
         }
         drop(st);
         let value = crate::password::is_password_control(hwnd);
-        let mut st = self.st.borrow_mut();
+        let Ok(mut st) = self.st.try_borrow_mut() else {
+            return value;
+        };
         st.password_hwnd = hwnd.0 as isize;
         st.password_value = value;
         st.password_checked = Some(Instant::now());
@@ -187,16 +215,22 @@ impl TextService {
     /// edit session; the synchronous request runs on the document thread.
     fn field_kind(&self, ctx: &ITfContext) -> Option<document::FieldKind> {
         {
-            let st = self.st.borrow();
+            let Ok(st) = self.st.try_borrow() else {
+                return None;
+            };
             if st.field_ctx.as_ref() == Some(ctx)
-                && st
+                && (st
                     .field_checked
                     .is_some_and(|at| at.elapsed() < Duration::from_millis(250))
+                    // A field cannot change while a composition is active,
+                    // except by switching documents, which key callbacks
+                    // detect from the focused context.
+                    || (st.session.is_active() && st.field_kind.is_some()))
             {
                 return st.field_kind;
             }
         }
-        let tid = self.st.borrow().tid;
+        let tid = self.st.try_borrow().ok()?.tid;
         let result = std::rc::Rc::new(std::cell::Cell::new(None));
         let out = result.clone();
         let target = ctx.clone();
@@ -207,32 +241,126 @@ impl TextService {
             Ok(())
         });
         let kind = result.get();
-        let mut st = self.st.borrow_mut();
+        let Ok(mut st) = self.st.try_borrow_mut() else {
+            return kind;
+        };
         st.field_ctx = Some(ctx.clone());
         st.field_kind = kind;
         st.field_checked = Some(Instant::now());
         kind
     }
 
+    /// The context that the thread manager currently focuses. Chromium's
+    /// password document is only visible here (the context passed with a key
+    /// event may be the old one or null).
+    fn focused_context(&self) -> Option<ITfContext> {
+        let tm = self.st.try_borrow().ok()?.thread_mgr.clone()?;
+        unsafe { tm.GetFocus().ok()?.GetTop().ok() }
+    }
+
+    /// Reads a VT_I4 context compartment. `None` means the host does not
+    /// expose context compartments (as opposed to a zero value).
+    fn compartment_value(ctx: &ITfContext, guid: &GUID) -> Option<i32> {
+        unsafe {
+            let mgr: ITfCompartmentMgr = ctx.cast().ok()?;
+            let compartment = mgr.GetCompartment(guid).ok()?;
+            let value = compartment.GetValue().ok()?;
+            if value.is_empty() {
+                return Some(0);
+            }
+            Some(i32::try_from(&value).unwrap_or(0))
+        }
+    }
+
+    /// Whether `ctx` refuses keyboard input. Chromium sets both the
+    /// keyboard-disabled and empty-context compartments on its password
+    /// document; other hosts may only set one. A context that does not
+    /// support compartments returns `None`.
+    fn context_disabled(&self, ctx: &ITfContext) -> Option<bool> {
+        {
+            let Ok(st) = self.st.try_borrow() else {
+                return None;
+            };
+            if st.compartment_ctx.as_ref() == Some(ctx)
+                && st
+                    .compartment_checked
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+            {
+                return st.compartment_disabled;
+            }
+        }
+        let disabled = match Self::compartment_value(ctx, &GUID_COMPARTMENT_KEYBOARD_DISABLED) {
+            Some(disabled) => {
+                let empty = Self::compartment_value(ctx, &GUID_COMPARTMENT_EMPTYCONTEXT)
+                    .unwrap_or(0);
+                if disabled != 0 || empty != 0 {
+                    crate::debug_log!("context compartments: disabled={disabled} empty={empty}");
+                }
+                Some(document::compartments_disable_input(disabled, empty))
+            }
+            None => {
+                crate::debug_log!("context compartments unavailable");
+                None
+            }
+        };
+        if let Ok(mut st) = self.st.try_borrow_mut() {
+            st.compartment_ctx = Some(ctx.clone());
+            st.compartment_disabled = disabled;
+            st.compartment_checked = Some(Instant::now());
+        }
+        disabled
+    }
+
+    /// The UI Automation fallback, only for a cached answer tied to the
+    /// current focus generation. Never runs UIA on this thread.
+    fn uia_password(&self) -> bool {
+        let (eligible, generation, hwnd) = {
+            let Ok(st) = self.st.try_borrow() else {
+                return false;
+            };
+            (st.uia_eligible, st.uia_generation, st.uia_hwnd)
+        };
+        eligible
+            && hwnd != 0
+            && crate::uia::is_password(
+                generation,
+                HWND(hwnd as *mut _),
+                Duration::from_millis(20),
+            )
+            .unwrap_or(false)
+    }
+
     fn gate(&self, ctx: Option<&ITfContext>) -> Gate {
+        // Prefer the document that actually has focus over the context the
+        // key event carries: Chromium switches documents for password fields
+        // and marks the focused document's context as disabled.
+        let focused = self.focused_context();
+        self.gate_at(focused.as_ref().or(ctx))
+    }
+
+    /// Classifies an explicitly chosen context. Focus notifications use this
+    /// with the new document before `GetFocus()` has caught up.
+    fn gate_at(&self, ctx: Option<&ITfContext>) -> Gate {
         if self.blocked() {
+            crate::debug_log!("gate: lock screen");
             return Gate::Blocked;
         }
         if self.focused_password_control() {
+            crate::debug_log!("gate: Win32 password control");
             return Gate::Password;
         }
-        // While a composition is active, its field cannot change without
-        // ending it; skip the scope query on every keystroke.
-        let composing = {
-            let st = self.st.borrow();
-            st.session.is_active() && st.field_kind != Some(document::FieldKind::Password)
-        };
-        if composing {
-            return Gate::Open;
+        if let Some(ctx) = ctx {
+            if self.context_disabled(ctx) == Some(true) {
+                crate::debug_log!("gate: TSF context disabled or empty");
+                return Gate::Password;
+            }
+            if self.field_kind(ctx) == Some(document::FieldKind::Password) {
+                crate::debug_log!("gate: password input scope");
+                return Gate::Password;
+            }
         }
-        if let Some(ctx) = ctx
-            && self.field_kind(ctx) == Some(document::FieldKind::Password)
-        {
+        if self.uia_password() {
+            crate::debug_log!("gate: UIA password");
             return Gate::Password;
         }
         Gate::Open
@@ -242,16 +370,21 @@ impl TextService {
     /// or the lock screen takes focus.
     fn note_gate(&self, gate: Gate, ctx: Option<&ITfContext>) {
         let was = {
-            let mut st = self.st.borrow_mut();
+            let Ok(mut st) = self.st.try_borrow_mut() else {
+                return;
+            };
             let was = st.private_gate;
             st.private_gate = gate != Gate::Open;
             was
         };
         if gate != Gate::Open {
             if !was {
+                crate::debug_log!("gate: sensitive field, composition stopped");
                 self.leave_private(ctx);
             } else {
-                let st = self.st.borrow();
+                let Ok(st) = self.st.try_borrow() else {
+                    return;
+                };
                 if let Some(window) = &st.window {
                     window.hide();
                 }
@@ -264,12 +397,14 @@ impl TextService {
 
     fn leave_private(&self, ctx: Option<&ITfContext>) {
         let (composition, comp_ctx, tid) = {
-            let mut st = self.st.borrow_mut();
+            let Ok(mut st) = self.st.try_borrow_mut() else { return };
             st.session.reset();
             st.session.capture_feedback = false;
             st.feedback_consent = None;
             st.typed_input_allowed = false;
             st.tested_key = None;
+            st.modifier_tap = ModifierTap::default();
+            st.modifier_context = None;
             if let Some(window) = &st.window {
                 window.hide();
             }
@@ -279,9 +414,13 @@ impl TextService {
             (st.composition.take(), st.ctx.clone(), st.tid)
         };
         if let Some(composition) = composition
-            && let Some(ctx) = ctx.or(comp_ctx.as_ref())
+            // The composition belongs to the context it was started in, which
+            // is not necessarily the newly focused password document.
+            && let Some(ctx) = comp_ctx.as_ref().or(ctx)
         {
-            let _ = edit::request(ctx, tid, move |ec| {
+            // Asynchronous when the document already holds a lock (for
+            // example while a focus notification is being delivered).
+            let _ = edit::request_any(ctx, tid, move |ec| {
                 unsafe {
                     if let Ok(range) = composition.GetRange() {
                         let _ = range.SetText(ec, 0, &[]);
@@ -294,10 +433,18 @@ impl TextService {
     }
 
     fn clear_field_cache(&self) {
-        let mut st = self.st.borrow_mut();
+        let Ok(mut st) = self.st.try_borrow_mut() else {
+            return;
+        };
         st.field_ctx = None;
         st.field_kind = None;
         st.field_checked = None;
+        st.compartment_ctx = None;
+        st.compartment_disabled = None;
+        st.compartment_checked = None;
+        // Keep `uia_eligible`/`uia_hwnd`: the same focused context is often
+        // adopted again after returning from another application.
+        st.uia_generation = st.uia_generation.wrapping_add(1);
         st.password_hwnd = 0;
         st.password_checked = None;
         st.blocked_window = 0;
@@ -325,6 +472,9 @@ impl TextService_Impl {
             st.field_ctx = None;
             st.field_kind = None;
             st.field_checked = None;
+            st.compartment_ctx = None;
+            st.compartment_disabled = None;
+            st.compartment_checked = None;
             st.private_gate = false;
             st.layout_sink.take()
         };
@@ -337,6 +487,171 @@ impl TextService_Impl {
                 if let Ok(cookie) = source.AdviseSink(&ITfTextLayoutSink::IID, &sink) {
                     self.st.borrow_mut().layout_sink = Some((source, cookie));
                 }
+            }
+        }
+    }
+
+    /// Advises compartment sinks on the focused context. A change to either
+    /// sensitive compartment then hides a running composition immediately,
+    /// even before the next key.
+    fn advise_focus_sinks(&self, ctx: &ITfContext) -> [Option<(ITfSource, u32)>; 2] {
+        let mut sinks = [None, None];
+        let Ok(mgr) = ctx.cast::<ITfCompartmentMgr>() else {
+            return sinks;
+        };
+        let sink: ITfCompartmentEventSink = self.to_interface();
+        for (i, guid) in [
+            GUID_COMPARTMENT_KEYBOARD_DISABLED,
+            GUID_COMPARTMENT_EMPTYCONTEXT,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            unsafe {
+                let Ok(compartment) = mgr.GetCompartment(&guid) else {
+                    continue;
+                };
+                let Ok(source) = compartment.cast::<ITfSource>() else {
+                    continue;
+                };
+                match source.AdviseSink(&ITfCompartmentEventSink::IID, &sink) {
+                    Ok(cookie) => sinks[i] = Some((source, cookie)),
+                    Err(e) => crate::debug_log!("AdviseSink(compartment {i}): {e}"),
+                }
+            }
+        }
+        sinks
+    }
+
+    /// Adopts the thread manager's focused document. Re-advises the
+    /// sensitive-compartment sinks, ends a composition from the previous
+    /// document and hides everything at once when the new field is sensitive.
+    fn sync_focus(&self, candidate: Option<ITfContext>) -> Option<ITfContext> {
+        let ctx = self.focused_context().or(candidate);
+        self.adopt_focus(ctx)
+    }
+
+    /// Adopts an explicitly named focused context (document focus
+    /// notifications know it even if `GetFocus` has not caught up yet).
+    fn adopt_focus(&self, ctx: Option<ITfContext>) -> Option<ITfContext> {
+        let changed = match self.st.try_borrow() {
+            Ok(st) => st.focus_ctx.as_ref() != ctx.as_ref(),
+            Err(_) => false,
+        };
+        if !changed {
+            return ctx;
+        }
+        let (old_sinks, old_ctx) = {
+            let Ok(mut st) = self.st.try_borrow_mut() else {
+                return ctx;
+            };
+            let old_ctx = std::mem::replace(&mut st.focus_ctx, ctx.clone());
+            st.private_gate = false;
+            st.field_ctx = None;
+            st.field_kind = None;
+            st.field_checked = None;
+            st.compartment_ctx = None;
+            st.compartment_disabled = None;
+            st.compartment_checked = None;
+            st.uia_generation = st.uia_generation.wrapping_add(1);
+            st.uia_eligible = false;
+            st.uia_hwnd = 0;
+            (std::mem::take(&mut st.focus_sinks), old_ctx)
+        };
+        for (source, cookie) in old_sinks.into_iter().flatten() {
+            unsafe {
+                let _ = source.UnadviseSink(cookie);
+            }
+        }
+        let mut sensitive = None;
+        if let Some(ctx) = ctx.as_ref() {
+            let sinks = self.advise_focus_sinks(ctx);
+            sensitive = self.context_disabled(ctx);
+            let hwnd = crate::password::focus_hwnd();
+            // UI Automation is only a fallback for hosts that expose no
+            // context compartments at all.
+            let eligible =
+                sensitive.is_none() && hwnd.is_some_and(crate::uia::chromium_window);
+            let generation = {
+                let Ok(mut st) = self.st.try_borrow_mut() else {
+                    return Some(ctx.clone());
+                };
+                st.focus_sinks = sinks;
+                st.uia_eligible = eligible;
+                st.uia_hwnd = hwnd.map_or(0, |h| h.0 as isize);
+                st.uia_generation
+            };
+            if eligible && let Some(hwnd) = hwnd {
+                crate::uia::prefetch(generation, hwnd);
+            }
+        }
+        if sensitive == Some(true) {
+            self.note_gate(Gate::Password, ctx.as_ref());
+        } else {
+            let composing = self
+                .st
+                .try_borrow()
+                .is_ok_and(|st| st.session.is_active() || st.composition.is_some());
+            if composing {
+                self.leave_private(old_ctx.as_ref());
+            }
+        }
+        ctx
+    }
+
+    /// Re-reads the focused document after a focus notification.
+    fn refresh_focus(&self) {
+        let ctx = self.sync_focus(None);
+        self.refresh_gate(ctx);
+    }
+
+    /// Evaluates a just-adopted context and hides a composition if it is
+    /// sensitive.
+    fn refresh_gate(&self, ctx: Option<ITfContext>) {
+        let _ = crate::guard(|| {
+            if let Some(ctx) = ctx.as_ref() {
+                let disabled = self.context_disabled(ctx);
+                if disabled.is_none()
+                    && let Some(hwnd) = crate::password::focus_hwnd()
+                    && self.st.try_borrow().is_ok_and(|st| st.uia_eligible)
+                {
+                    let generation = self
+                        .st
+                        .try_borrow_mut()
+                        .map(|mut st| {
+                            st.uia_hwnd = hwnd.0 as isize;
+                            st.uia_generation
+                        })
+                        .unwrap_or(0);
+                    if generation != 0 {
+                        crate::uia::prefetch(generation, hwnd);
+                    }
+                }
+                let gate = self.gate_at(Some(ctx));
+                self.note_gate(gate, Some(ctx));
+            }
+            Ok(())
+        });
+    }
+
+    /// Stops listening to the previous document's compartments.
+    fn release_focus_sinks(&self) {
+        let sinks = {
+            let Ok(mut st) = self.st.try_borrow_mut() else {
+                return;
+            };
+            st.focus_ctx = None;
+            st.compartment_ctx = None;
+            st.compartment_disabled = None;
+            st.compartment_checked = None;
+            st.uia_generation = st.uia_generation.wrapping_add(1);
+            st.uia_eligible = false;
+            st.uia_hwnd = 0;
+            std::mem::take(&mut st.focus_sinks)
+        };
+        for (source, cookie) in sinks.into_iter().flatten() {
+            unsafe {
+                let _ = source.UnadviseSink(cookie);
             }
         }
     }
@@ -1067,11 +1382,22 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
                         }
                         let _ = km.UnadviseKeyEventSink(st.tid);
                     }
-                    if let (Some(cookie), Ok(src)) = (st.focus_cookie.take(), tm.cast::<ITfSource>()) {
-                        let _ = src.UnadviseSink(cookie);
+                    if let Ok(src) = tm.cast::<ITfSource>() {
+                        if let Some(cookie) = st.thread_mgr_sink.take() {
+                            let _ = src.UnadviseSink(cookie);
+                        }
+                        if let Some(cookie) = st.focus_cookie.take() {
+                            let _ = src.UnadviseSink(cookie);
+                        }
                     }
                 }
             }
+            for (source, cookie) in std::mem::take(&mut st.focus_sinks).into_iter().flatten() {
+                unsafe {
+                    let _ = source.UnadviseSink(cookie);
+                }
+            }
+            st.focus_ctx = None;
             if let Some((source, cookie)) = st.layout_sink.take() {
                 unsafe { let _ = source.UnadviseSink(cookie); }
             }
@@ -1125,6 +1451,11 @@ impl ITfTextInputProcessorEx_Impl for TextService_Impl {
                     .AdviseSink(&ITfThreadFocusSink::IID, &fs)
                     .inspect_err(|e| crate::debug_log!("AdviseSink(ThreadFocus): {e}"))?;
                 self.st.borrow_mut().focus_cookie = Some(cookie);
+                let events: ITfThreadMgrEventSink = self.to_interface();
+                match src.AdviseSink(&ITfThreadMgrEventSink::IID, &events) {
+                    Ok(cookie) => self.st.borrow_mut().thread_mgr_sink = Some(cookie),
+                    Err(e) => crate::debug_log!("AdviseSink(ThreadMgr): {e}"),
+                }
                 let cats: ITfCategoryMgr =
                     CoCreateInstance(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER)?;
                 let mut atoms = [0i32; 3];
@@ -1208,6 +1539,10 @@ impl ITfTextInputProcessorEx_Impl for TextService_Impl {
             if !hot_swap && app_mode != AppMode::Off {
                 self.show_mode_indicator(self.is_open());
             }
+            // Adopt the document that already has focus (the focus
+            // notification may have been delivered before activation) and
+            // listen for its password compartments.
+            self.refresh_focus();
             Ok(())
         })
     }
@@ -1215,7 +1550,29 @@ impl ITfTextInputProcessorEx_Impl for TextService_Impl {
 
 impl ITfCompartmentEventSink_Impl for TextService_Impl {
     fn OnChange(&self, rguid: *const GUID) -> Result<()> {
-        if rguid.is_null() || unsafe { *rguid } != GUID_COMPARTMENT_KEYBOARD_OPENCLOSE {
+        if rguid.is_null() {
+            return Ok(());
+        }
+        let guid = unsafe { *rguid };
+        if guid == GUID_COMPARTMENT_KEYBOARD_DISABLED || guid == GUID_COMPARTMENT_EMPTYCONTEXT {
+            // Chromium switches to a disabled context for password fields
+            // and sets these compartments. A composition from the previous
+            // field must disappear at once, not on the next keystroke.
+            let _ = crate::guard(|| {
+                if let Ok(mut st) = self.st.try_borrow_mut() {
+                    st.compartment_checked = None;
+                }
+                let ctx = self.focused_context();
+                if let Some(ctx) = ctx.as_ref() {
+                    let gate = self.gate_at(Some(ctx));
+                    crate::debug_log!("gate: context compartment changed: {gate:?}");
+                    self.note_gate(gate, Some(ctx));
+                }
+                Ok(())
+            });
+            return Ok(());
+        }
+        if guid != GUID_COMPARTMENT_KEYBOARD_OPENCLOSE {
             return Ok(());
         }
         let _ = crate::guard(|| {
@@ -1243,6 +1600,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         }
         let _ = crate::guard(|| {
             self.reload_settings_if_changed(false);
+            self.sync_focus(None);
             Ok(())
         });
         Ok(())
@@ -1250,6 +1608,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
 
     fn OnTestKeyDown(&self, pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
         crate::guard(|| {
+            self.sync_focus(pic.as_ref().cloned());
             let gate = self.gate(pic.as_ref());
             self.note_gate(gate, pic.as_ref());
             if gate != Gate::Open {
@@ -1284,6 +1643,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
 
     fn OnTestKeyUp(&self, pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
         crate::guard(|| {
+            self.sync_focus(pic.as_ref().cloned());
             let gate = self.gate(pic.as_ref());
             self.note_gate(gate, pic.as_ref());
             if gate != Gate::Open {
@@ -1306,6 +1666,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
 
     fn OnKeyDown(&self, pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
         crate::guard(|| {
+            self.sync_focus(pic.as_ref().cloned());
             let gate = self.gate(pic.as_ref());
             self.note_gate(gate, pic.as_ref());
             if gate != Gate::Open {
@@ -1333,6 +1694,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
 
     fn OnKeyUp(&self, pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
         crate::guard(|| {
+            self.sync_focus(pic.as_ref().cloned());
             let gate = self.gate(pic.as_ref());
             self.note_gate(gate, pic.as_ref());
             if gate != Gate::Open {
@@ -1354,6 +1716,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
             if rguid.is_null() {
                 return Ok(BOOL(0));
             }
+            self.sync_focus(pic.as_ref().cloned());
             let current = self.st.borrow().ctx.clone();
             let gate = self.gate(pic.as_ref().or(current.as_ref()));
             self.note_gate(gate, pic.as_ref().or(current.as_ref()));
@@ -1370,6 +1733,42 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
             self.handle_toggle(pic.as_ref(), t);
             Ok(BOOL(1))
         })
+    }
+}
+
+impl ITfThreadMgrEventSink_Impl for TextService_Impl {
+    fn OnInitDocumentMgr(&self, _pdim: Ref<ITfDocumentMgr>) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnUninitDocumentMgr(&self, _pdim: Ref<ITfDocumentMgr>) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnSetFocus(
+        &self,
+        pdimfocus: Ref<ITfDocumentMgr>,
+        _pdimprevfocus: Ref<ITfDocumentMgr>,
+    ) -> Result<()> {
+        let _ = crate::guard(|| {
+            let ctx = pdimfocus
+                .as_ref()
+                .and_then(|doc| unsafe { doc.GetTop().ok() });
+            let ctx = self.adopt_focus(ctx);
+            self.refresh_gate(ctx);
+            Ok(())
+        });
+        Ok(())
+    }
+
+    fn OnPushContext(&self, _pic: Ref<ITfContext>) -> Result<()> {
+        self.refresh_focus();
+        Ok(())
+    }
+
+    fn OnPopContext(&self, _pic: Ref<ITfContext>) -> Result<()> {
+        self.refresh_focus();
+        Ok(())
     }
 }
 
@@ -1406,12 +1805,36 @@ impl ITfTextLayoutSink_Impl for TextService_Impl {
                 .try_borrow()
                 .map(|st| st.composition.is_some())
                 .unwrap_or(true);
-            if !composing
-                && let Ok(mut st) = self.st.try_borrow_mut()
-            {
-                st.field_ctx = None;
-                st.field_kind = None;
-                st.field_checked = None;
+            if !composing {
+                let eligible = if let Ok(mut st) = self.st.try_borrow_mut() {
+                    st.field_ctx = None;
+                    st.field_kind = None;
+                    st.field_checked = None;
+                    st.compartment_ctx = None;
+                    st.compartment_disabled = None;
+                    st.compartment_checked = None;
+                    st.uia_generation = st.uia_generation.wrapping_add(1);
+                    st.uia_eligible
+                } else {
+                    false
+                };
+                // The field inside a document may have changed without a
+                // document focus change; primed for the UIA fallback.
+                if eligible
+                    && let Some(hwnd) = crate::password::focus_hwnd()
+                {
+                    let generation = self
+                        .st
+                        .try_borrow_mut()
+                        .map(|mut st| {
+                            st.uia_hwnd = hwnd.0 as isize;
+                            st.uia_generation
+                        })
+                        .unwrap_or(0);
+                    if generation != 0 {
+                        crate::uia::prefetch(generation, hwnd);
+                    }
+                }
             }
             let Ok(st) = self.st.try_borrow() else {
                 // Laid out during our own edit session: look once it is over,
@@ -1445,6 +1868,9 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
                 return Ok(());
             }
             self.reload_settings_if_changed(true);
+            // Re-read the focused document: Chrome switches documents when
+            // the user tabs into a password field.
+            self.refresh_focus();
             Ok(())
         });
         Ok(())
@@ -1453,6 +1879,7 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
     fn OnKillThreadFocus(&self) -> Result<()> {
         let _ = crate::guard(|| {
             self.clear_field_cache();
+            self.release_focus_sinks();
             if let Ok(mut st) = self.st.try_borrow_mut() {
                 st.thread_focused = false;
                 st.private_gate = false;
