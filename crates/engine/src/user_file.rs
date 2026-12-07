@@ -110,11 +110,57 @@ pub fn decode(bytes: &[u8]) -> io::Result<String> {
 /// Writes `text` to `path` through a temporary file, so readers never see
 /// half a file.
 pub fn write(path: &Path, text: &str) -> io::Result<()> {
+    write_bytes(path, text.as_bytes())
+}
+
+/// Writes `text` encrypted for this user: DPAPI on Windows, the login keychain
+/// or Secret Service on macOS and Linux (v2.0.0). Android keeps the current
+/// app-private plain file.
+#[cfg(target_os = "android")]
+pub fn write_protected(path: &Path, text: &str) -> io::Result<()> {
+    write(path, text)
+}
+
+#[cfg(windows)]
+pub fn write_protected(path: &Path, text: &str) -> io::Result<()> {
+    if text.len() as u64 > MAX_USER_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the user file would be larger than 8 MiB",
+        ));
+    }
+    let mut bytes = header(SCHEME_DPAPI).to_vec();
+    bytes.extend_from_slice(&dpapi::protect(text.as_bytes())?);
+    write_bytes(path, &bytes)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn write_protected(path: &Path, text: &str) -> io::Result<()> {
+    if text.len() as u64 > MAX_USER_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the user file would be larger than 8 MiB",
+        ));
+    }
+    let Some(key) = key_store::key() else {
+        // Debug builds and tests run without a keychain. Release builds fail
+        // closed instead of silently writing plain text.
+        if cfg!(debug_assertions) {
+            return write(path, text);
+        }
+        return Err(key_unavailable());
+    };
+    let mut bytes = header(SCHEME_KEY_STORE).to_vec();
+    bytes.extend_from_slice(&seal(&key, &header(SCHEME_KEY_STORE), text.as_bytes())?);
+    write_bytes(path, &bytes)
+}
+
+fn write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
     // A file this large could not be read back, so refuse to replace the
     // saved copy with one.
-    if text.len() as u64 > MAX_USER_FILE_BYTES {
+    if bytes.len() as u64 > MAX_USER_FILE_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "the user file would be larger than 8 MiB",
@@ -141,7 +187,7 @@ pub fn write(path: &Path, text: &str) -> io::Result<()> {
             Err(e) => return Err(e),
         }
     };
-    let written = file.write_all(text.as_bytes());
+    let written = file.write_all(bytes);
     // Close the temporary file before replacing the destination on Windows.
     drop(file);
     if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, path)) {
@@ -225,7 +271,7 @@ fn key_unavailable() -> io::Error {
 
 /// ChaCha20-Poly1305 with a random nonce in front of the ciphertext, as
 /// v1.0.0-beta.8 wrote it. Tests use it to make encrypted files.
-#[cfg(test)]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 fn seal(key: &[u8; 32], aad: &[u8], plain: &[u8]) -> io::Result<Vec<u8>> {
     use chacha20poly1305::aead::{Aead, KeyInit, Payload};
     let cipher = chacha20poly1305::ChaCha20Poly1305::new(key.into());
@@ -288,8 +334,7 @@ mod dpapi {
         }
     }
 
-    /// Encrypts like v1.0.0-beta.8. Tests use it to make encrypted files.
-    #[cfg(test)]
+    /// Encrypts like v1.0.0-beta.8; v2.0.0 uses it for protected history.
     pub fn protect(plain: &[u8]) -> io::Result<Vec<u8>> {
         use windows_sys::Win32::Security::Cryptography::CryptProtectData;
         let mut out = CRYPT_INTEGER_BLOB {
@@ -474,6 +519,18 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "かき\t書き\n");
         assert!(!unprotect_existing(&path).unwrap());
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn protected_write_roundtrips_through_dpapi() {
+        let path = temp("protected");
+        write_protected(&path, "あ\t亜\n").unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.starts_with(MAGIC));
+        assert_eq!(bytes[MAGIC.len() + 1], SCHEME_DPAPI);
+        assert_eq!(read(&path).unwrap(), "あ\t亜\n");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

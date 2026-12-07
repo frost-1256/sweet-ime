@@ -3,6 +3,8 @@
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
 
+use serde::{Deserialize, Serialize};
+
 use crate::dict::{Dictionary, PosClass};
 use crate::learning::UserHistory;
 use crate::user_dict::UserDictionary;
@@ -16,7 +18,7 @@ mod rerank;
 use rerank::RerankState;
 pub use rerank::Reranker;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Word {
     pub reading: String,
     pub surface: String,
@@ -29,14 +31,14 @@ pub struct Word {
     pub user: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Segment {
     pub reading: String,
     pub surface: String,
     pub words: Vec<Word>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Conversion {
     pub segments: Vec<Segment>,
     pub cost: i32,
@@ -109,6 +111,62 @@ fn kanji_homophone(word: &Word) -> bool {
             .all(|c| "〇一二三四五六七八九十百千万億兆".contains(c))
 }
 
+/// The conversion API shared by the in-process converter and the v2.0.0
+/// remote core client. Keep this small: everything here is a wire method.
+pub trait ConverterApi: Send + Sync {
+    fn convert(&self, text: &str, boundaries: &[usize], n: usize) -> Vec<Conversion>;
+    fn convert_best(
+        &self,
+        text: &str,
+        boundaries: &[usize],
+        left_context: &str,
+    ) -> Vec<Conversion>;
+    fn convert_best_while(
+        &self,
+        text: &str,
+        boundaries: &[usize],
+        left_context: &str,
+        still_needed: &dyn Fn() -> bool,
+    ) -> Vec<Conversion>;
+    fn bunsetsu(&self, c: &Conversion) -> Vec<Segment>;
+    fn segment_candidates(&self, reading: &str, n: usize) -> Vec<String>;
+    fn append_exact_candidates(&self, reading: &str, candidates: &mut Vec<String>);
+    fn convert_with_suspicious_spans(
+        &self,
+        text: &str,
+        min_step_cost: i32,
+    ) -> (Option<Conversion>, Vec<(usize, usize)>);
+    fn predict_with_conversion(
+        &self,
+        text: &str,
+        n: usize,
+        best: Option<&Conversion>,
+        min_tail_chars: usize,
+    ) -> Vec<String>;
+    fn abbreviations(&self, reading: &str) -> Vec<String>;
+    fn english_words_enabled(&self) -> bool;
+    fn loanword_for(&self, word: &str) -> Option<String>;
+    fn note_typed_word(&self, reading: &str, word: &str);
+    fn typo_cost(&self, reading: &str) -> i32;
+    fn typo_costs(&self, readings: &[String]) -> Vec<i32>;
+    fn typo_choose(
+        &self,
+        typed: &str,
+        readings: &[String],
+        penalties: &[i32],
+        min_gains: &[i64],
+    ) -> Option<(usize, i64)>;
+    fn suspicious_kana_spans(&self, text: &str, min_step_cost: i32) -> Vec<(usize, usize)>;
+    fn learn(&self, reading: &str, surface: &str);
+    fn apply_options(&self, options: &crate::Options) {
+        let _ = options;
+    }
+    fn has_reranker(&self) -> bool {
+        false
+    }
+    fn release_memory(&self) {}
+}
+
 pub struct Converter {
     dict: Dictionary,
     reranker: Option<Box<dyn Reranker>>,
@@ -143,6 +201,131 @@ pub struct Converter {
 
 /// How many typed words [`Converter::note_typed_word`] keeps.
 const TYPED_WORDS: usize = 16;
+
+impl ConverterApi for Converter {
+    fn convert(&self, text: &str, boundaries: &[usize], n: usize) -> Vec<Conversion> {
+        Converter::convert(self, text, boundaries, n)
+    }
+
+    fn convert_best(
+        &self,
+        text: &str,
+        boundaries: &[usize],
+        left_context: &str,
+    ) -> Vec<Conversion> {
+        Converter::convert_best(self, text, boundaries, left_context)
+    }
+
+    fn convert_best_while(
+        &self,
+        text: &str,
+        boundaries: &[usize],
+        left_context: &str,
+        still_needed: &dyn Fn() -> bool,
+    ) -> Vec<Conversion> {
+        Converter::convert_best_while(self, text, boundaries, left_context, still_needed)
+    }
+
+    fn bunsetsu(&self, c: &Conversion) -> Vec<Segment> {
+        Converter::bunsetsu(self, c)
+    }
+
+    fn segment_candidates(&self, reading: &str, n: usize) -> Vec<String> {
+        Converter::segment_candidates(self, reading, n)
+    }
+
+    fn append_exact_candidates(&self, reading: &str, candidates: &mut Vec<String>) {
+        Converter::append_exact_candidates(self, reading, candidates);
+    }
+
+    fn convert_with_suspicious_spans(
+        &self,
+        text: &str,
+        min_step_cost: i32,
+    ) -> (Option<Conversion>, Vec<(usize, usize)>) {
+        Converter::convert_with_suspicious_spans(self, text, min_step_cost)
+    }
+
+    fn predict_with_conversion(
+        &self,
+        text: &str,
+        n: usize,
+        best: Option<&Conversion>,
+        min_tail_chars: usize,
+    ) -> Vec<String> {
+        Converter::predict_with_conversion(self, text, n, best, min_tail_chars)
+    }
+
+    fn abbreviations(&self, reading: &str) -> Vec<String> {
+        Converter::abbreviations(self, reading)
+    }
+
+    fn english_words_enabled(&self) -> bool {
+        Converter::english_words_enabled(self)
+    }
+
+    fn loanword_for(&self, word: &str) -> Option<String> {
+        Converter::loanword_for(self, word)
+    }
+
+    fn note_typed_word(&self, reading: &str, word: &str) {
+        Converter::note_typed_word(self, reading, word);
+    }
+
+    fn typo_cost(&self, reading: &str) -> i32 {
+        Converter::typo_cost(self, reading)
+    }
+
+    fn typo_costs(&self, readings: &[String]) -> Vec<i32> {
+        self.score_typos(|cost| readings.iter().map(|reading| cost(reading)).collect())
+    }
+
+    fn typo_choose(
+        &self,
+        typed: &str,
+        readings: &[String],
+        penalties: &[i32],
+        min_gains: &[i64],
+    ) -> Option<(usize, i64)> {
+        self.score_typos(|cost| {
+            let base = cost(typed);
+            let mut best = None;
+            let mut best_gain = i64::MIN;
+            for index in 0..readings.len() {
+                let gain = i64::from(base)
+                    - i64::from(cost(&readings[index]))
+                    - i64::from(penalties.get(index).copied().unwrap_or(0));
+                if gain > min_gains.get(index).copied().unwrap_or(i64::MAX)
+                    && gain > best_gain
+                {
+                    best_gain = gain;
+                    best = Some((index, gain));
+                }
+            }
+            best
+        })
+    }
+
+    fn suspicious_kana_spans(&self, text: &str, min_step_cost: i32) -> Vec<(usize, usize)> {
+        Converter::suspicious_kana_spans(self, text, min_step_cost)
+    }
+
+    fn learn(&self, reading: &str, surface: &str) {
+        Converter::learn(self, reading, surface);
+    }
+
+    fn apply_options(&self, options: &crate::Options) {
+        Converter::apply_options(self, options);
+    }
+
+    fn has_reranker(&self) -> bool {
+        Converter::has_reranker(self)
+    }
+
+    fn release_memory(&self) {
+        Converter::release_memory(self);
+    }
+}
 
 impl Converter {
     pub fn new(dict: Dictionary) -> Self {
@@ -411,7 +594,7 @@ impl Converter {
         self.predict_with_conversion(text, n, None, 2)
     }
 
-    pub(crate) fn predict_with_conversion(
+    pub fn predict_with_conversion(
         &self,
         text: &str,
         n: usize,

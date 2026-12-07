@@ -23,7 +23,8 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
 
-use sweet_engine::{Converter, Dictionary};
+use sweet_core_client::RemoteConverter;
+use sweet_engine::{Converter, ConverterApi, Dictionary};
 use windows::Win32::Foundation::{
     CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_POINTER, E_UNEXPECTED, HINSTANCE, HMODULE,
     MAX_PATH, S_FALSE, S_OK,
@@ -58,15 +59,29 @@ pub(crate) fn dll_path() -> PathBuf {
 
 /// The converter is shared by every text service instance in the process.
 /// The dictionary is memory-mapped, so pages are shared across processes too.
-static CONV: OnceLock<Option<Converter>> = OnceLock::new();
+static CONV: OnceLock<Option<Box<dyn ConverterApi + Send + Sync>>> = OnceLock::new();
 
 /// The converter if it has been loaded, without loading it.
-pub(crate) fn loaded_converter() -> Option<&'static Converter> {
-    CONV.get()?.as_ref()
+pub(crate) fn loaded_converter() -> Option<&'static (dyn ConverterApi + Send + Sync)> {
+    CONV.get()?.as_deref()
 }
 
-pub(crate) fn converter() -> Option<&'static Converter> {
+pub(crate) fn converter() -> Option<&'static (dyn ConverterApi + Send + Sync)> {
     CONV.get_or_init(|| {
+        if remote_core_enabled() {
+            let remote = RemoteConverter::with_server_path(remote_core_server_path());
+            if remote.is_available() {
+                return Some(Box::new(remote) as Box<dyn ConverterApi + Send + Sync>);
+            }
+            if sweet_core_client::is_app_container() {
+                // A WAI / UWP host must not fall back to an in-process core:
+                // its data writes are virtualized per app. Without the server
+                // the IME stays read-only (no conversions) instead.
+                debug_log!("remote core unavailable inside an app container");
+                return None;
+            }
+            debug_log!("remote core unavailable, using the in-process converter");
+        }
         let mut candidates = Vec::new();
         if let Some(dir) = dll_path().parent() {
             candidates.push(dir.join("system.dict"));
@@ -84,12 +99,42 @@ pub(crate) fn converter() -> Option<&'static Converter> {
             .find_map(|p| Dictionary::open(&p).ok())
             .map(Converter::new)?;
         let conv = sweet_engine::paths::with_user_data(conv);
-        Some(match load_zenz() {
+        let conv = match load_zenz() {
             Some(r) => conv.with_reranker(Box::new(r)),
             None => conv,
-        })
+        };
+        Some(Box::new(conv) as Box<dyn ConverterApi + Send + Sync>)
     })
-    .as_ref()
+    .as_deref()
+}
+
+/// `SWEET_IME_CORE=remote` makes the TSF use the v2.0.0 core server. The
+/// default stays in-process so an existing install keeps working until the
+/// server is installed and started at login.
+fn remote_core_enabled() -> bool {
+    std::env::var("SWEET_IME_CORE").is_ok_and(|v| v.eq_ignore_ascii_case("remote"))
+}
+
+/// `sweet-core-server.exe`: an explicit override, the DLL folder, the install
+/// root (the layout `scripts/build.ps1` produces), or the per-user data folder.
+fn remote_core_server_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("SWEET_IME_CORE_SERVER") {
+        return PathBuf::from(path);
+    }
+    let Some(dir) = dll_path().parent().map(|dir| dir.to_path_buf()) else {
+        return PathBuf::from("sweet-core-server.exe");
+    };
+    let mut candidates = vec![dir.join("sweet-core-server.exe")];
+    if let Some(root) = dir.parent() {
+        candidates.push(root.join("sweet-core-server.exe"));
+    }
+    if let Some(data) = sweet_engine::paths::data_dir() {
+        candidates.push(data.join("sweet-core-server.exe"));
+    }
+    candidates
+        .into_iter()
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| dir.join("sweet-core-server.exe"))
 }
 
 /// Opens the settings app (`sweet-settings.exe` in the install root, or
@@ -232,9 +277,14 @@ fn load_zenz() -> Option<sweet_zenz::ZenzReranker> {
     let cache = sweet_engine::paths::zenz_cache_dir();
     paths
         .into_iter()
-        .find_map(|p| match &cache {
-            Some(c) => sweet_zenz::Zenz::load_cached(&p, c).ok(),
-            None => sweet_zenz::Zenz::load(&p).ok(),
+        .find_map(|p| {
+            if sweet_engine::trust::verify_sidecar(&p).is_err() {
+                return None;
+            }
+            match &cache {
+                Some(c) => sweet_zenz::Zenz::load_cached(&p, c).ok(),
+                None => sweet_zenz::Zenz::load(&p).ok(),
+            }
         })
         .map(sweet_zenz::ZenzReranker::new)
 }

@@ -354,7 +354,7 @@ impl SweetContext {
             Some(Input::Toggle(t)) => {
                 let new = t.unwrap_or(!self.open);
                 if !new && self.session.is_active() {
-                    self.session.commit_all(converter());
+                    self.session.commit_all(converter().map(|c| c as &dyn sweet_engine::ConverterApi));
                 }
                 let changed = new != self.open;
                 self.open = new;

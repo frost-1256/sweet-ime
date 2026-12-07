@@ -1,0 +1,380 @@
+//! Client for the v2.0.0 out-of-process core.
+//!
+//! The TSF still owns the composition UI, but every dictionary/zenz touch
+//! goes through this client. If the core is missing, calls return empty
+//! results instead of loading a second dictionary in the host app.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use sweet_core_ipc::{Client, CoreOptions, Endpoint, Request, Response};
+use sweet_engine::{Conversion, ConverterApi, Options, Segment};
+
+/// The remote core used by the TSF when `SWEET_IME_CORE=remote`.
+pub struct RemoteConverter {
+    endpoint: Mutex<Option<Endpoint>>,
+    server_path: PathBuf,
+    reranker: AtomicBool,
+    available: AtomicBool,
+}
+
+impl RemoteConverter {
+    pub fn new() -> Self {
+        Self::with_server_path(server_path())
+    }
+
+    /// The TSF passes the installed server path; it is next to the core DLL,
+    /// not next to the host application that loaded the DLL.
+    pub fn with_server_path(server_path: PathBuf) -> Self {
+        let converter = Self {
+            endpoint: Mutex::new(None),
+            server_path,
+            reranker: AtomicBool::new(false),
+            available: AtomicBool::new(false),
+        };
+        match converter.request(&Request::Hello) {
+            Some(Response::Status { reranker, .. }) => {
+                converter.reranker.store(reranker, Ordering::Relaxed);
+                converter.available.store(true, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+        converter
+    }
+
+    pub fn is_available(&self) -> bool {
+        self.available.load(Ordering::Relaxed)
+    }
+
+    /// On Windows the name is derived from the user SID, so an AppContainer
+    /// client can connect without reading the medium-IL endpoint file.
+    fn current_endpoint(&self) -> Option<Endpoint> {
+        if let Some(token) = sweet_core_ipc::default_token() {
+            return Some(Endpoint {
+                token,
+                server: self.server_path.clone(),
+            });
+        }
+        sweet_core_ipc::read_endpoint().ok()
+    }
+
+    /// Asks the core to exit. Used by the prototype tests; the installed
+    /// server normally runs until the user signs out.
+    pub fn shutdown(&self) {
+        let _ = self.request(&Request::Shutdown);
+    }
+
+    fn request(&self, request: &Request) -> Option<Response> {
+        let mut endpoint = self.endpoint.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(current) = endpoint.as_ref()
+            && let Ok(mut client) = Client::connect(current)
+        {
+            return client.call(request).ok();
+        }
+        *endpoint = self.current_endpoint();
+        if let Some(current) = endpoint.as_ref()
+            && let Ok(mut client) = Client::connect(current)
+        {
+            self.available.store(true, Ordering::Relaxed);
+            return client.call(request).ok();
+        }
+        if is_app_container() || !spawn_server(&self.server_path) {
+            return None;
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(found) = sweet_core_ipc::read_endpoint()
+                && let Ok(mut client) = Client::connect(&found)
+            {
+                *endpoint = Some(found);
+                self.available.store(true, Ordering::Relaxed);
+                return client.call(request).ok();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        None
+    }
+}
+
+impl Default for RemoteConverter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ConverterApi for RemoteConverter {
+    fn convert(&self, text: &str, boundaries: &[usize], n: usize) -> Vec<Conversion> {
+        match self.request(&Request::Convert {
+            text: text.to_string(),
+            boundaries: boundaries.to_vec(),
+            n,
+        }) {
+            Some(Response::Conversions(items)) => items,
+            _ => Vec::new(),
+        }
+    }
+
+    fn convert_best(
+        &self,
+        text: &str,
+        boundaries: &[usize],
+        left_context: &str,
+    ) -> Vec<Conversion> {
+        match self.request(&Request::ConvertBest {
+            text: text.to_string(),
+            boundaries: boundaries.to_vec(),
+            left_context: left_context.to_string(),
+        }) {
+            Some(Response::Conversions(items)) => items,
+            _ => Vec::new(),
+        }
+    }
+
+    fn convert_best_while(
+        &self,
+        text: &str,
+        boundaries: &[usize],
+        left_context: &str,
+        _still_needed: &dyn Fn() -> bool,
+    ) -> Vec<Conversion> {
+        // The wire protocol has no cancellation token yet; the call still
+        // returns the same result, just without an early exit.
+        self.convert_best(text, boundaries, left_context)
+    }
+
+    fn bunsetsu(&self, c: &Conversion) -> Vec<Segment> {
+        match self.request(&Request::Bunsetsu {
+            conversion: c.clone(),
+        }) {
+            Some(Response::Segments(items)) => items,
+            _ => Vec::new(),
+        }
+    }
+
+    fn segment_candidates(&self, reading: &str, n: usize) -> Vec<String> {
+        match self.request(&Request::SegmentCandidates {
+            reading: reading.to_string(),
+            n,
+        }) {
+            Some(Response::Strings(items)) => items,
+            _ => Vec::new(),
+        }
+    }
+
+    fn append_exact_candidates(&self, reading: &str, candidates: &mut Vec<String>) {
+        if let Some(Response::Strings(items)) = self.request(&Request::AppendExactCandidates {
+            reading: reading.to_string(),
+            candidates: candidates.clone(),
+        }) {
+            *candidates = items;
+        }
+    }
+
+    fn convert_with_suspicious_spans(
+        &self,
+        text: &str,
+        min_step_cost: i32,
+    ) -> (Option<Conversion>, Vec<(usize, usize)>) {
+        match self.request(&Request::ConvertWithSpans {
+            text: text.to_string(),
+            min_step_cost,
+        }) {
+            Some(Response::ConversionWithSpans(conversion, spans)) => (conversion, spans),
+            _ => (None, Vec::new()),
+        }
+    }
+
+    fn predict_with_conversion(
+        &self,
+        text: &str,
+        n: usize,
+        best: Option<&Conversion>,
+        min_tail_chars: usize,
+    ) -> Vec<String> {
+        match self.request(&Request::PredictWithConversion {
+            text: text.to_string(),
+            n,
+            best: best.cloned(),
+            min_tail_chars,
+        }) {
+            Some(Response::Strings(items)) => items,
+            _ => Vec::new(),
+        }
+    }
+
+    fn abbreviations(&self, reading: &str) -> Vec<String> {
+        match self.request(&Request::Abbreviations {
+            reading: reading.to_string(),
+        }) {
+            Some(Response::Strings(items)) => items,
+            _ => Vec::new(),
+        }
+    }
+
+    fn english_words_enabled(&self) -> bool {
+        matches!(
+            self.request(&Request::EnglishWordsEnabled),
+            Some(Response::Bool(true))
+        )
+    }
+
+    fn loanword_for(&self, word: &str) -> Option<String> {
+        match self.request(&Request::LoanwordFor {
+            word: word.to_string(),
+        }) {
+            Some(Response::OptionalString(value)) => value,
+            _ => None,
+        }
+    }
+
+    fn note_typed_word(&self, reading: &str, word: &str) {
+        let _ = self.request(&Request::NoteTypedWord {
+            reading: reading.to_string(),
+            word: word.to_string(),
+        });
+    }
+
+    fn typo_cost(&self, reading: &str) -> i32 {
+        self.typo_costs(&[reading.to_string()])
+            .first()
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn typo_costs(&self, readings: &[String]) -> Vec<i32> {
+        match self.request(&Request::TypoCosts {
+            readings: readings.to_vec(),
+        }) {
+            Some(Response::Costs(costs)) => costs,
+            _ => Vec::new(),
+        }
+    }
+
+    fn typo_choose(
+        &self,
+        typed: &str,
+        readings: &[String],
+        penalties: &[i32],
+        min_gains: &[i64],
+    ) -> Option<(usize, i64)> {
+        let mut all = Vec::with_capacity(readings.len() + 1);
+        all.push(typed.to_string());
+        all.extend(readings.iter().cloned());
+        let costs = self.typo_costs(&all);
+        if costs.len() != all.len() {
+            return None;
+        }
+        let base = costs[0];
+        let mut best = None;
+        let mut best_gain = i64::MIN;
+        for index in 0..readings.len() {
+            let gain = i64::from(base)
+                - i64::from(costs[index + 1])
+                - i64::from(penalties.get(index).copied().unwrap_or(0));
+            if gain > min_gains.get(index).copied().unwrap_or(i64::MAX) && gain > best_gain {
+                best_gain = gain;
+                best = Some((index, gain));
+            }
+        }
+        best
+    }
+
+    fn suspicious_kana_spans(&self, text: &str, min_step_cost: i32) -> Vec<(usize, usize)> {
+        match self.request(&Request::SuspiciousKanaSpans {
+            text: text.to_string(),
+            min_step_cost,
+        }) {
+            Some(Response::Spans(spans)) => spans,
+            _ => Vec::new(),
+        }
+    }
+
+    fn learn(&self, reading: &str, surface: &str) {
+        let _ = self.request(&Request::Learn {
+            reading: reading.to_string(),
+            surface: surface.to_string(),
+        });
+    }
+
+    fn apply_options(&self, options: &Options) {
+        let _ = self.request(&Request::ApplyOptions(CoreOptions::from_options(options)));
+    }
+
+    fn has_reranker(&self) -> bool {
+        self.reranker.load(Ordering::Relaxed)
+    }
+
+    fn release_memory(&self) {
+        let _ = self.request(&Request::ReleaseMemory);
+    }
+}
+
+fn server_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("SWEET_IME_CORE_SERVER") {
+        return PathBuf::from(path);
+    }
+    let name = if cfg!(windows) {
+        "sweet-core-server.exe"
+    } else {
+        "sweet-core-server"
+    };
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    sweet_engine::paths::data_dir()
+        .map(|dir| dir.join(name))
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
+fn spawn_server(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let mut command = std::process::Command::new(path);
+    command.arg("--serve");
+    command.stdin(std::process::Stdio::null());
+    command.stdout(std::process::Stdio::null());
+    command.stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    command.spawn().is_ok()
+}
+
+#[cfg(windows)]
+pub fn is_app_container() -> bool {
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TokenIsAppContainer};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return false;
+    }
+    let mut value = 0u32;
+    let mut size = 0u32;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenIsAppContainer,
+            (&mut value as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+            &mut size,
+        )
+    };
+    unsafe { windows_sys::Win32::Foundation::CloseHandle(token) };
+    ok != 0 && value != 0
+}
+
+#[cfg(not(windows))]
+pub fn is_app_container() -> bool {
+    false
+}

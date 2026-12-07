@@ -24,12 +24,13 @@ pub mod system_load;
 pub mod text_file;
 pub mod theme;
 pub mod theme_bundle;
+pub mod trust;
 pub mod typo;
 pub mod user_dict;
 pub mod user_file;
 pub mod width;
 
-pub use converter::{Conversion, Converter, Reranker, Segment, Word};
+pub use converter::{Conversion, Converter, ConverterApi, Reranker, Segment, Word};
 pub use dict::Dictionary;
 pub use keymap::Keymap;
 pub use learning::UserHistory;

@@ -2,7 +2,7 @@
 //! candidate list and commit text. Frontends (TSF, fcitx5) only translate
 //! keys and render the resulting state.
 
-use crate::converter::Converter;
+use crate::converter::ConverterApi;
 use crate::english;
 use crate::romaji::{self, Composer};
 use crate::special;
@@ -413,7 +413,7 @@ impl Composing {
 
 /// Whether a repair would overwrite a registered word or an English spelling.
 /// Only the words overlapping the affected span count.
-fn explicit_spelling_overrides(conv: &Converter, original: &str, repaired: &str) -> bool {
+fn explicit_spelling_overrides(conv: &dyn ConverterApi, original: &str, repaired: &str) -> bool {
     if original == repaired {
         return false;
     }
@@ -633,7 +633,7 @@ impl Session {
     /// resolves to kana instead of staying as typed ("にほn" -> "にほん").
     /// Without a converter, the reading is committed without converting the
     /// resolved kana again.
-    pub fn commit_all(&mut self, conv: Option<&Converter>) {
+    pub fn commit_all(&mut self, conv: Option<&dyn ConverterApi>) {
         let _punctuation = self.punctuation_scope();
         if self.conv.is_none() && self.options.emoji && !self.comp.literal && self.comp.reopen_shortcode() {
             match conv {
@@ -652,7 +652,7 @@ impl Session {
 
     /// What Enter commits while composing: exactly what is shown, unless
     /// pending romaji resolves to more kana, which is converted again.
-    fn enter_text(&self, conv: Option<&Converter>) -> String {
+    fn enter_text(&self, conv: Option<&dyn ConverterApi>) -> String {
         let kana = self.comp.live_kana();
         match &self.comp.live {
             Some(live)
@@ -739,7 +739,7 @@ impl Session {
 
     /// Picks entry `index` of the list returned by [`Session::candidates`]
     /// (e.g. a mouse click). Returns whether anything changed.
-    pub fn select_candidate(&mut self, conv: &Converter, index: usize) -> bool {
+    pub fn select_candidate(&mut self, conv: &dyn ConverterApi, index: usize) -> bool {
         let _punctuation = self.punctuation_scope();
         self.cancel_simeji();
         let before = self.commit_snapshot();
@@ -778,7 +778,7 @@ impl Session {
         self.remember_commit(before);
     }
 
-    fn learn_selected_typo(&self, conv: &Converter, selected: &str) {
+    fn learn_selected_typo(&self, conv: &dyn ConverterApi, selected: &str) {
         if let Some(fix) = self
             .comp
             .typo_suggestion
@@ -791,7 +791,7 @@ impl Session {
 
     /// Selects candidate `idx` of the focused segment, closes the window and
     /// moves on (committing after the last segment).
-    fn choose(&mut self, conv: &Converter, idx: usize) -> bool {
+    fn choose(&mut self, conv: &dyn ConverterApi, idx: usize) -> bool {
         let feedback_allowed = self.capture_feedback && !self.is_restricted();
         let cv = self.conv.as_mut().unwrap();
         let s = &mut cv.segs[cv.focus];
@@ -814,7 +814,7 @@ impl Session {
     /// Opens the candidate list of the focused segment while converting,
     /// keeping the selection (touch keyboards show it at once). Returns
     /// whether it opened.
-    pub fn open_candidates(&mut self, conv: &Converter) -> bool {
+    pub fn open_candidates(&mut self, conv: &dyn ConverterApi) -> bool {
         let _punctuation = self.punctuation_scope();
         if self.conv.as_ref().is_none_or(|cv| cv.window) {
             return false;
@@ -825,7 +825,7 @@ impl Session {
     }
 
     /// Opens conversion candidates from a touch keyboard's prediction bar.
-    pub fn expand_predictions(&mut self, conv: &Converter) -> bool {
+    pub fn expand_predictions(&mut self, conv: &dyn ConverterApi) -> bool {
         let _punctuation = self.punctuation_scope();
         if self.conv.is_some() || self.comp.is_empty() || self.comp.literal {
             return false;
@@ -914,7 +914,7 @@ impl Session {
     }
 
     /// Handles a key. Returns whether the key was consumed.
-    pub fn handle(&mut self, conv: &Converter, key: Key) -> bool {
+    pub fn handle(&mut self, conv: &dyn ConverterApi, key: Key) -> bool {
         let _punctuation = self.punctuation_scope();
         self.note_restriction();
         if !matches!(key, Key::Space | Key::Up | Key::Down | Key::Tab | Key::PageUp | Key::PageDown) {
@@ -1026,7 +1026,7 @@ impl Session {
         }
     }
 
-    fn handle_key(&mut self, conv: &Converter, key: Key) -> bool {
+    fn handle_key(&mut self, conv: &dyn ConverterApi, key: Key) -> bool {
         let commit_start = self.commit.len();
         let half_space = key == Key::HalfSpace;
         let key = if let Key::ShiftedLetter(ch) = key {
@@ -1063,7 +1063,7 @@ impl Session {
 
     /// Keeps a dedicated symbol key in an active URL or bundled spelling.
     /// The frontend handles other symbols as usual.
-    pub fn handle_symbol(&mut self, conv: &Converter, ch: char) -> bool {
+    pub fn handle_symbol(&mut self, conv: &dyn ConverterApi, ch: char) -> bool {
         let _punctuation = self.punctuation_scope();
         self.note_restriction();
         self.cancel_simeji();
@@ -1211,7 +1211,7 @@ impl Session {
         true
     }
 
-    fn handle_composing(&mut self, conv: &Converter, key: Key) -> bool {
+    fn handle_composing(&mut self, conv: &dyn ConverterApi, key: Key) -> bool {
         // An unfinished shortcode (:chuui) is romaji after all once another
         // key ends it.
         if self.options.emoji
@@ -1399,7 +1399,7 @@ mod tests {
     fn simeji_candidates_keep_the_local_selection() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/system.dict");
         let Ok(dict) = crate::Dictionary::open(path) else { return };
-        let conv = Converter::new(dict);
+        let conv = crate::Converter::new(dict);
         let mut session = Session::new();
         session.comp.before = "えがお".into();
         assert!(session.simeji_conversion_reading(Key::Space).is_none());

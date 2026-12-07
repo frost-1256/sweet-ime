@@ -41,7 +41,7 @@ try {
         }
     }
 
-    $x64Packages = @('-p', 'sweet-tsf', '-p', 'sweet-tsf-shim', '-p', 'sweet-zenz', '-p', 'sweet-settings', '-p', 'sweet-server', '-p', 'sweet-installer')
+    $x64Packages = @('-p', 'sweet-tsf', '-p', 'sweet-tsf-shim', '-p', 'sweet-zenz', '-p', 'sweet-settings', '-p', 'sweet-server', '-p', 'sweet-installer', '-p', 'sweet-core-server')
     if (-not $dictSource) {
         $x64Packages += @('-p', 'sweet-dictc')
     }
@@ -74,6 +74,7 @@ try {
     Copy-Item target\release\sweet-zenz-pack.exe "$dist\tools\"
     Copy-Item target\release\sweet-settings.exe "$dist\"
     Copy-Item target\release\sweet-server.exe "$dist\"
+    Copy-Item target\release\sweet-core-server.exe "$dist\"
     Copy-Item scripts\get-zenz.ps1 "$dist\"
 
     if ($dictSource) {

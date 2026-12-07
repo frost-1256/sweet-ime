@@ -1,0 +1,10 @@
+[package]
+name = "sweet-core-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sweet-engine = { path = "../engine" }
+sweet-zenz = { path = "../zenz" }
+sweet-core-ipc = { path = "../core-ipc" }
