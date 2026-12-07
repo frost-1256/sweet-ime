@@ -688,7 +688,7 @@ impl eframe::App for App {
                                 #[cfg(any(windows, target_os = "linux"))]
                                 {
                                     let note = if cfg!(windows) {
-                                        "候補ウィンドウの文字の太さです。フォント自体は「候補のフォント」の設定に従います。"
+                                        "候補ウィンドウの文字の太さです。候補の行のフォントは「候補のフォント」、番号・フッター・入力プレビューは Segoe UI Variable Text を使います。"
                                     } else {
                                         "候補ウィンドウの文字の太さです。フォント自体の指定は fcitx5 の設定に従います。"
                                     };
@@ -727,15 +727,17 @@ impl eframe::App for App {
                                 #[cfg(any(windows, target_os = "linux"))]
                                 setting_divider(ui);
                                 #[cfg(any(windows, target_os = "linux"))]
-                                setting_row(
-                                    ui,
-                                    "選択行のアクセントバー",
-                                    "選択中の候補の左にアクセント色のバーを表示します。色はテーマのアクセント色です。",
-                                    |ui| {
+                                {
+                                    let note = if cfg!(windows) {
+                                        "選択中の候補の左にアクセント色のバーを表示します。色はテーマのアクセント色です。"
+                                    } else {
+                                        "選択中の候補の左（横並びでは下）にアクセント色のバーを表示します。色はテーマのアクセント色です。"
+                                    };
+                                    setting_row(ui, "選択行のアクセントバー", note, |ui| {
                                         display_changed |=
                                             toggle(ui, &mut self.opts.candidate_accent_bar).changed();
-                                    },
-                                );
+                                    });
+                                }
                                 #[cfg(any(windows, target_os = "linux"))]
                                 if self.opts.candidate_accent_bar {
                                     setting_divider(ui);
