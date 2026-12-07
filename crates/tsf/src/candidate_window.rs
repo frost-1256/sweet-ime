@@ -10,7 +10,7 @@ use std::sync::Once;
 use std::time::Instant;
 
 use sweet_engine::theme::{AcrylicBlur, Rgb};
-use sweet_engine::{CandidateList, ListKind};
+use sweet_engine::{CandidateFontWeight, CandidateList, ListKind};
 use windows::Win32::Foundation::{
     COLORREF, E_FAIL, ERROR_SUCCESS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SIZE,
     SetLastError, WPARAM,
@@ -30,7 +30,8 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_LIGHT,
+    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
     DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection,
     IDWriteTextFormat, IDWriteTextLayout,
@@ -96,6 +97,12 @@ pub struct RowStyle {
     pub gap: f32,
     /// The `candidate_separator` setting: a line between rows.
     pub separator: bool,
+    /// The `candidate_accent_bar` setting: a bar on the selected row.
+    pub accent_bar: bool,
+    /// The `candidate_accent_bar_width` setting in DIPs.
+    pub accent_bar_width: f32,
+    /// The `candidate_font_weight` setting.
+    pub font_weight: CandidateFontWeight,
 }
 
 impl Default for RowStyle {
@@ -103,7 +110,20 @@ impl Default for RowStyle {
         Self {
             gap: DEFAULT_ROW_GAP,
             separator: false,
+            accent_bar: true,
+            accent_bar_width: 3.0,
+            font_weight: CandidateFontWeight::Current,
         }
+    }
+}
+
+fn dwrite_weight(weight: CandidateFontWeight) -> DWRITE_FONT_WEIGHT {
+    match weight {
+        CandidateFontWeight::Current | CandidateFontWeight::Normal => DWRITE_FONT_WEIGHT_NORMAL,
+        CandidateFontWeight::Light => DWRITE_FONT_WEIGHT_LIGHT,
+        CandidateFontWeight::Medium => DWRITE_FONT_WEIGHT_MEDIUM,
+        CandidateFontWeight::Semibold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        CandidateFontWeight::Bold => DWRITE_FONT_WEIGHT_BOLD,
     }
 }
 const INDEX_W: f32 = 28.0;
@@ -164,8 +184,50 @@ pub(crate) fn create_text_format(
     create(w!("Yu Gothic UI"), None)
 }
 
-fn candidate_format(dwrite: &IDWriteFactory, family: &str) -> Result<IDWriteTextFormat> {
-    create_text_format(dwrite, family, FONT_SIZE, DWRITE_FONT_WEIGHT_NORMAL)
+fn candidate_format(
+    dwrite: &IDWriteFactory,
+    family: &str,
+    weight: CandidateFontWeight,
+) -> Result<IDWriteTextFormat> {
+    create_text_format(dwrite, family, FONT_SIZE, dwrite_weight(weight))
+}
+
+/// The 12 DIP format for the index column and footer. `Current` keeps the
+/// long-standing semi-bold look; an explicit weight applies to this text too.
+fn small_format(
+    dwrite: &IDWriteFactory,
+    weight: CandidateFontWeight,
+) -> Result<IDWriteTextFormat> {
+    let weight = match weight {
+        CandidateFontWeight::Current => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        other => dwrite_weight(other),
+    };
+    unsafe {
+        dwrite.CreateTextFormat(
+            &HSTRING::from("Segoe UI Variable Text"),
+            None,
+            weight,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            12.0,
+            &HSTRING::from("ja-jp"),
+        )
+    }
+}
+
+fn index_layouts(
+    dwrite: &IDWriteFactory,
+    small: &IDWriteTextFormat,
+) -> [Option<(IDWriteTextLayout, f32)>; 9] {
+    std::array::from_fn(|i| {
+        let layout = unsafe {
+            dwrite.CreateTextLayout(&wide(&(i + 1).to_string()), small, INDEX_W, ROW_H)
+        }
+        .ok()?;
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        let _ = unsafe { layout.GetMetrics(&mut metrics) };
+        Some((layout, metrics.height))
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -324,6 +386,7 @@ struct State {
     last_border: Option<u32>,
     format: IDWriteTextFormat,
     font_family: String,
+    font_weight: CandidateFontWeight,
     small: IDWriteTextFormat,
     index_layouts: [Option<(IDWriteTextLayout, f32)>; 9],
     footer_cache: Option<((bool, usize, usize), IDWriteTextLayout, f32, f32)>,
@@ -890,25 +953,9 @@ impl CandidateWindow {
             );
             let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let locale = HSTRING::from("ja-jp");
-            let format = candidate_format(&dwrite, "")?;
-            let small = dwrite.CreateTextFormat(
-                &HSTRING::from("Segoe UI Variable Text"),
-                None,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                12.0,
-                &locale,
-            )?;
-            let index_layouts = std::array::from_fn(|i| {
-                let l = dwrite
-                    .CreateTextLayout(&wide(&(i + 1).to_string()), &small, INDEX_W, ROW_H)
-                    .ok()?;
-                let mut m = DWRITE_TEXT_METRICS::default();
-                let _ = l.GetMetrics(&mut m);
-                Some((l, m.height))
-            });
+            let format = candidate_format(&dwrite, "", CandidateFontWeight::Current)?;
+            let small = small_format(&dwrite, CandidateFontWeight::Current)?;
+            let index_layouts = index_layouts(&dwrite, &small);
             let state = State {
                 backdrop: None,
                 d2d,
@@ -921,6 +968,7 @@ impl CandidateWindow {
                 last_border: None,
                 format,
                 font_family: String::new(),
+                font_weight: CandidateFontWeight::Current,
                 small,
                 index_layouts,
                 footer_cache: None,
@@ -1065,12 +1113,22 @@ impl CandidateWindow {
                 (selected - page_start) as f32
             };
             let mut font_changed = false;
-            if st.font_family != font_family
-                && let Ok(format) = candidate_format(&st.dwrite, font_family)
+            let weight_changed = st.font_weight != rows_style.font_weight;
+            if (st.font_family != font_family || weight_changed)
+                && let Ok(format) =
+                    candidate_format(&st.dwrite, font_family, rows_style.font_weight)
             {
                 st.font_family = font_family.to_owned();
+                st.font_weight = rows_style.font_weight;
                 st.format = format;
                 font_changed = true;
+            }
+            if weight_changed
+                && let Ok(small) = small_format(&st.dwrite, rows_style.font_weight)
+            {
+                st.small = small;
+                st.index_layouts = index_layouts(&st.dwrite, &st.small);
+                st.footer_cache = None;
             }
             let row_text_limit = (width_limit - st.padding() * 2.0 - INDEX_W - TEXT_PAD_R).max(1.0);
             if font_changed || st.items != items || st.row_text_limit != row_text_limit
@@ -1876,17 +1934,20 @@ fn render(hwnd: HWND, st: &mut State) -> Result<()> {
                 radiusY: 4.0,
             };
             rt.FillRoundedRectangle(&pill, hover);
-            let bar = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: pad,
-                    top: top + 9.0,
-                    right: pad + 3.0,
-                    bottom: top + ROW_H - 9.0,
-                },
-                radiusX: 1.5,
-                radiusY: 1.5,
-            };
-            rt.FillRoundedRectangle(&bar, accent);
+            if st.rows_style.accent_bar {
+                let bar_width = st.rows_style.accent_bar_width.clamp(1.0, 8.0);
+                let bar = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: pad,
+                        top: top + 9.0,
+                        right: pad + bar_width,
+                        bottom: top + ROW_H - 9.0,
+                    },
+                    radiusX: bar_width / 2.0,
+                    radiusY: bar_width / 2.0,
+                };
+                rt.FillRoundedRectangle(&bar, accent);
+            }
         }
 
         // Lines between the rows, in the middle of the gap. About one DIP
@@ -2205,7 +2266,11 @@ mod tests {
                 kind: ListKind::Conversion,
             };
             let anchor = RECT { left: 80, top: 80, right: 120, bottom: 100 };
-            let style = RowStyle { gap: 8.0, separator };
+            let style = RowStyle {
+                gap: 8.0,
+                separator,
+                ..RowStyle::default()
+            };
             popup.show(Some(&candidates), None, anchor, false, false, "", style);
             with_state(popup.hwnd, |state| {
                 state.size_from = state.size_to;
@@ -2384,11 +2449,41 @@ mod tests {
     }
 
     #[test]
+    fn candidate_weight_and_accent_defaults_match_the_old_look() {
+        assert_eq!(
+            dwrite_weight(CandidateFontWeight::Current),
+            DWRITE_FONT_WEIGHT_NORMAL
+        );
+        assert_eq!(
+            dwrite_weight(CandidateFontWeight::Light),
+            DWRITE_FONT_WEIGHT_LIGHT
+        );
+        assert_eq!(
+            dwrite_weight(CandidateFontWeight::Medium),
+            DWRITE_FONT_WEIGHT_MEDIUM
+        );
+        assert_eq!(
+            dwrite_weight(CandidateFontWeight::Semibold),
+            DWRITE_FONT_WEIGHT_SEMI_BOLD
+        );
+        assert_eq!(
+            dwrite_weight(CandidateFontWeight::Bold),
+            DWRITE_FONT_WEIGHT_BOLD
+        );
+
+        let style = RowStyle::default();
+        assert!(style.accent_bar);
+        assert_eq!(style.accent_bar_width, 3.0);
+        assert_eq!(style.font_weight, CandidateFontWeight::Current);
+    }
+
+    #[test]
     fn uses_installed_candidate_font_and_falls_back_when_missing() {
         unsafe {
             let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
             let family = |name| {
-                let format = candidate_format(&factory, name).unwrap();
+                let format =
+                    candidate_format(&factory, name, CandidateFontWeight::Current).unwrap();
                 let len = format.GetFontFamilyNameLength() as usize;
                 let mut output = vec![0; len + 1];
                 format.GetFontFamilyName(&mut output).unwrap();
@@ -2396,6 +2491,11 @@ mod tests {
             };
             assert_eq!(family("Arial"), "Arial");
             assert_eq!(family("Sweet IME nonexistent test font"), family(""));
+
+            let bold = candidate_format(&factory, "Arial", CandidateFontWeight::Bold).unwrap();
+            assert_eq!(bold.GetFontWeight(), DWRITE_FONT_WEIGHT_BOLD);
+            let small = small_format(&factory, CandidateFontWeight::Current).unwrap();
+            assert_eq!(small.GetFontWeight(), DWRITE_FONT_WEIGHT_SEMI_BOLD);
         }
     }
 

@@ -383,6 +383,9 @@ fn refresh_candidates_with(
             crate::candidate_window::RowStyle {
                 gap: st.session.options.candidate_row_gap as f32 / 10.0,
                 separator: st.session.options.candidate_separator,
+                accent_bar: st.session.options.candidate_accent_bar,
+                accent_bar_width: st.session.options.candidate_accent_bar_width as f32 / 10.0,
+                font_weight: st.session.options.candidate_font_weight,
             },
         );
     };
