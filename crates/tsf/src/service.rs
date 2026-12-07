@@ -1,6 +1,7 @@
 //! The TSF text input processor.
 
 use std::cell::RefCell;
+use std::time::{Duration, Instant};
 
 use sweet_engine::keymap::{Chord, ModifierTap};
 use sweet_engine::live::LiveConversionWorker;
@@ -85,6 +86,27 @@ struct State {
     /// Key translated during `OnTestKeyDown`, reused by the immediately
     /// following `OnKeyDown` to avoid calling `GetKeyboardState` + `ToUnicode` twice.
     tested_key: Option<(u32, isize, Input)>,
+    /// Input scope checked for the focused context.
+    field_ctx: Option<ITfContext>,
+    field_kind: Option<document::FieldKind>,
+    field_checked: Option<Instant>,
+    /// Focused Win32 control checked for ES_PASSWORD / EM_GETPASSWORDCHAR.
+    password_hwnd: isize,
+    password_value: bool,
+    password_checked: Option<Instant>,
+    /// Foreground window checked for the lock screen / secure desktop.
+    blocked_window: isize,
+    blocked: bool,
+    blocked_checked: Option<Instant>,
+    /// The last key gate: password/PIN and lock screen pass keys through.
+    private_gate: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    Open,
+    Password,
+    Blocked,
 }
 
 /// GUID of the `i`-th preserved key.
@@ -116,6 +138,171 @@ impl TextService {
         crate::lock_module(true);
         Self { st: RefCell::new(State::default()), window_hwnd: std::cell::Cell::new(0) }
     }
+
+    /// Whether the foreground window belongs to the lock screen, sign-in UI,
+    /// UAC, or another secure desktop. Cached briefly: the check opens the
+    /// foreground process.
+    fn blocked(&self) -> bool {
+        let hwnd = unsafe { GetForegroundWindow() };
+        let st = self.st.borrow_mut();
+        if st.blocked_window == hwnd.0 as isize
+            && st
+                .blocked_checked
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+        {
+            return st.blocked;
+        }
+        drop(st);
+        let blocked = crate::lock_screen::window_is_blocked(hwnd);
+        let mut st = self.st.borrow_mut();
+        st.blocked_window = hwnd.0 as isize;
+        st.blocked = blocked;
+        st.blocked_checked = Some(Instant::now());
+        blocked
+    }
+
+    /// Whether the focused classic Edit / RichEdit control is a password box.
+    fn focused_password_control(&self) -> bool {
+        let Some(hwnd) = crate::password::focus_hwnd() else {
+            return false;
+        };
+        let st = self.st.borrow_mut();
+        if st.password_hwnd == hwnd.0 as isize
+            && st
+                .password_checked
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+        {
+            return st.password_value;
+        }
+        drop(st);
+        let value = crate::password::is_password_control(hwnd);
+        let mut st = self.st.borrow_mut();
+        st.password_hwnd = hwnd.0 as isize;
+        st.password_value = value;
+        st.password_checked = Some(Instant::now());
+        value
+    }
+
+    /// The input scope of the focused context. TSF only exposes it inside an
+    /// edit session; the synchronous request runs on the document thread.
+    fn field_kind(&self, ctx: &ITfContext) -> Option<document::FieldKind> {
+        {
+            let st = self.st.borrow();
+            if st.field_ctx.as_ref() == Some(ctx)
+                && st
+                    .field_checked
+                    .is_some_and(|at| at.elapsed() < Duration::from_millis(250))
+            {
+                return st.field_kind;
+            }
+        }
+        let tid = self.st.borrow().tid;
+        let result = std::rc::Rc::new(std::cell::Cell::new(None));
+        let out = result.clone();
+        let target = ctx.clone();
+        let _ = edit::request(ctx, tid, move |ec| {
+            if let Ok(kind) = document::field_kind(&target, ec) {
+                out.set(Some(kind));
+            }
+            Ok(())
+        });
+        let kind = result.get();
+        let mut st = self.st.borrow_mut();
+        st.field_ctx = Some(ctx.clone());
+        st.field_kind = kind;
+        st.field_checked = Some(Instant::now());
+        kind
+    }
+
+    fn gate(&self, ctx: Option<&ITfContext>) -> Gate {
+        if self.blocked() {
+            return Gate::Blocked;
+        }
+        if self.focused_password_control() {
+            return Gate::Password;
+        }
+        // While a composition is active, its field cannot change without
+        // ending it; skip the scope query on every keystroke.
+        let composing = {
+            let st = self.st.borrow();
+            st.session.is_active() && st.field_kind != Some(document::FieldKind::Password)
+        };
+        if composing {
+            return Gate::Open;
+        }
+        if let Some(ctx) = ctx
+            && self.field_kind(ctx) == Some(document::FieldKind::Password)
+        {
+            return Gate::Password;
+        }
+        Gate::Open
+    }
+
+    /// Hides the candidate window and composition once when a password field
+    /// or the lock screen takes focus.
+    fn note_gate(&self, gate: Gate, ctx: Option<&ITfContext>) {
+        let was = {
+            let mut st = self.st.borrow_mut();
+            let was = st.private_gate;
+            st.private_gate = gate != Gate::Open;
+            was
+        };
+        if gate != Gate::Open {
+            if !was {
+                self.leave_private(ctx);
+            } else {
+                let st = self.st.borrow();
+                if let Some(window) = &st.window {
+                    window.hide();
+                }
+                if let Some(indicator) = &st.indicator {
+                    indicator.hide();
+                }
+            }
+        }
+    }
+
+    fn leave_private(&self, ctx: Option<&ITfContext>) {
+        let (composition, comp_ctx, tid) = {
+            let mut st = self.st.borrow_mut();
+            st.session.reset();
+            st.session.capture_feedback = false;
+            st.feedback_consent = None;
+            st.typed_input_allowed = false;
+            st.tested_key = None;
+            if let Some(window) = &st.window {
+                window.hide();
+            }
+            if let Some(indicator) = &st.indicator {
+                indicator.hide();
+            }
+            (st.composition.take(), st.ctx.clone(), st.tid)
+        };
+        if let Some(composition) = composition
+            && let Some(ctx) = ctx.or(comp_ctx.as_ref())
+        {
+            let _ = edit::request(ctx, tid, move |ec| {
+                unsafe {
+                    if let Ok(range) = composition.GetRange() {
+                        let _ = range.SetText(ec, 0, &[]);
+                    }
+                    let _ = composition.EndComposition(ec);
+                }
+                Ok(())
+            });
+        }
+    }
+
+    fn clear_field_cache(&self) {
+        let mut st = self.st.borrow_mut();
+        st.field_ctx = None;
+        st.field_kind = None;
+        st.field_checked = None;
+        st.password_hwnd = 0;
+        st.password_checked = None;
+        st.blocked_window = 0;
+        st.blocked_checked = None;
+    }
 }
 
 impl Drop for TextService {
@@ -135,6 +322,10 @@ impl TextService_Impl {
             st.feedback_consent = None;
             st.session.capture_feedback = false;
             st.session.cancel_simeji();
+            st.field_ctx = None;
+            st.field_kind = None;
+            st.field_checked = None;
+            st.private_gate = false;
             st.layout_sink.take()
         };
         unsafe {
@@ -535,6 +726,11 @@ impl TextService_Impl {
     }
 
     fn handle_input(&self, pic: Ref<ITfContext>, input: Input) -> Result<BOOL> {
+        let gate = self.gate(pic.as_ref());
+        self.note_gate(gate, pic.as_ref());
+        if gate != Gate::Open {
+            return Ok(BOOL(0));
+        }
         let key = match input {
             Input::Toggle(t) => {
                 self.handle_toggle(pic.as_ref(), t);
@@ -910,6 +1106,12 @@ impl ITfTextInputProcessorEx_Impl for TextService_Impl {
                 st.tid = tid;
                 st.thread_focused = true;
             }
+            if crate::lock_screen::blocked_now() {
+                // Lock screen, sign-in, UAC or another secure desktop: do not
+                // take keys and do not load the dictionary or the model.
+                crate::debug_log!("lock screen or secure desktop: inactive");
+                return Ok(());
+            }
             unsafe {
                 let km: ITfKeystrokeMgr = tm.cast()?;
                 let sink: ITfKeyEventSink = self.to_interface();
@@ -1048,6 +1250,11 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
 
     fn OnTestKeyDown(&self, pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
         crate::guard(|| {
+            let gate = self.gate(pic.as_ref());
+            self.note_gate(gate, pic.as_ref());
+            if gate != Gate::Open {
+                return Ok(BOOL(0));
+            }
             let vk = wparam.0 as u32;
             let lp = lparam.0;
             let modifier = self.note_key_press(pic.as_ref(), vk, lp);
@@ -1077,6 +1284,11 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
 
     fn OnTestKeyUp(&self, pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
         crate::guard(|| {
+            let gate = self.gate(pic.as_ref());
+            self.note_gate(gate, pic.as_ref());
+            if gate != Gate::Open {
+                return Ok(BOOL(0));
+            }
             let Some(vk) = keys::modifier_vk(wparam.0 as u32, lparam.0) else {
                 return Ok(BOOL(0));
             };
@@ -1094,6 +1306,11 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
 
     fn OnKeyDown(&self, pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
         crate::guard(|| {
+            let gate = self.gate(pic.as_ref());
+            self.note_gate(gate, pic.as_ref());
+            if gate != Gate::Open {
+                return Ok(BOOL(0));
+            }
             let vk = wparam.0 as u32;
             let lp = lparam.0;
             crate::key_log!("key down 0x{vk:02X}");
@@ -1116,6 +1333,11 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
 
     fn OnKeyUp(&self, pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
         crate::guard(|| {
+            let gate = self.gate(pic.as_ref());
+            self.note_gate(gate, pic.as_ref());
+            if gate != Gate::Open {
+                return Ok(BOOL(0));
+            }
             let Some(vk) = keys::modifier_vk(wparam.0 as u32, lparam.0) else {
                 return Ok(BOOL(0));
             };
@@ -1130,6 +1352,12 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         crate::debug_log!("OnPreservedKey");
         crate::guard(|| {
             if rguid.is_null() {
+                return Ok(BOOL(0));
+            }
+            let current = self.st.borrow().ctx.clone();
+            let gate = self.gate(pic.as_ref().or(current.as_ref()));
+            self.note_gate(gate, pic.as_ref().or(current.as_ref()));
+            if gate != Gate::Open {
                 return Ok(BOOL(0));
             }
             let g = unsafe { *rguid };
@@ -1170,6 +1398,21 @@ impl ITfTextLayoutSink_Impl for TextService_Impl {
             if pic.as_ref().is_none() || code != TF_LC_CHANGE {
                 return Ok(());
             }
+            // Clicking or tabbing into another field can change the input
+            // scope without a new context. A composition keeps its field, so
+            // only a layout change outside one refreshes the cache.
+            let composing = self
+                .st
+                .try_borrow()
+                .map(|st| st.composition.is_some())
+                .unwrap_or(true);
+            if !composing
+                && let Ok(mut st) = self.st.try_borrow_mut()
+            {
+                st.field_ctx = None;
+                st.field_kind = None;
+                st.field_checked = None;
+            }
             let Ok(st) = self.st.try_borrow() else {
                 // Laid out during our own edit session: look once it is over,
                 // or the list may wait for the next key.
@@ -1192,8 +1435,14 @@ impl ITfTextLayoutSink_Impl for TextService_Impl {
 impl ITfThreadFocusSink_Impl for TextService_Impl {
     fn OnSetThreadFocus(&self) -> Result<()> {
         let _ = crate::guard(|| {
+            self.clear_field_cache();
             if let Ok(mut st) = self.st.try_borrow_mut() {
                 st.thread_focused = true;
+                st.private_gate = false;
+            }
+            if crate::lock_screen::blocked_now() {
+                self.leave_private(None);
+                return Ok(());
             }
             self.reload_settings_if_changed(true);
             Ok(())
@@ -1203,8 +1452,10 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
 
     fn OnKillThreadFocus(&self) -> Result<()> {
         let _ = crate::guard(|| {
+            self.clear_field_cache();
             if let Ok(mut st) = self.st.try_borrow_mut() {
                 st.thread_focused = false;
+                st.private_gate = false;
                 st.modifier_tap = ModifierTap::default();
                 st.modifier_context = None;
                 st.session.cancel_simeji();
@@ -1214,6 +1465,9 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
                 if let Some(i) = &st.indicator {
                     i.hide();
                 }
+            }
+            if crate::lock_screen::blocked_now() {
+                self.leave_private(None);
             }
             // An application that is not in front keeps only the shared
             // model weights, not the model's caches (about 10 MB).

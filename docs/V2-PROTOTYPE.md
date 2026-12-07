@@ -79,6 +79,26 @@ administrator-rights copy of the parser.
 - After a crash or a manual shutdown, the next request reconnects and starts a
   new core.
 
+## Password fields and the lock screen
+
+The TSF checks the field before taking a key:
+
+- `IS_PASSWORD` and the numeric/alphanumeric PIN input scopes, plus classic
+  `Edit` / `RichEdit` controls with `ES_PASSWORD` or `EM_GETPASSWORDCHAR`, pass
+  keys straight through. Nothing is composed, shown in the candidate window,
+  learned, or sent as feedback.
+- `IS_PRIVATE` (a private browser window) is different: Japanese conversion
+  still works, but nothing is learned or reported.
+- The lock screen, sign-in UI, UAC and other secure desktops are detected from
+  the foreground process (`LockApp.exe`, `LogonUI.exe`, `consent.exe`,
+  `winlogon.exe`, `CredentialUIBroker.exe`). The service takes no keys and does
+  not load the dictionary or model when activated there.
+
+The input-scope lookup runs in a synchronous edit session with a short cache.
+A custom control that does not report a password scope or a standard edit
+style cannot be recognized; the first key after a focus change can race the
+lookup on hosts that change fields without a layout notification.
+
 ## WAI mode
 
 The broker starts `sweet-core-server.exe --stdio` with
@@ -175,7 +195,9 @@ The engine tests cover the DPAPI round trip on Windows; the IPC test covers the
 per-user transport and the server-image check. Both modes were exercised with
 the smoke example: conversion and learning work through the medium-IL core and
 through the broker + AppContainer core. `--shutdown`, the sign-in command
-selection and the WAI-free pipe DACL were also checked manually.
+selection and the WAI-free pipe DACL were also checked manually. The TSF
+harness covers password-field pass-through and private-field conversion, and
+the TSF unit tests cover the scope classification and lock-screen process list.
 
 ## Known limitations
 

@@ -645,12 +645,6 @@ fn main() -> Result<()> {
                 check("typed input is not committed", h.text(), "こんにちは", &mut fails);
                 h.clear();
                 wait_hidden();
-                h.store.input_scope.set(IS_PASSWORD);
-                h.type_str("k");
-                check("typed input hidden in password field", visible().to_string(), "false", &mut fails);
-                h.key(0x1B);
-                wait_hidden();
-                h.store.input_scope.set(IS_DEFAULT);
             } else {
                 use windows::Win32::UI::TextServices::ITfThreadFocusSink;
 
@@ -695,6 +689,58 @@ fn main() -> Result<()> {
                 save(&options);
                 focus.OnSetThreadFocus()?;
             }
+
+            // Password / PIN fields pass keys through: no composition and no
+            // candidate window, regardless of the typed-input preview option.
+            h.key(0x1B);
+            h.key(0x1B);
+            h.clear();
+            wait_hidden();
+            h.store.input_scope.set(IS_PASSWORD);
+            {
+                use windows::Win32::UI::TextServices::ITfThreadFocusSink;
+                let focus: ITfThreadFocusSink = tip.cast()?;
+                focus.OnSetThreadFocus()?;
+            }
+            let eaten = h.key(0x4B); // K
+            wait_hidden();
+            check(
+                "password field passes keys through",
+                eaten.to_string(),
+                "false",
+                &mut fails,
+            );
+            check("password field composes nothing", h.text(), "", &mut fails);
+            check(
+                "password field shows no candidates",
+                visible().to_string(),
+                "false",
+                &mut fails,
+            );
+
+            // A private browser window is not a password field: Japanese
+            // conversion still works there.
+            h.store.input_scope.set(IS_PRIVATE);
+            {
+                use windows::Win32::UI::TextServices::ITfThreadFocusSink;
+                let focus: ITfThreadFocusSink = tip.cast()?;
+                focus.OnSetThreadFocus()?;
+            }
+            check(
+                "private field still converts",
+                h.key(0x4B).to_string(),
+                "true",
+                &mut fails,
+            );
+            h.key(0x1B);
+            h.key(0x1B);
+            h.store.input_scope.set(IS_DEFAULT);
+            {
+                use windows::Win32::UI::TextServices::ITfThreadFocusSink;
+                let focus: ITfThreadFocusSink = tip.cast()?;
+                focus.OnSetThreadFocus()?;
+            }
+            wait_hidden();
         }
 
         // 1a. live conversion is refined in the background by the reranker
