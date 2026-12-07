@@ -3,6 +3,7 @@
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IPersistFile,
@@ -351,16 +352,58 @@ fn core_command(target: &Path) -> String {
 /// also stops a WAI broker, because both own the same per-user pipe name.
 pub fn stop_core(target: &Path) {
     let exe = target.join("sweet-core-server.exe");
+    if exe.is_file() {
+        // Graceful shutdown for the user running the installer. This also
+        // flushes pending history writes for that user.
+        let _ = Command::new(&exe)
+            .arg("--shutdown")
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    // Other signed-in users keep their own broker and core. The installer is
+    // elevated, so taskkill can reach them; without this an old core keeps
+    // the DLLs and the dictionary mapped after an update or uninstall.
+    // Their pending history is not flushed, which is acceptable for this
+    // prototype and documented as a limitation.
+    for name in ["sweet-core-broker.exe", "sweet-core-server.exe"] {
+        let _ = Command::new(system_dir(r"System32\taskkill.exe"))
+            .args(["/F", "/IM", name])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    std::thread::sleep(Duration::from_millis(300));
+}
+
+/// Starts the core selected by `core-mode.txt` at the caller's integrity
+/// level. The unelevated setup parent calls this after the elevated run, so
+/// the broker stays at medium IL instead of inheriting administrator rights.
+pub fn start_core(target: &Path) {
+    let wai = std::fs::read_to_string(target.join("core-mode.txt"))
+        .is_ok_and(|text| text.trim().eq_ignore_ascii_case("wai"));
+    let name = if wai {
+        "sweet-core-broker.exe"
+    } else {
+        "sweet-core-server.exe"
+    };
+    let exe = target.join(name);
     if !exe.is_file() {
         return;
     }
+    // A duplicate exits when it loses the per-user lock, so this is safe even
+    // if the sign-in task or a TSF already started it.
     let _ = Command::new(exe)
-        .arg("--shutdown")
+        .arg("--serve")
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .spawn();
 }
 
 /// Lets UWP / AppContainer hosts load the TSF DLLs and read the dictionary.
