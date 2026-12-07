@@ -123,6 +123,8 @@ typedef struct SweetUiTheme {
     bool separator;
     uint8_t number_label_style;
     uint32_t font_weight;
+    bool accent_bar;
+    float accent_bar_width;
 } SweetUiTheme;
 
 void sweet_ui_load_theme(SweetUiTheme *out);
