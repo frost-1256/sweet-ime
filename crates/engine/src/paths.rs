@@ -669,6 +669,7 @@ pub fn import_theme(
         options.candidate_row_gap = display.candidate_row_gap;
         options.candidate_separator = display.candidate_separator;
         options.candidate_number_label_style = display.candidate_number_label_style;
+        options.candidate_font_weight = display.candidate_font_weight;
         options.candidate_accent_bar = display.candidate_accent_bar;
         options.candidate_accent_bar_width = display.candidate_accent_bar_width;
         options.candidate_border_width = display.candidate_border_width;

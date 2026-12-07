@@ -112,6 +112,7 @@ Sweet IME の見た目の基準です。設定アプリと候補ウィンドウ�
 | 影のための余白 | 6 | なし |
 | 入力モードの表示 | 上下 4、左右 8 の余白 | なし |
 | 行の上下の余白 | 6 | ユーザーテーマの `panel_padding`（2〜18） |
+| 文字の太さ | フォント指定のまま | `candidate_font_weight`（current / light / normal / medium / semibold / bold）。Pango のウェイトとして候補・読み・番号・補足に適用する |
 
 ## 候補ウィンドウ（macOS）
 

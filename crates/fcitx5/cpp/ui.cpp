@@ -760,13 +760,18 @@ private:
     }
 
     void ensureFonts() {
-        if (fontDesc_ && cachedFont_ == prefs_.font) {
+        if (fontDesc_ && cachedFont_ == prefs_.font && cachedWeight_ == theme_.font_weight) {
             return;
         }
         if (smallDesc_) pango_font_description_free(smallDesc_);
         if (fontDesc_) pango_font_description_free(fontDesc_);
         cachedFont_ = prefs_.font;
+        cachedWeight_ = theme_.font_weight;
         fontDesc_ = pango_font_description_from_string(prefs_.font.c_str());
+        if (theme_.font_weight > 0) {
+            pango_font_description_set_weight(
+                fontDesc_, static_cast<PangoWeight>(theme_.font_weight));
+        }
         smallDesc_ = pango_font_description_copy(fontDesc_);
         if (pango_font_description_get_size(smallDesc_) > 0) {
             const int sz = pango_font_description_get_size(smallDesc_);
@@ -895,6 +900,7 @@ private:
     SweetUiTheme theme_{};
     ClassicUIPrefs prefs_;
     std::string cachedFont_;
+    uint32_t cachedWeight_ = 0;
     PangoFontDescription *fontDesc_ = nullptr;
     PangoFontDescription *smallDesc_ = nullptr;
     cairo_surface_t *measureSurf_ = nullptr;

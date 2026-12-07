@@ -119,6 +119,7 @@ fn display_text(o: &Options) -> String {
          candidate_row_gap = {}\n\
          candidate_separator = {}\n\
          candidate_number_label_style = {}\n\
+         candidate_font_weight = {}\n\
          candidate_accent_bar = {}\n\
          candidate_accent_bar_width = {}\n\
          candidate_border_width = {}\n\
@@ -133,6 +134,7 @@ fn display_text(o: &Options) -> String {
         o.candidate_row_gap as f32 / 10.0,
         on_off(o.candidate_separator),
         o.candidate_number_label_style.id(),
+        o.candidate_font_weight.id(),
         on_off(o.candidate_accent_bar),
         o.candidate_accent_bar_width as f32 / 10.0,
         o.candidate_border_width as f32 / 10.0,
@@ -299,6 +301,7 @@ mod tests {
             candidate_row_gap: 45,
             candidate_separator: true,
             candidate_number_label_style: crate::CandidateNumberLabelStyle::Circled,
+            candidate_font_weight: crate::CandidateFontWeight::Bold,
             candidate_accent_bar: false,
             candidate_accent_bar_width: 45,
             ..Options::default()

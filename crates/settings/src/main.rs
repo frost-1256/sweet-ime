@@ -684,6 +684,45 @@ impl eframe::App for App {
                                 #[cfg(target_os = "linux")]
                                 setting_row(
                                     ui,
+                                    "文字の太さ",
+                                    "候補ウィンドウの文字の太さです。フォント自体の指定は fcitx5 の設定に従います。",
+                                    |ui| {
+                                        use sweet_engine::CandidateFontWeight;
+                                        let options = CandidateFontWeight::ALL.map(|s| {
+                                            let label = match s {
+                                                CandidateFontWeight::Current => "フォントに従う",
+                                                CandidateFontWeight::Light => "細い",
+                                                CandidateFontWeight::Normal => "標準",
+                                                CandidateFontWeight::Medium => "中",
+                                                CandidateFontWeight::Semibold => "やや太い",
+                                                CandidateFontWeight::Bold => "太い",
+                                            };
+                                            (s, label)
+                                        });
+                                        let before = self.opts.candidate_font_weight;
+                                        let selected = options
+                                            .iter()
+                                            .find(|(s, _)| *s == before)
+                                            .map_or("", |(_, label)| *label);
+                                        sweet_ui::dropdown(ui, "candidate_font_weight", selected)
+                                            .show_ui(ui, |ui| {
+                                                for (s, label) in options {
+                                                    ui.selectable_value(
+                                                        &mut self.opts.candidate_font_weight,
+                                                        s,
+                                                        label,
+                                                    );
+                                                }
+                                            });
+                                        display_changed |=
+                                            self.opts.candidate_font_weight != before;
+                                    },
+                                );
+                                #[cfg(target_os = "linux")]
+                                setting_divider(ui);
+                                #[cfg(target_os = "linux")]
+                                setting_row(
+                                    ui,
                                     "選択行のアクセントバー",
                                     "選択中の候補の左（横並びでは下）にアクセント色のバーを表示します。色はテーマのアクセント色です。",
                                     |ui| {
