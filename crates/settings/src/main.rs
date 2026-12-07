@@ -760,6 +760,47 @@ impl eframe::App for App {
                                 #[cfg(target_os = "linux")]
                                 setting_row(
                                     ui,
+                                    "読みの文字の大きさ",
+                                    "候補ウィンドウに出る読み（変換前の文字列）の文字の大きさです（0.5〜2.0倍）。",
+                                    |ui| {
+                                        let mut scale =
+                                            self.opts.candidate_reading_size as f32 / 100.0;
+                                        if sweet_ui::slider(ui, egui::Slider::new(&mut scale, 0.5..=2.0).step_by(0.05).suffix("倍")).changed() {
+                                            self.opts.candidate_reading_size = (scale * 100.0).round() as u16;
+                                            display_changed = true;
+                                        }
+                                    },
+                                );
+                                #[cfg(target_os = "linux")]
+                                setting_divider(ui);
+                                #[cfg(target_os = "linux")]
+                                setting_row(
+                                    ui,
+                                    "読みの色",
+                                    "読みの文字の色を、テーマの色から選びます。",
+                                    |ui| {
+                                        use sweet_engine::ReadingColor;
+                                        let options = ReadingColor::ALL.map(|s| {
+                                            let label = match s {
+                                                ReadingColor::Text => "文字色",
+                                                ReadingColor::Sub => "補足色",
+                                                ReadingColor::Accent => "アクセント色",
+                                            };
+                                            (s, label)
+                                        });
+                                        display_changed |= sweet_ui::segmented(
+                                            ui,
+                                            &mut self.opts.candidate_reading_color,
+                                            &options,
+                                        )
+                                        .changed();
+                                    },
+                                );
+                                #[cfg(target_os = "linux")]
+                                setting_divider(ui);
+                                #[cfg(target_os = "linux")]
+                                setting_row(
+                                    ui,
                                     "候補の番号ラベル",
                                     "候補の前にある番号の表示形式です（縦並びのみ）。",
                                     |ui| {
