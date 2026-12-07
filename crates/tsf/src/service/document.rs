@@ -196,10 +196,13 @@ fn classify_scopes(scopes: &[InputScope]) -> FieldKind {
 }
 
 /// Whether a context with these compartment values refuses keyboard input.
-/// Chromium sets both compartments on the TSF context it creates for an
-/// `<input type="password">`; either one means keys must pass through.
-pub(super) fn compartments_disable_input(disabled: i32, empty: i32) -> bool {
-    disabled != 0 || empty != 0
+///
+/// `GUID_COMPARTMENT_KEYBOARD_DISABLED` is the password signal. Chromium also
+/// sets `GUID_COMPARTMENT_EMPTYCONTEXT` on the same context, but Windows 11
+/// UWP text fields set the empty-context compartment while they are empty, so
+/// it must not be treated as a password by itself.
+pub(super) fn compartments_disable_input(disabled: i32, _empty: i32) -> bool {
+    disabled != 0
 }
 
 /// Whether the field at the selection is a password / PIN or a private
@@ -258,9 +261,9 @@ fn feedback_requires_explicit_non_sensitive_input_scopes() {
 
 #[cfg(test)]
 #[test]
-fn disabled_and_empty_context_compartments_pass_keys_through() {
+fn only_the_keyboard_disabled_compartment_passes_keys_through() {
     assert!(compartments_disable_input(1, 0));
-    assert!(compartments_disable_input(0, 1));
+    assert!(!compartments_disable_input(0, 1));
     assert!(compartments_disable_input(1, 1));
     assert!(!compartments_disable_input(0, 0));
 }

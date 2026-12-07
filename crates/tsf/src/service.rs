@@ -274,8 +274,9 @@ impl TextService {
 
     /// Whether `ctx` refuses keyboard input. Chromium sets both the
     /// keyboard-disabled and empty-context compartments on its password
-    /// document; other hosts may only set one. A context that does not
-    /// support compartments returns `None`.
+    /// document, but Windows 11 UWP text fields also set the empty-context
+    /// compartment while empty. Only keyboard-disabled is a password signal.
+    /// A context that does not support compartments returns `None`.
     fn context_disabled(&self, ctx: &ITfContext) -> Option<bool> {
         {
             let Ok(st) = self.st.try_borrow() else {
