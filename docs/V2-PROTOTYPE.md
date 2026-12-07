@@ -101,7 +101,10 @@ cannot use it. Use the WAI build:
 A third-party IME must be Authenticode-signed to run in Windows apps. The
 prototype is unsigned (the M-1 finding), so UWP testing needs a trusted
 code-signing certificate (a self-signed one can be tried in a VM). Without it,
-Windows may block the IME before the broker is reached.
+Windows may block the IME before the broker is reached. On the test VM the
+unsigned WAI build did load in the Settings app and produced Japanese
+candidates; signing is still required for distribution and may be enforced by
+other Windows policies.
 
 ## Password fields and the lock screen
 

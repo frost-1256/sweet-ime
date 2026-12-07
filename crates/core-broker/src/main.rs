@@ -2,6 +2,8 @@
 //! pipe and forwards framed requests to an AppContainer `sweet-core-server
 //! --stdio`. The broker never parses dictionaries or models.
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 #[cfg(not(windows))]
 fn main() {
     eprintln!("sweet-core-broker is Windows-only");
