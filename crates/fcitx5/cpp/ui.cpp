@@ -608,17 +608,26 @@ public:
                                   theme_.hover[2] / 255.0, theme_.hover_alpha * fade);
             cairo_fill(cr);
 
-            if (prefs_.vertical) {
-                const double barH = std::max(8.0, pill.h - 14.0);
-                roundedRectPath(cr, pill.x, pill.y + (pill.h - barH) * 0.5, 3.0, barH, 1.5);
-            } else {
-                const double barW = std::max(10.0, pill.w - 14.0);
-                roundedRectPath(cr, pill.x + (pill.w - barW) * 0.5, pill.y + pill.h - 3.0,
-                                barW, 3.0, 1.5);
+            if (theme_.accent_bar) {
+                // Clamp the bar thickness so it never slides under the label
+                // (vertical, small panel_padding) or past the pill (horizontal).
+                const double barW =
+                    prefs_.vertical
+                        ? std::min(static_cast<double>(theme_.accent_bar_width), padH - 1.0)
+                        : std::min(static_cast<double>(theme_.accent_bar_width), pill.h);
+                if (prefs_.vertical) {
+                    const double barH = std::max(8.0, pill.h - 14.0);
+                    roundedRectPath(cr, pill.x, pill.y + (pill.h - barH) * 0.5, barW, barH,
+                                    barW / 2.0);
+                } else {
+                    const double barLen = std::max(10.0, pill.w - 14.0);
+                    roundedRectPath(cr, pill.x + (pill.w - barLen) * 0.5,
+                                    pill.y + pill.h - barW, barLen, barW, barW / 2.0);
+                }
+                cairo_set_source_rgba(cr, theme_.accent[0] / 255.0, theme_.accent[1] / 255.0,
+                                      theme_.accent[2] / 255.0, fade);
+                cairo_fill(cr);
             }
-            cairo_set_source_rgba(cr, theme_.accent[0] / 255.0, theme_.accent[1] / 255.0,
-                                  theme_.accent[2] / 255.0, fade);
-            cairo_fill(cr);
         }
 
         double headerY = cardY + contentPad + 2.0;

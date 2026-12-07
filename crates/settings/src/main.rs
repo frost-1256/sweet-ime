@@ -684,6 +684,35 @@ impl eframe::App for App {
                                 #[cfg(target_os = "linux")]
                                 setting_row(
                                     ui,
+                                    "選択行のアクセントバー",
+                                    "選択中の候補の左（横並びでは下）にアクセント色のバーを表示します。色はテーマのアクセント色です。",
+                                    |ui| {
+                                        display_changed |=
+                                            toggle(ui, &mut self.opts.candidate_accent_bar).changed();
+                                    },
+                                );
+                                #[cfg(target_os = "linux")]
+                                if self.opts.candidate_accent_bar {
+                                    setting_divider(ui);
+                                    setting_row(
+                                        ui,
+                                        "アクセントバーの太さ",
+                                        "アクセントバーの太さです（1.0〜8.0px）。",
+                                        |ui| {
+                                            let mut width =
+                                                self.opts.candidate_accent_bar_width as f32 / 10.0;
+                                            if sweet_ui::slider(ui, egui::Slider::new(&mut width, 1.0..=8.0).step_by(0.1).suffix("px")).changed() {
+                                                self.opts.candidate_accent_bar_width = (width * 10.0).round() as u16;
+                                                display_changed = true;
+                                            }
+                                        },
+                                    );
+                                }
+                                #[cfg(target_os = "linux")]
+                                setting_divider(ui);
+                                #[cfg(target_os = "linux")]
+                                setting_row(
+                                    ui,
                                     "候補の番号ラベル",
                                     "候補の前にある番号の表示形式です（縦並びのみ）。",
                                     |ui| {
