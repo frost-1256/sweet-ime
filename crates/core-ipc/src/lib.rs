@@ -685,7 +685,9 @@ mod tests {
             "sweet-core-ipc-test-{}-{nanos}",
             std::process::id()
         ));
-        let server = Server::bind_in(&dir).unwrap();
+        // A developer machine may already run the installed per-user core.
+        // Use a test token so this listener does not collide with it.
+        let server = Server::bind_in_with_token(&dir, "test-round-trip").unwrap();
         let endpoint = server.endpoint().clone();
         let handle = std::thread::spawn(move || {
             let mut connection = server.accept().unwrap();
