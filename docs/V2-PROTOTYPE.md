@@ -79,6 +79,30 @@ administrator-rights copy of the parser.
 - After a crash or a manual shutdown, the next request reconnects and starts a
   new core.
 
+## UWP and other AppContainer hosts
+
+UWP apps load the TSF IME DLL into their own AppContainer. The WAI-free core
+pipe deliberately does **not** grant `ALL APPLICATION PACKAGES`, so a UWP host
+cannot use it. Use the WAI build:
+
+- The WAI broker owns the pipe with `ALL APPLICATION PACKAGES` and a
+  low-integrity label, so the UWP TSF can connect while the dictionary and
+  model stay in the separate AppContainer core.
+- The installer grants `ALL APPLICATION PACKAGES` read/execute on the install
+  directory, so the AppContainer host can load the TSF DLL and read the
+  dictionary.
+- An AppContainer host may not be allowed to open the medium-IL broker process
+  for the image check. In that case the client falls back to the pipe DACL
+  after the check fails. This is a weaker identity check than on the desktop
+  and is a prototype trade-off.
+- `GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT` is already registered, and the candidate
+  window is owned by the host window (`ITfContextView::GetWnd`).
+
+A third-party IME must be Authenticode-signed to run in Windows apps. The
+prototype is unsigned (the M-1 finding), so UWP testing needs a trusted
+code-signing certificate (a self-signed one can be tried in a VM). Without it,
+Windows may block the IME before the broker is reached.
+
 ## Password fields and the lock screen
 
 The TSF checks the field before taking a key:

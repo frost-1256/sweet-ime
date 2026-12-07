@@ -4,6 +4,7 @@
 //! goes through this client. If the core is missing, calls return empty
 //! results instead of loading a second dictionary in the host app.
 
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -94,6 +95,17 @@ impl RemoteConverter {
         sweet_core_ipc::read_endpoint().ok()
     }
 
+    /// AppContainer hosts may not be allowed to inspect the medium-IL pipe
+    /// server's image; fall back to the pipe DACL for those hosts only.
+    fn connect(endpoint: &Endpoint) -> io::Result<Client> {
+        let connected = Client::connect(endpoint);
+        #[cfg(windows)]
+        if connected.is_err() && is_app_container() {
+            return Client::connect_app_container(endpoint);
+        }
+        connected
+    }
+
     /// Asks the core to exit. Used by the prototype tests; the installed
     /// server normally runs until the user signs out.
     pub fn shutdown(&self) {
@@ -103,7 +115,7 @@ impl RemoteConverter {
     fn request(&self, request: &Request) -> Option<Response> {
         let mut endpoint = self.endpoint.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(current) = endpoint.as_ref()
-            && let Ok(mut client) = Client::connect(current)
+            && let Ok(mut client) = Self::connect(current)
             && let Ok(response) = client.call(request)
         {
             self.available.store(true, Ordering::Relaxed);
@@ -111,7 +123,7 @@ impl RemoteConverter {
         }
         *endpoint = self.current_endpoint();
         if let Some(current) = endpoint.as_ref()
-            && let Ok(mut client) = Client::connect(current)
+            && let Ok(mut client) = Self::connect(current)
             && let Ok(response) = client.call(request)
         {
             self.available.store(true, Ordering::Relaxed);
@@ -127,7 +139,7 @@ impl RemoteConverter {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             if let Ok(found) = sweet_core_ipc::read_endpoint()
-                && let Ok(mut client) = Client::connect(&found)
+                && let Ok(mut client) = Self::connect(&found)
                 && let Ok(response) = client.call(request)
             {
                 *endpoint = Some(found);

@@ -219,14 +219,23 @@ impl Server {
         let dir = path
             .parent()
             .ok_or_else(|| io::Error::other("no endpoint directory"))?;
-        Self::bind_in_mode(dir, true)
+        Self::bind_in_mode_with_token(dir, true, None)
     }
 
     pub fn bind_in(dir: &Path) -> io::Result<Self> {
-        Self::bind_in_mode(dir, false)
+        Self::bind_in_mode_with_token(dir, false, None)
     }
 
-    fn bind_in_mode(dir: &Path, app_container: bool) -> io::Result<Self> {
+    #[cfg(test)]
+    fn bind_in_with_token(dir: &Path, token: &str) -> io::Result<Self> {
+        Self::bind_in_mode_with_token(dir, false, Some(token.to_string()))
+    }
+
+    fn bind_in_mode_with_token(
+        dir: &Path,
+        app_container: bool,
+        token: Option<String>,
+    ) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
 
         let lock = std::fs::OpenOptions::new()
@@ -246,7 +255,9 @@ impl Server {
             Err(e) => return Err(e),
         }
 
-        let token = default_token().unwrap_or(random_token()?);
+        let token = token
+            .or_else(default_token)
+            .unwrap_or(random_token()?);
         let name_text = format!("sweet-ime-core-{token}");
         let name = name_text
             .as_str()
@@ -310,6 +321,17 @@ pub struct Client {
 
 impl Client {
     pub fn connect(endpoint: &Endpoint) -> io::Result<Self> {
+        Self::connect_inner(endpoint, true)
+    }
+
+    /// An AppContainer host may not be allowed to open the medium-IL broker
+    /// process for `check_server_image`. In that case the pipe DACL (the
+    /// broker's `ALL APPLICATION PACKAGES` grant) is the boundary.
+    pub fn connect_app_container(endpoint: &Endpoint) -> io::Result<Self> {
+        Self::connect_inner(endpoint, false)
+    }
+
+    fn connect_inner(endpoint: &Endpoint, check_image: bool) -> io::Result<Self> {
         let name_text = format!("sweet-ime-core-{}", endpoint.token);
         let name = name_text
             .as_str()
@@ -317,9 +339,14 @@ impl Client {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let stream = Stream::connect(name)?;
         #[cfg(windows)]
-        check_server_image(&stream, &endpoint.server)?;
+        if check_image {
+            check_server_image(&stream, &endpoint.server)?;
+        }
         #[cfg(unix)]
-        check_server_uid(&stream, &endpoint.server)?;
+        {
+            let _ = check_image;
+            check_server_uid(&stream, &endpoint.server)?;
+        }
         Ok(Self { stream })
     }
 
@@ -683,6 +710,32 @@ mod tests {
         let wai = pipe_sddl(sid, true);
         assert!(wai.contains("(A;;GA;;;AC)"));
         assert!(wai.contains("S:(ML;;NW;;;LW)"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn app_container_connect_skips_the_server_image_check() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sweet-core-ipc-skip-image-{}-{nanos}",
+            std::process::id()
+        ));
+        let server = Server::bind_in_with_token(&dir, "test-app-container").unwrap();
+        let mut endpoint = server.endpoint().clone();
+        endpoint.server = std::path::PathBuf::from(r"C:\definitely-not-this\core.exe");
+        let handle = std::thread::spawn(move || {
+            let mut connection = server.accept().unwrap();
+            let request = connection.receive().unwrap();
+            assert!(matches!(request, Request::Status));
+            connection.respond(&Response::Ok).unwrap();
+        });
+        let mut client = Client::connect_app_container(&endpoint).unwrap();
+        assert!(matches!(client.call(&Request::Status), Ok(Response::Ok)));
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

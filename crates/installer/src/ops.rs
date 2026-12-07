@@ -363,6 +363,19 @@ pub fn stop_core(target: &Path) {
         .status();
 }
 
+/// Lets UWP / AppContainer hosts load the TSF DLLs and read the dictionary.
+/// The AppContainer SID only gets read and execute; user data stays private.
+pub fn allow_app_container_read(target: &Path) {
+    let _ = Command::new(system_dir(r"System32\icacls.exe"))
+        .arg(target)
+        .args(["/grant", "*S-1-15-2-1:(OI)(CI)RX", "/T", "/C", "/Q"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 /// Creates `HKLM\<subkey>` if needed and sets `values` in it.
 fn write_values(subkey: &str, values: &[(&str, Value)]) -> Result<()> {
     let mut key = HKEY::default();

@@ -160,7 +160,9 @@ pub(super) fn run_install(
             let files =
                 payload::read().map_err(|e| format!("インストーラーが壊れています: {e}"))?;
             ops::copy_files(&files, target)?;
-            ops::write_uninstaller(target)
+            ops::write_uninstaller(target)?;
+            ops::allow_app_container_read(target);
+            Ok(())
         })?;
         r.step(1, true, || {
             ops::regsvr32(false, &target.join(r"x64\sweet_tsf.dll"), false)
