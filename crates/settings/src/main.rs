@@ -699,12 +699,23 @@ impl eframe::App for App {
                                             };
                                             (s, label)
                                         });
-                                        display_changed |= sweet_ui::segmented(
-                                            ui,
-                                            &mut self.opts.candidate_font_weight,
-                                            &options,
-                                        )
-                                        .changed();
+                                        let before = self.opts.candidate_font_weight;
+                                        let selected = options
+                                            .iter()
+                                            .find(|(s, _)| *s == before)
+                                            .map_or("", |(_, label)| *label);
+                                        sweet_ui::dropdown(ui, "candidate_font_weight", selected)
+                                            .show_ui(ui, |ui| {
+                                                for (s, label) in options {
+                                                    ui.selectable_value(
+                                                        &mut self.opts.candidate_font_weight,
+                                                        s,
+                                                        label,
+                                                    );
+                                                }
+                                            });
+                                        display_changed |=
+                                            self.opts.candidate_font_weight != before;
                                     },
                                 );
                                 #[cfg(target_os = "linux")]
