@@ -17,7 +17,8 @@ use sweet_engine::{Conversion, Options, Segment};
 
 /// The largest request or response frame.
 pub const MAX_FRAME: usize = 1 << 20;
-/// How long one call may take.
+/// Budget for retrying `WouldBlock` reads and writes. Blocking transports do
+/// not hit this; a follow-up should make the transport nonblocking.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// The endpoint file name under the user's data directory.
 const ENDPOINT_FILE: &str = "core-endpoint.json";
@@ -319,6 +320,35 @@ fn random_token() -> io::Result<String> {
         let _ = write!(out, "{byte:02x}");
     }
     Ok(out)
+}
+
+pub fn write_json<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Result<()> {
+    let body =
+        serde_json::to_vec(value).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if body.len() > MAX_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the core request is too large",
+        ));
+    }
+    writer.write_all(&(body.len() as u32).to_le_bytes())?;
+    writer.write_all(&body)?;
+    writer.flush()
+}
+
+pub fn read_json<R: Read, T: for<'de> Deserialize<'de>>(reader: &mut R) -> io::Result<T> {
+    let mut head = [0u8; 4];
+    reader.read_exact(&mut head)?;
+    let len = u32::from_le_bytes(head) as usize;
+    if len == 0 || len > MAX_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid core frame length",
+        ));
+    }
+    let mut body = vec![0u8; len];
+    reader.read_exact(&mut body)?;
+    serde_json::from_slice(&body).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 fn write_message<T: Serialize>(stream: &mut Stream, value: &T) -> io::Result<()> {

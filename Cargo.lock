@@ -3950,6 +3950,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sweet-core-broker"
+version = "1.6.1"
+dependencies = [
+ "sweet-core-ipc",
+ "sweet-engine",
+ "widestring",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "sweet-core-client"
 version = "1.6.1"
 dependencies = [

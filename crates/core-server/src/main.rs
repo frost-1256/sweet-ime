@@ -2,23 +2,48 @@
 //! so the TSF client only sends requests and renders the results.
 //!
 //! `sweet-core-server --serve` binds the per-user local socket described in
-//! `sweet-core-ipc` and handles one request per connection.
+//! `sweet-core-ipc`. `--stdio` is the WAI version: the broker launches this
+//! process in an AppContainer and forwards framed requests over stdin/stdout.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use sweet_core_ipc::{Request, Response, Server};
+use sweet_core_ipc::{Request, Response, Server, read_json, write_json};
 use sweet_engine::{Converter, ConverterApi, Dictionary, Options, paths};
 
 fn main() {
-    if std::env::args().any(|arg| arg == "--version") {
-        println!("sweet-core-server {}", env!("CARGO_PKG_VERSION"));
-        return;
+    let mut stdio = false;
+    let mut dict = None;
+    let mut data_dir = None;
+    let mut config_dir = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--version" => {
+                println!("sweet-core-server {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "--stdio" => stdio = true,
+            "--dict" => dict = args.next().map(PathBuf::from),
+            "--data-dir" => data_dir = args.next().map(PathBuf::from),
+            "--config-dir" => config_dir = args.next().map(PathBuf::from),
+            "--serve" => {}
+            other => {
+                eprintln!("sweet-core-server: unknown argument {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+    if let Some(path) = config_dir {
+        paths::set_config_dir_override(path);
+    }
+    if let Some(path) = data_dir {
+        paths::set_data_dir_override(path);
     }
 
-    let converter = match load_converter() {
+    let converter = match load_converter(dict) {
         Ok(converter) => Arc::new(converter),
         Err(error) => {
             eprintln!("sweet-core-server: {error}");
@@ -26,6 +51,14 @@ fn main() {
         }
     };
 
+    if stdio {
+        serve_stdio(&converter);
+    } else {
+        serve_pipe(&converter);
+    }
+}
+
+fn serve_pipe(converter: &Arc<Converter>) {
     let server = match Server::bind() {
         Ok(server) => server,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return,
@@ -44,11 +77,7 @@ fn main() {
             continue;
         };
         let shutdown = matches!(request, Request::Shutdown);
-        let response =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(&converter, request)))
-                .unwrap_or_else(|_| {
-                    Response::Error("the core failed while handling the request".into())
-                });
+        let response = handle_guarded(converter, request);
         let _ = connection.respond(&response);
         if shutdown {
             break;
@@ -56,8 +85,31 @@ fn main() {
     }
 }
 
-fn load_converter() -> Result<Converter, String> {
-    let dictionary = dictionary_paths()
+fn serve_stdio(converter: &Arc<Converter>) {
+    let stdin = std::io::stdin();
+    let mut input = stdin.lock();
+    let stdout = std::io::stdout();
+    let mut output = stdout.lock();
+    loop {
+        let request: Request = match read_json(&mut input) {
+            Ok(request) => request,
+            Err(_) => return,
+        };
+        let shutdown = matches!(request, Request::Shutdown);
+        let response = handle_guarded(converter, request);
+        if write_json(&mut output, &response).is_err() || shutdown {
+            return;
+        }
+    }
+}
+
+fn handle_guarded(converter: &Arc<Converter>, request: Request) -> Response {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(converter, request)))
+        .unwrap_or_else(|_| Response::Error("the core failed while handling the request".into()))
+}
+
+fn load_converter(dict: Option<PathBuf>) -> Result<Converter, String> {
+    let dictionary = dictionary_paths(dict)
         .into_iter()
         .find_map(|path| Dictionary::open(&path).ok())
         .ok_or_else(|| "no system.dict found".to_string())?;
@@ -70,8 +122,11 @@ fn load_converter() -> Result<Converter, String> {
     Ok(converter)
 }
 
-fn dictionary_paths() -> Vec<PathBuf> {
+fn dictionary_paths(explicit: Option<PathBuf>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
+    if let Some(path) = explicit {
+        paths.push(path);
+    }
     if let Ok(path) = std::env::var("SWEET_IME_DICT") {
         paths.push(PathBuf::from(path));
     }

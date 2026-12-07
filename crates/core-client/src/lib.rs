@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use sweet_core_ipc::{Client, CoreOptions, Endpoint, Request, Response};
 use sweet_engine::{Conversion, ConverterApi, Options, Segment};
 
-/// The remote core used by the TSF when `SWEET_IME_CORE=remote`.
+/// The remote core used by the TSF when `SWEET_IME_CORE=remote` (medium-IL
+/// core) or `wai` (medium-IL broker + AppContainer core).
 pub struct RemoteConverter {
     endpoint: Mutex<Option<Endpoint>>,
     server_path: PathBuf,
@@ -315,7 +316,10 @@ fn server_path() -> PathBuf {
     if let Some(path) = std::env::var_os("SWEET_IME_CORE_SERVER") {
         return PathBuf::from(path);
     }
-    let name = if cfg!(windows) {
+    let wai = std::env::var("SWEET_IME_CORE").is_ok_and(|value| value.eq_ignore_ascii_case("wai"));
+    let name = if cfg!(windows) && wai {
+        "sweet-core-broker.exe"
+    } else if cfg!(windows) {
         "sweet-core-server.exe"
     } else {
         "sweet-core-server"

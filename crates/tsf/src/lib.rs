@@ -112,7 +112,30 @@ pub(crate) fn converter() -> Option<&'static (dyn ConverterApi + Send + Sync)> {
 /// default stays in-process so an existing install keeps working until the
 /// server is installed and started at login.
 fn remote_core_enabled() -> bool {
-    std::env::var("SWEET_IME_CORE").is_ok_and(|v| v.eq_ignore_ascii_case("remote"))
+    remote_core_mode().is_some()
+}
+
+fn remote_core_mode() -> Option<String> {
+    if let Ok(value) = std::env::var("SWEET_IME_CORE") {
+        return valid_core_mode(&value);
+    }
+    let dir = dll_path().parent().map(|dir| dir.to_path_buf())?;
+    let mut candidates = vec![dir.join("core-mode.txt")];
+    if let Some(root) = dir.parent() {
+        candidates.push(root.join("core-mode.txt"));
+    }
+    candidates.into_iter().find_map(|path| {
+        let text = std::fs::read_to_string(path).ok()?;
+        valid_core_mode(text.trim())
+    })
+}
+
+fn valid_core_mode(value: &str) -> Option<String> {
+    if value.eq_ignore_ascii_case("remote") || value.eq_ignore_ascii_case("wai") {
+        Some(value.to_ascii_lowercase())
+    } else {
+        None
+    }
 }
 
 /// `sweet-core-server.exe`: an explicit override, the DLL folder, the install
@@ -121,20 +144,25 @@ fn remote_core_server_path() -> PathBuf {
     if let Some(path) = std::env::var_os("SWEET_IME_CORE_SERVER") {
         return PathBuf::from(path);
     }
-    let Some(dir) = dll_path().parent().map(|dir| dir.to_path_buf()) else {
-        return PathBuf::from("sweet-core-server.exe");
+    let name = if remote_core_mode().is_some_and(|mode| mode.eq_ignore_ascii_case("wai")) {
+        "sweet-core-broker.exe"
+    } else {
+        "sweet-core-server.exe"
     };
-    let mut candidates = vec![dir.join("sweet-core-server.exe")];
+    let Some(dir) = dll_path().parent().map(|dir| dir.to_path_buf()) else {
+        return PathBuf::from(name);
+    };
+    let mut candidates = vec![dir.join(name)];
     if let Some(root) = dir.parent() {
-        candidates.push(root.join("sweet-core-server.exe"));
+        candidates.push(root.join(name));
     }
     if let Some(data) = sweet_engine::paths::data_dir() {
-        candidates.push(data.join("sweet-core-server.exe"));
+        candidates.push(data.join(name));
     }
     candidates
         .into_iter()
         .find(|path| path.is_file())
-        .unwrap_or_else(|| dir.join("sweet-core-server.exe"))
+        .unwrap_or_else(|| dir.join(name))
 }
 
 /// Opens the settings app (`sweet-settings.exe` in the install root, or

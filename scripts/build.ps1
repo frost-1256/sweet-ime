@@ -8,11 +8,17 @@
   dist\system.dict,
   dist\sweet-settings.exe, dist\sweet-server.exe, dist\tools\sweet-zenz-pack.exe,
   dist\get-zenz.ps1, dist\licenses\*
+  dist\sweet-core-server.exe, dist\sweet-core-broker.exe, dist\core-mode.txt
+
+  With -Wai the installer is out\SweetIME-Setup-WAI.exe and core-mode.txt
+  selects the broker + AppContainer core. Without it, the installer is
+  out\SweetIME-Setup.exe and core-mode.txt selects the medium-IL core.
 
   The zenz neural model is NOT bundled (it is CC BY-SA 4.0); users fetch
   it themselves with get-zenz.ps1.
 #>
 param(
+    [switch]$Wai,
     [string]$MozcData = "$PSScriptRoot\..\third_party\mozc-data\src\data\dictionary_oss",
     [string]$Dictionary = '',
     [string]$CargoConfig = ''
@@ -41,7 +47,7 @@ try {
         }
     }
 
-    $x64Packages = @('-p', 'sweet-tsf', '-p', 'sweet-tsf-shim', '-p', 'sweet-zenz', '-p', 'sweet-settings', '-p', 'sweet-server', '-p', 'sweet-installer', '-p', 'sweet-core-server')
+    $x64Packages = @('-p', 'sweet-tsf', '-p', 'sweet-tsf-shim', '-p', 'sweet-zenz', '-p', 'sweet-settings', '-p', 'sweet-server', '-p', 'sweet-installer', '-p', 'sweet-core-server', '-p', 'sweet-core-broker')
     if (-not $dictSource) {
         $x64Packages += @('-p', 'sweet-dictc')
     }
@@ -75,6 +81,7 @@ try {
     Copy-Item target\release\sweet-settings.exe "$dist\"
     Copy-Item target\release\sweet-server.exe "$dist\"
     Copy-Item target\release\sweet-core-server.exe "$dist\"
+    Copy-Item target\release\sweet-core-broker.exe "$dist\"
     Copy-Item scripts\get-zenz.ps1 "$dist\"
 
     if ($dictSource) {
@@ -94,13 +101,18 @@ try {
     Get-ChildItem -Recurse $dist | Where-Object { -not $_.PSIsContainer } |
         Format-Table FullName, Length -AutoSize
 
+    # core-mode.txt selects the WAI-free medium-IL core or the WAI broker.
+    $coreMode = if ($Wai) { 'wai' } else { 'remote' }
+    [IO.File]::WriteAllText("$dist\core-mode.txt", "$coreMode`n")
+    $setupName = if ($Wai) { 'SweetIME-Setup-WAI.exe' } else { 'SweetIME-Setup.exe' }
+
     # Single-file graphical installer.
     New-Item -ItemType Directory -Force out | Out-Null
-    & target\release\sweet-setup.exe --bundle $dist out\SweetIME-Setup.exe | Out-Host
+    & target\release\sweet-setup.exe --bundle $dist "out\$setupName" | Out-Host
     if ($LASTEXITCODE) { throw 'installer bundle failed' }
-    & out\SweetIME-Setup.exe --verify | Out-Null
+    & "out\$setupName" --verify | Out-Null
     if ($LASTEXITCODE) { throw 'installer verification failed' }
-    Write-Host "Installer: $root\out\SweetIME-Setup.exe"
+    Write-Host "Installer: $root\out\$setupName"
 } finally {
     if ($stagedDict -and (Test-Path -LiteralPath $stagedDict)) {
         Remove-Item -LiteralPath $stagedDict -Force -ErrorAction SilentlyContinue

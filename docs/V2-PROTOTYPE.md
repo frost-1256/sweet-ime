@@ -3,37 +3,79 @@
 This branch is a prototype of the v2.0.0 security architecture. It is not a
 release and is not wired into the default install.
 
+There are two builds:
+
+| Build | Core | Command |
+|---|---|---|
+| WAI-free | medium-IL `sweet-core-server.exe` | `scripts\build.ps1` → `out\SweetIME-Setup.exe` |
+| WAI | medium-IL `sweet-core-broker.exe` + AppContainer `sweet-core-server.exe --stdio` | `scripts\build.ps1 -Wai` → `out\SweetIME-Setup-WAI.exe` |
+
+Both installers ship both server binaries; `core-mode.txt` (or
+`SWEET_IME_CORE=remote|wai`) selects the mode.
+
 ## What is here
 
 | Crate | Role |
 |---|---|
 | `crates/core-ipc` | Per-user local transport, request/response protocol, DACLs, token, server-image checks |
-| `crates/core-server` | `sweet-core-server.exe`: owns the dictionary, user data and zenz |
-| `crates/core-client` | `RemoteConverter`, used by the TSF when remote mode is on |
+| `crates/core-server` | `sweet-core-server.exe`: owns the dictionary, user data and zenz; `--stdio` runs it in an AppContainer |
+| `crates/core-broker` | WAI version: medium-IL broker that owns the pipe and forwards framed requests to the AppContainer core |
+| `crates/core-client` | `RemoteConverter`, used by the TSF when remote/WAI mode is on |
 | `crates/engine` | `ConverterApi` trait, history encryption, trusted-input sidecars |
 
 The TSF still owns the composition UI. Every dictionary/zenz call goes to the
-core server when remote mode is enabled; the host application no longer parses
+core when remote mode is enabled; the host application no longer parses
 external inputs.
 
 ## How to run the prototype
 
+WAI-free:
+
 ```powershell
 cargo build -p sweet-core-server
-# Start the core next to the TSF core and point the TSF at it:
 $env:SWEET_IME_CORE = "remote"
 $env:SWEET_IME_CORE_SERVER = "C:\path\to\sweet-core-server.exe"
 ```
 
-`SWEET_IME_CORE=remote` makes `crates/tsf` use `RemoteConverter`. The default is
-still the in-process converter, so an existing install keeps working. The
-installer build (`scripts/build.ps1`) stages `sweet-core-server.exe` in `dist\`;
-the TSF finds it next to the core DLL or in the install root.
+WAI:
 
-The core server writes `%LOCALAPPDATA%\SweetIME\core-endpoint.json` (mode 0600
-on Unix) and a `core.lock` file that keeps one server per user. On Windows the
-pipe name is derived from the user SID, so an AppContainer TSF can find it
-without reading the medium-IL endpoint file.
+```powershell
+cargo build -p sweet-core-broker -p sweet-core-server
+$env:SWEET_IME_CORE = "wai"
+$env:SWEET_IME_CORE_SERVER = "C:\path\to\sweet-core-broker.exe"
+# Development only: the broker normally finds the core next to itself.
+$env:SWEET_IME_CORE_BINARY = "C:\ProgramData\SweetIME\sweet-core-server.exe"
+```
+
+The default is still the in-process converter when neither the environment
+variable nor `core-mode.txt` is present, so an existing install keeps working.
+The installer build (`scripts/build.ps1`) stages `sweet-core-server.exe`,
+`sweet-core-broker.exe` and `core-mode.txt` in `dist\`; the TSF finds them next
+to the core DLL or in the install root.
+
+## WAI mode
+
+The broker starts `sweet-core-server.exe --stdio` with
+`PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` for the `SweetIME.Core`
+AppContainer profile. It grants that package SID read/write access to
+`%APPDATA%\SweetIME` and `%LOCALAPPDATA%\SweetIME`, passes those real paths to
+the core, and keeps the child in a kill-on-close job object. Dictionary files
+in Program Files stay read-only and are not ACL-modified.
+
+The core sees only:
+- the dictionary (read-only, Program Files),
+- the user data/config directories it was granted,
+- the inherited stdin/stdout pipes.
+
+It has no named pipe, no network, and no UI. The broker never parses
+dictionary/model data; it only forwards frames.
+
+A WAI-hosted TSF cannot spawn a medium-IL broker (an AppContainer can only
+create AppContainer children). Start `sweet-core-broker.exe` at login with a
+medium-IL startup task or Run key. Desktop apps can still spawn it on demand.
+When the core is unavailable inside an AppContainer, the TSF stays read-only
+(no conversion) instead of falling back to a per-app in-process core in the
+virtualized AppData store.
 
 ## Transport security
 
@@ -45,13 +87,15 @@ without reading the medium-IL endpoint file.
 - Windows: the client asks the OS for the pipe server PID and compares the
   process image with the expected server path.
 - Requests are one connection each, length-prefixed JSON, at most 1 MiB.
-- The server holds an exclusive lock file; a second server exits.
+- The server/broker holds an exclusive lock file; a second one exits.
 - The endpoint file contains the token and server path. On Windows the token is
   a SHA-256 of `SweetIME.Core` + the user SID; on Unix it is 128 random bits.
 
-Windows named-pipe I/O is blocking; the 5 second budget is enforced by the
-nonblocking loops on Unix. The DACL and the one-user lock are the current
-boundary. A follow-up should use overlapped I/O and a hard timeout on Windows.
+The transport is still blocking on both platforms: `CALL_TIMEOUT` is only
+checked when a read or write returns `WouldBlock`, which the current streams do
+not. A peer that connects and stalls can hold the server or broker until the
+connection closes. A follow-up should switch to nonblocking or overlapped I/O
+with a hard timeout. The DACL and the one-user lock are the current boundary.
 
 ## History encryption
 
@@ -81,19 +125,15 @@ sidecar requirement is for user-writable external inputs.
 
 - Full `appSilo` packaging of Sweet IME is not applicable: the TSF IME is an
   in-proc COM DLL loaded into other apps. WAI isolates packaged apps, not a DLL.
-- This prototype makes the **core** reachable from a WAI / AppContainer host:
-  the pipe DACL includes `ALL APPLICATION PACKAGES` and the low-integrity
-  label, and the TSF can compute the pipe name from the user SID.
-- A WAI-hosted TSF cannot spawn a medium-IL server (an AppContainer can only
-  create AppContainer children). Install/start `sweet-core-server --serve` at
-  login with a medium-IL startup task or Run key. Desktop apps can still spawn
-  it on demand. When the core is unavailable inside an AppContainer, the TSF
-  stays read-only (no conversion) instead of falling back to a per-app
-  in-process core in the virtualized AppData store.
+- The WAI build uses the AppContainer isolation primitive that WAI is built on,
+  not an MSIX `appSilo` package. The broker remains medium-IL by design so it
+  can own the pipe that a medium-IL TSF can reach.
+- A WAI-hosted TSF connects to the broker through the AppContainer-compatible
+  pipe; the parser (core) is isolated in an AppContainer.
 - Third-party IMEs must be Authenticode-signed to run in Windows apps; the
   existing M-1 finding is a prerequisite for testing this in a WAI host.
-- Phase 2 (per-app AppContainer core with inherited stdio, or a medium-IL
-  broker) is not implemented.
+- Full MSIX `appSilo` packaging for the settings/companion app is not part of
+  this prototype.
 
 ## Tests
 
@@ -104,17 +144,19 @@ cargo run -p sweet-core-client --example smoke   # needs SWEET_IME_DICT/data/sys
 ```
 
 The engine tests cover the DPAPI round trip on Windows; the IPC test covers the
-per-user transport and the server-image check.
+per-user transport and the server-image check. Both modes were exercised with
+the smoke example: conversion and learning work through the medium-IL core and
+through the broker + AppContainer core.
 
 ## Known limitations
 
-- Remote mode is opt-in and only wired into the Windows TSF. fcitx5, macOS and
-  Android still use the in-process converter.
+- Remote/WAI mode is wired into the Windows TSF only. fcitx5, macOS and Android
+  still use the in-process converter.
 - The wire protocol has no cancellation token; live conversion over IPC runs to
   completion.
 - One connection per request; no persistent multiplexed pipe.
-- The settings UI does not yet show or manage sidecars.
-- The server is not installed as a login task by the installer; that is the next
-  step for WAI hosts.
+- The settings UI does not yet show or manage sidecars or the core mode.
+- The installer does not yet register the broker as a login task; that is the
+  next step for WAI hosts.
 - Existing external dictionaries and models without sidecars must be re-imported
   for a release build.
