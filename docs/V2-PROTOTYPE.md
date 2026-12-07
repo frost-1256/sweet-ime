@@ -65,6 +65,8 @@ administrator-rights copy of the parser.
 
 - If the core is not running yet (first keypress after sign-in), a medium-IL
   host starts it and waits up to five seconds.
+- Only one core runs per user. A duplicate start exits before loading the
+  dictionary or the model; the existing core answers instead.
 - An elevated host does not start the core itself. It waits for the login core
   and otherwise falls back to the in-process converter.
 - `sweet-core-server --shutdown` asks the running core to exit and waits for

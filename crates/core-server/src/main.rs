@@ -53,24 +53,44 @@ fn main() {
         std::process::exit(shutdown_running());
     }
 
+    if stdio {
+        log_start("stdio");
+        serve_stdio(&load_or_exit(dict));
+        return;
+    }
+    // Take the per-user lock before loading the dictionary and model: a
+    // duplicate start (login task and a TSF racing) must fail cheaply.
+    let server = match Server::bind() {
+        Ok(server) => server,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return,
+        Err(error) => {
+            log(&format!(
+                "cannot bind: {:?} (os error {:?})",
+                error.kind(),
+                error.raw_os_error()
+            ));
+            std::process::exit(1);
+        }
+    };
+    log_start("pipe");
+    serve_pipe(server, &load_or_exit(dict));
+}
+
+fn log_start(mode: &str) {
     log(&format!(
-        "start version={} pid={} mode={}",
+        "start version={} pid={} mode={mode}",
         env!("CARGO_PKG_VERSION"),
-        std::process::id(),
-        if stdio { "stdio" } else { "pipe" }
+        std::process::id()
     ));
-    let converter = match load_converter(dict) {
+}
+
+fn load_or_exit(dict: Option<PathBuf>) -> Arc<Converter> {
+    match load_converter(dict) {
         Ok(converter) => Arc::new(converter),
         Err(error) => {
             log(&format!("error: {error}"));
             std::process::exit(1);
         }
-    };
-
-    if stdio {
-        serve_stdio(&converter);
-    } else {
-        serve_pipe(&converter);
     }
 }
 
@@ -120,31 +140,25 @@ fn log(message: &str) {
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > 512 * 1024) {
         let _ = std::fs::remove_file(&path);
     }
-    if let Ok(mut file) = std::fs::OpenOptions::new()
+    let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(path)
-    {
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let _ = writeln!(file, "{secs} {message}");
+        .open(&path)
+    else {
+        return;
+    };
+    // Windows PowerShell 5.1 reads BOM-less UTF-8 as ANSI, which turns the
+    // localized Windows error text into mojibake.
+    if file.metadata().is_ok_and(|m| m.len() == 0) {
+        let _ = file.write_all(&[0xef, 0xbb, 0xbf]);
     }
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let _ = writeln!(file, "{secs} {message}");
 }
 
-fn serve_pipe(converter: &Arc<Converter>) {
-    let server = match Server::bind() {
-        Ok(server) => server,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            log("another core server is already running");
-            return;
-        }
-        Err(error) => {
-            log(&format!("cannot bind: {error}"));
-            std::process::exit(1);
-        }
-    };
-
+fn serve_pipe(server: Server, converter: &Arc<Converter>) {
     loop {
         let mut connection = match server.accept() {
             Ok(connection) => connection,

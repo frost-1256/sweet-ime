@@ -189,6 +189,13 @@ fn remove_endpoint_at(dir: &Path, token: &str) {
     }
 }
 
+/// A second server loses the lock file. Windows reports this as
+/// `ERROR_SHARING_VIOLATION` or `ERROR_LOCK_VIOLATION`, not `WouldBlock`.
+fn lock_conflict(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::WouldBlock
+        || (cfg!(windows) && matches!(error.raw_os_error(), Some(32) | Some(33)))
+}
+
 /// A server-side listener. Only one exists per user thanks to the lock file.
 pub struct Server {
     dir: PathBuf,
@@ -230,7 +237,7 @@ impl Server {
             .open(dir.join(LOCK_FILE))?;
         match fs2::FileExt::try_lock_exclusive(&lock) {
             Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            Err(e) if lock_conflict(&e) => {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     "another core server is running",
@@ -676,5 +683,17 @@ mod tests {
         let wai = pipe_sddl(sid, true);
         assert!(wai.contains("(A;;GA;;;AC)"));
         assert!(wai.contains("S:(ML;;NW;;;LW)"));
+    }
+
+    #[test]
+    fn lock_conflicts_mean_another_server_is_running() {
+        assert!(lock_conflict(&io::Error::from(io::ErrorKind::WouldBlock)));
+        assert!(!lock_conflict(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+        if cfg!(windows) {
+            assert!(lock_conflict(&io::Error::from_raw_os_error(32)));
+            assert!(lock_conflict(&io::Error::from_raw_os_error(33)));
+        }
     }
 }
