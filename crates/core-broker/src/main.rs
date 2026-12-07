@@ -67,7 +67,7 @@ mod win {
     const DELETE: u32 = 0x0001_0000;
 
     pub fn run() -> io::Result<()> {
-        let server = match Server::bind() {
+        let server = match Server::bind_for_app_container() {
             Ok(server) => server,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
             Err(error) => return Err(error),

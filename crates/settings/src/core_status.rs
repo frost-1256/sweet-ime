@@ -1,0 +1,166 @@
+//! Status of the out-of-process conversion core.
+//!
+//! The probe runs on its own thread: a stalled core must not freeze the
+//! settings window.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use sweet_core_ipc::{Client, Endpoint, Request, Response};
+use sweet_ui::card;
+use sweet_ui::eframe::egui::{self, RichText};
+
+/// How often the card asks whether the core answers.
+const PROBE_INTERVAL: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Remote,
+    Wai,
+}
+
+#[derive(Clone)]
+struct Status {
+    version: String,
+    reranker: bool,
+}
+
+#[derive(Default)]
+pub struct CoreStatus {
+    checked_at: Option<Instant>,
+    probing: Arc<AtomicBool>,
+    status: Arc<Mutex<Option<Status>>>,
+}
+
+impl CoreStatus {
+    pub fn show(&mut self, ui: &mut egui::Ui) {
+        let Some((mode, path)) = environment() else {
+            return;
+        };
+        self.refresh(&path, ui.ctx());
+        let status = self
+            .status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        card(ui, "変換コア", description(mode), |ui| match &status {
+            Some(status) => {
+                ui.label(format!("実行中です (バージョン {})。", status.version));
+                if status.reranker {
+                    ui.label("AI 変換も有効です。");
+                }
+            }
+            None => {
+                ui.label("停止しています。入力時に自動で起動します。");
+                if mode == Mode::Wai {
+                    ui.label("WAI 版はログイン時に broker が起動します。");
+                }
+            }
+        });
+        if status.is_none()
+            && let Some(log) = core_log()
+        {
+            ui.label(
+                RichText::new(format!(
+                    "起動しないときは {} を確認してください。",
+                    log.display()
+                ))
+                .small()
+                .weak(),
+            );
+        }
+    }
+
+    fn refresh(&mut self, path: &Path, ctx: &egui::Context) {
+        let now = Instant::now();
+        if self.probing.load(Ordering::Relaxed) {
+            ctx.request_repaint_after(Duration::from_millis(250));
+            return;
+        }
+        if let Some(at) = self.checked_at {
+            let elapsed = now.duration_since(at);
+            if elapsed < PROBE_INTERVAL {
+                ctx.request_repaint_after(PROBE_INTERVAL.saturating_sub(elapsed));
+                return;
+            }
+        }
+        self.checked_at = Some(now);
+        self.probing.store(true, Ordering::Relaxed);
+        let status = Arc::clone(&self.status);
+        let probing = Arc::clone(&self.probing);
+        let path = path.to_path_buf();
+        let thread_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let found = probe(&path);
+            *status.lock().unwrap_or_else(|e| e.into_inner()) = found;
+            probing.store(false, Ordering::Relaxed);
+            thread_ctx.request_repaint();
+        });
+        ctx.request_repaint_after(PROBE_INTERVAL);
+    }
+}
+
+fn description(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Remote => {
+            "IME の辞書と AI モデルを別のプロセスで動かします。ログイン時に起動し、更新後は自動で入れ替わります。"
+        }
+        Mode::Wai => "WAI 版: broker が AppContainer のコアを起動します。",
+    }
+}
+
+/// The mode from `core-mode.txt` (or the development override) and the
+/// matching executable next to the settings app or in the install root.
+fn environment() -> Option<(Mode, PathBuf)> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let mut files = vec![dir.join("core-mode.txt")];
+    if let Some(root) = dir.parent() {
+        files.push(root.join("core-mode.txt"));
+    }
+    let text = std::env::var("SWEET_IME_CORE").ok().or_else(|| {
+        files
+            .into_iter()
+            .find_map(|path| std::fs::read_to_string(path).ok())
+    })?;
+    let mode = if text.trim().eq_ignore_ascii_case("wai") {
+        Mode::Wai
+    } else if text.trim().eq_ignore_ascii_case("remote") {
+        Mode::Remote
+    } else {
+        return None;
+    };
+    let name = if mode == Mode::Wai {
+        "sweet-core-broker.exe"
+    } else {
+        "sweet-core-server.exe"
+    };
+    let mut candidates = vec![dir.join(name)];
+    if let Some(root) = dir.parent() {
+        candidates.push(root.join(name));
+    }
+    let path = candidates.into_iter().find(|path| path.is_file())?;
+    Some((mode, path))
+}
+
+fn probe(path: &Path) -> Option<Status> {
+    let token = sweet_core_ipc::default_token()?;
+    let endpoint = Endpoint {
+        token,
+        server: path.to_path_buf(),
+    };
+    let mut client = Client::connect(&endpoint).ok()?;
+    match client.call(&Request::Hello).ok()? {
+        Response::Status { reranker, version } => Some(Status { version, reranker }),
+        _ => None,
+    }
+}
+
+fn core_log() -> Option<PathBuf> {
+    sweet_engine::paths::data_dir()
+        .map(|dir| dir.join("core-server.log"))
+        .filter(|path| path.exists())
+}

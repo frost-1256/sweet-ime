@@ -7,14 +7,20 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use sweet_core_ipc::{Request, Response, Server, read_json, write_json};
+use sweet_core_ipc::{
+    Client, Endpoint, Request, Response, Server, default_token, read_endpoint, read_json,
+    write_json,
+};
 use sweet_engine::{Converter, ConverterApi, Dictionary, Options, paths};
 
 fn main() {
     let mut stdio = false;
+    let mut shutdown = false;
     let mut dict = None;
     let mut data_dir = None;
     let mut config_dir = None;
@@ -26,12 +32,13 @@ fn main() {
                 return;
             }
             "--stdio" => stdio = true,
+            "--shutdown" => shutdown = true,
             "--dict" => dict = args.next().map(PathBuf::from),
             "--data-dir" => data_dir = args.next().map(PathBuf::from),
             "--config-dir" => config_dir = args.next().map(PathBuf::from),
             "--serve" => {}
             other => {
-                eprintln!("sweet-core-server: unknown argument {other}");
+                log(&format!("unknown argument {other}"));
                 std::process::exit(2);
             }
         }
@@ -42,11 +49,20 @@ fn main() {
     if let Some(path) = data_dir {
         paths::set_data_dir_override(path);
     }
+    if shutdown {
+        std::process::exit(shutdown_running());
+    }
 
+    log(&format!(
+        "start version={} pid={} mode={}",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id(),
+        if stdio { "stdio" } else { "pipe" }
+    ));
     let converter = match load_converter(dict) {
         Ok(converter) => Arc::new(converter),
         Err(error) => {
-            eprintln!("sweet-core-server: {error}");
+            log(&format!("error: {error}"));
             std::process::exit(1);
         }
     };
@@ -58,12 +74,73 @@ fn main() {
     }
 }
 
+/// Asks the running server to exit and waits for its pipe to disappear.
+/// Installers use this before replacing files, so the new core takes over
+/// without waiting for sign-out.
+fn shutdown_running() -> i32 {
+    let endpoint = read_endpoint().or_else(|_| {
+        let token =
+            default_token().ok_or_else(|| std::io::Error::other("no core endpoint found"))?;
+        Ok::<Endpoint, std::io::Error>(Endpoint {
+            token,
+            server: std::env::current_exe()?,
+        })
+    });
+    let Ok(endpoint) = endpoint else {
+        log("shutdown: no endpoint");
+        return 0;
+    };
+    let Ok(mut client) = Client::connect(&endpoint) else {
+        log("shutdown: not running");
+        return 0;
+    };
+    let _ = client.call(&Request::Shutdown);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if Client::connect(&endpoint).is_err() {
+            log("shutdown: stopped");
+            return 0;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    log("shutdown: still running");
+    1
+}
+
+/// The release build has no console, so startup failures go to the user data
+/// folder where the settings app can point at them.
+fn log(message: &str) {
+    #[cfg(debug_assertions)]
+    eprintln!("sweet-core-server: {message}");
+    let Some(dir) = paths::data_dir() else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("core-server.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 512 * 1024) {
+        let _ = std::fs::remove_file(&path);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let _ = writeln!(file, "{secs} {message}");
+    }
+}
+
 fn serve_pipe(converter: &Arc<Converter>) {
     let server = match Server::bind() {
         Ok(server) => server,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            log("another core server is already running");
+            return;
+        }
         Err(error) => {
-            eprintln!("sweet-core-server: cannot bind: {error}");
+            log(&format!("cannot bind: {error}"));
             std::process::exit(1);
         }
     };
@@ -80,6 +157,7 @@ fn serve_pipe(converter: &Arc<Converter>) {
         let response = handle_guarded(converter, request);
         let _ = connection.respond(&response);
         if shutdown {
+            log("shutdown by client");
             break;
         }
     }
@@ -93,11 +171,15 @@ fn serve_stdio(converter: &Arc<Converter>) {
     loop {
         let request: Request = match read_json(&mut input) {
             Ok(request) => request,
-            Err(_) => return,
+            Err(_) => {
+                log("stdio closed");
+                return;
+            }
         };
         let shutdown = matches!(request, Request::Shutdown);
         let response = handle_guarded(converter, request);
         if write_json(&mut output, &response).is_err() || shutdown {
+            log("stdio shutdown");
             return;
         }
     }

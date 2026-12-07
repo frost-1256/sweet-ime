@@ -21,6 +21,10 @@ pub struct RemoteConverter {
     available: AtomicBool,
 }
 
+/// The protocol version the client and server share. An installed update can
+/// leave the previous core running, so the client replaces it on first use.
+const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 impl RemoteConverter {
     pub fn new() -> Self {
         Self::with_server_path(server_path())
@@ -35,14 +39,43 @@ impl RemoteConverter {
             reranker: AtomicBool::new(false),
             available: AtomicBool::new(false),
         };
-        match converter.request(&Request::Hello) {
-            Some(Response::Status { reranker, .. }) => {
-                converter.reranker.store(reranker, Ordering::Relaxed);
-                converter.available.store(true, Ordering::Relaxed);
-            }
-            _ => {}
-        }
+        converter.initialize();
         converter
+    }
+
+    fn initialize(&self) {
+        let Some(Response::Status { reranker, version }) = self.request(&Request::Hello) else {
+            return;
+        };
+        if version != CORE_VERSION && !is_app_container() && !is_elevated() {
+            // The DLLs were updated while the old core kept running. Stop it
+            // and start the matching one; a WAI host cannot spawn the broker,
+            // and an elevated host must not start an administrator-rights core.
+            self.restart_stale_core();
+            if let Some(Response::Status { reranker, .. }) = self.request(&Request::Hello) {
+                self.reranker.store(reranker, Ordering::Relaxed);
+                self.available.store(true, Ordering::Relaxed);
+            }
+            return;
+        }
+        self.reranker.store(reranker, Ordering::Relaxed);
+        self.available.store(true, Ordering::Relaxed);
+    }
+
+    fn restart_stale_core(&self) {
+        let _ = self.request(&Request::Shutdown);
+        if let Some(endpoint) = self.current_endpoint() {
+            // The installer waits for the same pipe; wait here too so the
+            // replacement can take the lock and pipe name.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if Client::connect(&endpoint).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+        *self.endpoint.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub fn is_available(&self) -> bool {
@@ -71,27 +104,35 @@ impl RemoteConverter {
         let mut endpoint = self.endpoint.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(current) = endpoint.as_ref()
             && let Ok(mut client) = Client::connect(current)
+            && let Ok(response) = client.call(request)
         {
-            return client.call(request).ok();
+            self.available.store(true, Ordering::Relaxed);
+            return Some(response);
         }
         *endpoint = self.current_endpoint();
         if let Some(current) = endpoint.as_ref()
             && let Ok(mut client) = Client::connect(current)
+            && let Ok(response) = client.call(request)
         {
             self.available.store(true, Ordering::Relaxed);
-            return client.call(request).ok();
+            return Some(response);
         }
-        if is_app_container() || !spawn_server(&self.server_path) {
+        self.available.store(false, Ordering::Relaxed);
+        // Starting the core from an elevated host would give the dictionary
+        // parser administrator rights. The login task starts it at medium IL;
+        // an elevated app waits for that core instead of spawning its own.
+        if is_app_container() || is_elevated() || !spawn_server(&self.server_path) {
             return None;
         }
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             if let Ok(found) = sweet_core_ipc::read_endpoint()
                 && let Ok(mut client) = Client::connect(&found)
+                && let Ok(response) = client.call(request)
             {
                 *endpoint = Some(found);
                 self.available.store(true, Ordering::Relaxed);
-                return client.call(request).ok();
+                return Some(response);
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -380,5 +421,40 @@ pub fn is_app_container() -> bool {
 
 #[cfg(not(windows))]
 pub fn is_app_container() -> bool {
+    false
+}
+
+/// Whether this process runs with an elevated administrator token. An
+/// elevated host must not start the core itself; it waits for the medium-IL
+/// core started at sign-in.
+#[cfg(windows)]
+pub fn is_elevated() -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return false;
+    }
+    let mut elevation: TOKEN_ELEVATION = unsafe { std::mem::zeroed() };
+    let mut size = 0u32;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut size,
+        )
+    };
+    unsafe { CloseHandle(token) };
+    ok != 0 && elevation.TokenIsElevated != 0
+}
+
+#[cfg(not(windows))]
+pub fn is_elevated() -> bool {
     false
 }

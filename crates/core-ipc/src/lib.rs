@@ -206,7 +206,20 @@ impl Server {
         Self::bind_in(dir)
     }
 
+    /// The WAI broker version: also lets AppContainer hosts connect.
+    pub fn bind_for_app_container() -> io::Result<Self> {
+        let path = endpoint_path()?;
+        let dir = path
+            .parent()
+            .ok_or_else(|| io::Error::other("no endpoint directory"))?;
+        Self::bind_in_mode(dir, true)
+    }
+
     pub fn bind_in(dir: &Path) -> io::Result<Self> {
+        Self::bind_in_mode(dir, false)
+    }
+
+    fn bind_in_mode(dir: &Path, app_container: bool) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
 
         let lock = std::fs::OpenOptions::new()
@@ -236,8 +249,10 @@ impl Server {
         #[cfg(windows)]
         {
             use interprocess::os::windows::local_socket::ListenerOptionsExt;
-            options = options.security_descriptor(pipe_security_descriptor()?);
+            options = options.security_descriptor(pipe_security_descriptor(app_container)?);
         }
+        #[cfg(not(windows))]
+        let _ = app_container;
         let listener = options.create_sync()?;
 
         let server = std::env::current_exe()?;
@@ -598,14 +613,27 @@ pub fn default_token() -> Option<String> {
 }
 
 #[cfg(windows)]
-fn pipe_security_descriptor()
--> io::Result<interprocess::os::windows::security_descriptor::SecurityDescriptor> {
+fn pipe_security_descriptor(
+    app_container: bool,
+) -> io::Result<interprocess::os::windows::security_descriptor::SecurityDescriptor> {
     let sid = current_user_sid()?;
-    let sddl = format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{sid})(A;;GA;;;AC)S:(ML;;NW;;;LW)");
+    let sddl = pipe_sddl(&sid, app_container);
     let wide = widestring::U16CString::from_str(&sddl)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     interprocess::os::windows::security_descriptor::SecurityDescriptor::deserialize(&wide)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+}
+
+#[cfg(windows)]
+fn pipe_sddl(sid: &str, app_container: bool) -> String {
+    let mut sddl = format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{sid})");
+    if app_container {
+        // WAI / UWP hosts run in an AppContainer; the WAI-free core does not
+        // grant this, so a sandboxed process cannot reach it. The low label
+        // lets sandboxed hosts write to the pipe.
+        sddl.push_str("(A;;GA;;;AC)S:(ML;;NW;;;LW)");
+    }
+    sddl
 }
 
 #[cfg(test)]
@@ -635,5 +663,18 @@ mod tests {
         assert!(matches!(client.call(&Request::Status), Ok(Response::Ok)));
         handle.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wai_free_pipe_does_not_grant_app_containers() {
+        let sid = "S-1-5-21-1";
+        let desktop = pipe_sddl(sid, false);
+        assert!(desktop.contains(sid));
+        assert!(!desktop.contains(";;;AC)"));
+        assert!(!desktop.contains("ML;;NW"));
+        let wai = pipe_sddl(sid, true);
+        assert!(wai.contains("(A;;GA;;;AC)"));
+        assert!(wai.contains("S:(ML;;NW;;;LW)"));
     }
 }

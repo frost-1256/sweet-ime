@@ -8,6 +8,8 @@
 
 mod appearance;
 mod apps_page;
+#[cfg(windows)]
+mod core_status;
 mod dict_page;
 #[cfg(not(target_os = "macos"))]
 mod fcitx_theme;
@@ -262,6 +264,8 @@ struct App {
     reports: reports_page::ReportsSection,
     updater: update::Updater,
     server_autostart: server_autostart::ServerAutostart,
+    #[cfg(windows)]
+    core_status: core_status::CoreStatus,
     /// The sidebar shows only icons.
     compact_nav: bool,
     wheel: wheel::WheelEase,
@@ -368,6 +372,8 @@ impl App {
             reports: reports_page::ReportsSection::new(),
             updater,
             server_autostart: Default::default(),
+            #[cfg(windows)]
+            core_status: Default::default(),
             compact_nav: sidebar::load_compact(),
             wheel: wheel::WheelEase::default(),
             #[cfg(not(any(windows, target_os = "macos")))]
@@ -1357,6 +1363,8 @@ impl App {
             },
         );
         self.server_autostart.show(ui);
+        #[cfg(windows)]
+        self.core_status.show(ui);
         if update_ui::section(ui, &mut self.updater, &mut self.opts.update_check) {
             self.save();
         }

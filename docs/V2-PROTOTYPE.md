@@ -11,7 +11,10 @@ There are two builds:
 | WAI | medium-IL `sweet-core-broker.exe` + AppContainer `sweet-core-server.exe --stdio` | `scripts\build.ps1 -Wai` → `out\SweetIME-Setup-WAI.exe` |
 
 Both installers ship both server binaries; `core-mode.txt` (or
-`SWEET_IME_CORE=remote|wai`) selects the mode.
+`SWEET_IME_CORE=remote|wai`) selects the mode. The installer registers the
+selected core (WAI-free server or WAI broker) to start at sign-in, stops the
+running core before an upgrade or uninstall, and removes the sign-in entry on
+uninstall.
 
 ## What is here
 
@@ -53,6 +56,27 @@ The installer build (`scripts/build.ps1`) stages `sweet-core-server.exe`,
 `sweet-core-broker.exe` and `core-mode.txt` in `dist\`; the TSF finds them next
 to the core DLL or in the install root.
 
+## WAI-free lifecycle
+
+The WAI-free installer writes `HKLM\...\Run\SweetIMECore` to start
+`sweet-core-server.exe --serve` at sign-in. The process runs as the signed-in
+user at medium IL; elevated apps connect to that core instead of starting an
+administrator-rights copy of the parser.
+
+- If the core is not running yet (first keypress after sign-in), a medium-IL
+  host starts it and waits up to five seconds.
+- An elevated host does not start the core itself. It waits for the login core
+  and otherwise falls back to the in-process converter.
+- `sweet-core-server --shutdown` asks the running core to exit and waits for
+  its pipe. The installer uses it before replacing or removing files.
+- On first use after an update, the client compares the `Hello` version with
+  its own. A stale core is stopped and replaced, so the new dictionary and
+  engine take effect without signing out.
+- The settings app shows the core version and whether it is running, and points
+  at `%LOCALAPPDATA%\SweetIME\core-server.log` when it is not.
+- After a crash or a manual shutdown, the next request reconnects and starts a
+  new core.
+
 ## WAI mode
 
 The broker starts `sweet-core-server.exe --stdio` with
@@ -79,9 +103,10 @@ virtualized AppData store.
 
 ## Transport security
 
-- Windows: named pipe. The DACL grants the current user, SYSTEM,
-  Administrators and `ALL APPLICATION PACKAGES`, with a low-integrity label.
-  This is the Mozc-style ACL that lets a WAI / UWP / AppContainer host connect.
+- Windows: named pipe. The WAI-free server's DACL grants the current user,
+  SYSTEM and Administrators at the default integrity level. The WAI broker
+  also grants `ALL APPLICATION PACKAGES` with a low-integrity label, which lets
+  a WAI / UWP / AppContainer host connect.
 - Unix: local socket. The server checks the peer effective UID with
   `SO_PEERCRED`; Linux also compares `/proc/<pid>/exe` with the expected server.
 - Windows: the client asks the OS for the pipe server PID and compares the
@@ -141,22 +166,29 @@ sidecar requirement is for user-writable external inputs.
 cargo test -p sweet-core-ipc
 cargo test -p sweet-engine --lib -- --test-threads=1
 cargo run -p sweet-core-client --example smoke   # needs SWEET_IME_DICT/data/system.dict
+sweet-core-server.exe --shutdown                 # stop the per-user core
 ```
 
 The engine tests cover the DPAPI round trip on Windows; the IPC test covers the
 per-user transport and the server-image check. Both modes were exercised with
 the smoke example: conversion and learning work through the medium-IL core and
-through the broker + AppContainer core.
+through the broker + AppContainer core. `--shutdown`, the sign-in command
+selection and the WAI-free pipe DACL were also checked manually.
 
 ## Known limitations
 
 - Remote/WAI mode is wired into the Windows TSF only. fcitx5, macOS and Android
   still use the in-process converter.
+- A non-elevated desktop app still falls back to the in-process converter if
+  the core cannot be started (for example, a broken installation). The
+  settings app shows that the core is stopped.
+- The uninstaller stops the core of the user running it; another user still
+  signed in keeps their own core until sign-out.
 - The wire protocol has no cancellation token; live conversion over IPC runs to
   completion.
 - One connection per request; no persistent multiplexed pipe.
-- The settings UI does not yet show or manage sidecars or the core mode.
-- The installer does not yet register the broker as a login task; that is the
-  next step for WAI hosts.
+- The settings UI still does not manage trusted-input sidecars.
+- WAI-host testing still needs an Authenticode signature (M-1); the broker
+  sign-in entry is now registered by the WAI installer.
 - Existing external dictionaries and models without sidecars must be re-imported
   for a release build.
