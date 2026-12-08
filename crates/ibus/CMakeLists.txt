@@ -32,6 +32,7 @@ add_custom_target(sweet_ibus_rust
     COMMAND ${CMAKE_COMMAND} -E env
         "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}"
         "SWEET_IME_DATADIR=${SWEET_DATADIR}"
+        "SWEET_IME_BINDIR=${CMAKE_INSTALL_FULL_BINDIR}"
         cargo build --release --locked -p sweet-fcitx5
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     BYPRODUCTS "${SWEET_RUST_LIB}"

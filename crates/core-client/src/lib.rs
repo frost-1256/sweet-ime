@@ -18,6 +18,7 @@ use sweet_engine::{Conversion, ConverterApi, Options, Segment};
 pub struct RemoteConverter {
     endpoint: Mutex<Option<Endpoint>>,
     server_path: PathBuf,
+    dict_path: Option<PathBuf>,
     reranker: AtomicBool,
     available: AtomicBool,
 }
@@ -34,9 +35,17 @@ impl RemoteConverter {
     /// The TSF passes the installed server path; it is next to the core DLL,
     /// not next to the host application that loaded the DLL.
     pub fn with_server_path(server_path: PathBuf) -> Self {
+        Self::with_server_and_dict(server_path, None)
+    }
+
+    /// Like [`Self::with_server_path`], also forwarding `--dict <path>` when
+    /// spawning the server (used by macOS and Linux frontends that know the
+    /// exact dictionary path).
+    pub fn with_server_and_dict(server_path: PathBuf, dict_path: Option<PathBuf>) -> Self {
         let converter = Self {
             endpoint: Mutex::new(None),
             server_path,
+            dict_path,
             reranker: AtomicBool::new(false),
             available: AtomicBool::new(false),
         };
@@ -153,7 +162,10 @@ impl RemoteConverter {
         // Starting the core from an elevated host would give the dictionary
         // parser administrator rights. The login task starts it at medium IL;
         // an elevated app waits for that core instead of spawning its own.
-        if is_app_container() || is_elevated() || !spawn_server(&self.server_path) {
+        if is_app_container()
+            || is_elevated()
+            || !spawn_server(&self.server_path, self.dict_path.as_deref())
+        {
             return None;
         }
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -410,12 +422,15 @@ fn server_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(name))
 }
 
-fn spawn_server(path: &Path) -> bool {
+fn spawn_server(path: &Path, dict: Option<&Path>) -> bool {
     if !path.is_file() {
         return false;
     }
     let mut command = std::process::Command::new(path);
     command.arg("--serve");
+    if let Some(dict_path) = dict {
+        command.arg("--dict").arg(dict_path);
+    }
     command.stdin(std::process::Stdio::null());
     command.stdout(std::process::Stdio::null());
     command.stderr(std::process::Stdio::null());
@@ -424,7 +439,20 @@ fn spawn_server(path: &Path) -> bool {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    command.spawn().is_ok()
+    match command.spawn() {
+        Ok(mut child) => {
+            #[cfg(unix)]
+            let _ = std::thread::Builder::new()
+                .name("sweet-core-reap".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+            #[cfg(not(unix))]
+            let _ = &mut child;
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 #[cfg(windows)]

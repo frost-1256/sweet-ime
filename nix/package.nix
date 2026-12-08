@@ -89,7 +89,7 @@ stdenv.mkDerivation (finalAttrs: {
   cmakeFlags = [
     (lib.cmakeFeature "SWEET_DATADIR" "${placeholder "out"}/share/sweet-ime")
     (lib.cmakeFeature "SWEET_SETTINGS" "${placeholder "out"}/bin/sweet-settings")
-    (lib.cmakeFeature "SWEET_EXTRA_CARGO_PACKAGES" "sweet-dictc;sweet-settings;sweet-zenz;sweet-server")
+    (lib.cmakeFeature "SWEET_EXTRA_CARGO_PACKAGES" "sweet-dictc;sweet-settings;sweet-zenz;sweet-server;sweet-core-server")
   ];
 
   # One cargo target directory for the addon (built by CMake) and the tools.
@@ -124,6 +124,7 @@ stdenv.mkDerivation (finalAttrs: {
     "$out/bin/sweet-settings" --write-fcitx-themes "$out/share/fcitx5/themes"
     install -Dm755 "$CARGO_TARGET_DIR/release/sweet-zenz-pack" "$out/bin/sweet-zenz-pack"
     install -Dm755 "$CARGO_TARGET_DIR/release/sweet-server" "$out/bin/sweet-server"
+    install -Dm755 "$CARGO_TARGET_DIR/release/sweet-core-server" "$out/bin/sweet-core-server"
     install -Dm644 ../crates/settings/sweet-settings.desktop "$out/share/applications/sweet-settings.desktop"
     substituteInPlace "$out/share/applications/sweet-settings.desktop" \
       --replace-fail "Exec=sweet-settings" "Exec=$out/bin/sweet-settings"

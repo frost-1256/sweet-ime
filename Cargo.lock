@@ -3988,6 +3988,7 @@ dependencies = [
 name = "sweet-core-server"
 version = "2.0.0-wai-prototype.2"
 dependencies = [
+ "libc",
  "sweet-core-ipc",
  "sweet-engine",
  "sweet-zenz",
@@ -4021,6 +4022,7 @@ dependencies = [
 name = "sweet-fcitx5"
 version = "2.0.0-wai-prototype.2"
 dependencies = [
+ "sweet-core-client",
  "sweet-engine",
  "sweet-zenz",
 ]
@@ -4041,6 +4043,7 @@ name = "sweet-macos"
 version = "2.0.0-wai-prototype.2"
 dependencies = [
  "serde_json",
+ "sweet-core-client",
  "sweet-engine",
  "sweet-zenz",
 ]

@@ -17,10 +17,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use sweet_core_client::RemoteConverter;
 use sweet_engine::keymap::{Action, Chord, Keymap, ModifierTap, is_modifier_key};
 use sweet_engine::live::LiveConversionWorker;
 use sweet_engine::simeji;
-use sweet_engine::{Converter, Dictionary, Key, ListKind, Session, SpanAttr, alpha_feedback, paths};
+use sweet_engine::{
+    Converter, ConverterApi, Dictionary, Key, ListKind, Session, SpanAttr, alpha_feedback, paths,
+};
 
 mod ffi;
 mod keysym;
@@ -68,7 +71,7 @@ fn dictionary_paths() -> Vec<PathBuf> {
     v
 }
 
-static CONV: OnceLock<Option<Converter>> = OnceLock::new();
+static CONV: OnceLock<Option<Box<dyn ConverterApi + Send + Sync>>> = OnceLock::new();
 
 /// Frees what the loaded converter keeps only to speed up the next
 /// conversion (the AI model's prompt state and scratch buffers). Does not
@@ -130,20 +133,81 @@ fn idle_release_worker() {
     }
 }
 
+fn core_mode() -> Option<String> {
+    std::env::var("SWEET_IME_CORE")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+}
+
+fn remote_core_server_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("SWEET_IME_CORE_SERVER") {
+        let path = PathBuf::from(path);
+        return path.is_file().then_some(path);
+    }
+    let mut candidates = Vec::new();
+    if let Some(dir) = option_env!("SWEET_IME_BINDIR") {
+        candidates.push(PathBuf::from(dir).join("sweet-core-server"));
+    }
+    if let Some(dir) = option_env!("SWEET_IME_DATADIR")
+        && let Some(prefix) = PathBuf::from(dir).parent().and_then(|p| p.parent())
+    {
+        candidates.push(prefix.join("bin").join("sweet-core-server"));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("sweet-core-server"));
+        if let Some(prefix) = dir.parent() {
+            candidates.push(prefix.join("bin").join("sweet-core-server"));
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            candidates.push(dir.join("sweet-core-server"));
+        }
+    }
+    if let Some(dir) = paths::data_dir() {
+        candidates.push(dir.join("sweet-core-server"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
 /// The converter shared by every input context in the process.
-pub fn converter() -> Option<&'static Converter> {
+///
+/// Uses the out-of-process sandboxed `sweet-core-server` (Landlock + seccomp on
+/// Linux) when available, unless `SWEET_IME_CORE=inproc` is set.
+pub fn converter() -> Option<&'static (dyn ConverterApi + Send + Sync)> {
     CONV.get_or_init(|| {
+        let mode = core_mode();
+        let force_inproc = matches!(mode.as_deref(), Some("inproc" | "local"));
+        let force_remote = matches!(mode.as_deref(), Some("remote" | "sandbox" | "wai"));
+        if !force_inproc
+            && let Some(server) = remote_core_server_path()
+        {
+            let dict = dictionary_paths().into_iter().find(|p| p.is_file());
+            let remote = RemoteConverter::with_server_and_dict(server, dict);
+            if remote.is_available() {
+                return Some(Box::new(remote) as Box<dyn ConverterApi + Send + Sync>);
+            }
+            if force_remote {
+                return None;
+            }
+        } else if force_remote {
+            return None;
+        }
         let conv = dictionary_paths()
             .into_iter()
             .find_map(|p| Dictionary::open(&p).ok())
             .map(Converter::new)?;
         let conv = paths::with_user_data(conv);
-        Some(match load_zenz() {
+        let conv = match load_zenz() {
             Some(r) => conv.with_reranker(Box::new(r)),
             None => conv,
-        })
+        };
+        Some(Box::new(conv) as Box<dyn ConverterApi + Send + Sync>)
     })
-    .as_ref()
+    .as_deref()
 }
 
 /// Optional neural reranker (not bundled; see `get-zenz.sh`).
@@ -407,7 +471,7 @@ impl SweetContext {
         RESULT_CONSUMED
     }
 
-    fn request_live_refinement(&self, conv: &'static Converter) {
+    fn request_live_refinement(&self, conv: &'static (dyn ConverterApi + Send + Sync)) {
         if !conv.has_reranker() {
             return;
         }

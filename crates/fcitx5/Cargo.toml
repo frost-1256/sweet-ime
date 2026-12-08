@@ -9,5 +9,6 @@ description = "C ABI over the Sweet IME engine for the fcitx5 addon"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
+sweet-core-client = { path = "../core-client" }
 sweet-engine = { path = "../engine" }
 sweet-zenz = { path = "../zenz" }

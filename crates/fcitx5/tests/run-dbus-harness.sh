@@ -66,6 +66,9 @@ dbus-run-session "$@" -- sh -c '
     status=$?
     kill $pid 2>/dev/null
     wait "$pid" 2>/dev/null || :
+    if [ -x "$3/bin/sweet-core-server" ]; then
+        "$3/bin/sweet-core-server" --shutdown >/dev/null 2>&1 || :
+    fi
     [ $status -eq 0 ] || { echo "--- fcitx5 log"; tail -40 "$1/fcitx5.log"; }
     exit $status
-' sh "$tmp" "$here"
+' sh "$tmp" "$here" "$pkg"

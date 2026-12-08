@@ -106,6 +106,9 @@ incoming="$work/$app_name"
     || fail "Sweet IME のコード署名を検証できませんでした。"
 version=$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$incoming/Contents/Info.plist")
 
+if [[ -x "$target/Contents/MacOS/sweet-core-server" ]]; then
+    "$target/Contents/MacOS/sweet-core-server" --shutdown >/dev/null 2>&1 || true
+fi
 [[ ! -d $target ]] || /bin/mv "$target" "$backup"
 /bin/mv "$incoming" "$target"
 installed=true

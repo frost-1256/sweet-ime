@@ -441,6 +441,12 @@ impl Server {
         #[cfg(not(windows))]
         let _ = app_container;
         let listener = options.create_sync()?;
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let sock = PathBuf::from(format!("/tmp/{name_text}"));
+            let _ = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600));
+        }
 
         let server = std::env::current_exe()?;
         let endpoint = Endpoint { token, server };
@@ -457,9 +463,30 @@ impl Server {
         &self.endpoint
     }
 
+    /// The filesystem socket path on platforms that bind Unix domain sockets
+    /// in `/tmp` (macOS). Linux uses abstract namespace sockets (`None`).
+    pub fn socket_path(&self) -> Option<PathBuf> {
+        #[cfg(target_os = "macos")]
+        {
+            Some(PathBuf::from(format!(
+                "/tmp/sweet-ime-core-{}",
+                self.endpoint.token
+            )))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
+
     pub fn accept(&self) -> io::Result<Connection> {
         let stream = self.listener.accept()?;
         check_peer(&stream)?;
+        #[cfg(unix)]
+        {
+            let _ = stream.set_recv_timeout(Some(READ_TIMEOUT));
+            let _ = stream.set_send_timeout(Some(CALL_TIMEOUT));
+        }
         Ok(Connection { stream })
     }
 }
@@ -467,6 +494,9 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         remove_endpoint_at(&self.dir, &self.endpoint.token);
+        if let Some(sock) = self.socket_path() {
+            let _ = std::fs::remove_file(sock);
+        }
     }
 }
 
@@ -533,6 +563,8 @@ impl Client {
         {
             let _ = check_image;
             check_server_uid(&stream, &endpoint.server)?;
+            let _ = stream.set_recv_timeout(Some(CALL_TIMEOUT));
+            let _ = stream.set_send_timeout(Some(CALL_TIMEOUT));
         }
         Ok(Self { stream })
     }
@@ -764,7 +796,7 @@ fn same_path(a: &Path, b: &Path) -> bool {
 
 #[cfg(unix)]
 fn check_server_uid(stream: &Stream, expected: &Path) -> io::Result<()> {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = expected;
     use interprocess::local_socket::traits::StreamCommon;
     let euid = unsafe { libc::geteuid() };
@@ -788,7 +820,43 @@ fn check_server_uid(stream: &Stream, expected: &Path) -> io::Result<()> {
             ));
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        let pid = stream
+            .peer_creds()?
+            .pid()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "no core server pid"))?;
+        let actual = macos_pid_path(pid as libc::c_int)?;
+        if !same_file(&actual, expected) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the core socket belongs to another program",
+            ));
+        }
+    }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_pid_path(pid: libc::c_int) -> io::Result<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    unsafe extern "C" {
+        fn proc_pidpath(
+            pid: libc::c_int,
+            buffer: *mut libc::c_void,
+            buffersize: u32,
+        ) -> libc::c_int;
+    }
+    // `PROC_PIDPATHINFO_MAXSIZE` is `4 * MAXPATHLEN` (4096 bytes) on macOS.
+    let mut buf = vec![0u8; 4096];
+    let len = unsafe { proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if len <= 0 {
+        return Err(io::Error::last_os_error());
+    }
+    buf.truncate(len as usize);
+    Ok(PathBuf::from(OsString::from_vec(buf)))
 }
 
 #[cfg(unix)]

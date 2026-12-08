@@ -20,7 +20,7 @@ pre-release. See the release milestone section below.
 | P0 | Multi-user uninstall and file replacement | installer | Done (multi-user test pending) |
 | P1 | Cancellation for live conversion | core-ipc / core | Open |
 | P1 | Persistent connection / multiplexing | core-ipc / client | Measure first |
-| P2 | Remote core on fcitx5 / IBus, macOS, Android | platform frontends | Roadmap |
+| P2 | Remote core on fcitx5 / IBus and macOS (#306) | platform frontends | Implemented (Linux Landlock+seccomp, macOS Seatbelt) |
 | P2 | MSIX appSilo for the settings app | packaging | Optional |
 
 ## P0: release blockers
@@ -211,19 +211,21 @@ restart, or version-upgrade behavior.
 
 ## P2: roadmap
 
-### 7. Remote core on fcitx5 / IBus, macOS, and Android
+### 7. Remote core on fcitx5 / IBus, macOS, and Android (#306)
 
-`core-ipc` already has a Unix socket transport and peer-UID checks. The Windows
-AppContainer model does not port directly.
+Implemented on `v2.0.0-prototype` for Linux and macOS:
 
-- fcitx5 / IBus: connect the addon to a separate `sweet-core-server` process;
-  choose a Linux isolation model (systemd unit, bubblewrap, seccomp).
-- macOS: XPC / Mach service or Unix socket, plus InputMethodKit and sandbox
-  entitlements.
-- Android: Binder / service if a separate parser process is worth the cost. The
-  IME app is already sandboxed, so this is lower priority.
-
-Each platform needs its own threat model. This is not a Windows v2 blocker.
+- fcitx5 / IBus: `crates/fcitx5` (shared by both frontends) connects to
+  `sweet-core-server` via `RemoteConverter`; `sweet-core-server` applies
+  `PR_SET_DUMPABLE(0)`, `PR_SET_NO_NEW_PRIVS`, Landlock LSM, and seccomp-BPF
+  before parsing dictionaries or models. Packaged in `nix/package.nix` and
+  `scripts/package-linux.sh`.
+- macOS: `crates/macos` connects to bundled `Sweet IME.app/Contents/MacOS/sweet-core-server`,
+  which applies a deny-default Seatbelt profile (`sandbox_init`) before loading
+  dictionaries or models and verifies peers with `proc_pidpath`. Bundled and
+  signed in `macos/build.sh`.
+- Android: the IME app already runs in its own OS UID sandbox, so a separate
+  Binder parser process remains optional / out of scope for now.
 
 ### 8. MSIX appSilo for the settings app
 

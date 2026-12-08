@@ -40,6 +40,17 @@ pub fn enable_key_store() {
     key_store::enable();
 }
 
+/// Enables the key store and fetches any existing user-data key into memory
+/// once. Sandboxed core servers call this before dropping D-Bus / Keychain
+/// access so protected history reads and writes keep working inside the sandbox.
+pub fn warm_key_store() {
+    enable_key_store();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let _ = key_store::key();
+    }
+}
+
 /// Whether `bytes` are an encrypted user file.
 pub fn is_encrypted_bytes(bytes: &[u8]) -> bool {
     bytes.starts_with(MAGIC)

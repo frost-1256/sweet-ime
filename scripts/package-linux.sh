@@ -86,11 +86,12 @@ mkdir -p "$PKG_ROOT/files"
 cp -a "$PKG_ROOT/${PREFIX#/}/." "$PKG_ROOT/files/"
 rm -rf "$PKG_ROOT/usr"
 
-# Build settings app and zenz packer.
-cargo build --release --locked --bin sweet-settings --bin sweet-zenz-pack --bin sweet-server
+# Build settings app, zenz packer, HTTP server, and sandboxed core server.
+cargo build --release --locked --bin sweet-settings --bin sweet-zenz-pack --bin sweet-server --bin sweet-core-server
 install -Dm755 "$CARGO_TARGET_DIR/release/sweet-settings" "$PKG_ROOT/files/bin/sweet-settings"
 install -Dm755 "$CARGO_TARGET_DIR/release/sweet-zenz-pack" "$PKG_ROOT/files/bin/sweet-zenz-pack"
 install -Dm755 "$CARGO_TARGET_DIR/release/sweet-server" "$PKG_ROOT/files/bin/sweet-server"
+install -Dm755 "$CARGO_TARGET_DIR/release/sweet-core-server" "$PKG_ROOT/files/bin/sweet-core-server"
 
 # Dictionary, fcitx5 themes, desktop entry, helper script, licenses.
 install -Dm644 data/system.dict "$PKG_ROOT/files/share/sweet-ime/system.dict"
@@ -121,6 +122,7 @@ strip --strip-debug \
     "$PKG_ROOT/files/libexec/ibus-engine-sweetime" \
     "$PKG_ROOT/files/bin/sweet-settings" \
     "$PKG_ROOT/files/bin/sweet-server" \
+    "$PKG_ROOT/files/bin/sweet-core-server" \
     "$PKG_ROOT/files/bin/sweet-zenz-pack"
 
 # Resolve the dictionary and settings app relative to the installed engine,
@@ -216,6 +218,9 @@ fi
 IBUS_COMPONENT_DIR="${IBUS_COMPONENT_DIR:-$PREFIX/share/ibus/component}"
 
 if [ "$UNINSTALL" -eq 1 ]; then
+    if [ -x "${PREFIX}/bin/sweet-core-server" ]; then
+        "${PREFIX}/bin/sweet-core-server" --shutdown >/dev/null 2>&1 || true
+    fi
     /usr/bin/rm -f "${ADDON_DIR}/sweetime.so" \
         "${ADDON_DIR}/sweetui.so" \
         "${IBUS_COMPONENT_DIR}/sweetime.xml" \
@@ -223,6 +228,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
         "${PREFIX}/libexec/ibus-engine-sweetime.bin" \
         "${PREFIX}/bin/sweet-settings" \
         "${PREFIX}/bin/sweet-server" \
+        "${PREFIX}/bin/sweet-core-server" \
         "${PREFIX}/bin/sweet-zenz-pack" \
         "${PREFIX}/share/fcitx5/addon/sweetime.conf" \
         "${PREFIX}/share/fcitx5/addon/sweetui.conf" \
@@ -377,6 +383,7 @@ printf 'PREFIX=%s\nADDON_DIR=%s\nIBUS_COMPONENT_DIR=%s\n' "$PREFIX" "$ADDON_DIR"
 # binary keeps reporting the old version and the update can be retried.
 /usr/bin/install -Dm755 "$SCRIPT_DIR/files/bin/sweet-zenz-pack" "${PREFIX}/bin/sweet-zenz-pack"
 /usr/bin/install -Dm755 "$SCRIPT_DIR/files/bin/sweet-server" "${PREFIX}/bin/sweet-server"
+/usr/bin/install -Dm755 "$SCRIPT_DIR/files/bin/sweet-core-server" "${PREFIX}/bin/sweet-core-server"
 /usr/bin/install -Dm755 "$SCRIPT_DIR/files/bin/sweet-settings" "${PREFIX}/bin/sweet-settings"
 
 echo "Sweet IME installed to ${PREFIX} (fcitx5 addon: ${ADDON_DIR}/sweetime.so)."

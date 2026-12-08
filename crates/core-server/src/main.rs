@@ -7,6 +7,8 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod sandbox;
+
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -54,7 +56,10 @@ fn main() {
     }
 
     if stdio {
+        sweet_engine::user_file::warm_key_store();
+        let sb = sandbox::apply(&collect_sandbox_paths(dict.as_ref(), None));
         log_start("stdio");
+        log(&format!("sandbox {}", sb.summary()));
         serve_stdio(&load_or_exit(dict));
         return;
     }
@@ -72,8 +77,61 @@ fn main() {
             std::process::exit(1);
         }
     };
+    sweet_engine::user_file::warm_key_store();
+    let sb = sandbox::apply(&collect_sandbox_paths(dict.as_ref(), server.socket_path()));
     log_start("pipe");
+    log(&format!("sandbox {}", sb.summary()));
     serve_pipe(server, &load_or_exit(dict));
+}
+
+fn collect_sandbox_paths(
+    dict: Option<&PathBuf>,
+    unix_socket: Option<PathBuf>,
+) -> sandbox::SandboxPaths {
+    let mut read_only = Vec::new();
+    let mut read_write = Vec::new();
+    let push_unique = |list: &mut Vec<PathBuf>, path: PathBuf| {
+        if !list.iter().any(|p| p == &path) {
+            list.push(path);
+        }
+    };
+
+    if let Some(dir) = paths::data_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        push_unique(&mut read_write, dir);
+    }
+    if let Some(dir) = paths::zenz_cache_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        push_unique(&mut read_write, dir);
+    }
+    if let Some(dir) = paths::config_dir() {
+        push_unique(&mut read_only, dir);
+    }
+    if let Some(dir) = paths::external_dict_dir() {
+        push_unique(&mut read_only, dir);
+    }
+    for path in dictionary_paths(dict.cloned()) {
+        if path.exists() {
+            if let Some(parent) = path.parent() {
+                push_unique(&mut read_only, parent.to_path_buf());
+            }
+            push_unique(&mut read_only, path);
+        }
+    }
+    for path in zenz_paths() {
+        if path.exists() {
+            if let Some(parent) = path.parent() {
+                push_unique(&mut read_only, parent.to_path_buf());
+            }
+            push_unique(&mut read_only, path);
+        }
+    }
+
+    sandbox::SandboxPaths {
+        read_only,
+        read_write,
+        unix_socket,
+    }
 }
 
 fn log_start(mode: &str) {
@@ -257,6 +315,12 @@ fn dictionary_paths(explicit: Option<PathBuf>) -> Vec<PathBuf> {
     {
         paths.push(dir.join("system.dict"));
         paths.push(dir.join("data").join("system.dict"));
+        // macOS app bundle: Sweet IME.app/Contents/MacOS/sweet-core-server -> ../Resources/system.dict
+        if let Some(contents) = dir.parent() {
+            paths.push(contents.join("Resources").join("system.dict"));
+            // Standard Unix prefix: <prefix>/bin/sweet-core-server -> <prefix>/share/sweet-ime/system.dict
+            paths.push(contents.join("share").join("sweet-ime").join("system.dict"));
+        }
     }
     if let Some(dir) = paths::data_dir() {
         paths.push(dir.join("system.dict"));
@@ -264,10 +328,18 @@ fn dictionary_paths(explicit: Option<PathBuf>) -> Vec<PathBuf> {
     if let Some(dir) = option_env!("SWEET_IME_DATADIR") {
         paths.push(PathBuf::from(dir).join("system.dict"));
     }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dirs =
+            std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
+        for d in dirs.split(':').filter(|d| !d.is_empty()) {
+            paths.push(PathBuf::from(d).join("sweet-ime").join("system.dict"));
+        }
+    }
     paths
 }
 
-fn load_zenz() -> Option<sweet_zenz::ZenzReranker> {
+fn zenz_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Ok(path) = std::env::var("SWEET_IME_ZENZ") {
         paths.push(PathBuf::from(path));
@@ -281,9 +353,16 @@ fn load_zenz() -> Option<sweet_zenz::ZenzReranker> {
     {
         paths.push(dir.join("zenz.swz"));
         paths.push(dir.join("data").join("zenz.swz"));
+        if let Some(contents) = dir.parent() {
+            paths.push(contents.join("Resources").join("zenz.swz"));
+        }
     }
+    paths
+}
+
+fn load_zenz() -> Option<sweet_zenz::ZenzReranker> {
     let cache = paths::zenz_cache_dir();
-    paths.into_iter().find_map(|path| {
+    zenz_paths().into_iter().find_map(|path| {
         if sweet_engine::trust::verify_sidecar(&path).is_err() {
             return None;
         }

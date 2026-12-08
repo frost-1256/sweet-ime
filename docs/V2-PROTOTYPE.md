@@ -20,10 +20,10 @@ uninstall.
 
 | Crate | Role |
 |---|---|
-| `crates/core-ipc` | Per-user local transport, request/response protocol, DACLs, token, server-image checks |
-| `crates/core-server` | `sweet-core-server.exe`: owns the dictionary, user data and zenz; `--stdio` runs it in an AppContainer |
-| `crates/core-broker` | WAI version: medium-IL broker that owns the pipe and forwards framed requests to the AppContainer core |
-| `crates/core-client` | `RemoteConverter`, used by the TSF when remote/WAI mode is on |
+| `crates/core-ipc` | Per-user local transport, request/response protocol, DACLs / `SO_PEERCRED` + executable image checks, timeouts |
+| `crates/core-server` | `sweet-core-server`: owns the dictionary, user data and zenz; AppContainer (`--stdio`) on Windows, Landlock + seccomp-BPF on Linux, Seatbelt on macOS |
+| `crates/core-broker` | Windows WAI version: medium-IL broker that owns the pipe and forwards framed requests to the AppContainer core |
+| `crates/core-client` | `RemoteConverter`, used by Windows TSF, Linux fcitx5/IBus, and macOS InputMethodKit |
 | `crates/engine` | `ConverterApi` trait, history encryption, trusted-input sidecars |
 
 The TSF still owns the composition UI. Every dictionary/zenz call goes to the
@@ -55,6 +55,40 @@ variable nor `core-mode.txt` is present, so an existing install keeps working.
 The installer build (`scripts/build.ps1`) stages `sweet-core-server.exe`,
 `sweet-core-broker.exe` and `core-mode.txt` in `dist\`; the TSF finds them next
 to the core DLL or in the install root.
+
+## Linux (fcitx5 / IBus) and macOS sandboxing (#306)
+
+Both Linux frontends (`crates/fcitx5` shared by fcitx5 and IBus) and the macOS
+InputMethodKit bridge (`crates/macos`) connect to the out-of-process
+`sweet-core-server` whenever the binary is installed alongside them (set
+`SWEET_IME_CORE=inproc` to force in-process execution, or
+`SWEET_IME_CORE=remote` to require the sandboxed core without fallback).
+
+Before loading the dictionary, neural model, or user files, `sweet-core-server`
+binds its per-user Unix socket, warms any cached user-data key from Secret
+Service / Login Keychain, and locks itself down in `crates/core-server/src/sandbox.rs`:
+
+- **Linux (`x86_64` / `aarch64`)**:
+  - `PR_SET_DUMPABLE(0)` (blocks core dumps and same-user `ptrace` attachment)
+    and `PR_SET_NO_NEW_PRIVS`.
+  - **Landlock LSM** (kernel 5.13+, ABI v1–v4): read-only access to the
+    dictionary, model, config, and external-dictionary directories plus CPU/mem
+    procfs files; read-write access only to Sweet IME's data and cache
+    directories; TCP bind/connect blocked on ABI v4+. Older kernels log a note
+    and still apply seccomp.
+  - **seccomp-BPF**: validates `AUDIT_ARCH_*`, allows `socket()` only for
+    `AF_UNIX`, and returns `EPERM` for `execve`/`execveat`, `ptrace`, `mount`,
+    `unshare`/`setns`, `bpf`, `io_uring_setup`, `userfaultfd`, module/kexec
+    loading, and `process_vm_*`.
+  - IPC uses Linux abstract namespace sockets with `SO_PEERCRED` UID +
+    `/proc/<pid>/exe` image verification and `SO_RCVTIMEO`/`SO_SNDTIMEO`.
+- **macOS (`arm64` / `x86_64`)**:
+  - **Seatbelt** (`sandbox_init`) with a deny-default SBPL profile allowing
+    only Sweet IME's declared dictionary/config/data/cache paths, system
+    runtime libraries, and local Unix domain sockets (`0o600`), while denying
+    IP networking, `process-exec*`, and unrelated filesystem access.
+  - Client verification checks peer UID and executable path via `proc_pidpath`,
+    with `SO_RCVTIMEO`/`SO_SNDTIMEO` deadlines.
 
 ## WAI-free lifecycle
 
