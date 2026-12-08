@@ -7,10 +7,3 @@ license.workspace = true
 [dependencies]
 sweet-engine = { path = "../engine" }
 sweet-core-ipc = { path = "../core-ipc" }
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_System_Threading",
-] }

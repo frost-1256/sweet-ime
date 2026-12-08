@@ -20,7 +20,7 @@ uninstall.
 
 | Crate | Role |
 |---|---|
-| `crates/core-ipc` | Per-user local transport, request/response protocol, DACLs / `SO_PEERCRED` + executable image checks, timeouts |
+| `crates/core-ipc` | Per-user local transport, request/response protocol, DACLs / `SO_PEERCRED` + image checks, timeouts, and unified OS sandboxing (`sandbox.rs`: Windows AppContainer, Linux Landlock+seccomp, macOS Seatbelt) |
 | `crates/core-server` | `sweet-core-server`: owns the dictionary, user data and zenz; AppContainer (`--stdio`) on Windows, Landlock + seccomp-BPF on Linux, Seatbelt on macOS |
 | `crates/core-broker` | Windows WAI version: medium-IL broker that owns the pipe and forwards framed requests to the AppContainer core |
 | `crates/core-client` | `RemoteConverter`, used by Windows TSF, Linux fcitx5/IBus, and macOS InputMethodKit |
@@ -66,16 +66,18 @@ InputMethodKit bridge (`crates/macos`) connect to the out-of-process
 
 Before loading the dictionary, neural model, or user files, `sweet-core-server`
 binds its per-user Unix socket, warms any cached user-data key from Secret
-Service / Login Keychain, and locks itself down in `crates/core-server/src/sandbox.rs`:
+Service / Login Keychain, and locks itself down via the shared
+`crates/core-ipc/src/sandbox.rs` module (which also owns Windows Win32 App
+Isolation / AppContainer launching and token checks):
 
 - **Linux (`x86_64` / `aarch64`)**:
   - `PR_SET_DUMPABLE(0)` (blocks core dumps and same-user `ptrace` attachment)
     and `PR_SET_NO_NEW_PRIVS`.
   - **Landlock LSM** (kernel 5.13+, ABI v1–v4): read-only access to the
-    dictionary, model, config, and external-dictionary directories plus CPU/mem
-    procfs files; read-write access only to Sweet IME's data and cache
-    directories; TCP bind/connect blocked on ABI v4+. Older kernels log a note
-    and still apply seccomp.
+    dictionary, model, and external-dictionary directories plus CPU/mem procfs
+    files; read-write access only to Sweet IME's config (for `history.tsv`),
+    data, and cache directories; TCP bind/connect blocked on ABI v4+. Older
+    kernels log a note and still apply seccomp.
   - **seccomp-BPF**: validates `AUDIT_ARCH_*`, allows `socket()` only for
     `AF_UNIX`, and returns `EPERM` for `execve`/`execveat`, `ptrace`, `mount`,
     `unshare`/`setns`, `bpf`, `io_uring_setup`, `userfaultfd`, module/kexec

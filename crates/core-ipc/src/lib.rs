@@ -6,6 +6,8 @@
 //! hosts), and the client checks the server's image path. On Unix the server
 //! checks the peer's effective UID and, on Linux, the server image path.
 
+pub mod sandbox;
+
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -908,43 +910,7 @@ fn current_user_sid() -> io::Result<String> {
 /// could not be inspected (for example, an elevated desktop client from a
 /// medium-IL broker); callers must not treat that as an AppContainer.
 #[cfg(windows)]
-pub fn is_app_container_process(pid: u32) -> Option<bool> {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::Security::{
-        GetTokenInformation, TOKEN_QUERY, TokenIsAppContainer,
-    };
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if process.is_null() {
-        return None;
-    }
-    let mut token = std::ptr::null_mut();
-    let opened = unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) };
-    unsafe {
-        let _ = CloseHandle(process);
-    }
-    if opened == 0 {
-        return None;
-    }
-    let mut value = 0u32;
-    let mut needed = 0u32;
-    let ok = unsafe {
-        GetTokenInformation(
-            token,
-            TokenIsAppContainer,
-            (&mut value as *mut u32).cast(),
-            std::mem::size_of::<u32>() as u32,
-            &mut needed,
-        )
-    };
-    unsafe {
-        let _ = CloseHandle(token);
-    }
-    (ok != 0).then_some(value != 0)
-}
+pub use sandbox::is_process_app_container as is_app_container_process;
 
 /// The pipe name is stable per user so an AppContainer TIP (whose
 /// `%LOCALAPPDATA%` is redirected) can find it without reading the endpoint

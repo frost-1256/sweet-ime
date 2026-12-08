@@ -7,12 +7,12 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod sandbox;
-
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use sweet_core_ipc::sandbox::{self, SandboxPaths};
 
 use sweet_core_ipc::{
     CALL_TIMEOUT, Client, Endpoint, READ_TIMEOUT, Request, Response, Server, deadline_after,
@@ -87,7 +87,7 @@ fn main() {
 fn collect_sandbox_paths(
     dict: Option<&PathBuf>,
     unix_socket: Option<PathBuf>,
-) -> sandbox::SandboxPaths {
+) -> SandboxPaths {
     let mut read_only = Vec::new();
     let mut read_write = Vec::new();
     let push_unique = |list: &mut Vec<PathBuf>, path: PathBuf| {
@@ -100,12 +100,14 @@ fn collect_sandbox_paths(
         let _ = std::fs::create_dir_all(&dir);
         push_unique(&mut read_write, dir);
     }
-    if let Some(dir) = paths::zenz_cache_dir() {
+    if let Some(dir) = paths::config_dir() {
+        // Learning history (`history.tsv`) is saved inside `config_dir`.
         let _ = std::fs::create_dir_all(&dir);
         push_unique(&mut read_write, dir);
     }
-    if let Some(dir) = paths::config_dir() {
-        push_unique(&mut read_only, dir);
+    if let Some(dir) = paths::zenz_cache_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        push_unique(&mut read_write, dir);
     }
     if let Some(dir) = paths::external_dict_dir() {
         push_unique(&mut read_only, dir);
@@ -127,7 +129,7 @@ fn collect_sandbox_paths(
         }
     }
 
-    sandbox::SandboxPaths {
+    SandboxPaths {
         read_only,
         read_write,
         unix_socket,

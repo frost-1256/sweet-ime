@@ -1,35 +1,48 @@
-//! OS-level sandboxing for the out-of-process conversion core (`sweet-core-server`).
+//! Unified OS-level sandboxing for the v2.0.0 out-of-process conversion core.
 //!
-//! - **Linux**: `PR_SET_NO_NEW_PRIVS` + `PR_SET_DUMPABLE(0)` + Landlock LSM
-//!   (kernel >= 5.13, filesystem & ABI v4 TCP restriction) + seccomp-BPF
-//!   (blocks non-`AF_UNIX` sockets, `execve`/`execveat`, `ptrace`, mount/namespace,
-//!   `io_uring`, `bpf`, module loading, and cross-process memory syscalls).
-//! - **macOS**: Deny-default Seatbelt profile (`sandbox_init`) allowing only
-//!   Sweet IME's dictionary/config/data/cache paths and local Unix sockets while
-//!   denying IP networking, `process-exec`, and unrelated filesystem access.
-//! - **Windows**: No-op here; `sweet-core-broker` launches `sweet-core-server`
-//!   inside an AppContainer when running in WAI mode.
+//! All three desktop sandbox backends live here behind a shared [`SandboxPaths`]
+//! policy and [`SandboxStatus`] reporter:
+//!
+//! - **Windows (Win32 App Isolation / AppContainer)**: [`windows_app_container`]
+//!   creates or derives the `SweetIME.Core` AppContainer profile, applies
+//!   least-privilege read-only / read-write ACLs from [`SandboxPaths`], spawns
+//!   `sweet-core-server.exe --stdio` inside the AppContainer attached to a
+//!   kill-on-close Job object, and exposes token-inspection helpers
+//!   ([`is_current_process_app_container`], [`is_process_app_container`],
+//!   [`is_current_process_elevated`]).
+//! - **Linux (`x86_64` / `aarch64`)**: [`apply`] sets `PR_SET_DUMPABLE(0)` and
+//!   `PR_SET_NO_NEW_PRIVS`, restricts filesystem (and ABI v4+ TCP) access with
+//!   Landlock LSM, and installs a seccomp-BPF filter blocking non-`AF_UNIX`
+//!   sockets, `execve`/`execveat`, `ptrace`, mount/namespace, `bpf`, `io_uring`,
+//!   `userfaultfd`, module/kexec loading, and cross-process memory syscalls.
+//! - **macOS (`arm64` / `x86_64`)**: [`apply`] installs a deny-default Seatbelt
+//!   SBPL profile via `sandbox_init`, permitting only the declared Sweet IME
+//!   paths, minimal system runtime libraries, and local Unix domain sockets.
 
 #[cfg(any(target_os = "macos", test))]
 use std::path::Path;
 use std::path::PathBuf;
 
-/// Paths the sandboxed core is permitted to access after startup.
-#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+/// Paths the sandboxed core is permitted to access.
+///
+/// Used identically across all platforms: Windows AppContainer ACL grants,
+/// Linux Landlock rules, and macOS Seatbelt profiles.
 #[derive(Clone, Debug, Default)]
 pub struct SandboxPaths {
-    /// Directories or files the core may read (dictionaries, models, config).
+    /// Directories or files the core may read (dictionaries, models, external
+    /// dictionaries, and on Windows the core binary directory).
     pub read_only: Vec<PathBuf>,
-    /// Directories or files the core may read and write (user history, lock,
-    /// endpoint file, zenz cache, log).
+    /// Directories or files the core may read and write (config/history,
+    /// per-user data, endpoint/lock/log files, and zenz cache).
     pub read_write: Vec<PathBuf>,
     /// Optional filesystem path of the bound Unix domain socket (macOS `/tmp`).
     pub unix_socket: Option<PathBuf>,
 }
 
-/// Summary of the OS sandbox layers active in this process.
+/// Summary of the OS sandbox layers active in the current process.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SandboxStatus {
+    pub app_container: bool,
     pub no_new_privs: bool,
     pub dumpable_cleared: bool,
     pub landlock_abi: Option<i32>,
@@ -41,6 +54,9 @@ pub struct SandboxStatus {
 impl SandboxStatus {
     pub fn summary(&self) -> String {
         let mut parts = Vec::new();
+        if self.app_container {
+            parts.push("app_container=1".to_string());
+        }
         if self.no_new_privs {
             parts.push("no_new_privs=1".to_string());
         }
@@ -66,11 +82,13 @@ impl SandboxStatus {
     }
 }
 
-/// Applies all supported OS sandbox layers to the current process.
+/// Applies all supported in-process OS sandbox layers to the current process.
 ///
-/// Errors are recorded in [`SandboxStatus::notes`] rather than aborting startup
-/// on older kernels (e.g. Linux < 5.13 without Landlock), while still applying
-/// every other layer that succeeds.
+/// - On Linux: `PR_SET_DUMPABLE(0)` + `PR_SET_NO_NEW_PRIVS` + Landlock + seccomp.
+/// - On macOS: deny-default Seatbelt profile (`sandbox_init`).
+/// - On Windows: AppContainer isolation is applied at process creation by
+///   [`windows_app_container::spawn_app_container`]; this reports whether the
+///   current process is running inside an AppContainer.
 pub fn apply(paths: &SandboxPaths) -> SandboxStatus {
     #[cfg(target_os = "linux")]
     {
@@ -80,10 +98,533 @@ pub fn apply(paths: &SandboxPaths) -> SandboxStatus {
     {
         macos::apply(paths)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        let _ = paths;
+        SandboxStatus {
+            app_container: is_current_process_app_container(),
+            ..SandboxStatus::default()
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = paths;
         SandboxStatus::default()
+    }
+}
+
+/// Whether the current process is running inside a Windows AppContainer.
+#[cfg(windows)]
+pub fn is_current_process_app_container() -> bool {
+    windows_app_container::is_current_process_app_container()
+}
+
+/// Always `false` on non-Windows platforms.
+#[cfg(not(windows))]
+pub fn is_current_process_app_container() -> bool {
+    false
+}
+
+/// Whether the current process runs with an elevated administrator token.
+#[cfg(windows)]
+pub fn is_current_process_elevated() -> bool {
+    windows_app_container::is_current_process_elevated()
+}
+
+/// Always `false` on non-Windows platforms.
+#[cfg(not(windows))]
+pub fn is_current_process_elevated() -> bool {
+    false
+}
+
+/// Whether `pid` belongs to a Windows AppContainer process. `None` means the
+/// process could not be inspected (for example, an elevated desktop client
+/// inspected from a medium-IL broker); callers must not treat `None` as an
+/// AppContainer.
+#[cfg(windows)]
+pub fn is_process_app_container(pid: u32) -> Option<bool> {
+    windows_app_container::is_process_app_container(pid)
+}
+
+/// Win32 App Isolation (AppContainer) launcher and token helpers.
+#[cfg(windows)]
+pub mod windows_app_container {
+    use std::ffi::{OsStr, c_void};
+    use std::fs::File;
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{FromRawHandle, RawHandle};
+    use std::path::{Path, PathBuf};
+    use std::ptr::{null, null_mut};
+
+    use widestring::U16CString;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_SUCCESS, GetLastError, HANDLE, HANDLE_FLAG_INHERIT,
+        INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, SE_FILE_OBJECT, SetEntriesInAclW,
+        SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    };
+    use windows_sys::Win32::Security::Isolation::{
+        CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
+    };
+    use windows_sys::Win32::Security::{
+        DACL_SECURITY_INFORMATION, FreeSid, GetTokenInformation, NO_INHERITANCE, PSID,
+        SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation, TokenIsAppContainer,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+    use windows_sys::Win32::System::Pipes::CreatePipe;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NO_WINDOW, CreateProcessW, DeleteProcThreadAttributeList,
+        EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, InitializeProcThreadAttributeList,
+        OpenProcess, OpenProcessToken, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+        PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTF_USESTDHANDLES,
+        STARTUPINFOEXW, UpdateProcThreadAttribute,
+    };
+
+    use super::SandboxPaths;
+
+    pub const APP_CONTAINER_NAME: &str = "SweetIME.Core";
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const GENERIC_EXECUTE: u32 = 0x2000_0000;
+    const DELETE: u32 = 0x0001_0000;
+
+    /// A child process launched inside the `SweetIME.Core` AppContainer with
+    /// redirected stdin/stdout pipes and a kill-on-close Job object.
+    pub struct AppContainerChild {
+        pub stdin: File,
+        pub stdout: File,
+        process: HANDLE,
+        _job: HANDLE,
+    }
+
+    impl Drop for AppContainerChild {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.process);
+                let _ = CloseHandle(self._job);
+            }
+        }
+    }
+
+    /// Launches `application` with `arguments` inside the `SweetIME.Core`
+    /// AppContainer, granting least-privilege ACLs for `paths.read_only`
+    /// (`GENERIC_READ | GENERIC_EXECUTE`) and `paths.read_write`
+    /// (`GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE | DELETE`).
+    pub fn spawn_app_container(
+        application: &Path,
+        arguments: &str,
+        paths: &SandboxPaths,
+    ) -> io::Result<AppContainerChild> {
+        let sid = app_container_sid()?;
+        let result = (|| {
+            for path in &paths.read_write {
+                if !is_system_path(path) {
+                    if !path.is_file() {
+                        std::fs::create_dir_all(path)?;
+                    }
+                    allow(path, sid, path.is_dir(), true)?;
+                }
+            }
+            for path in &paths.read_only {
+                if path.exists() && !is_system_path(path) {
+                    allow(path, sid, path.is_dir(), false)?;
+                }
+            }
+            let (stdin, stdout, process) =
+                create_app_container_process(application, arguments, sid)?;
+            let job = create_job(process).map_err(|error| {
+                unsafe { CloseHandle(process) };
+                error
+            })?;
+            Ok(AppContainerChild {
+                stdin,
+                stdout,
+                process,
+                _job: job,
+            })
+        })();
+        unsafe { FreeSid(sid) };
+        result
+    }
+
+    pub fn is_current_process_app_container() -> bool {
+        let mut token = null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return false;
+        }
+        let mut value = 0u32;
+        let mut size = 0u32;
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenIsAppContainer,
+                (&mut value as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+                &mut size,
+            )
+        };
+        unsafe { CloseHandle(token) };
+        ok != 0 && value != 0
+    }
+
+    pub fn is_current_process_elevated() -> bool {
+        let mut token = null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return false;
+        }
+        let mut elevation: TOKEN_ELEVATION = unsafe { std::mem::zeroed() };
+        let mut size = 0u32;
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenElevation,
+                (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut size,
+            )
+        };
+        unsafe { CloseHandle(token) };
+        ok != 0 && elevation.TokenIsElevated != 0
+    }
+
+    pub fn is_process_app_container(pid: u32) -> Option<bool> {
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process.is_null() {
+            return None;
+        }
+        let mut token = null_mut();
+        let opened = unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) };
+        unsafe {
+            let _ = CloseHandle(process);
+        }
+        if opened == 0 {
+            return None;
+        }
+        let mut value = 0u32;
+        let mut needed = 0u32;
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenIsAppContainer,
+                (&mut value as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+                &mut needed,
+            )
+        };
+        unsafe {
+            let _ = CloseHandle(token);
+        }
+        (ok != 0).then_some(value != 0)
+    }
+
+    /// Program Files and Windows are readable/executable by AppContainers by
+    /// default; changing their DACL requires administrator rights.
+    fn is_system_path(path: &Path) -> bool {
+        let path = path.to_string_lossy().to_ascii_lowercase();
+        [
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramW6432",
+            "windir",
+        ]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .any(|root| {
+            let root = root.to_ascii_lowercase();
+            !root.is_empty() && path.starts_with(&format!("{root}\\"))
+        })
+    }
+
+    fn app_container_sid() -> io::Result<PSID> {
+        let name = U16CString::from_str(APP_CONTAINER_NAME)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let mut sid: PSID = null_mut();
+        let display = U16CString::from_str("Sweet IME core")
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let description = U16CString::from_str("Sweet IME isolated conversion core")
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let created = unsafe {
+            CreateAppContainerProfile(
+                name.as_ptr(),
+                display.as_ptr(),
+                description.as_ptr(),
+                null(),
+                0,
+                &mut sid,
+            )
+        };
+        if created as u32 == 0x8007_00b7 {
+            let derived =
+                unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid) };
+            if derived >= 0 {
+                return Ok(sid);
+            }
+        }
+        if created < 0 {
+            Err(io::Error::other(format!(
+                "CreateAppContainerProfile failed: 0x{:08x}",
+                created as u32
+            )))
+        } else {
+            Ok(sid)
+        }
+    }
+
+    fn allow(path: &Path, sid: PSID, directory: bool, writable: bool) -> io::Result<()> {
+        let wide = U16CString::from_os_str(path.as_os_str())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let mut old_dacl = null_mut();
+        let mut descriptor: *mut c_void = null_mut();
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut old_dacl,
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        let mut access: EXPLICIT_ACCESS_W = unsafe { std::mem::zeroed() };
+        access.grfAccessPermissions = if writable {
+            GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE | DELETE
+        } else {
+            GENERIC_READ | GENERIC_EXECUTE
+        };
+        access.grfAccessMode = GRANT_ACCESS;
+        access.grfInheritance = if directory {
+            SUB_CONTAINERS_AND_OBJECTS_INHERIT
+        } else {
+            NO_INHERITANCE
+        };
+        access.Trustee = TRUSTEE_W {
+            pMultipleTrustee: null_mut(),
+            MultipleTrusteeOperation: 0,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_UNKNOWN,
+            ptstrName: sid.cast(),
+        };
+        let mut new_dacl = null_mut();
+        let result = unsafe { SetEntriesInAclW(1, &access, old_dacl, &mut new_dacl) };
+        if result != ERROR_SUCCESS {
+            unsafe { LocalFree(descriptor) };
+            return Err(io::Error::from_raw_os_error(result as i32));
+        }
+        let result = unsafe {
+            SetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                new_dacl,
+                null_mut(),
+            )
+        };
+        unsafe {
+            LocalFree(new_dacl as *mut _);
+            LocalFree(descriptor);
+        }
+        if result == ERROR_SUCCESS {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(result as i32))
+        }
+    }
+
+    fn create_app_container_process(
+        application: &Path,
+        arguments: &str,
+        sid: PSID,
+    ) -> io::Result<(File, File, HANDLE)> {
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: null_mut(),
+            bInheritHandle: 1,
+        };
+        let mut child_stdin = null_mut();
+        let mut parent_stdin = null_mut();
+        let mut parent_stdout = null_mut();
+        let mut child_stdout = null_mut();
+        unsafe {
+            if CreatePipe(&mut child_stdin, &mut parent_stdin, &attributes, 0) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if CreatePipe(&mut parent_stdout, &mut child_stdout, &attributes, 0) == 0 {
+                let error = io::Error::last_os_error();
+                close(&[child_stdin, parent_stdin]);
+                return Err(error);
+            }
+            if SetHandleInformation(parent_stdin, HANDLE_FLAG_INHERIT, 0) == 0
+                || SetHandleInformation(parent_stdout, HANDLE_FLAG_INHERIT, 0) == 0
+            {
+                let error = io::Error::last_os_error();
+                close(&[child_stdin, parent_stdin, parent_stdout, child_stdout]);
+                return Err(error);
+            }
+        }
+        let nul = nuls().map_err(|error| {
+            close(&[child_stdin, parent_stdin, parent_stdout, child_stdout]);
+            error
+        })?;
+
+        let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+        startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = child_stdin;
+        startup.StartupInfo.hStdOutput = child_stdout;
+        startup.StartupInfo.hStdError = nul;
+
+        let mut size = 0usize;
+        unsafe {
+            InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size);
+        }
+        let mut list_buffer = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
+        let list = list_buffer.as_mut_ptr().cast::<c_void>();
+        unsafe {
+            if InitializeProcThreadAttributeList(list, 1, 0, &mut size) == 0 {
+                close(&[child_stdin, parent_stdin, parent_stdout, child_stdout, nul]);
+                return Err(io::Error::last_os_error());
+            }
+        }
+        let capabilities = SECURITY_CAPABILITIES {
+            AppContainerSid: sid,
+            Capabilities: null_mut(),
+            CapabilityCount: 0,
+            Reserved: 0,
+        };
+        let updated = unsafe {
+            UpdateProcThreadAttribute(
+                list,
+                0,
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
+                (&capabilities as *const SECURITY_CAPABILITIES).cast(),
+                std::mem::size_of::<SECURITY_CAPABILITIES>(),
+                null_mut(),
+                null(),
+            )
+        };
+        if updated == 0 {
+            unsafe { DeleteProcThreadAttributeList(list) };
+            close(&[child_stdin, parent_stdin, parent_stdout, child_stdout, nul]);
+            return Err(io::Error::last_os_error());
+        }
+        startup.lpAttributeList = list;
+
+        let mut application_wide: Vec<u16> = application.as_os_str().encode_wide().collect();
+        application_wide.push(0);
+        let mut wide: Vec<u16> =
+            OsStr::new(&format!("\"{}\" {}", application.display(), arguments))
+                .encode_wide()
+                .collect();
+        wide.push(0);
+        let system_dir = std::env::var_os("SystemRoot")
+            .map(|root| PathBuf::from(root).join("System32"))
+            .unwrap_or_else(|| PathBuf::from("C:\\Windows\\System32"));
+        let system_dir = U16CString::from_os_str(system_dir.as_os_str())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        let created = unsafe {
+            CreateProcessW(
+                application_wide.as_ptr(),
+                wide.as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
+                null(),
+                system_dir.as_ptr(),
+                &startup.StartupInfo,
+                &mut process,
+            )
+        };
+        let create_error = unsafe { GetLastError() };
+        unsafe {
+            DeleteProcThreadAttributeList(list);
+            close(&[child_stdin, child_stdout, nul]);
+        }
+        if created == 0 {
+            close(&[parent_stdin, parent_stdout]);
+            return Err(io::Error::from_raw_os_error(create_error as i32));
+        }
+        unsafe { CloseHandle(process.hThread) };
+        let stdin = unsafe { File::from_raw_handle(parent_stdin as RawHandle) };
+        let stdout = unsafe { File::from_raw_handle(parent_stdout as RawHandle) };
+        Ok((stdin, stdout, process.hProcess))
+    }
+
+    fn create_job(process: HANDLE) -> io::Result<HANDLE> {
+        unsafe {
+            let job = CreateJobObjectW(null(), null());
+            if job.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ) == 0
+                || AssignProcessToJobObject(job, process) == 0
+            {
+                let error = io::Error::last_os_error();
+                CloseHandle(job);
+                return Err(error);
+            }
+            Ok(job)
+        }
+    }
+
+    fn nuls() -> io::Result<HANDLE> {
+        let name = U16CString::from_str("NUL")
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: null_mut(),
+            bInheritHandle: 1,
+        };
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                &attributes,
+                OPEN_EXISTING,
+                0,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(handle)
+        }
+    }
+
+    fn close(handles: &[HANDLE]) {
+        for handle in handles {
+            if !handle.is_null() && *handle != INVALID_HANDLE_VALUE {
+                unsafe { CloseHandle(*handle) };
+            }
+        }
     }
 }
 
@@ -271,13 +812,6 @@ pub(crate) mod seccomp_bpf {
             k: OFFSET_NR,
         });
 
-        // Indices of the trailing blocks:
-        //   4 .. 4 + D        : denied_syscalls JEQ checks
-        //   4 + D             : socket_nr JEQ check
-        //   4 + D + 1         : load arg0 (domain)
-        //   4 + D + 2         : AF_UNIX JEQ check
-        //   4 + D + 3         : RET ERRNO(EPERM)  <-- deny_idx
-        //   4 + D + 4         : RET ALLOW         <-- allow_idx
         let d = denied_syscalls.len();
         let deny_idx = 4 + d + 3;
         let allow_idx = 4 + d + 4;
@@ -293,7 +827,6 @@ pub(crate) mod seccomp_bpf {
             });
         }
 
-        // If nr == socket_nr, inspect arg0; otherwise jump straight to allow.
         let sock_cur = 4 + d;
         let jump_to_allow_from_sock =
             u8::try_from(allow_idx - (sock_cur + 1)).expect("seccomp jump");
@@ -303,28 +836,24 @@ pub(crate) mod seccomp_bpf {
             jf: jump_to_allow_from_sock,
             k: socket_nr,
         });
-        // Load socket domain (`args[0]`).
         prog.push(SockFilter {
             code: BPF_LD | BPF_W | BPF_ABS,
             jt: 0,
             jf: 0,
             k: OFFSET_ARG0_LO,
         });
-        // Allow only AF_UNIX; fall through to deny_idx otherwise.
         prog.push(SockFilter {
             code: BPF_JMP | BPF_JEQ | BPF_K,
             jt: 1,
             jf: 0,
             k: AF_UNIX,
         });
-        // deny_idx: EPERM
         prog.push(SockFilter {
             code: BPF_RET | BPF_K,
             jt: 0,
             jf: 0,
             k: SECCOMP_RET_ERRNO | EPERM,
         });
-        // allow_idx: ALLOW
         prog.push(SockFilter {
             code: BPF_RET | BPF_K,
             jt: 0,
@@ -406,7 +935,6 @@ mod linux {
     pub fn apply(paths: &SandboxPaths) -> SandboxStatus {
         let mut status = SandboxStatus::default();
 
-        // 1. Disallow core dumps and same-user ptrace attachment.
         if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } == 0 {
             status.dumpable_cleared = true;
         } else {
@@ -416,7 +944,6 @@ mod linux {
             ));
         }
 
-        // 2. Required for unprivileged Landlock and seccomp filters.
         if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } == 0 {
             status.no_new_privs = true;
         } else {
@@ -427,13 +954,11 @@ mod linux {
             return status;
         }
 
-        // 3. Landlock LSM filesystem (and ABI >= 4 TCP) restriction.
         match apply_landlock(paths) {
             Ok(abi) => status.landlock_abi = Some(abi),
             Err(note) => status.notes.push(note),
         }
 
-        // 4. seccomp-BPF syscall filter.
         match apply_seccomp() {
             Ok(()) => status.seccomp = true,
             Err(note) => status.notes.push(note),
@@ -735,11 +1260,20 @@ mod tests {
                 seccomp_bpf::SECCOMP_RET_ERRNO | seccomp_bpf::EPERM
             );
             assert_eq!(prog[allow_idx].k, seccomp_bpf::SECCOMP_RET_ALLOW);
-            // Verify every denied-syscall JEQ jumps directly to deny_idx.
             for i in 4..7 {
                 assert_eq!(i + 1 + prog[i].jt as usize, deny_idx);
             }
         }
+    }
+
+    #[test]
+    fn status_summary_includes_active_layers() {
+        let status = SandboxStatus {
+            app_container: true,
+            ..SandboxStatus::default()
+        };
+        assert_eq!(status.summary(), "app_container=1");
+        assert_eq!(SandboxStatus::default().summary(), "none");
     }
 
     /// Runs a real OS sandbox check in a child process so the test runner itself
@@ -764,26 +1298,22 @@ mod tests {
                 read_write: vec![allowed.clone()],
                 unix_socket: None,
             });
-            // 1. Allowed directory must remain readable and writable.
             let ok_file = allowed.join("probe.txt");
             if std::fs::write(&ok_file, "hello").is_err()
                 || std::fs::read_to_string(&ok_file).as_deref() != Ok("hello")
             {
                 unsafe { libc::_exit(10) };
             }
-            // 2. TCP networking must be denied (seccomp on Linux, Seatbelt on macOS).
             if (status.seccomp || status.seatbelt)
                 && std::net::TcpListener::bind("127.0.0.1:0").is_ok()
             {
                 unsafe { libc::_exit(11) };
             }
-            // 3. Process exec must be denied.
             if (status.seccomp || status.seatbelt)
                 && std::process::Command::new("/bin/true").status().is_ok()
             {
                 unsafe { libc::_exit(12) };
             }
-            // 4. Outside filesystem reads must be denied when Landlock or Seatbelt is active.
             if (status.landlock_abi.is_some() || status.seatbelt)
                 && std::fs::read_to_string(&secret_file).is_ok()
             {

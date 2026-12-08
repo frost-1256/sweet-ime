@@ -455,66 +455,10 @@ fn spawn_server(path: &Path, dict: Option<&Path>) -> bool {
     }
 }
 
-#[cfg(windows)]
-pub fn is_app_container() -> bool {
-    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TokenIsAppContainer};
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    let mut token = std::ptr::null_mut();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        return false;
-    }
-    let mut value = 0u32;
-    let mut size = 0u32;
-    let ok = unsafe {
-        GetTokenInformation(
-            token,
-            TokenIsAppContainer,
-            (&mut value as *mut u32).cast(),
-            std::mem::size_of::<u32>() as u32,
-            &mut size,
-        )
-    };
-    unsafe { windows_sys::Win32::Foundation::CloseHandle(token) };
-    ok != 0 && value != 0
-}
-
-#[cfg(not(windows))]
-pub fn is_app_container() -> bool {
-    false
-}
+/// Whether the current process is running inside a Windows AppContainer.
+pub use sweet_core_ipc::sandbox::is_current_process_app_container as is_app_container;
 
 /// Whether this process runs with an elevated administrator token. An
 /// elevated host must not start the core itself; it waits for the medium-IL
 /// core started at sign-in.
-#[cfg(windows)]
-pub fn is_elevated() -> bool {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::Security::{
-        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
-    };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    let mut token = std::ptr::null_mut();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        return false;
-    }
-    let mut elevation: TOKEN_ELEVATION = unsafe { std::mem::zeroed() };
-    let mut size = 0u32;
-    let ok = unsafe {
-        GetTokenInformation(
-            token,
-            TokenElevation,
-            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-            &mut size,
-        )
-    };
-    unsafe { CloseHandle(token) };
-    ok != 0 && elevation.TokenIsElevated != 0
-}
-
-#[cfg(not(windows))]
-pub fn is_elevated() -> bool {
-    false
-}
+pub use sweet_core_ipc::sandbox::is_current_process_elevated as is_elevated;
