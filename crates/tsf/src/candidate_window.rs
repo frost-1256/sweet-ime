@@ -245,11 +245,28 @@ pub(crate) struct Palette {
     pub(crate) dark: bool,
 }
 
+/// `v as f32 / 255.0` for every channel value, computed at compile time.
+///
+/// Dividing at run time let the compiler pack the three channels into one
+/// SIMD division whose unused lanes compute 0 / 0. Most hosts mask that
+/// invalid-operation exception, but a host that unmasks it (AFXW) crashed
+/// in its UI thread (#298). A lookup does no floating-point arithmetic and
+/// keeps the colors bit for bit.
+const CHANNEL: [f32; 256] = {
+    let mut table = [0.0; 256];
+    let mut i = 0;
+    while i < table.len() {
+        table[i] = i as f32 / 255.0;
+        i += 1;
+    }
+    table
+};
+
 pub(crate) fn rgb(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
-        r: r as f32 / 255.0,
-        g: g as f32 / 255.0,
-        b: b as f32 / 255.0,
+        r: CHANNEL[r as usize],
+        g: CHANNEL[g as usize],
+        b: CHANNEL[b as usize],
         a,
     }
 }
@@ -2215,6 +2232,18 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rgb_keeps_the_divided_channel_values() {
+        for v in 0..=255u8 {
+            let expected = std::hint::black_box(v) as f32 / 255.0;
+            let color = rgb(v, v, v, 0.5);
+            assert_eq!(color.r.to_bits(), expected.to_bits(), "channel {v}");
+            assert_eq!(color.g.to_bits(), expected.to_bits(), "channel {v}");
+            assert_eq!(color.b.to_bits(), expected.to_bits(), "channel {v}");
+            assert_eq!(color.a, 0.5);
+        }
+    }
 
     #[test]
     fn shrinking_candidate_rows_stop_at_the_footer() {
