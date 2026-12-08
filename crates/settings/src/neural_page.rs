@@ -544,8 +544,9 @@ fn activate_staged_custom(data_dir: &Path, staged: &Path) -> Result<(), String> 
     )
 }
 
-/// Layer tensor names in a packed model with their element counts as
-/// multiples of `n_embd` squared (`.0`) or `n_embd` (`.1`).
+/// Layer tensor names in a packed model. Attention and LayerNorm sizes are
+/// multiples of `n_embd` squared (`.0`) or `n_embd` (`.1`); the MLP size is
+/// derived from `n_ff` because GPT-2 models may prune it.
 const SWZ_LAYER_TENSORS: [(&str, usize, usize); 12] = [
     ("ln_1.weight", 0, 1),
     ("ln_1.bias", 0, 1),
@@ -555,9 +556,9 @@ const SWZ_LAYER_TENSORS: [(&str, usize, usize); 12] = [
     ("attn.c_proj.bias", 0, 1),
     ("ln_2.weight", 0, 1),
     ("ln_2.bias", 0, 1),
-    ("mlp.c_fc.weight", 4, 0),
-    ("mlp.c_fc.bias", 0, 4),
-    ("mlp.c_proj.weight", 4, 0),
+    ("mlp.c_fc.weight", 0, 0),
+    ("mlp.c_fc.bias", 0, 0),
+    ("mlp.c_proj.weight", 0, 0),
     ("mlp.c_proj.bias", 0, 1),
 ];
 
@@ -628,7 +629,13 @@ fn validate_swz(path: &Path) -> Result<(), String> {
     let n_ff = if is_llama {
         g("n_ff").ok_or_else(|| bad("モデル設定が不足しています"))?
     } else {
-        e.checked_mul(4).ok_or_else(|| bad("モデル設定が不正です"))?
+        // Packed GPT-2 models may prune the FFN from 4E; older files have no
+        // `n_ff` header entry and use the original width.
+        match hdr["n_ff"].as_u64() {
+            Some(0) => return Err(bad("モデル設定が不正です")),
+            Some(n_ff) => n_ff,
+            None => e.checked_mul(4).ok_or_else(|| bad("モデル設定が不正です"))?,
+        }
     };
     if n_kv_head == 0 || h % n_kv_head != 0 {
         return Err(bad("モデル設定が不正です"));
@@ -684,10 +691,14 @@ fn validate_swz(path: &Path) -> Result<(), String> {
             }
         } else {
             for (t, sq, lin) in SWZ_LAYER_TENSORS {
-                let elems = e
-                    .checked_mul(e)
-                    .and_then(|ee| ee.checked_mul(sq as u64))
-                    .and_then(|x| x.checked_add(e * lin as u64));
+                let elems = match t {
+                    "mlp.c_fc.weight" | "mlp.c_proj.weight" => e.checked_mul(n_ff),
+                    "mlp.c_fc.bias" => Some(n_ff),
+                    _ => e
+                        .checked_mul(e)
+                        .and_then(|ee| ee.checked_mul(sq as u64))
+                        .and_then(|x| x.checked_add(e * lin as u64)),
+                };
                 check(&format!("h.{i}.{t}"), elems)?;
             }
         }
@@ -1703,7 +1714,12 @@ mod tests {
     }
 
     fn tiny_swz_with_vocab(path: &Path, vocab: &str, truncate: bool) {
+        tiny_swz_custom(path, vocab, truncate, None);
+    }
+
+    fn tiny_swz_custom(path: &Path, vocab: &str, truncate: bool, n_ff: Option<u64>) {
         let (e, l, p, v) = (4u64, 1u64, 2u64, 2u64);
+        let n_ff = n_ff.unwrap_or(e * 4);
         let mut tensors = serde_json::Map::new();
         let mut at = 0u64;
         let mut add = |name: String, n: u64| {
@@ -1717,14 +1733,24 @@ mod tests {
         add("lnf_b".into(), e);
         for i in 0..l {
             for (t, sq, lin) in SWZ_LAYER_TENSORS {
-                add(format!("h.{i}.{t}"), e * e * sq as u64 + e * lin as u64);
+                let n = match t {
+                    "mlp.c_fc.weight" | "mlp.c_proj.weight" => e * n_ff,
+                    "mlp.c_fc.bias" => n_ff,
+                    _ => e * e * sq as u64 + e * lin as u64,
+                };
+                add(format!("h.{i}.{t}"), n);
             }
         }
         let n = at;
-        let hdr = serde_json::json!({
+        let mut hdr = serde_json::json!({
             "n_embd": e, "n_head": 2, "n_layer": l, "n_positions": p, "vocab_size": v,
             "eps": 1e-5, "tensors": tensors, "vocab": vocab, "merges": "",
         });
+        if n_ff != e * 4 {
+            hdr.as_object_mut()
+                .unwrap()
+                .insert("n_ff".to_string(), serde_json::json!(n_ff));
+        }
         let hb = serde_json::to_vec(&hdr).unwrap();
         let mut buf = b"SWZENZ01".to_vec();
         buf.extend_from_slice(&(hb.len() as u64).to_le_bytes());
@@ -1757,6 +1783,16 @@ mod tests {
         assert!(validate_swz(&no_eos).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn validate_swz_accepts_a_pruned_gpt2_ffn() {
+        let dir = temp_dir("validate-ffn");
+        let ok = dir.join("ffn.swz");
+        tiny_swz_custom(&ok, "{\"a\":0,\"</s>\":1}", false, Some(8));
+        assert!(validate_swz(&ok).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 
     #[test]
     fn stale_marker_ignored_after_external_replacement_and_marker_failure_rolls_back() {

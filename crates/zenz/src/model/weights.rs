@@ -372,11 +372,14 @@ impl Model {
             "n_positions": c.n_positions, "vocab_size": c.vocab_size, "eps": c.eps,
             "tensors": tensors, "vocab": vocab_json, "merges": merges_txt,
         });
+        header
+            .as_object_mut()
+            .unwrap()
+            .insert("n_ff".to_string(), serde_json::json!(c.n_ff));
         if c.arch == Arch::Llama {
             let obj = header.as_object_mut().unwrap();
             obj.insert("arch".to_string(), serde_json::json!("llama"));
             obj.insert("n_kv_head".to_string(), serde_json::json!(c.n_kv_head));
-            obj.insert("n_ff".to_string(), serde_json::json!(c.n_ff));
             obj.insert("rope_theta".to_string(), serde_json::json!(c.rope_theta));
             obj.insert("rope_dim".to_string(), serde_json::json!(c.rope_dim));
         }

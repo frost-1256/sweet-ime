@@ -1,5 +1,5 @@
 //! GGUF v2/v3 loader for GPT-2 (`zenz`) models, supporting F32, F16, BF16,
-//! Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, and Q6_K tensors.
+//! Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K, and IQ4_XS tensors.
 //!
 //! Only little-endian GGUF files (the format written by llama.cpp on all
 //! common platforms) are supported; big-endian files are rejected with an
@@ -35,6 +35,7 @@ const GGML_TYPE_Q8_0: u32 = 8;
 const GGML_TYPE_Q4_K: u32 = 12;
 const GGML_TYPE_Q5_K: u32 = 13;
 const GGML_TYPE_Q6_K: u32 = 14;
+const GGML_TYPE_IQ4_XS: u32 = 23;
 const GGML_TYPE_BF16: u32 = 30;
 
 // GGUF metadata value types.
@@ -225,6 +226,7 @@ fn ggml_type_layout(ggml_type: u32) -> io::Result<(usize, usize)> {
         GGML_TYPE_Q4_K => Ok((256, 144)),
         GGML_TYPE_Q5_K => Ok((256, 176)),
         GGML_TYPE_Q6_K => Ok((256, 210)),
+        GGML_TYPE_IQ4_XS => Ok((256, 136)),
         _ => Err(invalid(format!(
             "unsupported gguf quantization type {ggml_type}"
         ))),
@@ -434,6 +436,30 @@ fn dequantize(raw: &[u8], ggml_type: u32, n_elems: usize) -> io::Result<Vec<f32>
                 }
             }
         }
+        GGML_TYPE_IQ4_XS => {
+            // llama.cpp's block_iq4_xs: f16 d, u16 high scale bits, four
+            // low-scale bytes, then 128 packed nibbles for 256 weights.
+            const KVALUES_IQ4NL: [i8; 16] = [
+                -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+            ];
+            for (b, block) in raw.chunks_exact(136).enumerate() {
+                let d = read_f16(&block[0..2]);
+                let scales_h = u16::from_le_bytes(block[2..4].try_into().unwrap());
+                let scales_l = &block[4..8];
+                let qs = &block[8..136];
+                let dst = &mut out[b * 256..(b + 1) * 256];
+                for ib in 0..8 {
+                    let ls = i32::from((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0f)
+                        | (i32::from((scales_h >> (2 * ib)) & 3) << 4);
+                    let dl = d * (ls - 32) as f32;
+                    for j in 0..16 {
+                        let q = qs[ib * 16 + j];
+                        dst[ib * 32 + j] = dl * f32::from(KVALUES_IQ4NL[usize::from(q & 0x0f)]);
+                        dst[ib * 32 + j + 16] = dl * f32::from(KVALUES_IQ4NL[usize::from(q >> 4)]);
+                    }
+                }
+            }
+        }
         _ => unreachable!(),
     }
     Ok(out)
@@ -536,7 +562,9 @@ impl Model {
                 ("llama.attention.head_count_kv", MetaValue::Uint(v)) => {
                     n_kv_head = Some(v as usize)
                 }
-                ("llama.feed_forward_length", MetaValue::Uint(v)) => n_ff = Some(v as usize),
+                ("gpt2.feed_forward_length" | "llama.feed_forward_length", MetaValue::Uint(v)) => {
+                    n_ff = Some(v as usize)
+                }
                 ("gpt2.block_count" | "llama.block_count", MetaValue::Uint(v)) => {
                     n_layer = Some(v as usize)
                 }
@@ -590,9 +618,12 @@ impl Model {
             Arch::Llama => n_kv_head.unwrap_or(n_head),
         };
         let n_ff = match arch_kind {
-            Arch::Gpt2 => n_embd
-                .checked_mul(4)
-                .ok_or_else(|| invalid("gguf feed_forward_length overflow"))?,
+            Arch::Gpt2 => match n_ff {
+                Some(n_ff) => n_ff,
+                None => n_embd
+                    .checked_mul(4)
+                    .ok_or_else(|| invalid("gguf feed_forward_length overflow"))?,
+            },
             Arch::Llama => {
                 n_ff.ok_or_else(|| invalid("gguf missing llama.feed_forward_length"))?
             }
@@ -608,7 +639,7 @@ impl Model {
         if eos_token_id.is_some_and(|id| id as usize >= vocab_size) {
             return Err(invalid("gguf eos_token_id out of vocab range"));
         }
-        let cfg = Config {
+        let mut cfg = Config {
             arch: arch_kind,
             n_embd,
             n_head,
@@ -657,6 +688,19 @@ impl Model {
                     offset,
                 },
             );
+        }
+
+        // Some trimmed checkpoints keep the old `context_length` metadata
+        // while the position table itself is shorter. The table's row count
+        // is the real limit, so trust it for GPT-2.
+        if cfg.arch == Arch::Gpt2
+            && let Some(info) = infos.get("position_embd.weight")
+            && info.dims.len() == 2
+            && info.dims[0] == cfg.n_embd
+            && info.dims[1] != cfg.n_positions
+        {
+            cfg.n_positions = info.dims[1];
+            checked_config(&cfg)?;
         }
 
         let data_start = cur
@@ -734,6 +778,7 @@ impl Model {
             .map_err(|_| invalid("gguf block_count too large"))?;
         let (lnf_w, lnf_b) = match cfg.arch {
             Arch::Gpt2 => {
+                let n_ff = cfg.n_ff;
                 for i in 0..cfg.n_layer {
                     let specs: [(String, Vec<usize>, bool); 12] = [
                         (format!("blk.{i}.attn_norm.weight"), vec![e], false),
@@ -744,9 +789,9 @@ impl Model {
                         (format!("blk.{i}.attn_output.bias"), vec![e], false),
                         (format!("blk.{i}.ffn_norm.weight"), vec![e], false),
                         (format!("blk.{i}.ffn_norm.bias"), vec![e], false),
-                        (format!("blk.{i}.ffn_up.weight"), vec![e, 4 * e], true),
-                        (format!("blk.{i}.ffn_up.bias"), vec![4 * e], false),
-                        (format!("blk.{i}.ffn_down.weight"), vec![4 * e, e], true),
+                        (format!("blk.{i}.ffn_up.weight"), vec![e, n_ff], true),
+                        (format!("blk.{i}.ffn_up.bias"), vec![n_ff], false),
+                        (format!("blk.{i}.ffn_down.weight"), vec![n_ff, e], true),
                         (format!("blk.{i}.ffn_down.bias"), vec![e], false),
                     ];
                     let mut ranges = Vec::with_capacity(12);
@@ -927,18 +972,30 @@ mod tests {
     }
 
     fn build_gguf(tensor_specs: &[(&str, Vec<usize>, Vec<f32>)], head_count: u32) -> Vec<u8> {
-        let (e, l, p) = (E, L, P);
+        build_gguf_full(tensor_specs, head_count, None, P)
+    }
+
+    fn build_gguf_full(
+        tensor_specs: &[(&str, Vec<usize>, Vec<f32>)],
+        head_count: u32,
+        n_ff: Option<usize>,
+        context_length: usize,
+    ) -> Vec<u8> {
+        let (e, l) = (E, L);
         let mut buf = Vec::new();
         buf.extend_from_slice(GGUF_MAGIC);
         buf.extend_from_slice(&3u32.to_le_bytes()); // version 3
         buf.extend_from_slice(&(tensor_specs.len() as u64).to_le_bytes());
-        buf.extend_from_slice(&7u64.to_le_bytes()); // 7 metadata KV entries
+        buf.extend_from_slice(&(7 + u64::from(n_ff.is_some())).to_le_bytes());
 
         push_kv_str(&mut buf, "general.architecture", "gpt2");
         push_kv_u32(&mut buf, "gpt2.embedding_length", e as u32);
         push_kv_u32(&mut buf, "gpt2.attention.head_count", head_count);
         push_kv_u32(&mut buf, "gpt2.block_count", l as u32);
-        push_kv_u32(&mut buf, "gpt2.context_length", p as u32);
+        push_kv_u32(&mut buf, "gpt2.context_length", context_length as u32);
+        if let Some(n_ff) = n_ff {
+            push_kv_u32(&mut buf, "gpt2.feed_forward_length", n_ff as u32);
+        }
         push_kv_str_arr(&mut buf, "tokenizer.ggml.tokens", &["a", "b", "ab", "</s>"]);
         push_kv_str_arr(&mut buf, "tokenizer.ggml.merges", &["a b"]);
 
@@ -990,6 +1047,78 @@ mod tests {
         assert!((deq[0] - (-16.0)).abs() < 1e-4);
         assert!((deq[16] - 0.0).abs() < 1e-4);
         assert!((deq[31] - 15.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn dequantizes_iq4_xs_blocks() {
+        const LEVELS: [i8; 16] = [
+            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+        ];
+        let mut block = [0u8; 136];
+        block[0..2].copy_from_slice(&0x3C00u16.to_le_bytes()); // f16 1.0
+        block[2..4].copy_from_slice(&2u16.to_le_bytes()); // ib0 scale high bits = 2
+        block[4] = 0x21; // ib0 low = 1, ib1 low = 2
+        for i in 0..128 {
+            let j = (i % 16) as u8;
+            block[8 + i] = j | ((15 - j) << 4);
+        }
+        let deq = dequantize(&block, GGML_TYPE_IQ4_XS, 256).unwrap();
+        // ib0: ls = 1 | (2 << 4) = 33, dl = 1.
+        for j in 0..16 {
+            assert_eq!(deq[j], f32::from(LEVELS[j]));
+            assert_eq!(deq[j + 16], f32::from(LEVELS[15 - j]));
+        }
+        // ib1: ls = 2, dl = -30; ib2: ls = 0, dl = -32.
+        assert_eq!(deq[32], -30.0 * f32::from(LEVELS[0]));
+        assert_eq!(deq[64], -32.0 * f32::from(LEVELS[0]));
+    }
+
+    #[test]
+    fn loads_gpt2_with_pruned_ffn_and_trimmed_positions() {
+        let n_ff = 2 * E;
+        let specs = vec![
+            ("token_embd.weight", vec![E, V], vec![0.1; V * E]),
+            ("position_embd.weight", vec![E, P], vec![0.05; P * E]),
+            ("blk.0.attn_norm.weight", vec![E], vec![1.0; E]),
+            ("blk.0.attn_norm.bias", vec![E], vec![0.0; E]),
+            (
+                "blk.0.attn_qkv.weight",
+                vec![E, 3 * E],
+                vec![0.02; 3 * E * E],
+            ),
+            ("blk.0.attn_qkv.bias", vec![3 * E], vec![0.0; 3 * E]),
+            ("blk.0.attn_output.weight", vec![E, E], vec![0.02; E * E]),
+            ("blk.0.attn_output.bias", vec![E], vec![0.0; E]),
+            ("blk.0.ffn_norm.weight", vec![E], vec![1.0; E]),
+            ("blk.0.ffn_norm.bias", vec![E], vec![0.0; E]),
+            ("blk.0.ffn_up.weight", vec![E, n_ff], vec![0.02; E * n_ff]),
+            ("blk.0.ffn_up.bias", vec![n_ff], vec![0.0; n_ff]),
+            ("blk.0.ffn_down.weight", vec![n_ff, E], vec![0.02; n_ff * E]),
+            ("blk.0.ffn_down.bias", vec![E], vec![0.0; E]),
+            ("output_norm.weight", vec![E], vec![1.0; E]),
+            ("output_norm.bias", vec![E], vec![0.0; E]),
+        ];
+        // The metadata still advertises twice the real position table.
+        let buf = build_gguf_full(&specs, H as u32, Some(n_ff), 2 * P);
+        let (model, vocab, merges) = Model::load_gguf_bytes(&buf).unwrap();
+        assert_eq!(model.cfg.n_ff, n_ff);
+        assert_eq!(model.cfg.n_positions, P);
+        let mut cache = model.new_cache();
+        let logits = model.forward(&[0, 1, 2], &mut cache, false);
+        assert_eq!(logits.len(), V);
+        assert!(logits.iter().all(|x| x.is_finite()));
+
+        let swz_path =
+            std::env::temp_dir().join(format!("sweet-zenz-ffn-test-{}.swz", std::process::id()));
+        model
+            .pack(&vocab, &merges, &swz_path)
+            .expect("pack ffn swz");
+        let (packed, _, _) = Model::load_packed(&swz_path, None).expect("load ffn swz");
+        let _ = std::fs::remove_file(&swz_path);
+        assert_eq!(packed.cfg.n_ff, n_ff);
+        assert_eq!(packed.cfg.n_positions, P);
+        let mut packed_cache = packed.new_cache();
+        assert_eq!(packed.forward(&[0, 1, 2], &mut packed_cache, false), logits);
     }
 
     #[test]

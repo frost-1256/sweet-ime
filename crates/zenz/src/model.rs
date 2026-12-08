@@ -26,7 +26,7 @@ struct ForwardScratch {
 }
 
 impl ForwardScratch {
-    fn trim(&mut self, e: usize, vsz: usize) {
+    fn trim(&mut self, e: usize, fc_out: usize, vsz: usize) {
         let trim_buf = |buf: &mut Vec<f32>, cap: usize| {
             if buf.capacity() > cap {
                 buf.clear();
@@ -37,12 +37,12 @@ impl ForwardScratch {
         trim_buf(&mut self.x, row_cap);
         trim_buf(&mut self.att, row_cap);
         trim_buf(&mut self.qkv, 128 * 3 * e);
-        trim_buf(&mut self.ff, 128 * 4 * e);
+        trim_buf(&mut self.ff, 128 * fc_out);
         trim_buf(&mut self.logits, 128 * vsz);
         if e == 0 {
             self.act.trim(0, 0);
         } else {
-            self.act.trim(128 * 4 * e, 128 * (4 * e / GROUP).max(1));
+            self.act.trim(128 * fc_out, 128 * (fc_out / GROUP).max(1));
         }
         if self.anc_data.capacity() > 4096 {
             self.anc_data.clear();
@@ -733,9 +733,9 @@ impl Model {
         // Keep steady-state memory bounded after unusually large batches,
         // and release scratch buffers immediately under memory pressure.
         if sweet_engine::system_load::state().high_memory {
-            scratch.trim(0, 0);
+            scratch.trim(0, 0, 0);
         } else {
-            scratch.trim(e, vsz);
+            scratch.trim(e, fc_out, vsz);
         }
         let mut slot = FORWARD_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {

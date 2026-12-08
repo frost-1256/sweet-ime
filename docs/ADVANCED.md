@@ -6,6 +6,7 @@
 
 - **辞書エンジン**: Mozc OSS 辞書＋SudachiDict 語彙のラティス探索（Viterbi / N-best、平均 約 0.13 ms）。
 - **オンデバイス AI 変換（`zenz` / `sweet-zenz`）**: Rust ネイティブの GPT-2 推論。INT8（Q8）量子化行列積、AVX2+FMA / NEON カーネル、プレフィックス KV キャッシュ、読みガード付きニューラル生成ハイブリッドを採用し、ライブ変換中はバックグラウンドで動作します。
+- **GGUF 互換**: F32/F16/BF16、Q8_0、Q4/Q5 系、Q4_K/Q5_K/Q6_K、IQ4_XS を読み込めます。GPT-2 の FFN 幅は `gpt2.feed_forward_length` に従うため、Wanda などで 2560 に枝刈りしたモデルも扱えます。読み込み後は既存の INT8（Q8）推論形式に変換されます。
 - **推奨 CPU**: 64bit CPU（`x86_64` / `aarch64`）全般で動作しますが、ライブ変換を低遅延で使うには 4 コア以上・**AVX2 + FMA**（Intel Haswell / AMD Excavator 以降）または **ARM64 NEON** 対応 CPU を推奨します。
 - **メモリ・ストレージ目安**: 辞書のみ空き約 100 MB、`xsmall` はメモリ約 250 MB / ストレージ約 200 MB、`sweet-zenz-v1.2-small` はメモリ空き 512 MB 以上 / ストレージ約 500 MB。
 
