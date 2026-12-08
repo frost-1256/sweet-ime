@@ -6,6 +6,19 @@ use std::sync::{Condvar, Mutex};
 
 use super::{Conversion, Converter, Word};
 
+/// Result of an optional combined rerank-and-generate fast path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FastDecision {
+    /// Pick candidate `index` from `candidates` and skip `choose` / `generate_spelled`.
+    Pick(usize),
+    /// Use this generated surface directly and skip `choose` / `generate_spelled`.
+    Generated(String),
+    /// Generation already ran and did not yield a direct winner: fall back to
+    /// `choose()`, and skip a redundant `generate_spelled()` if `choose()` keeps
+    /// candidate 0.
+    FallbackChooseOnly,
+}
+
 /// Picks the best whole-sentence candidate (e.g. with a neural LM).
 pub trait Reranker: Send + Sync {
     /// How many lattice candidates to offer.
@@ -27,6 +40,16 @@ pub trait Reranker: Send + Sync {
     /// lattice order.
     fn choose(&self, reading: &str, left_context: &str, candidates: &[Conversion])
     -> Option<usize>;
+    /// Like [`Reranker::choose`], when the caller will not run
+    /// [`Reranker::generate_spelled`] afterward (allows skipping greedy proofs).
+    fn choose_without_generate(
+        &self,
+        reading: &str,
+        left_context: &str,
+        candidates: &[Conversion],
+    ) -> Option<usize> {
+        self.choose(reading, left_context, candidates)
+    }
     /// Optional neural-generated conversion when the lattice candidates look
     /// uncertain (e.g. proper nouns or rare compounds outside the N-best pool).
     fn generate(&self, _reading: &str, _left_context: &str, _best: &Conversion) -> Option<String> {
@@ -44,6 +67,23 @@ pub trait Reranker: Send + Sync {
         _spelled_cost: &dyn Fn(&str) -> Option<i32>,
     ) -> Option<String> {
         self.generate(reading, left_context, best)
+    }
+    /// Optional candidate count for the initial lattice pool when
+    /// [`Reranker::fast_decide`] is expected to handle this reading.
+    fn fast_candidates_for(&self, _reading: &str, _left_context: &str) -> Option<usize> {
+        None
+    }
+    /// Optional combined fast path that can select a candidate or generate a
+    /// surface directly before falling back to [`Reranker::choose`] and
+    /// [`Reranker::generate_spelled`].
+    fn fast_decide(
+        &self,
+        _reading: &str,
+        _left_context: &str,
+        _candidates: &[Conversion],
+        _spelled_cost: &dyn Fn(&str) -> Option<i32>,
+    ) -> Option<FastDecision> {
+        None
     }
 }
 
@@ -346,6 +386,10 @@ struct Decisions {
     gen_cache: Vec<(GenerateKey, Option<String>)>,
     /// Generation runs in progress on some thread.
     gen_running: Vec<GenerateKey>,
+    /// Recent combined fast-path decisions (including `None` fallbacks).
+    fast_cache: Vec<(RerankKey, Option<FastDecision>)>,
+    /// Fast-path runs in progress on some thread.
+    fast_running: Vec<RerankKey>,
 }
 
 /// How long a conversion waits for another thread's identical reranker run
@@ -399,19 +443,26 @@ impl Converter {
         left_context: &str,
         still_needed: impl Fn() -> bool,
     ) -> Vec<Conversion> {
-        let n = self
+        let full_n = self
             .reranker
             .as_ref()
             .filter(|_| self.has_reranker())
             .map_or(1, |r| r.candidates_for(text, left_context).max(1));
-        let mut res = if n > 1 {
-            let normal = n * RERANK_POOL;
+        let fast_n = self
+            .reranker
+            .as_ref()
+            .filter(|_| self.has_reranker() && boundaries.is_empty())
+            .and_then(|r| r.fast_candidates_for(text, left_context))
+            .map(|k| k.max(2).min(full_n))
+            .filter(|&k| k <= full_n && super::extras::casual_phrases(text).next().is_none());
+        let build_candidates = |target_n: usize, pool_mult: usize| {
+            let normal = target_n * pool_mult;
             let expand = self
                 .reranker
                 .as_ref()
                 .is_some_and(|r| r.repeated_homophones());
             let pool = self.convert_pool(text, boundaries, normal, expand);
-            let mut candidates = diverse(self, &pool[..normal.min(pool.len())], n, boundaries);
+            let mut candidates = diverse(self, &pool[..normal.min(pool.len())], target_n, boundaries);
             if expand
                 && let Some((reading, count)) =
                     pool.first().and_then(Conversion::repeated_kanji_reading)
@@ -419,6 +470,13 @@ impl Converter {
                 homophone_pool(&pool, &mut candidates, reading, count);
             }
             candidates
+        };
+        let mut used_fast_pool = false;
+        let mut res = if let Some(k) = fast_n {
+            used_fast_pool = true;
+            build_candidates(k, 3)
+        } else if full_n > 1 {
+            build_candidates(full_n, RERANK_POOL)
         } else {
             self.convert(text, boundaries, 1)
         };
@@ -441,9 +499,140 @@ impl Converter {
             {
                 return res;
             }
+            let mut skip_generate_if_unchanged = false;
+            if boundaries.is_empty()
+                && res.len() >= 2
+                && personal_spans(&res[0]).is_empty()
+                && super::extras::casual_phrases(text).next().is_none()
+            {
+                let spelled = RefCell::new(None);
+                let decision = self.rerank.cached_fast_decide(
+                    r.as_ref(),
+                    text,
+                    left_context,
+                    &res,
+                    &|surface| {
+                        let conversion = self.spell(text, surface);
+                        let cost = conversion.as_ref().map(|c| c.cost);
+                        *spelled.borrow_mut() = Some((surface.to_owned(), conversion));
+                        cost
+                    },
+                );
+                if !still_needed() {
+                    return Vec::new();
+                }
+                match decision {
+                    Some(FastDecision::Pick(i))
+                        if i < res.len()
+                            && (i == 0
+                                || !super::negative_adverb::lacks_negation(text, &res[i])) =>
+                    {
+                        let idx = if self.katakana_on.load(Relaxed) {
+                            let key = english_key(&res[i]);
+                            res.iter()
+                                .position(|c| english_key(c) == key)
+                                .unwrap_or(i)
+                        } else {
+                            i
+                        };
+                        if idx > 0 {
+                            let c = res.remove(idx);
+                            res.insert(0, c);
+                        }
+                        return res;
+                    }
+                    Some(FastDecision::Generated(surface)) => {
+                        if let Some(i) = res.iter().position(|c| has_surface(c, &surface)) {
+                            if i == 0 || !super::negative_adverb::lacks_negation(text, &res[i]) {
+                                let idx = if self.katakana_on.load(Relaxed) {
+                                    let key = english_key(&res[i]);
+                                    res.iter()
+                                        .position(|c| english_key(c) == key)
+                                        .unwrap_or(i)
+                                } else {
+                                    i
+                                };
+                                if idx > 0 {
+                                    let c = res.remove(idx);
+                                    res.insert(0, c);
+                                }
+                                return res;
+                            }
+                        } else {
+                            let conversion = match spelled.into_inner() {
+                                Some((scored, conversion)) if scored == surface => conversion,
+                                _ => self.spell(text, &surface),
+                            };
+                            let best_cost = res[0].cost;
+                            if !conversion
+                                .as_ref()
+                                .is_some_and(|c| self.adds_lone_given_name(c, &res[0]))
+                            {
+                                let segments = conversion.map_or_else(
+                                    || {
+                                        vec![super::Segment {
+                                            reading: text.to_string(),
+                                            surface: surface.clone(),
+                                            words: vec![Word {
+                                                reading: text.to_string(),
+                                                surface: surface.clone(),
+                                                lid: self.noun_pos,
+                                                rid: self.noun_pos,
+                                                cost: best_cost,
+                                                learned: false,
+                                                user: false,
+                                            }],
+                                        }]
+                                    },
+                                    |c| c.segments,
+                                );
+                                let generated = Conversion {
+                                    segments,
+                                    cost: best_cost,
+                                };
+                                if !super::negative_adverb::lacks_negation(text, &generated) {
+                                    let shown = generated.surface();
+                                    match res.iter().position(|c| c.surface() == shown) {
+                                        Some(i) => {
+                                            let listed = res.remove(i);
+                                            res.insert(0, listed);
+                                        }
+                                        None => res.insert(0, generated),
+                                    }
+                                    return res;
+                                }
+                            }
+                        }
+                        skip_generate_if_unchanged = true;
+                    }
+                    Some(FastDecision::FallbackChooseOnly) => {
+                        skip_generate_if_unchanged = true;
+                    }
+                    _ => {}
+                }
+            }
+            if skip_generate_if_unchanged {
+                let fallback = &res[..res.len().min(4)];
+                if let Some(i) =
+                    self.rerank_index_opt(r.as_ref(), text, left_context, fallback, false)
+                    && i > 0
+                {
+                    let c = res.remove(i);
+                    res.insert(0, c);
+                }
+                return res;
+            }
+            if used_fast_pool {
+                res = build_candidates(full_n, RERANK_POOL);
+                if !still_needed() {
+                    return Vec::new();
+                }
+            }
             if let Some(i) = self.rerank_index(r.as_ref(), text, left_context, &res) {
-                let c = res.remove(i);
-                res.insert(0, c);
+                if i > 0 {
+                    let c = res.remove(i);
+                    res.insert(0, c);
+                }
             }
             let spelled = RefCell::new(None);
             if still_needed()
@@ -541,6 +730,17 @@ impl Converter {
         context: &str,
         candidates: &[Conversion],
     ) -> Option<usize> {
+        self.rerank_index_opt(reranker, reading, context, candidates, true)
+    }
+
+    fn rerank_index_opt(
+        &self,
+        reranker: &dyn Reranker,
+        reading: &str,
+        context: &str,
+        candidates: &[Conversion],
+        allow_generate: bool,
+    ) -> Option<usize> {
         if candidates.len() < 2 {
             return None;
         }
@@ -558,7 +758,7 @@ impl Converter {
             .map(|candidate| super::negative_adverb::lacks_negation(reading, candidate))
             .collect();
         if protected.is_empty() && !misused[1..].contains(&true) {
-            return self.choose_ranked(reranker, reading, context, candidates);
+            return self.choose_ranked(reranker, reading, context, candidates, allow_generate);
         }
         // The model can improve the rest of the sentence while the words
         // learned or registered by the user and casual phrases stay at their original offsets.
@@ -574,7 +774,7 @@ impl Converter {
         if eligible.len() < 2 {
             return None;
         }
-        self.choose_ranked(reranker, reading, context, &eligible)
+        self.choose_ranked(reranker, reading, context, &eligible, allow_generate)
             .map(|index| indices[index])
     }
 
@@ -584,13 +784,14 @@ impl Converter {
         reading: &str,
         context: &str,
         candidates: &[Conversion],
+        allow_generate: bool,
     ) -> Option<usize> {
         if candidates.len() < 2 {
             return None;
         }
         let index = self
             .rerank
-            .cached_choice(reranker, reading, context, candidates)?;
+            .cached_choice(reranker, reading, context, candidates, allow_generate)?;
         let picked = candidates.get(index)?;
         if self.katakana_on.load(Relaxed) {
             // Preserve the lattice choice between spellings like best and ベスト.
@@ -610,6 +811,7 @@ impl RerankState {
         text: &str,
         left_context: &str,
         res: &[Conversion],
+        allow_generate: bool,
     ) -> Option<usize> {
         // Learning can change costs and word origins without changing the surfaces.
         let key: RerankKey = std::sync::Arc::new((text.to_string(), left_context.to_string(), res.to_vec()));
@@ -656,7 +858,11 @@ impl RerankState {
             }
         }
         let mut done = Done(self, &key, None);
-        let choice = r.choose(text, left_context, res);
+        let choice = if allow_generate {
+            r.choose(text, left_context, res)
+        } else {
+            r.choose_without_generate(text, left_context, res)
+        };
         // A cancelled run may have stopped early, so it is not remembered.
         if !crate::cancel::is_cancelled() {
             done.2 = Some(choice);
@@ -739,6 +945,67 @@ impl RerankState {
         }
         generated
     }
+
+    /// `Reranker::fast_decide`, memoized and coalesced across concurrent
+    /// identical requests.
+    fn cached_fast_decide(
+        &self,
+        r: &dyn Reranker,
+        text: &str,
+        left_context: &str,
+        res: &[Conversion],
+        spelled_cost: &dyn Fn(&str) -> Option<i32>,
+    ) -> Option<FastDecision> {
+        let key: RerankKey =
+            std::sync::Arc::new((text.to_string(), left_context.to_string(), res.to_vec()));
+        let mut st = self.decisions.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = std::time::Instant::now() + RERANK_WAIT;
+        loop {
+            if let Some(hit) = st
+                .fast_cache
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.clone())
+            {
+                return hit;
+            }
+            let now = std::time::Instant::now();
+            if !st.fast_running.contains(&key) || now >= deadline {
+                break;
+            }
+            st = self
+                .done
+                .wait_timeout(st, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        st.fast_running.push(key.clone());
+        drop(st);
+        struct Done<'a>(&'a RerankState, &'a RerankKey, Option<Option<FastDecision>>);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                let mut st = self.0.decisions.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pos) = st.fast_running.iter().position(|k| k == self.1) {
+                    st.fast_running.swap_remove(pos);
+                }
+                if let Some(outcome) = self.2.take() {
+                    st.fast_cache.retain(|(k, _)| k != self.1);
+                    st.fast_cache.push((self.1.clone(), outcome));
+                    if st.fast_cache.len() > RERANK_CACHE {
+                        st.fast_cache.remove(0);
+                    }
+                }
+                drop(st);
+                self.0.done.notify_all();
+            }
+        }
+        let mut done = Done(self, &key, None);
+        let decision = r.fast_decide(text, left_context, res, spelled_cost);
+        if !crate::cancel::is_cancelled() {
+            done.2 = Some(decision.clone());
+        }
+        decision
+    }
 }
 
 #[cfg(test)]
@@ -808,7 +1075,7 @@ mod tests {
         ];
         for _ in 0..2 {
             assert_eq!(
-                state.cached_choice(&reranker, "あずみの", "", &candidates),
+                state.cached_choice(&reranker, "あずみの", "", &candidates, true),
                 Some(0)
             );
         }
@@ -816,7 +1083,7 @@ mod tests {
 
         candidates[1].cost = 11000;
         assert_eq!(
-            state.cached_choice(&reranker, "あずみの", "", &candidates),
+            state.cached_choice(&reranker, "あずみの", "", &candidates, true),
             Some(1)
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -1001,6 +1268,49 @@ mod tests {
             "expected second-region candidate in primary slots: {:?}",
             picked[..6].iter().map(Conversion::surface).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn cached_fast_decide_memoizes_decisions() {
+        struct FastReranker {
+            fast_calls: Arc<AtomicUsize>,
+            decision: Option<FastDecision>,
+        }
+        impl Reranker for FastReranker {
+            fn choose(&self, _: &str, _: &str, _: &[Conversion]) -> Option<usize> {
+                panic!("choose should not be called by cached_fast_decide")
+            }
+            fn fast_decide(
+                &self,
+                _: &str,
+                _: &str,
+                _: &[Conversion],
+                _: &dyn Fn(&str) -> Option<i32>,
+            ) -> Option<FastDecision> {
+                self.fast_calls.fetch_add(1, Ordering::SeqCst);
+                self.decision.clone()
+            }
+        }
+
+        let state = RerankState::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let reranker = FastReranker {
+            fast_calls: Arc::clone(&calls),
+            decision: Some(FastDecision::Pick(1)),
+        };
+        let cands = vec![
+            sample_conversion("安曇野", 100, 100),
+            sample_conversion("あずみ野", 200, 200),
+        ];
+        assert_eq!(
+            state.cached_fast_decide(&reranker, "あずみの", "", &cands, &|_| None),
+            Some(FastDecision::Pick(1))
+        );
+        assert_eq!(
+            state.cached_fast_decide(&reranker, "あずみの", "", &cands, &|_| None),
+            Some(FastDecision::Pick(1))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
 

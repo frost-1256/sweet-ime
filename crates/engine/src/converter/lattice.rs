@@ -2029,12 +2029,15 @@ impl Converter {
                     && res.is_empty()
                     && let Some((_, occurrences)) = candidate.repeated_kanji_reading()
                 {
-                    // Several occurrences can require several simultaneous replacements.
-                    limit = limit.max(if occurrences >= 4 {
-                        MAX_HOMOPHONE_CANDIDATES
-                    } else {
-                        64
-                    });
+                    let chars = text.chars().count();
+                    if (occurrences >= 3 && chars <= 40) || chars <= 24 {
+                        // Several occurrences can require several simultaneous replacements.
+                        limit = limit.max(if occurrences >= 4 {
+                            MAX_HOMOPHONE_CANDIDATES
+                        } else {
+                            64
+                        });
+                    }
                 }
                 res.push(candidate);
                 if res.len() >= limit {

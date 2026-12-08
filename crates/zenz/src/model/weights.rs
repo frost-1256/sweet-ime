@@ -3,8 +3,11 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 
-use super::{Arch, Config, Layer, Model, R, Store, q8cache};
+use crate::kernels::{Iq4XsMatrix, Q8_0Matrix, Q8Matrix, WeightMatrix};
+
+use super::{Arch, Config, EmbeddingTable, Layer, Model, R, Store, q8cache};
 
 pub(super) fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
@@ -26,6 +29,7 @@ const LAYER_TENSORS: [&str; 12] = [
 ];
 
 const SWZ_MAGIC: &[u8; 8] = b"SWZENZ01";
+const SWZ_MAGIC_V2: &[u8; 8] = b"SWZENZ02";
 
 fn section(data: &[u8], start: usize, len: usize) -> io::Result<&[u8]> {
     start
@@ -214,7 +218,7 @@ fn load_tensors(path: &Path) -> io::Result<HashMap<String, (Vec<usize>, Vec<f32>
     Ok(out)
 }
 
-pub(super) fn f16_to_f32(h: u16) -> f32 {
+pub(crate) fn f16_to_f32(h: u16) -> f32 {
     let s = ((h >> 15) as u32) << 31;
     let e = ((h >> 10) & 0x1f) as i32;
     let m = (h & 0x3ff) as u32;
@@ -339,9 +343,24 @@ impl Model {
         ))
     }
 
+    fn has_native_quantized(&self) -> bool {
+        matches!(self.wte, EmbeddingTable::Q8_0(_))
+            || !matches!(self.wte_t_w, WeightMatrix::Q8(_))
+            || self.weight_layers.iter().any(|l| {
+                !matches!(l.attn_w, WeightMatrix::Q8(_))
+                    || !matches!(l.proj_w, WeightMatrix::Q8(_))
+                    || !matches!(l.fc_w, WeightMatrix::Q8(_))
+                    || !matches!(l.fc2_w, WeightMatrix::Q8(_))
+            })
+    }
+
     fn ranges(&self) -> Vec<(String, R)> {
+        let wte_r = match &self.wte {
+            EmbeddingTable::F32(r) => r.clone(),
+            EmbeddingTable::Q8_0(_) => 0..0,
+        };
         let mut v = vec![
-            ("wte".to_string(), self.wte.clone()),
+            ("wte".to_string(), wte_r),
             ("wte_t".to_string(), self.wte_t.clone()),
             ("wpe".to_string(), self.wpe.clone()),
             ("lnf_w".to_string(), self.lnf_w.clone()),
@@ -359,9 +378,149 @@ impl Model {
         v
     }
 
+    /// Quantizes any remaining F32 weight matrices (and F32 `wte`) into native
+    /// `Q8_0` blocks and writes a compact `SWZENZ02` file (no `.q8` cache
+    /// needed at runtime). Models whose dimensions are not multiples of 32 keep
+    /// those matrices as F32.
+    pub fn pack_q8_0(&self, vocab_json: &str, merges_txt: &str, out: &Path) -> io::Result<()> {
+        let d = self.store.data();
+        let e = self.cfg.n_embd;
+        let v = self.cfg.vocab_size;
+        let qkv_dim = self.cfg.qkv_dim();
+        let fc_out = self.cfg.fc_out_dim();
+        let n_ff = self.cfg.n_ff;
+
+        let mut f32_buf: Vec<f32> = Vec::new();
+        fn copy_f32(dst: &mut Vec<f32>, d: &[f32], r: &R) -> R {
+            if r.is_empty() {
+                return 0..0;
+            }
+            let start = dst.len();
+            dst.extend_from_slice(&d[r.clone()]);
+            dst.resize(dst.len().div_ceil(16) * 16, 0.0);
+            start..start + r.len()
+        }
+
+        let wte_was_tied = match (&self.wte, &self.wte_t_w) {
+            (EmbeddingTable::F32(r), WeightMatrix::Q8(_)) => {
+                !r.is_empty()
+                    && !self.wte_t.is_empty()
+                    && r.len() == self.wte_t.len()
+                    && (0..v.min(4)).all(|row| {
+                        (0..e.min(4)).all(|col| {
+                            d[r.start + row * e + col] == d[self.wte_t.start + col * v + row]
+                        })
+                    })
+            }
+            (EmbeddingTable::Q8_0(a), WeightMatrix::Q8_0(b)) => {
+                a.bytes().as_ptr() == b.bytes().as_ptr() && a.bytes().len() == b.bytes().len()
+            }
+            _ => false,
+        };
+
+        let wte = match &self.wte {
+            EmbeddingTable::Q8_0(m) => EmbeddingTable::Q8_0(m.clone()),
+            EmbeddingTable::F32(r) => {
+                if let Some(q) = Q8_0Matrix::from_f32_rows(&d[r.clone()], e, v) {
+                    EmbeddingTable::Q8_0(q)
+                } else {
+                    EmbeddingTable::F32(copy_f32(&mut f32_buf, d, r))
+                }
+            }
+        };
+
+        let (wte_t, wte_t_w) = match &self.wte_t_w {
+            WeightMatrix::Iq4Xs(m) => (0..0, WeightMatrix::Iq4Xs(m.clone())),
+            WeightMatrix::Q8_0(m) => (0..0, WeightMatrix::Q8_0(m.clone())),
+            WeightMatrix::Q8(_) => {
+                if wte_was_tied && let EmbeddingTable::Q8_0(m) = &wte {
+                    (0..0, WeightMatrix::Q8_0(m.clone()))
+                } else if let Some(q) =
+                    Q8_0Matrix::from_f32_row_major(&d[self.wte_t.clone()], e, v)
+                {
+                    (0..0, WeightMatrix::Q8_0(q))
+                } else {
+                    let r = copy_f32(&mut f32_buf, d, &self.wte_t);
+                    (r.clone(), WeightMatrix::Q8(Q8Matrix::from_f32(&d[self.wte_t.clone()], e, v)))
+                }
+            }
+        };
+
+        let wpe = copy_f32(&mut f32_buf, d, &self.wpe);
+        let lnf_w = copy_f32(&mut f32_buf, d, &self.lnf_w);
+        let lnf_b = copy_f32(&mut f32_buf, d, &self.lnf_b);
+
+        let mut layers = Vec::with_capacity(self.layers.len());
+        let mut weights = Vec::with_capacity(1 + self.layers.len() * 4);
+        weights.push(wte_t_w);
+        for (l, wl) in self.layers.iter().zip(&self.weight_layers) {
+            let conv = |dst: &mut Vec<f32>,
+                        out: &mut Vec<WeightMatrix>,
+                        r: &R,
+                        mat: &WeightMatrix,
+                        k: usize,
+                        n: usize|
+             -> R {
+                match mat {
+                    WeightMatrix::Iq4Xs(m) => {
+                        out.push(WeightMatrix::Iq4Xs(m.clone()));
+                        0..0
+                    }
+                    WeightMatrix::Q8_0(m) => {
+                        out.push(WeightMatrix::Q8_0(m.clone()));
+                        0..0
+                    }
+                    WeightMatrix::Q8(_) => {
+                        if let Some(q) = Q8_0Matrix::from_f32_row_major(&d[r.clone()], k, n) {
+                            out.push(WeightMatrix::Q8_0(q));
+                            0..0
+                        } else {
+                            let cr = copy_f32(dst, d, r);
+                            out.push(WeightMatrix::Q8(Q8Matrix::from_f32(&d[r.clone()], k, n)));
+                            cr
+                        }
+                    }
+                }
+            };
+            let ln1_w = copy_f32(&mut f32_buf, d, &l.ln1_w);
+            let ln1_b = copy_f32(&mut f32_buf, d, &l.ln1_b);
+            let attn_w = conv(&mut f32_buf, &mut weights, &l.attn_w, &wl.attn_w, e, qkv_dim);
+            let attn_b = copy_f32(&mut f32_buf, d, &l.attn_b);
+            let proj_w = conv(&mut f32_buf, &mut weights, &l.proj_w, &wl.proj_w, e, e);
+            let proj_b = copy_f32(&mut f32_buf, d, &l.proj_b);
+            let ln2_w = copy_f32(&mut f32_buf, d, &l.ln2_w);
+            let ln2_b = copy_f32(&mut f32_buf, d, &l.ln2_b);
+            let fc_w = conv(&mut f32_buf, &mut weights, &l.fc_w, &wl.fc_w, e, fc_out);
+            let fc_b = copy_f32(&mut f32_buf, d, &l.fc_b);
+            let fc2_w = conv(&mut f32_buf, &mut weights, &l.fc2_w, &wl.fc2_w, n_ff, e);
+            let fc2_b = copy_f32(&mut f32_buf, d, &l.fc2_b);
+            layers.push(layer_from(&[
+                ln1_w, ln1_b, attn_w, attn_b, proj_w, proj_b, ln2_w, ln2_b, fc_w, fc_b, fc2_w,
+                fc2_b,
+            ]));
+        }
+        let qmodel = Self::build_weights(
+            self.cfg,
+            Store::Owned(f32_buf),
+            wte,
+            wte_t,
+            wpe,
+            layers,
+            lnf_w,
+            lnf_b,
+            weights,
+        );
+        qmodel.pack(vocab_json, merges_txt, out)
+    }
+
     /// Writes a packed, mmap-able model file including the tokenizer files.
+    ///
+    /// Models with native `IQ4_XS` / `Q8_0` weights are written in the compact
+    /// `SWZENZ02` format so they stay quantized on disk and in memory. Pure F32
+    /// models continue to use `SWZENZ01`.
     pub fn pack(&self, vocab_json: &str, merges_txt: &str, out: &Path) -> io::Result<()> {
         let c = &self.cfg;
+        let is_v2 = self.has_native_quantized();
         let tensors: serde_json::Map<String, serde_json::Value> = self
             .ranges()
             .into_iter()
@@ -395,9 +554,106 @@ impl Model {
                 .unwrap()
                 .insert("eos_token_id".to_string(), serde_json::json!(eos));
         }
+
+        let mut raw_bytes: Vec<u8> = Vec::new();
+        if is_v2 {
+            let mut qmap = serde_json::Map::new();
+            let mut push_raw = |qmap: &mut serde_json::Map<String, serde_json::Value>,
+                                name: String,
+                                qtype: &str,
+                                k: usize,
+                                n: usize,
+                                bytes: &[u8]|
+             -> (usize, usize) {
+                raw_bytes.resize(raw_bytes.len().div_ceil(64) * 64, 0);
+                let start = raw_bytes.len();
+                raw_bytes.extend_from_slice(bytes);
+                let end = raw_bytes.len();
+                qmap.insert(
+                    name,
+                    serde_json::json!({
+                        "type": qtype,
+                        "k": k,
+                        "n": n,
+                        "range": [start, end],
+                    }),
+                );
+                (start, end)
+            };
+            let mut wte_q8_0_span: Option<(*const u8, usize, usize, usize)> = None;
+            if let EmbeddingTable::Q8_0(m) = &self.wte {
+                let bytes = m.bytes();
+                let (s, e) = push_raw(&mut qmap, "wte".into(), "q8_0", m.k(), m.n(), bytes);
+                wte_q8_0_span = Some((bytes.as_ptr(), bytes.len(), s, e));
+            }
+            match &self.wte_t_w {
+                WeightMatrix::Q8(_) => {}
+                WeightMatrix::Iq4Xs(m) => {
+                    push_raw(&mut qmap, "wte_t".into(), "iq4_xs", m.k(), m.n(), m.bytes());
+                }
+                WeightMatrix::Q8_0(m) => {
+                    let bytes = m.bytes();
+                    if let Some((ptr, len, s, e)) = wte_q8_0_span
+                        && ptr == bytes.as_ptr()
+                        && len == bytes.len()
+                    {
+                        // Share the tied token embedding bytes on disk too.
+                        qmap.insert(
+                            "wte_t".into(),
+                            serde_json::json!({
+                                "type": "q8_0",
+                                "k": m.k(),
+                                "n": m.n(),
+                                "range": [s, e],
+                            }),
+                        );
+                    } else {
+                        push_raw(&mut qmap, "wte_t".into(), "q8_0", m.k(), m.n(), bytes);
+                    }
+                }
+            }
+            for (i, wl) in self.weight_layers.iter().enumerate() {
+                let entries = [
+                    ("attn.c_attn.weight", &wl.attn_w),
+                    ("attn.c_proj.weight", &wl.proj_w),
+                    ("mlp.c_fc.weight", &wl.fc_w),
+                    ("mlp.c_proj.weight", &wl.fc2_w),
+                ];
+                for (suffix, mat) in entries {
+                    match mat {
+                        WeightMatrix::Q8(_) => {}
+                        WeightMatrix::Iq4Xs(m) => {
+                            push_raw(
+                                &mut qmap,
+                                format!("h.{i}.{suffix}"),
+                                "iq4_xs",
+                                m.k(),
+                                m.n(),
+                                m.bytes(),
+                            );
+                        }
+                        WeightMatrix::Q8_0(m) => {
+                            push_raw(
+                                &mut qmap,
+                                format!("h.{i}.{suffix}"),
+                                "q8_0",
+                                m.k(),
+                                m.n(),
+                                m.bytes(),
+                            );
+                        }
+                    }
+                }
+            }
+            header
+                .as_object_mut()
+                .unwrap()
+                .insert("quantized_tensors".to_string(), serde_json::Value::Object(qmap));
+        }
+
         let hb = serde_json::to_vec(&header).map_err(|e| invalid(e.to_string()))?;
         let mut buf = Vec::new();
-        buf.extend_from_slice(SWZ_MAGIC);
+        buf.extend_from_slice(if is_v2 { SWZ_MAGIC_V2 } else { SWZ_MAGIC });
         buf.extend_from_slice(&(hb.len() as u64).to_le_bytes());
         buf.extend_from_slice(&hb);
         buf.resize(buf.len().div_ceil(64) * 64, 0);
@@ -407,22 +663,34 @@ impl Model {
         for f in data {
             buf.extend_from_slice(&f.to_le_bytes());
         }
+        if is_v2 {
+            buf.resize(buf.len().div_ceil(64) * 64, 0);
+            buf.extend_from_slice(&(raw_bytes.len() as u64).to_le_bytes());
+            buf.resize(buf.len().div_ceil(64) * 64, 0);
+            buf.extend_from_slice(&raw_bytes);
+        }
         std::fs::write(out, buf)
     }
 
-    /// Loads a packed `.swz` file. Returns the model and (vocab.json, merges.txt).
-    /// With `cache`, the quantized weights are mapped from a cache file in that
-    /// directory, written on first use.
+    /// Loads a packed `.swz` file (`SWZENZ01` or `SWZENZ02`). Returns the model
+    /// and `(vocab.json, merges.txt)`. With `cache`, the quantized weights of a
+    /// `SWZENZ01` model are mapped from a cache file in that directory, written
+    /// on first use. `SWZENZ02` files already store quantized weights directly.
     pub fn load_packed(path: &Path, cache: Option<&Path>) -> io::Result<(Self, String, String)> {
         let file = std::fs::File::open(path)?;
         // SAFETY: the file is opened read-only and must not change while mapped.
-        let map = unsafe { memmap2::Mmap::map(&file)? };
+        let map = Arc::new(unsafe { memmap2::Mmap::map(&file)? });
         if map.len() as u64 != file.metadata()?.len() {
             return Err(invalid("model changed while opening"));
         }
-        if map.len() < 16 || &map[..8] != SWZ_MAGIC {
+        if map.len() < 16 {
             return Err(invalid("not a .swz model"));
         }
+        let is_v2 = match &map[..8] {
+            m if m == SWZ_MAGIC => false,
+            m if m == SWZ_MAGIC_V2 => true,
+            _ => return Err(invalid("not a .swz model")),
+        };
         let align = |offset: usize| {
             offset
                 .div_ceil(64)
@@ -437,7 +705,19 @@ impl Model {
             section(&map, length_offset, 8)?.try_into().unwrap(),
         ))?;
         let off = align(length_offset + 8)?;
-        section(&map, off, product(n, 4)?)?;
+        let f32_bytes = product(n, 4)?;
+        section(&map, off, f32_bytes)?;
+        let (raw_off, raw_len) = if is_v2 {
+            let raw_len_off = align(off + f32_bytes)?;
+            let raw_len = model_size(u64::from_le_bytes(
+                section(&map, raw_len_off, 8)?.try_into().unwrap(),
+            ))?;
+            let raw_off = align(raw_len_off + 8)?;
+            section(&map, raw_off, raw_len)?;
+            (raw_off, raw_len)
+        } else {
+            (0, 0)
+        };
         let g = |k: &str| {
             hdr[k]
                 .as_u64()
@@ -509,9 +789,138 @@ impl Model {
             }
             Ok(range)
         };
+        let vocab = hdr["vocab"].as_str().unwrap_or("").to_string();
+        let merges = hdr["merges"].as_str().unwrap_or("").to_string();
         let embed = product(e, cfg.vocab_size)?;
-        let wte = r("wte", embed)?;
-        let wte_t = r("wte_t", embed)?;
+
+        if !is_v2 {
+            let wte = r("wte", embed)?;
+            let wte_t = r("wte_t", embed)?;
+            let wpe = r(
+                "wpe",
+                if arch == Arch::Gpt2 {
+                    product(e, cfg.n_positions)?
+                } else {
+                    0
+                },
+            )?;
+            let lnf_w = r("lnf_w", e)?;
+            let lnf_b = r("lnf_b", if arch == Arch::Gpt2 { e } else { 0 })?;
+            let mut layers = Vec::new();
+            for i in 0..cfg.n_layer {
+                let rs: Vec<R> = LAYER_TENSORS
+                    .iter()
+                    .zip(layer_sizes)
+                    .map(|(t, size)| r(&format!("h.{i}.{t}"), size))
+                    .collect::<io::Result<_>>()?;
+                layers.push(layer_from(&rs));
+            }
+            let key = cache.map(|_| q8cache::key(&file, &map, 16 + hl));
+            let map_len = map.len();
+            let mut store = Store::Mapped {
+                map,
+                offset: off,
+                len: n,
+            };
+            let mut quantized = false;
+            let q8 = cache.zip(key).map(|(dir, key)| {
+                q8cache::load_or_build(dir, path, key, &Self::q8_shapes(&cfg), || {
+                    quantized = true;
+                    Self::quantize(&cfg, store.data(), &wte_t, &layers)
+                })
+            });
+            if quantized {
+                // Quantizing read every weight, and those pages stay counted
+                // against this process (Android's PSS, the Windows working set)
+                // while the mapping lives. Conversion reads only part of the
+                // file, so map it again to drop the rest.
+                // SAFETY: as above, the file is read-only and must not change.
+                if let Ok(fresh) = unsafe { memmap2::Mmap::map(&file) }
+                    && fresh.len() == map_len
+                {
+                    store = Store::Mapped {
+                        map: Arc::new(fresh),
+                        offset: off,
+                        len: n,
+                    };
+                }
+            }
+            let model = Self::build_q8(cfg, store, wte, wte_t, wpe, layers, lnf_w, lnf_b, q8);
+            return Ok((model, vocab, merges));
+        }
+
+        // SWZENZ02: F32 scalars/biases + native mapped IQ4_XS / Q8_0 matrices.
+        let qt = hdr["quantized_tensors"]
+            .as_object()
+            .ok_or_else(|| invalid("missing quantized_tensors in SWZENZ02 header"))?;
+        let parse_q = |name: &str, k: usize, out_n: usize| -> io::Result<Option<WeightMatrix>> {
+            let Some(entry) = qt.get(name) else {
+                return Ok(None);
+            };
+            let qtype = entry["type"]
+                .as_str()
+                .ok_or_else(|| invalid(format!("quantized tensor {name} missing type")))?;
+            let ek = entry["k"]
+                .as_u64()
+                .ok_or_else(|| invalid(format!("quantized tensor {name} missing k")))
+                .and_then(model_size)?;
+            let en = entry["n"]
+                .as_u64()
+                .ok_or_else(|| invalid(format!("quantized tensor {name} missing n")))
+                .and_then(model_size)?;
+            if ek != k || en != out_n {
+                return Err(invalid(format!(
+                    "quantized tensor {name} has shape [{ek}, {en}], expected [{k}, {out_n}]"
+                )));
+            }
+            let range = tensor_range(&entry["range"])
+                .ok_or_else(|| invalid(format!("quantized tensor {name} bad range")))?;
+            if range.end > raw_len {
+                return Err(invalid(format!("quantized tensor {name} out of range")));
+            }
+            let abs_off = raw_off
+                .checked_add(range.start)
+                .ok_or_else(|| invalid("quantized tensor offset overflow"))?;
+            let len = range.len();
+            match qtype {
+                "iq4_xs" => {
+                    let mat = Iq4XsMatrix::from_mapped(k, out_n, &map, abs_off, len)
+                        .ok_or_else(|| invalid(format!("invalid IQ4_XS tensor {name}")))?;
+                    Ok(Some(WeightMatrix::Iq4Xs(mat)))
+                }
+                "q8_0" => {
+                    let mat = Q8_0Matrix::from_mapped(k, out_n, &map, abs_off, len)
+                        .ok_or_else(|| invalid(format!("invalid Q8_0 tensor {name}")))?;
+                    Ok(Some(WeightMatrix::Q8_0(mat)))
+                }
+                other => Err(invalid(format!(
+                    "unsupported quantized tensor type {other} for {name}"
+                ))),
+            }
+        };
+
+        let store = Store::Mapped {
+            map: Arc::clone(&map),
+            offset: off,
+            len: n,
+        };
+        let f32_data = store.data();
+
+        let wte = if let Some(mat) = parse_q("wte", e, cfg.vocab_size)? {
+            let WeightMatrix::Q8_0(q80) = mat else {
+                return Err(invalid("wte quantized tensor must be q8_0"));
+            };
+            EmbeddingTable::Q8_0(q80)
+        } else {
+            EmbeddingTable::F32(r("wte", embed)?)
+        };
+        let (wte_t, wte_t_w) = if let Some(mat) = parse_q("wte_t", e, cfg.vocab_size)? {
+            (0..0, mat)
+        } else {
+            let range = r("wte_t", embed)?;
+            let mat = WeightMatrix::Q8(Q8Matrix::from_f32(&f32_data[range.clone()], e, cfg.vocab_size));
+            (range, mat)
+        };
         let wpe = r(
             "wpe",
             if arch == Arch::Gpt2 {
@@ -522,48 +931,43 @@ impl Model {
         )?;
         let lnf_w = r("lnf_w", e)?;
         let lnf_b = r("lnf_b", if arch == Arch::Gpt2 { e } else { 0 })?;
-        let mut layers = Vec::new();
+
+        let qkv_dim = cfg.qkv_dim();
+        let fc_out = cfg.fc_out_dim();
+        let mut layers = Vec::with_capacity(cfg.n_layer);
+        let mut weights = Vec::with_capacity(1 + cfg.n_layer * 4);
+        weights.push(wte_t_w);
         for i in 0..cfg.n_layer {
-            let rs: Vec<R> = LAYER_TENSORS
-                .iter()
-                .zip(layer_sizes)
-                .map(|(t, size)| r(&format!("h.{i}.{t}"), size))
-                .collect::<io::Result<_>>()?;
+            let mut rs: Vec<R> = Vec::with_capacity(12);
+            for (idx, (t, size)) in LAYER_TENSORS.iter().zip(layer_sizes).enumerate() {
+                let name = format!("h.{i}.{t}");
+                let shape_2d = match idx {
+                    2 => Some((e, qkv_dim)),
+                    4 => Some((e, e)),
+                    8 => Some((e, fc_out)),
+                    10 => Some((cfg.n_ff, e)),
+                    _ => None,
+                };
+                if let Some((k, out_n)) = shape_2d {
+                    if let Some(mat) = parse_q(&name, k, out_n)? {
+                        weights.push(mat);
+                        rs.push(0..0);
+                    } else {
+                        let range = r(&name, size)?;
+                        weights.push(WeightMatrix::Q8(Q8Matrix::from_f32(
+                            &f32_data[range.clone()],
+                            k,
+                            out_n,
+                        )));
+                        rs.push(range);
+                    }
+                } else {
+                    rs.push(r(&name, size)?);
+                }
+            }
             layers.push(layer_from(&rs));
         }
-        let vocab = hdr["vocab"].as_str().unwrap_or("").to_string();
-        let merges = hdr["merges"].as_str().unwrap_or("").to_string();
-        let key = cache.map(|_| q8cache::key(&file, &map, 16 + hl));
-        let map_len = map.len();
-        let mut store = Store::Mapped {
-            map,
-            offset: off,
-            len: n,
-        };
-        let mut quantized = false;
-        let q8 = cache.zip(key).map(|(dir, key)| {
-            q8cache::load_or_build(dir, path, key, &Self::q8_shapes(&cfg), || {
-                quantized = true;
-                Self::quantize(&cfg, store.data(), &wte_t, &layers)
-            })
-        });
-        if quantized {
-            // Quantizing read every weight, and those pages stay counted
-            // against this process (Android's PSS, the Windows working set)
-            // while the mapping lives. Conversion reads only part of the
-            // file, so map it again to drop the rest.
-            // SAFETY: as above, the file is read-only and must not change.
-            if let Ok(fresh) = unsafe { memmap2::Mmap::map(&file) }
-                && fresh.len() == map_len
-            {
-                store = Store::Mapped {
-                    map: fresh,
-                    offset: off,
-                    len: n,
-                };
-            }
-        }
-        let model = Self::build_q8(cfg, store, wte, wte_t, wpe, layers, lnf_w, lnf_b, q8);
+        let model = Self::build_weights(cfg, store, wte, wte_t, wpe, layers, lnf_w, lnf_b, weights);
         Ok((model, vocab, merges))
     }
 }

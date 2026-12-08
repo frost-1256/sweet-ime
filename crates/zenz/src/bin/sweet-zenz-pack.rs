@@ -1,20 +1,28 @@
 //! Converts a Hugging Face zenz model directory (config.json,
-//! model.safetensors, vocab.json, merges.txt) or a GPT-2 `.gguf` file into the
-//! single mmap-able `.swz` file the IME loads.
+//! model.safetensors, vocab.json, merges.txt), a `.gguf` file, or an existing
+//! `.swz` file into the single mmap-able `.swz` file the IME loads.
 //!
-//!   sweet-zenz-pack <hf model dir | model.gguf> <out.swz>
+//!   sweet-zenz-pack [--q8] <hf model dir | model.gguf | model.swz> <out.swz>
 
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() != 3 {
-        eprintln!("usage: sweet-zenz-pack <hf model dir | model.gguf> <out.swz>");
-        return ExitCode::from(2);
-    }
-    let (src, out) = (&args[1], &args[2]);
+    let (quantize_q8, src, out) = match args.as_slice() {
+        [_, src, out] => (false, src.as_str(), out.as_str()),
+        [_, flag, src, out] if flag == "--q8" => (true, src.as_str(), out.as_str()),
+        _ => {
+            eprintln!("usage: sweet-zenz-pack [--q8] <hf model dir | model.gguf | model.swz> <out.swz>");
+            return ExitCode::from(2);
+        }
+    };
     let t = std::time::Instant::now();
-    if let Err(e) = sweet_zenz::Zenz::pack(src.as_ref(), out.as_ref()) {
+    let res = if quantize_q8 {
+        sweet_zenz::Zenz::pack_q8(src.as_ref(), out.as_ref())
+    } else {
+        sweet_zenz::Zenz::pack(src.as_ref(), out.as_ref())
+    };
+    if let Err(e) = res {
         eprintln!("pack failed: {e}");
         return ExitCode::FAILURE;
     }

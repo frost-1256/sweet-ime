@@ -14,7 +14,7 @@ mod release_phrase;
 mod rerank;
 
 use rerank::RerankState;
-pub use rerank::Reranker;
+pub use rerank::{FastDecision, Reranker};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Word {
