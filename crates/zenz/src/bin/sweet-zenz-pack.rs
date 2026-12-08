@@ -1,8 +1,10 @@
 //! Converts a Hugging Face zenz model directory (config.json,
-//! model.safetensors, vocab.json, merges.txt), a `.gguf` file, or an existing
-//! `.swz` file into the single mmap-able `.swz` file the IME loads.
+//! model.safetensors, vocab.json, merges.txt), a `.gguf` file, or (with
+//! `--q8`) an existing `.swz` file into the single mmap-able `.swz` file the
+//! IME loads.
 //!
-//!   sweet-zenz-pack [--q8] <hf model dir | model.gguf | model.swz> <out.swz>
+//!   sweet-zenz-pack <hf model dir | model.gguf> <out.swz>
+//!   sweet-zenz-pack --q8 <hf model dir | model.gguf | model.swz> <out.swz>
 
 use std::process::ExitCode;
 
@@ -12,7 +14,9 @@ fn main() -> ExitCode {
         [_, src, out] => (false, src.as_str(), out.as_str()),
         [_, flag, src, out] if flag == "--q8" => (true, src.as_str(), out.as_str()),
         _ => {
-            eprintln!("usage: sweet-zenz-pack [--q8] <hf model dir | model.gguf | model.swz> <out.swz>");
+            eprintln!(
+                "usage: sweet-zenz-pack <hf model dir | model.gguf> <out.swz>\n       sweet-zenz-pack --q8 <hf model dir | model.gguf | model.swz> <out.swz>"
+            );
             return ExitCode::from(2);
         }
     };
