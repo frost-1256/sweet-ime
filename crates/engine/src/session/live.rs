@@ -121,6 +121,10 @@ impl Session {
         }
         if c.is_empty() {
             c.literal = false;
+            // Deleting わ leaves the w of "wa" here. Kept, it would make the
+            // keys of the next reading no longer spell it ("w" + "wr"), so a
+            // later Backspace would not reopen its consonant.
+            c.raw.clear();
             return;
         }
         if c.literal || self.conv.is_some() {
