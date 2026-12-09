@@ -261,6 +261,7 @@ public:
         if (measureLayout_) g_object_unref(measureLayout_);
         if (measureCr_) cairo_destroy(measureCr_);
         if (measureSurf_) cairo_surface_destroy(measureSurf_);
+        if (readingDesc_) pango_font_description_free(readingDesc_);
         if (smallDesc_) pango_font_description_free(smallDesc_);
         if (fontDesc_) pango_font_description_free(fontDesc_);
     }
@@ -651,10 +652,13 @@ public:
 
         // Optional preedit line (when client doesn't display inline preedit).
         if (!snap_.preedit.empty()) {
-            pango_layout_set_font_description(layout, fontDesc);
+            pango_layout_set_font_description(layout, readingDesc_);
             pango_layout_set_text(layout, snap_.preedit.c_str(), -1);
-            cairo_set_source_rgba(cr, theme_.text[0] / 255.0, theme_.text[1] / 255.0,
-                                  theme_.text[2] / 255.0, fade);
+            const uint8_t *readingRgb = theme_.reading_color == 1
+                                            ? theme_.sub
+                                            : (theme_.reading_color == 2 ? theme_.accent : theme_.text);
+            cairo_set_source_rgba(cr, readingRgb[0] / 255.0, readingRgb[1] / 255.0,
+                                  readingRgb[2] / 255.0, fade);
             cairo_move_to(cr, cardX + contentPad + padH, headerY);
             pango_cairo_show_layout(cr, layout);
         }
@@ -760,17 +764,31 @@ private:
     }
 
     void ensureFonts() {
-        if (fontDesc_ && cachedFont_ == prefs_.font && cachedWeight_ == theme_.font_weight) {
+        if (fontDesc_ && cachedFont_ == prefs_.font && cachedWeight_ == theme_.font_weight &&
+            cachedReadingSize_ == theme_.reading_size) {
             return;
         }
+        if (readingDesc_) pango_font_description_free(readingDesc_);
         if (smallDesc_) pango_font_description_free(smallDesc_);
         if (fontDesc_) pango_font_description_free(fontDesc_);
         cachedFont_ = prefs_.font;
         cachedWeight_ = theme_.font_weight;
+        cachedReadingSize_ = theme_.reading_size;
         fontDesc_ = pango_font_description_from_string(prefs_.font.c_str());
         if (theme_.font_weight > 0) {
             pango_font_description_set_weight(
                 fontDesc_, static_cast<PangoWeight>(theme_.font_weight));
+        }
+        readingDesc_ = pango_font_description_copy(fontDesc_);
+        if (pango_font_description_get_size(readingDesc_) > 0) {
+            const int sz = pango_font_description_get_size(readingDesc_);
+            const int scaled =
+                std::max(1, static_cast<int>(sz * static_cast<double>(theme_.reading_size)));
+            if (pango_font_description_get_size_is_absolute(readingDesc_)) {
+                pango_font_description_set_absolute_size(readingDesc_, scaled);
+            } else {
+                pango_font_description_set_size(readingDesc_, scaled);
+            }
         }
         smallDesc_ = pango_font_description_copy(fontDesc_);
         if (pango_font_description_get_size(smallDesc_) > 0) {
@@ -814,7 +832,7 @@ private:
             headH += auxUpH + 6.0;
         }
         if (!snap_.preedit.empty()) {
-            pango_layout_set_font_description(layout, fontDesc);
+            pango_layout_set_font_description(layout, readingDesc_);
             pango_layout_set_text(layout, snap_.preedit.c_str(), -1);
             int w = 0, h = 0;
             pango_layout_get_pixel_size(layout, &w, &h);
@@ -901,8 +919,10 @@ private:
     ClassicUIPrefs prefs_;
     std::string cachedFont_;
     uint32_t cachedWeight_ = 0;
+    float cachedReadingSize_ = 1.0f;
     PangoFontDescription *fontDesc_ = nullptr;
     PangoFontDescription *smallDesc_ = nullptr;
+    PangoFontDescription *readingDesc_ = nullptr;
     cairo_surface_t *measureSurf_ = nullptr;
     cairo_t *measureCr_ = nullptr;
     PangoLayout *measureLayout_ = nullptr;

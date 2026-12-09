@@ -2808,6 +2808,31 @@ fn backspace_after_a_stray_letter_deletes_the_last_character_shown() {
 }
 
 #[test]
+fn backspace_reopens_a_consonant_after_the_last_reading_was_deleted() {
+    // Romaji only, so an empty dictionary will do.
+    let path =
+        std::env::temp_dir().join(format!("sweet-ime-empty-dict-{}.dict", std::process::id()));
+    let mut data = Vec::new();
+    sweet_engine::dict::build(&mut data, Vec::new(), &["名詞,一般,*,*,*,*,*".into()], &[0])
+        .unwrap();
+    std::fs::write(&path, &data).unwrap();
+    let c = Converter::new(Dictionary::open(&path).unwrap());
+    std::fs::remove_file(&path).unwrap();
+    for live in [false, true] {
+        let mut s = if live { Session::new() } else { plain() };
+        // わ goes with one Backspace, but it took two keys.
+        type_str(&mut s, &c, "wa");
+        assert!(s.handle(&c, Key::Backspace));
+        assert_eq!(s.preedit().text, "");
+        type_str(&mut s, &c, "wr");
+        assert!(s.handle(&c, Key::Backspace));
+        assert_eq!(s.preedit().text, "w");
+        type_str(&mut s, &c, "a");
+        assert_eq!(s.preedit().text, "わ", "live {live}");
+    }
+}
+
+#[test]
 fn backspace_reopens_a_commit_with_letters_left_between_kana() {
     let Some(c) = converter() else { return };
     let mut s = Session::new();

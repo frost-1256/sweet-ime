@@ -30,7 +30,7 @@ pub mod user_dict;
 pub mod user_file;
 pub mod width;
 
-pub use converter::{Conversion, Converter, ConverterApi, Reranker, Segment, Word};
+pub use converter::{Conversion, Converter, ConverterApi, FastDecision, Reranker, Segment, Word};
 pub use dict::Dictionary;
 pub use keymap::Keymap;
 pub use learning::UserHistory;
@@ -38,5 +38,5 @@ pub use user_dict::UserDictionary;
 pub use theme::{Theme, UserTheme};
 pub use session::{
     AnimationSpeed, CandidateFontWeight, CandidateList, CandidateNumberLabelStyle, KanaForm,
-    Key, ListKind, Options, Preedit, PunctuationStyle, Session, SpanAttr,
+    Key, ListKind, Options, Preedit, PunctuationStyle, ReadingColor, Session, SpanAttr,
 };

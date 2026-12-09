@@ -692,6 +692,8 @@ pub fn import_theme(
         options.candidate_font_weight = display.candidate_font_weight;
         options.candidate_accent_bar = display.candidate_accent_bar;
         options.candidate_accent_bar_width = display.candidate_accent_bar_width;
+        options.candidate_reading_size = display.candidate_reading_size;
+        options.candidate_reading_color = display.candidate_reading_color;
         options.candidate_border_width = display.candidate_border_width;
         options.candidate_shadow = display.candidate_shadow;
         options.candidate_gaming_border_width = display.candidate_gaming_border_width;

@@ -123,6 +123,43 @@ impl CandidateFontWeight {
     }
 }
 
+/// Which theme colour the reading (preedit) line in the candidate window uses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReadingColor {
+    /// The main text colour (the current look).
+    #[default]
+    Text,
+    /// The sub colour used for labels and the footer.
+    Sub,
+    /// The accent colour.
+    Accent,
+}
+
+impl ReadingColor {
+    pub const ALL: [Self; 3] = [Self::Text, Self::Sub, Self::Accent];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Sub => "sub",
+            Self::Accent => "accent",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.id() == id.trim())
+    }
+
+    /// The code passed to the native UI: 0 text, 1 sub, 2 accent.
+    pub fn code(self) -> u32 {
+        match self {
+            Self::Text => 0,
+            Self::Sub => 1,
+            Self::Accent => 2,
+        }
+    }
+}
+
 /// User-facing behaviour switches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
@@ -180,6 +217,10 @@ pub struct Options {
     pub candidate_accent_bar: bool,
     /// Width of the accent bar, in tenths of a pixel (10..=80; config 1.0..=8.0).
     pub candidate_accent_bar_width: u16,
+    /// Size of the reading (preedit) line in the candidate window, in percent (50..=200; config 0.5..=2.0).
+    pub candidate_reading_size: u16,
+    /// Colour of the reading (preedit) line in the candidate window.
+    pub candidate_reading_color: ReadingColor,
     /// Border width of the fcitx5 candidate window, in tenths of a pixel (5..=30; config 0.5..=3.0).
     pub candidate_border_width: u16,
     /// Strength of the fcitx5 candidate window's drop shadow, in percent (0..=200; 100 is the default).
@@ -241,6 +282,8 @@ impl Default for Options {
             candidate_font_weight: CandidateFontWeight::Current,
             candidate_accent_bar: true,
             candidate_accent_bar_width: 30,
+            candidate_reading_size: 100,
+            candidate_reading_color: ReadingColor::Text,
             candidate_border_width: 10,
             candidate_shadow: 100,
             candidate_gaming_border_width: 18,
@@ -338,6 +381,14 @@ impl Options {
                         o.candidate_accent_bar_width = (x * 10.0).round().clamp(10.0, 80.0) as u16;
                     }
                 }
+                "candidate_reading_size" => {
+                    if let Some(x) = v.trim().parse::<f32>().ok().filter(|x| x.is_finite()) {
+                        o.candidate_reading_size = (x * 100.0).round().clamp(50.0, 200.0) as u16;
+                    }
+                }
+                "candidate_reading_color" => {
+                    o.candidate_reading_color = ReadingColor::from_id(v).unwrap_or_default()
+                }
                 "candidate_border_width" => {
                     if let Some(x) = v.trim().parse::<f32>().ok().filter(|x| x.is_finite()) {
                         o.candidate_border_width = (x * 10.0).round().clamp(5.0, 30.0) as u16;
@@ -408,6 +459,8 @@ impl Options {
              candidate_font_weight = {}
              candidate_accent_bar = {}
              candidate_accent_bar_width = {}
+             candidate_reading_size = {}
+             candidate_reading_color = {}
              candidate_border_width = {}
              candidate_shadow = {}
              candidate_gaming_border_width = {}
@@ -447,6 +500,8 @@ impl Options {
             self.candidate_font_weight.id(),
             b(self.candidate_accent_bar),
             self.candidate_accent_bar_width as f32 / 10.0,
+            self.candidate_reading_size as f32 / 100.0,
+            self.candidate_reading_color.id(),
             self.candidate_border_width as f32 / 10.0,
             self.candidate_shadow as f32 / 100.0,
             self.candidate_gaming_border_width as f32 / 10.0,
@@ -507,6 +562,8 @@ mod tests {
             candidate_font_weight: super::CandidateFontWeight::Bold,
             candidate_accent_bar: false,
             candidate_accent_bar_width: 45,
+            candidate_reading_size: 150,
+            candidate_reading_color: super::ReadingColor::Accent,
             candidate_border_width: 20,
             candidate_shadow: 50,
             candidate_gaming_border_width: 25,
@@ -626,6 +683,27 @@ mod tests {
         assert_eq!(
             Options::parse("candidate_accent_bar_width = 0").candidate_accent_bar_width,
             10
+        );
+        assert_eq!(Options::parse("").candidate_reading_size, 100);
+        assert_eq!(
+            Options::parse("candidate_reading_size = 1.5").candidate_reading_size,
+            150
+        );
+        assert_eq!(
+            Options::parse("candidate_reading_size = 99").candidate_reading_size,
+            200
+        );
+        assert_eq!(
+            Options::parse("candidate_reading_size = 0").candidate_reading_size,
+            50
+        );
+        assert_eq!(
+            Options::parse("").candidate_reading_color,
+            super::ReadingColor::Text
+        );
+        assert_eq!(
+            Options::parse("candidate_reading_color = bogus").candidate_reading_color,
+            super::ReadingColor::Text
         );
         assert!(Options::parse("candidate_separator = true").candidate_separator);
         assert!(!Options::parse("candidate_separator = false").candidate_separator);

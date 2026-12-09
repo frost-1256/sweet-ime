@@ -546,8 +546,9 @@ fn activate_staged_custom(data_dir: &Path, staged: &Path) -> Result<(), String> 
     )
 }
 
-/// Layer tensor names in a packed model with their element counts as
-/// multiples of `n_embd` squared (`.0`) or `n_embd` (`.1`).
+/// Layer tensor names in a packed model. Attention and LayerNorm sizes are
+/// multiples of `n_embd` squared (`.0`) or `n_embd` (`.1`); the MLP size is
+/// derived from `n_ff` because GPT-2 models may prune it.
 const SWZ_LAYER_TENSORS: [(&str, usize, usize); 12] = [
     ("ln_1.weight", 0, 1),
     ("ln_1.bias", 0, 1),
@@ -557,9 +558,9 @@ const SWZ_LAYER_TENSORS: [(&str, usize, usize); 12] = [
     ("attn.c_proj.bias", 0, 1),
     ("ln_2.weight", 0, 1),
     ("ln_2.bias", 0, 1),
-    ("mlp.c_fc.weight", 4, 0),
-    ("mlp.c_fc.bias", 0, 4),
-    ("mlp.c_proj.weight", 4, 0),
+    ("mlp.c_fc.weight", 0, 0),
+    ("mlp.c_fc.bias", 0, 0),
+    ("mlp.c_proj.weight", 0, 0),
     ("mlp.c_proj.bias", 0, 1),
 ];
 
@@ -577,9 +578,11 @@ fn validate_swz(path: &Path) -> Result<(), String> {
     let mut head = [0u8; 16];
     f.read_exact(&mut head)
         .map_err(|_| bad("ファイルが短すぎます"))?;
-    if &head[..8] != b"SWZENZ01" {
-        return Err(bad("形式が違います"));
-    }
+    let is_v2 = match &head[..8] {
+        b"SWZENZ01" => false,
+        b"SWZENZ02" => true,
+        _ => return Err(bad("形式が違います")),
+    };
     let hl = u64::from_le_bytes(head[8..16].try_into().unwrap());
     if hl > len.saturating_sub(16) {
         return Err(bad("ヘッダーが途中で切れています"));
@@ -604,6 +607,25 @@ fn validate_swz(path: &Path) -> Result<(), String> {
     if need > len {
         return Err(bad("重みが途中で切れています"));
     }
+    let raw_len = if is_v2 {
+        let raw_len_off = need.div_ceil(64) * 64;
+        f.seek(SeekFrom::Start(raw_len_off))
+            .map_err(|_| bad("量子化重みが途中で切れています"))?;
+        let mut rb = [0u8; 8];
+        f.read_exact(&mut rb)
+            .map_err(|_| bad("量子化重みが途中で切れています"))?;
+        let rl = u64::from_le_bytes(rb);
+        let raw_off = (raw_len_off + 8).div_ceil(64) * 64;
+        let raw_end = raw_off
+            .checked_add(rl)
+            .ok_or_else(|| bad("量子化重みのサイズが不正です"))?;
+        if raw_end > len {
+            return Err(bad("量子化重みが途中で切れています"));
+        }
+        rl
+    } else {
+        0
+    };
     let g = |k: &str| hdr[k].as_u64().filter(|&v| v > 0);
     let (Some(e), Some(h), Some(l), Some(p), Some(v)) = (
         g("n_embd"),
@@ -630,7 +652,13 @@ fn validate_swz(path: &Path) -> Result<(), String> {
     let n_ff = if is_llama {
         g("n_ff").ok_or_else(|| bad("モデル設定が不足しています"))?
     } else {
-        e.checked_mul(4).ok_or_else(|| bad("モデル設定が不正です"))?
+        // Packed GPT-2 models may prune the FFN from 4E; older files have no
+        // `n_ff` header entry and use the original width.
+        match hdr["n_ff"].as_u64() {
+            Some(0) => return Err(bad("モデル設定が不正です")),
+            Some(n_ff) => n_ff,
+            None => e.checked_mul(4).ok_or_else(|| bad("モデル設定が不正です"))?,
+        }
     };
     if n_kv_head == 0 || h % n_kv_head != 0 {
         return Err(bad("モデル設定が不正です"));
@@ -642,6 +670,48 @@ fn validate_swz(path: &Path) -> Result<(), String> {
         .checked_mul(2)
         .and_then(|x| x.checked_add(e))
         .ok_or_else(|| bad("モデル設定が不正です"))?;
+    let qt = if is_v2 {
+        Some(
+            hdr["quantized_tensors"]
+                .as_object()
+                .ok_or_else(|| bad("quantized_tensors がありません"))?,
+        )
+    } else {
+        None
+    };
+    let check_quantized = |name: &str, k: u64, out_n: u64, allow_iq4: bool| -> Result<bool, String> {
+        let Some(entry) = qt.and_then(|m| m.get(name)) else {
+            return Ok(false);
+        };
+        let qtype = entry["type"]
+            .as_str()
+            .ok_or_else(|| bad(&format!("{name} の量子化形式が不正です")))?;
+        if entry["k"].as_u64() != Some(k) || entry["n"].as_u64() != Some(out_n) {
+            return Err(bad(&format!("{name} の次元が不正です")));
+        }
+        let expected_bytes = match qtype {
+            "iq4_xs" if allow_iq4 && k > 0 && k % 256 == 0 => {
+                (k / 256).checked_mul(136).and_then(|b| b.checked_mul(out_n))
+            }
+            "q8_0" if k > 0 && k % 32 == 0 => {
+                (k / 32).checked_mul(34).and_then(|b| b.checked_mul(out_n))
+            }
+            _ => return Err(bad(&format!("{name} の量子化形式が未対応です"))),
+        };
+        let a = entry["range"]
+            .as_array()
+            .ok_or_else(|| bad(&format!("{name} の範囲が不正です")))?;
+        let (Some(s), Some(t)) = (
+            a.first().and_then(|x| x.as_u64()),
+            a.get(1).and_then(|x| x.as_u64()),
+        ) else {
+            return Err(bad(&format!("{name} の範囲が不正です")));
+        };
+        if s > t || t > raw_len || Some(t - s) != expected_bytes {
+            return Err(bad(&format!("{name} の範囲が不正です")));
+        }
+        Ok(true)
+    };
     let check = |name: &str, elems: Option<u64>| -> Result<(), String> {
         let a = hdr["tensors"][name]
             .as_array()
@@ -657,40 +727,70 @@ fn validate_swz(path: &Path) -> Result<(), String> {
         }
         Ok(())
     };
-    check("wte", v.checked_mul(e))?;
-    check("wte_t", v.checked_mul(e))?;
+    if !check_quantized("wte", e, v, false)? {
+        check("wte", v.checked_mul(e))?;
+    }
+    if !check_quantized("wte_t", e, v, true)? {
+        check("wte_t", v.checked_mul(e))?;
+    }
     check("wpe", if is_llama { Some(0) } else { p.checked_mul(e) })?;
     check("lnf_w", Some(e))?;
     check("lnf_b", Some(if is_llama { 0 } else { e }))?;
     for i in 0..l {
         if is_llama {
-            let llama_layer: [(&str, Option<u64>); 12] = [
-                ("ln_1.weight", Some(e)),
-                ("ln_1.bias", Some(0)),
-                ("attn.c_attn.weight", e.checked_mul(qkv_dim)),
-                ("attn.c_attn.bias", Some(0)),
-                ("attn.c_proj.weight", e.checked_mul(e)),
-                ("attn.c_proj.bias", Some(0)),
-                ("ln_2.weight", Some(e)),
-                ("ln_2.bias", Some(0)),
+            let llama_layer: [(&str, Option<u64>, Option<(u64, u64)>); 12] = [
+                ("ln_1.weight", Some(e), None),
+                ("ln_1.bias", Some(0), None),
+                ("attn.c_attn.weight", e.checked_mul(qkv_dim), Some((e, qkv_dim))),
+                ("attn.c_attn.bias", Some(0), None),
+                ("attn.c_proj.weight", e.checked_mul(e), Some((e, e))),
+                ("attn.c_proj.bias", Some(0), None),
+                ("ln_2.weight", Some(e), None),
+                ("ln_2.bias", Some(0), None),
                 (
                     "mlp.c_fc.weight",
                     n_ff.checked_mul(2).and_then(|x| e.checked_mul(x)),
+                    n_ff.checked_mul(2).map(|x| (e, x)),
                 ),
-                ("mlp.c_fc.bias", Some(0)),
-                ("mlp.c_proj.weight", n_ff.checked_mul(e)),
-                ("mlp.c_proj.bias", Some(0)),
+                ("mlp.c_fc.bias", Some(0), None),
+                ("mlp.c_proj.weight", n_ff.checked_mul(e), Some((n_ff, e))),
+                ("mlp.c_proj.bias", Some(0), None),
             ];
-            for (t, elems) in llama_layer {
-                check(&format!("h.{i}.{t}"), elems)?;
+            for (t, elems, qshape) in llama_layer {
+                let name = format!("h.{i}.{t}");
+                let ok_q = match qshape {
+                    Some((qk, qn)) => check_quantized(&name, qk, qn, true)?,
+                    None => false,
+                };
+                if !ok_q {
+                    check(&name, elems)?;
+                }
             }
         } else {
             for (t, sq, lin) in SWZ_LAYER_TENSORS {
-                let elems = e
-                    .checked_mul(e)
-                    .and_then(|ee| ee.checked_mul(sq as u64))
-                    .and_then(|x| x.checked_add(e * lin as u64));
-                check(&format!("h.{i}.{t}"), elems)?;
+                let name = format!("h.{i}.{t}");
+                let qshape = match t {
+                    "attn.c_attn.weight" => Some((e, qkv_dim)),
+                    "attn.c_proj.weight" => Some((e, e)),
+                    "mlp.c_fc.weight" => Some((e, n_ff)),
+                    "mlp.c_proj.weight" => Some((n_ff, e)),
+                    _ => None,
+                };
+                let ok_q = match qshape {
+                    Some((qk, qn)) => check_quantized(&name, qk, qn, true)?,
+                    None => false,
+                };
+                if !ok_q {
+                    let elems = match t {
+                        "mlp.c_fc.weight" | "mlp.c_proj.weight" => e.checked_mul(n_ff),
+                        "mlp.c_fc.bias" => Some(n_ff),
+                        _ => e
+                            .checked_mul(e)
+                            .and_then(|ee| ee.checked_mul(sq as u64))
+                            .and_then(|x| x.checked_add(e * lin as u64)),
+                    };
+                    check(&name, elems)?;
+                }
             }
         }
     }
@@ -947,7 +1047,7 @@ fn start_import(src_path: &Path, data_dir: &Path, ctx: egui::Context) -> Result<
     match ext.as_str() {
         "swz" => {
             let magic = read_magic(src_path)?;
-            if &magic != b"SWZENZ01" {
+            if &magic != b"SWZENZ01" && &magic != b"SWZENZ02" {
                 return Err("有効な .swz モデルファイルではありません。".into());
             }
             if let (Ok(a), Ok(b)) = (
@@ -1705,7 +1805,12 @@ mod tests {
     }
 
     fn tiny_swz_with_vocab(path: &Path, vocab: &str, truncate: bool) {
+        tiny_swz_custom(path, vocab, truncate, None);
+    }
+
+    fn tiny_swz_custom(path: &Path, vocab: &str, truncate: bool, n_ff: Option<u64>) {
         let (e, l, p, v) = (4u64, 1u64, 2u64, 2u64);
+        let n_ff = n_ff.unwrap_or(e * 4);
         let mut tensors = serde_json::Map::new();
         let mut at = 0u64;
         let mut add = |name: String, n: u64| {
@@ -1719,14 +1824,24 @@ mod tests {
         add("lnf_b".into(), e);
         for i in 0..l {
             for (t, sq, lin) in SWZ_LAYER_TENSORS {
-                add(format!("h.{i}.{t}"), e * e * sq as u64 + e * lin as u64);
+                let n = match t {
+                    "mlp.c_fc.weight" | "mlp.c_proj.weight" => e * n_ff,
+                    "mlp.c_fc.bias" => n_ff,
+                    _ => e * e * sq as u64 + e * lin as u64,
+                };
+                add(format!("h.{i}.{t}"), n);
             }
         }
         let n = at;
-        let hdr = serde_json::json!({
+        let mut hdr = serde_json::json!({
             "n_embd": e, "n_head": 2, "n_layer": l, "n_positions": p, "vocab_size": v,
             "eps": 1e-5, "tensors": tensors, "vocab": vocab, "merges": "",
         });
+        if n_ff != e * 4 {
+            hdr.as_object_mut()
+                .unwrap()
+                .insert("n_ff".to_string(), serde_json::json!(n_ff));
+        }
         let hb = serde_json::to_vec(&hdr).unwrap();
         let mut buf = b"SWZENZ01".to_vec();
         buf.extend_from_slice(&(hb.len() as u64).to_le_bytes());
@@ -1759,6 +1874,95 @@ mod tests {
         assert!(validate_swz(&no_eos).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn validate_swz_accepts_a_pruned_gpt2_ffn() {
+        let dir = temp_dir("validate-ffn");
+        let ok = dir.join("ffn.swz");
+        tiny_swz_custom(&ok, "{\"a\":0,\"</s>\":1}", false, Some(8));
+        assert!(validate_swz(&ok).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_swz_accepts_swzenz02_quantized_model_and_rejects_truncation() {
+        let dir = temp_dir("validate-v2");
+        let ok = dir.join("v2.swz");
+        let short = dir.join("v2-short.swz");
+        let (e, n_ff, l, p, v) = (256u64, 256u64, 1u64, 4u64, 2u64);
+        let mut tensors = serde_json::Map::new();
+        let mut at = 0u64;
+        let mut add_f32 = |name: String, n: u64| {
+            tensors.insert(name, serde_json::json!([at, at + n]));
+            at += n;
+        };
+        add_f32("wte".into(), 0);
+        add_f32("wte_t".into(), 0);
+        add_f32("wpe".into(), p * e);
+        add_f32("lnf_w".into(), e);
+        add_f32("lnf_b".into(), e);
+        for i in 0..l {
+            for (t, _, lin) in SWZ_LAYER_TENSORS {
+                let n = match t {
+                    "attn.c_attn.weight"
+                    | "attn.c_proj.weight"
+                    | "mlp.c_fc.weight"
+                    | "mlp.c_proj.weight" => 0,
+                    "mlp.c_fc.bias" => n_ff,
+                    _ => e * lin as u64,
+                };
+                add_f32(format!("h.{i}.{t}"), n);
+            }
+        }
+        let mut qmap = serde_json::Map::new();
+        let mut raw_at = 0u64;
+        let mut add_q = |name: String, qtype: &str, k: u64, out_n: u64, bytes: u64| -> (u64, u64) {
+            let s = raw_at;
+            raw_at += bytes;
+            qmap.insert(
+                name,
+                serde_json::json!({
+                    "type": qtype, "k": k, "n": out_n, "range": [s, raw_at],
+                }),
+            );
+            (s, raw_at)
+        };
+        let (ws, we) = add_q("wte".into(), "q8_0", e, v, (e / 32) * 34 * v);
+        add_q("h.0.attn.c_attn.weight".into(), "iq4_xs", e, 3 * e, (e / 256) * 136 * 3 * e);
+        add_q("h.0.attn.c_proj.weight".into(), "iq4_xs", e, e, (e / 256) * 136 * e);
+        add_q("h.0.mlp.c_fc.weight".into(), "iq4_xs", e, n_ff, (e / 256) * 136 * n_ff);
+        add_q("h.0.mlp.c_proj.weight".into(), "iq4_xs", n_ff, e, (n_ff / 256) * 136 * e);
+        qmap.insert(
+            "wte_t".into(),
+            serde_json::json!({ "type": "q8_0", "k": e, "n": v, "range": [ws, we] }),
+        );
+
+        let hdr = serde_json::json!({
+            "n_embd": e, "n_head": 4, "n_layer": l, "n_positions": p, "vocab_size": v,
+            "n_ff": n_ff, "eps": 1e-5, "tensors": tensors, "quantized_tensors": qmap,
+            "vocab": "{\"a\":0,\"</s>\":1}", "merges": "",
+        });
+        let hb = serde_json::to_vec(&hdr).unwrap();
+        let mut buf = b"SWZENZ02".to_vec();
+        buf.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&hb);
+        buf.resize(buf.len().div_ceil(64) * 64, 0);
+        buf.extend_from_slice(&at.to_le_bytes());
+        buf.resize(buf.len().div_ceil(64) * 64, 0);
+        buf.resize(buf.len() + at as usize * 4, 0);
+        buf.resize(buf.len().div_ceil(64) * 64, 0);
+        buf.extend_from_slice(&raw_at.to_le_bytes());
+        buf.resize(buf.len().div_ceil(64) * 64, 0);
+        buf.resize(buf.len() + raw_at as usize, 0);
+        std::fs::write(&ok, &buf).unwrap();
+        buf.truncate(buf.len() - 8);
+        std::fs::write(&short, &buf).unwrap();
+
+        assert!(validate_swz(&ok).is_ok());
+        assert!(validate_swz(&short).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 
     #[test]
     fn stale_marker_ignored_after_external_replacement_and_marker_failure_rolls_back() {

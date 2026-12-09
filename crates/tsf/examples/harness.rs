@@ -640,6 +640,25 @@ fn main() -> Result<()> {
             println!("     round trip #{run} {:.2?}", t.elapsed());
         }
 
+        // #304: after Backspace deletes the whole reading, a consonant left
+        // by the next Backspace still joins the following vowel.
+        h.clear();
+        h.type_str("wa");
+        h.key(0x08);
+        check("reading deleted", h.text(), "", &mut fails);
+        h.type_str("wr");
+        h.key(0x08);
+        check("stray consonant deleted", h.text(), "w", &mut fails);
+        h.type_str("a");
+        check(
+            "consonant left by backspace joins the vowel",
+            h.text(),
+            "わ",
+            &mut fails,
+        );
+        h.key(0x1B);
+        h.key(0x1B);
+
         {
             use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
 
