@@ -997,7 +997,13 @@ impl TextService_Impl {
         if st.app_off {
             return None;
         }
-        let input = keys::translate(&st.keymap, vk, lparam, st.session.is_active());
+        let input = keys::translate(
+            &st.keymap,
+            vk,
+            lparam,
+            st.session.is_active(),
+            st.session.is_converting(),
+        );
         if matches!(input, None | Some(Input::Key(sweet_engine::Key::Backspace)))
             && keys::plain_backspace(vk, lparam)
             && st.session.backspace_reopens()
@@ -1038,7 +1044,11 @@ impl TextService_Impl {
             return None;
         }
         st.keymap
-            .lookup(Chord::key(vk), st.session.is_active())
+            .lookup_in(
+                Chord::key(vk),
+                st.session.is_active(),
+                st.session.is_converting(),
+            )
             .map(keys::action_input)
     }
 

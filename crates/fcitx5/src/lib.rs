@@ -367,7 +367,9 @@ impl SweetContext {
                 shift,
                 alt,
             };
-            if let Some(action) = self.keymap.lookup(chord, self.session.is_active()) {
+            if let Some(action) =
+                self.keymap.lookup_in(chord, self.session.is_active(), self.session.is_converting())
+            {
                 return Some(match action {
                     Action::ImeToggle => Input::Toggle(None),
                     Action::ImeOn => Input::Toggle(Some(true)),

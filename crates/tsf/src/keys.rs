@@ -66,9 +66,20 @@ pub fn plain_backspace(vk: u32, lparam: isize) -> bool {
     vk == 0x08 && !down(VK_CONTROL.0) && !down(VK_SHIFT.0) && !alt_down(lparam)
 }
 
-pub fn translate(keymap: &Keymap, vk: u32, lparam: isize, composing: bool) -> Option<Input> {
-    let chord = Chord { vk: vk as u16, ctrl: down(VK_CONTROL.0), shift: down(VK_SHIFT.0), alt: alt_down(lparam) };
-    if let Some(action) = keymap.lookup(chord, composing) {
+pub fn translate(
+    keymap: &Keymap,
+    vk: u32,
+    lparam: isize,
+    composing: bool,
+    converting: bool,
+) -> Option<Input> {
+    let chord = Chord {
+        vk: vk as u16,
+        ctrl: down(VK_CONTROL.0),
+        shift: down(VK_SHIFT.0),
+        alt: alt_down(lparam),
+    };
+    if let Some(action) = keymap.lookup_in(chord, composing, converting) {
         return Some(action_input(action));
     }
     if chord.ctrl || chord.alt {
@@ -115,7 +126,10 @@ mod tests {
         let map = Keymap::default();
         let alt_context = 1 << 29;
         for vk in [0xC0, 0x19, 0xF3, 0xF4] {
-            assert!(matches!(translate(&map, vk, alt_context, false), Some(Input::Toggle(Toggle::Toggle))));
+            assert!(matches!(
+                translate(&map, vk, alt_context, false, false),
+                Some(Input::Toggle(Toggle::Toggle))
+            ));
         }
     }
 }
