@@ -8,7 +8,7 @@
 //! DICT is the system dictionary. Without it, the server checks $SWEET_IME_DICT,
 //! the per-user data directory, its bundled dictionary and the system data directories.
 //! It listens on 127.0.0.1:3000 by default. The zenz model is MODEL,
-//! $SWEET_ZENZ, or the one installed for
+//! $SWEET_IME_ZENZ / $SWEET_ZENZ, or the one installed for
 //! Sweet IME (paths::zenz_file()); without one it converts with the
 //! dictionary only. Nothing is learned and nothing it is sent is logged.
 //!
@@ -49,6 +49,9 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const HEALTH: &str = r#"{"status":"ok","server":"sweet-server"}"#;
 /// The most connections served at once.
 const MAX_CONNECTIONS: usize = 16;
+const MAX_KEEPALIVE_REQUESTS: usize = 100;
+const MAX_CONNECTION_AGE: Duration = Duration::from_secs(60);
+const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long, and how much, the rest of a refused request is read before
 /// the connection is closed.
 const LINGER: Duration = Duration::from_secs(2);
@@ -102,13 +105,16 @@ struct Server {
     conv: Box<dyn Convert>,
     loopback: bool,
     connections: AtomicUsize,
+    busy_connections: AtomicUsize,
 }
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let mut dict = None;
     let mut listen = "127.0.0.1:3000".to_string();
-    let mut zenz = std::env::var_os("SWEET_ZENZ").map(PathBuf::from);
+    let mut zenz = std::env::var_os("SWEET_IME_ZENZ")
+        .or_else(|| std::env::var_os("SWEET_ZENZ"))
+        .map(PathBuf::from);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--listen" => listen = args.next().context(USAGE)?,
@@ -118,7 +124,12 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             _ if a.starts_with('-') => bail!(USAGE),
-            _ => dict = Some(PathBuf::from(a)),
+            _ => {
+                if dict.is_some() {
+                    bail!(USAGE);
+                }
+                dict = Some(PathBuf::from(a));
+            }
         }
     }
     let zenz = zenz.or_else(|| sweet_engine::paths::zenz_file().filter(|p| p.is_file()));
@@ -134,6 +145,7 @@ fn main() -> Result<()> {
     let mut conv =
         Converter::new(Dictionary::open(&dict).with_context(|| dict.display().to_string())?);
     if let Some(path) = &zenz {
+        sweet_engine::trust::verify_sidecar(path).map_err(|e| anyhow::anyhow!("{e}"))?;
         let model = sweet_zenz::Zenz::load(path).with_context(|| path.display().to_string())?;
         conv = conv.with_reranker(Box::new(sweet_zenz::ZenzReranker::new(model)));
     }
@@ -163,6 +175,7 @@ fn main() -> Result<()> {
             conv: Box::new(conv),
             loopback,
             connections: AtomicUsize::new(0),
+            busy_connections: AtomicUsize::new(0),
         }),
     );
     Ok(())
@@ -198,32 +211,90 @@ fn dictionary_paths() -> Vec<PathBuf> {
     v
 }
 
+struct ConnSlot {
+    server: Arc<Server>,
+    busy: bool,
+}
+
+impl ConnSlot {
+    fn counter(&self) -> &AtomicUsize {
+        if self.busy {
+            &self.server.busy_connections
+        } else {
+            &self.server.connections
+        }
+    }
+
+    fn try_acquire(server: &Arc<Server>, busy: bool, limit: usize) -> Option<Self> {
+        let counter = if busy {
+            &server.busy_connections
+        } else {
+            &server.connections
+        };
+        let mut current = counter.load(Ordering::Acquire);
+        while current < limit {
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(Self {
+                        server: Arc::clone(server),
+                        busy,
+                    });
+                }
+                Err(actual) => current = actual,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        self.counter().fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Serves the connections of listener, each in a thread, MAX_CONNECTIONS
-/// at once. As many more are answered 503; past them, they are closed.
+/// at once. Up to MAX_CONNECTIONS overflow clients receive an immediate 503
+/// without lingering or consuming active slots.
 fn run(listener: TcpListener, server: Arc<Server>) {
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
-        let n = server.connections.fetch_add(1, Ordering::SeqCst);
-        if n >= 2 * MAX_CONNECTIONS {
-            // Not even told that it is busy.
-            server.connections.fetch_sub(1, Ordering::SeqCst);
-            continue;
-        }
-        let server = Arc::clone(&server);
-        std::thread::spawn(move || {
-            if n >= MAX_CONNECTIONS {
-                let _ = stream.set_write_timeout(Some(TIMEOUT));
-                if respond(&mut stream, 503, r#"{"error":"busy"}"#, true).is_ok() {
-                    if let Ok(input) = stream.try_clone() {
-                        linger(&stream, &mut TimedReader::new(input, LINGER));
+        if let Some(slot) = ConnSlot::try_acquire(&server, false, MAX_CONNECTIONS) {
+            let _ = std::thread::Builder::new()
+                .name("sweet-server-conn".into())
+                .spawn(move || {
+                    let _slot = slot;
+                    if let Err(e) = serve(&_slot.server, stream) {
+                        // Only that the connection failed, not what it was sent.
+                        eprintln!("sweet-server: a connection: {}", e.kind());
                     }
-                }
-            } else if let Err(e) = serve(&server, stream) {
-                // Only that the connection failed, not what it was sent.
-                eprintln!("sweet-server: a connection: {}", e.kind());
-            }
-            server.connections.fetch_sub(1, Ordering::SeqCst);
-        });
+                });
+        } else if let Some(slot) = ConnSlot::try_acquire(&server, true, MAX_CONNECTIONS) {
+            let _ = std::thread::Builder::new()
+                .name("sweet-server-busy".into())
+                .spawn(move || {
+                    let _slot = slot;
+                    let _ = stream.set_write_timeout(Some(BUSY_TIMEOUT));
+                    if respond(&mut stream, 503, r#"{"error":"busy"}"#, true).is_ok() {
+                        let _ = stream.shutdown(Shutdown::Write);
+                        // Drain already-buffered request bytes briefly so Windows sends FIN
+                        // rather than resetting the socket before the client reads 503.
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                        let mut buf = [0u8; 2048];
+                        for _ in 0..4 {
+                            match stream.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {}
+                            }
+                        }
+                    }
+                });
+        }
     }
 }
 
@@ -233,9 +304,15 @@ struct Head {
     path: String,
     host: Option<String>,
     origin: bool,
+    cross_site: bool,
     length: Option<usize>,
     chunked: bool,
     close: bool,
+}
+
+enum ReadHeadError {
+    IdleClose,
+    Reject(u16),
 }
 
 struct TimedReader {
@@ -278,8 +355,13 @@ fn serve(server: &Server, stream: TcpStream) -> std::io::Result<()> {
     stream.set_nodelay(true)?;
     let mut out = stream.try_clone()?;
     let mut r = BufReader::new(TimedReader::new(stream, TIMEOUT));
-    loop {
-        r.get_mut().reset(TIMEOUT);
+    let conn_start = Instant::now();
+    for req_index in 0..MAX_KEEPALIVE_REQUESTS {
+        let remaining_age = MAX_CONNECTION_AGE.saturating_sub(conn_start.elapsed());
+        if remaining_age.is_zero() {
+            return Ok(());
+        }
+        r.get_mut().reset(TIMEOUT.min(remaining_age));
         let (status, error) = match refusal(server, &mut r) {
             Ok(Some(head)) => {
                 let length = head.length.unwrap_or(0);
@@ -288,8 +370,9 @@ fn serve(server: &Server, stream: TcpStream) -> std::io::Result<()> {
                     Ok(()) => {
                         let (status, text) =
                             route(server.conv.as_ref(), &head.method, &head.path, &body);
-                        respond(&mut out, status, &text, head.close)?;
-                        if head.close {
+                        let force_close = head.close || req_index + 1 >= MAX_KEEPALIVE_REQUESTS;
+                        respond(&mut out, status, &text, force_close)?;
+                        if force_close {
                             return Ok(());
                         }
                         continue;
@@ -313,24 +396,33 @@ fn serve(server: &Server, stream: TcpStream) -> std::io::Result<()> {
         linger(&out, &mut r);
         return Ok(());
     }
+    Ok(())
 }
 
 /// Reads the head of the next request: None at the end of the
 /// connection, the status and the error to refuse it with.
 fn refusal(server: &Server, r: &mut impl BufRead) -> Result<Option<Head>, (u16, &'static str)> {
     let head = match read_head(r) {
-        Ok(Some(h)) => h,
-        Ok(None) => return Ok(None),
-        Err(status) => return Err((status, "bad request")),
+        Ok(h) => h,
+        Err(ReadHeadError::IdleClose) => return Ok(None),
+        Err(ReadHeadError::Reject(431)) => return Err((431, "header fields too large")),
+        Err(ReadHeadError::Reject(408)) => return Err((408, "request timed out")),
+        Err(ReadHeadError::Reject(status)) => return Err((status, "bad request")),
     };
     if head.chunked {
+        if head.length.is_some() {
+            return Err((400, "conflicting framing headers"));
+        }
         return Err((501, "no chunked bodies"));
+    }
+    if head.method == "GET" && head.length.is_some_and(|n| n > 0) {
+        return Err((400, "unexpected GET body"));
     }
     let host_ok = match &head.host {
         Some(h) => !server.loopback || is_loopback_host(h),
         None => false,
     };
-    if head.origin || !host_ok {
+    if head.origin || head.cross_site || !host_ok {
         return Err((403, "forbidden"));
     }
     match (head.method.as_str(), head.length) {
@@ -358,74 +450,170 @@ fn linger(stream: &TcpStream, r: &mut impl Read) {
     }
 }
 
-/// Reads the head of a request: None at the end of the connection, the
-/// status to refuse it with when it is none or too large.
-fn read_head(r: &mut impl BufRead) -> Result<Option<Head>, u16> {
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+/// Reads the head of a request, returning `IdleClose` on clean EOF or idle
+/// timeout before the first byte of a request, or `Reject(status)` on error.
+fn read_head(r: &mut impl BufRead) -> Result<Head, ReadHeadError> {
     let mut size = 0;
-    let mut line = || -> Result<Option<String>, u16> {
+    let mut read_crlf_line = |before_request: bool| -> Result<Option<String>, ReadHeadError> {
         let mut buf = Vec::new();
         // One more than what is left: past it, the head is too large.
         let n = r
             .take((MAX_HEAD - size + 1) as u64)
             .read_until(b'\n', &mut buf)
-            .map_err(|_| 408u16)?;
+            .map_err(|_| {
+                if before_request && size == 0 {
+                    ReadHeadError::IdleClose
+                } else {
+                    ReadHeadError::Reject(408)
+                }
+            })?;
         size += n;
         if size > MAX_HEAD {
-            return Err(431);
+            return Err(ReadHeadError::Reject(431));
         }
         if n == 0 {
-            return Ok(None);
+            return if before_request && size == 0 {
+                Err(ReadHeadError::IdleClose)
+            } else {
+                Ok(None)
+            };
         }
-        let s = String::from_utf8(buf).map_err(|_| 400u16)?;
-        Ok(Some(s.trim_end().to_string()))
+        let s = String::from_utf8(buf).map_err(|_| ReadHeadError::Reject(400))?;
+        let line = s.strip_suffix("\r\n").ok_or(ReadHeadError::Reject(400))?;
+        Ok(Some(line.to_string()))
     };
     let mut first = String::new();
     while first.is_empty() {
-        match line()? {
-            Some(l) => first = l,
-            None => return Ok(None),
+        match read_crlf_line(true)? {
+            Some(l) => {
+                if l.is_empty() {
+                    continue;
+                }
+                first = l;
+            }
+            None => return Err(ReadHeadError::IdleClose),
         }
     }
     let mut parts = first.split(' ');
+    let (Some(method), Some(path), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(ReadHeadError::Reject(400));
+    };
+    if method.is_empty() || path.is_empty() {
+        return Err(ReadHeadError::Reject(400));
+    }
+    let http_10 = match version {
+        "HTTP/1.1" => false,
+        "HTTP/1.0" => true,
+        _ => return Err(ReadHeadError::Reject(400)),
+    };
     let mut head = Head {
-        method: parts.next().unwrap_or("").to_string(),
-        path: parts.next().unwrap_or("").to_string(),
+        method: method.to_string(),
+        path: path.to_string(),
         host: None,
         origin: false,
+        cross_site: false,
         length: None,
         chunked: false,
-        close: parts.next() == Some("HTTP/1.0"),
+        close: http_10,
     };
+    let mut saw_keep_alive = false;
+    let mut saw_close = false;
     loop {
-        let Some(h) = line()? else { return Err(400) };
+        let Some(h) = read_crlf_line(false)? else {
+            return Err(ReadHeadError::Reject(400));
+        };
         if h.is_empty() {
-            return Ok(Some(head));
+            if http_10 {
+                head.close = !saw_keep_alive || saw_close;
+            } else {
+                head.close = saw_close;
+            }
+            return Ok(head);
         }
         let Some((name, value)) = h.split_once(':') else {
-            return Err(400);
+            return Err(ReadHeadError::Reject(400));
         };
+        if name.is_empty() || !name.bytes().all(is_http_tchar) {
+            return Err(ReadHeadError::Reject(400));
+        }
         let value = value.trim();
         match name.to_ascii_lowercase().as_str() {
-            "host" => head.host = Some(value.to_string()),
+            "host" => {
+                if head.host.is_some() {
+                    return Err(ReadHeadError::Reject(400));
+                }
+                head.host = Some(value.to_string());
+            }
             "origin" => head.origin = true,
-            "content-length" => head.length = Some(value.parse().map_err(|_| 400u16)?),
+            "sec-fetch-site" => {
+                if value.eq_ignore_ascii_case("cross-site") {
+                    head.cross_site = true;
+                }
+            }
+            "content-length" => {
+                if head.length.is_some()
+                    || value.is_empty()
+                    || !value.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return Err(ReadHeadError::Reject(400));
+                }
+                head.length = Some(value.parse().map_err(|_| ReadHeadError::Reject(400))?);
+            }
             "transfer-encoding" => head.chunked = true,
-            "connection" => head.close = value.eq_ignore_ascii_case("close"),
+            "connection" => {
+                for token in value.split(',').map(str::trim) {
+                    if token.eq_ignore_ascii_case("close") {
+                        saw_close = true;
+                    } else if token.eq_ignore_ascii_case("keep-alive") {
+                        saw_keep_alive = true;
+                    }
+                }
+            }
             _ => {}
         }
     }
 }
 
+fn valid_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+}
+
 /// Is host (of the Host header) the loopback: localhost, 127.0.0.1 or
-/// [::1], with a port or not?
+/// [::1], with an optional valid TCP port?
 fn is_loopback_host(host: &str) -> bool {
-    let name = match host.strip_prefix('[') {
-        Some(rest) => rest.split(']').next().unwrap_or(""),
-        None => host.rsplit_once(':').map_or(host, |(n, _)| n),
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if let Some(port) = after.strip_prefix(':') {
+            if !valid_port(port) {
+                return false;
+            }
+        } else if !after.is_empty() {
+            return false;
+        }
+        return addr
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    }
+    let addr = match host.split_once(':') {
+        Some((name, port)) => {
+            if !valid_port(port) {
+                return false;
+            }
+            name
+        }
+        None => host,
     };
-    name.eq_ignore_ascii_case("localhost")
-        || name
-            .parse::<std::net::IpAddr>()
+    addr.eq_ignore_ascii_case("localhost")
+        || addr
+            .parse::<std::net::Ipv4Addr>()
             .is_ok_and(|ip| ip.is_loopback())
 }
 
@@ -488,7 +676,7 @@ fn respond(out: &mut TcpStream, status: u16, body: &str, close: bool) -> std::io
     };
     // In one write: the head and the body.
     let answer = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}\r\n{body}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Length: {}\r\n{}\r\n{body}",
         body.len(),
         if close { "Connection: close\r\n" } else { "" }
     );
@@ -524,6 +712,7 @@ mod tests {
             conv: Box::new(Fake::default()),
             loopback,
             connections: AtomicUsize::new(0),
+            busy_connections: AtomicUsize::new(0),
         });
         let s = Arc::clone(&server);
         std::thread::spawn(move || run(listener, s));
@@ -727,9 +916,45 @@ mod tests {
             "192.168.0.1:3000",
             "localhost.example",
             "[::2]:3000",
+            "[::1]evil.com",
+            "[::1",
+            "[::1]:bad",
+            "localhost:bad",
+            "127.0.0.1:99999",
+            "::1:3000",
         ] {
             assert!(!is_loopback_host(h), "{h}");
         }
+    }
+
+    #[test]
+    fn rejects_smuggling_duplicate_headers_and_cross_site_fetch() {
+        let (_, port) = start(true);
+        let smuggling = [
+            // Duplicate Host headers.
+            "GET /api/health HTTP/1.1\r\nHost: evil.com\r\nHost: 127.0.0.1\r\n\r\n",
+            // Duplicate Content-Length headers.
+            "POST /api/kanji/convert HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\na",
+            // Signed Content-Length (+1).
+            "POST /api/kanji/convert HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: +1\r\n\r\na",
+            // Whitespace before colon.
+            "GET /api/health HTTP/1.1\r\nHost : 127.0.0.1\r\n\r\n",
+            // Whitespace-only line splitting headers.
+            "GET /api/health HTTP/1.1\r\n   \r\nHost: 127.0.0.1\r\n\r\n",
+            // Both Transfer-Encoding and Content-Length.
+            "POST /api/kanji/convert HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 1\r\n\r\na",
+            // Bad HTTP version.
+            "GET /api/health HTTP/9.9\r\nHost: 127.0.0.1\r\n\r\n",
+            // GET with body length.
+            "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\n\r\ntest",
+        ];
+        for raw in smuggling {
+            let answers = ask(port, &[raw.to_string()]);
+            assert_eq!(statuses(&answers), [400], "expected 400 for {raw:?}");
+        }
+        let cross_site =
+            "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nSec-Fetch-Site: cross-site\r\n\r\n";
+        assert_eq!(statuses(&ask(port, &[cross_site.to_string()])), [403]);
     }
 
     /// The converter of data/system.dict, or None (the test is skipped)

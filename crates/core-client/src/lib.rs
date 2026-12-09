@@ -83,10 +83,10 @@ impl CancelWatcher {
         }
     }
 
-    fn ensure_started(&self) {
+    fn ensure_started(&self) -> bool {
         let mut worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
         if worker.is_some() {
-            return;
+            return true;
         }
         let shared = Arc::clone(&self.state);
         *worker = std::thread::Builder::new()
@@ -113,6 +113,7 @@ impl CancelWatcher {
                 }
             })
             .ok();
+        worker.is_some()
     }
 
     fn arm(&self, id: u64, cancel: Arc<AtomicBool>, target: CancelTarget) -> CancelGuard {
@@ -123,11 +124,11 @@ impl CancelWatcher {
             done: Arc::clone(&done),
             target,
         };
-        self.ensure_started();
+        let started = self.ensure_started();
         let (lock, cv) = &*self.state;
         let fallback = {
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if !state.stop && !state.busy && state.task.is_none() {
+            if started && !state.stop && !state.busy && state.task.is_none() {
                 state.task = Some(task);
                 cv.notify_one();
                 None
@@ -181,6 +182,7 @@ pub struct RemoteConverter {
     cancel_watcher: CancelWatcher,
     server_path: PathBuf,
     dict_path: Option<PathBuf>,
+    last_options: Mutex<Option<CoreOptions>>,
     reranker: AtomicBool,
     available: AtomicBool,
 }
@@ -208,6 +210,7 @@ impl RemoteConverter {
             cancel_watcher: CancelWatcher::new(),
             server_path,
             dict_path,
+            last_options: Mutex::new(None),
             reranker: AtomicBool::new(false),
             available: AtomicBool::new(false),
         };
@@ -227,6 +230,7 @@ impl RemoteConverter {
                 cancel_watcher: CancelWatcher::new(),
                 server_path,
                 dict_path,
+                last_options: Mutex::new(None),
                 reranker: AtomicBool::new(false),
                 available: AtomicBool::new(false),
             };
@@ -317,9 +321,7 @@ impl RemoteConverter {
     ) -> io::Result<Response> {
         #[cfg(windows)]
         let _deadline = sweet_core_ipc::deadline_handle(client.raw_handle(), timeout);
-        #[cfg(not(windows))]
-        let _ = timeout;
-        client.call(request)
+        client.call_with_timeout(request, timeout)
     }
 
     /// AppContainer hosts may not be allowed to inspect the medium-IL pipe
@@ -358,11 +360,19 @@ impl RemoteConverter {
         request: &Request,
         cancel: Option<(u64, Arc<AtomicBool>)>,
     ) -> Option<Response> {
-        match &self.transport {
+        let response = match &self.transport {
             Transport::Socket(endpoint_lock) => self.request_socket(endpoint_lock, request, cancel),
             #[cfg(unix)]
             Transport::Stdio(client_lock) => self.request_stdio(client_lock, request, cancel),
+        };
+        if let Some(Response::Status { reranker, .. }) = &response {
+            self.reranker.store(*reranker, Ordering::Relaxed);
         }
+        response
+    }
+
+    fn saved_options(&self) -> Option<CoreOptions> {
+        *self.last_options.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     #[cfg(unix)]
@@ -407,6 +417,11 @@ impl RemoteConverter {
             STDIO_STARTUP_TIMEOUT,
         )
         .ok()?;
+        if let Some(opts) = self.saved_options()
+            && !matches!(request, Request::ApplyOptions(_))
+        {
+            let _ = child.call(&Request::ApplyOptions(opts));
+        }
         let _cancel_guard = cancel.as_ref().map(|(id, flag)| {
             self.cancel_watcher.arm(
                 *id,
@@ -444,15 +459,19 @@ impl RemoteConverter {
         request: &Request,
         cancel: Option<(u64, Arc<AtomicBool>)>,
     ) -> Option<Response> {
+        let mut last_error: Option<io::Error> = None;
         let cached = endpoint_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if let Some(current) = cached.as_ref()
-            && let Ok(response) = self.call_endpoint(current, request, cancel.as_ref())
-        {
-            self.available.store(true, Ordering::Relaxed);
-            return Some(response);
+        if let Some(current) = cached.as_ref() {
+            match self.call_endpoint(current, request, cancel.as_ref()) {
+                Ok(response) => {
+                    self.available.store(true, Ordering::Relaxed);
+                    return Some(response);
+                }
+                Err(error) => last_error = Some(error),
+            }
         }
         if cancel
             .as_ref()
@@ -463,15 +482,27 @@ impl RemoteConverter {
         let refreshed = self.current_endpoint();
         *endpoint_lock.lock().unwrap_or_else(|e| e.into_inner()) = refreshed.clone();
         if let Some(current) = refreshed.as_ref()
-            && let Ok(response) = self.call_endpoint(current, request, cancel.as_ref())
+            && Some(current) != cached.as_ref()
         {
-            self.available.store(true, Ordering::Relaxed);
-            return Some(response);
+            match self.call_endpoint(current, request, cancel.as_ref()) {
+                Ok(response) => {
+                    self.available.store(true, Ordering::Relaxed);
+                    return Some(response);
+                }
+                Err(error) => last_error = Some(error),
+            }
         }
         self.available.store(false, Ordering::Relaxed);
-        if cancel
-            .as_ref()
-            .is_some_and(|(_, flag)| flag.load(Ordering::Acquire))
+        if matches!(request, Request::Shutdown)
+            || cancel
+                .as_ref()
+                .is_some_and(|(_, flag)| flag.load(Ordering::Acquire))
+            || last_error.as_ref().is_some_and(|error| {
+                matches!(
+                    error.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::TimedOut
+                )
+            })
         {
             return None;
         }
@@ -492,12 +523,17 @@ impl RemoteConverter {
             {
                 return None;
             }
-            if let Some(found) = self.current_endpoint()
-                && let Ok(response) = self.call_endpoint(&found, request, cancel.as_ref())
-            {
-                *endpoint_lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(found);
-                self.available.store(true, Ordering::Relaxed);
-                return Some(response);
+            if let Some(found) = self.current_endpoint() {
+                if let Some(opts) = self.saved_options()
+                    && !matches!(request, Request::ApplyOptions(_))
+                {
+                    let _ = self.call_endpoint(&found, &Request::ApplyOptions(opts), None);
+                }
+                if let Ok(response) = self.call_endpoint(&found, request, cancel.as_ref()) {
+                    *endpoint_lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(found);
+                    self.available.store(true, Ordering::Relaxed);
+                    return Some(response);
+                }
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -750,7 +786,9 @@ impl ConverterApi for RemoteConverter {
     }
 
     fn apply_options(&self, options: &Options) {
-        let _ = self.request(&Request::ApplyOptions(CoreOptions::from_options(options)));
+        let core = CoreOptions::from_options(options);
+        *self.last_options.lock().unwrap_or_else(|e| e.into_inner()) = Some(core);
+        let _ = self.request(&Request::ApplyOptions(core));
     }
 
     fn has_reranker(&self) -> bool {
@@ -884,6 +922,7 @@ mod tests {
             cancel_watcher: CancelWatcher::new(),
             server_path: std::env::current_exe().unwrap(),
             dict_path: None,
+            last_options: Mutex::new(None),
             reranker: AtomicBool::new(true),
             available: AtomicBool::new(true),
         };
@@ -918,5 +957,35 @@ mod tests {
 
         server_thread.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shutdown_does_not_spawn_server_when_offline() {
+        let marker = std::env::temp_dir().join(format!(
+            "sweet-core-client-no-spawn-{}.flag",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&marker);
+        let dead_server = std::env::temp_dir().join(format!(
+            "sweet-core-client-missing-server-{}.exe",
+            std::process::id()
+        ));
+        let converter = RemoteConverter {
+            transport: Transport::Socket(Mutex::new(Some(Endpoint {
+                token: format!("missing-{}", std::process::id()),
+                server: dead_server.clone(),
+            }))),
+            cancel_watcher: CancelWatcher::new(),
+            server_path: dead_server,
+            dict_path: None,
+            last_options: Mutex::new(None),
+            reranker: AtomicBool::new(false),
+            available: AtomicBool::new(false),
+        };
+        let opts = Options::default();
+        converter.apply_options(&opts);
+        assert!(converter.saved_options().is_some());
+        converter.shutdown();
+        assert!(!marker.exists());
     }
 }

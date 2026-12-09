@@ -12,7 +12,8 @@ function validText(value, pattern) {
 
 function validate(value) {
     if (!value || value.schema !== 2 || !POLICIES.has(value.policy) ||
-        typeof value.version !== "string" || !/^\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)(?:\.\d+)?)?$/.test(value.version) ||
+        typeof value.version !== "string" || value.version.length > 32 ||
+        !/^\d{1,4}\.\d{1,4}\.\d{1,4}(?:-(?:alpha|beta|rc)(?:\.\d{1,4})?)?$/.test(value.version) ||
         !Array.isArray(value.records) || value.records.length === 0 || value.records.length > MAX_RECORDS) {
         return null;
     }
@@ -23,9 +24,23 @@ function validate(value) {
             return null;
         }
         const { reading, text, original } = record;
-        records.push(original === undefined ? { reading, text } : { reading, text, original });
+        records.push(
+            original === undefined || original === text ? { reading, text } : { reading, text, original }
+        );
     }
     return { schema: 2, policy: value.policy, version: value.version, records };
+}
+
+function rateLimitKey(ip) {
+    if (!ip.includes(":")) return ip;
+    const parts = ip.split("::");
+    if (parts.length > 2) return ip;
+    const head = parts[0] ? parts[0].split(":").filter(Boolean) : [];
+    const tail = parts.length === 2 && parts[1] ? parts[1].split(":").filter(Boolean) : [];
+    const missing = parts.length === 2 ? Math.max(0, 8 - head.length - tail.length) : 0;
+    const expanded = [...head, ...Array(missing).fill("0"), ...tail];
+    if (expanded.length < 3) return ip;
+    return `v6:${expanded.slice(0, 3).map(h => h.toLowerCase().padStart(4, "0")).join(":")}::/48`;
 }
 
 async function readBatch(request) {
@@ -62,8 +77,15 @@ export default {
         if (new URL(request.url).pathname !== "/v1/batches") return reply(404);
         if (request.method !== "POST") return reply(405);
         const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
-        if (!(await env.INGEST_LIMIT.limit({ key: ip })).success) return reply(429);
-        if (request.headers.get("Content-Type") !== "application/json") return reply(415);
+        if (!(await env.INGEST_LIMIT.limit({ key: rateLimitKey(ip) })).success) return reply(429);
+        const mediaType = (request.headers.get("Content-Type") ?? "").split(";")[0].trim().toLowerCase();
+        if (mediaType !== "application/json") return reply(415);
+        const contentLength = request.headers.get("Content-Length");
+        if (contentLength !== null) {
+            const declared = Number(contentLength);
+            if (!Number.isFinite(declared) || declared < 0) return reply(400);
+            if (declared > MAX_BODY) return reply(413);
+        }
         const batch = await readBatch(request);
         if (!batch) return reply(400);
         const body = JSON.stringify(batch);

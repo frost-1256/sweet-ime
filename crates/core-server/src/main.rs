@@ -13,16 +13,36 @@ use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sweet_core_ipc::sandbox::{self, SandboxPaths};
 
 use sweet_core_ipc::{
-    CALL_TIMEOUT, Client, Endpoint, READ_TIMEOUT, Request, Response, Server, deadline_after,
-    default_token, read_endpoint, read_json, write_json,
+    CALL_TIMEOUT, Client, Connection, Endpoint, READ_TIMEOUT, ReaderSlot, Request, Response,
+    Server, deadline_after, default_token, read_endpoint, read_json, write_json,
 };
 use sweet_engine::{Converter, ConverterApi, Dictionary, Options, paths};
+
+fn require_path_arg(args: &mut impl Iterator<Item = String>, flag: &str) -> PathBuf {
+    let Some(val) = args.next() else {
+        log(&format!("missing value after {flag}"));
+        std::process::exit(2);
+    };
+    PathBuf::from(val)
+}
+
+fn require_sandbox_if_configured(sb: &sandbox::SandboxStatus) {
+    let required = std::env::var_os("SWEET_IME_REQUIRE_SANDBOX")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if required && !sb.seccomp && !sb.seatbelt && !sb.app_container {
+        log(&format!(
+            "sandbox enforcement required but inactive: {}",
+            sb.summary()
+        ));
+        std::process::exit(1);
+    }
+}
 
 fn main() {
     let mut stdio = false;
@@ -39,9 +59,9 @@ fn main() {
             }
             "--stdio" => stdio = true,
             "--shutdown" => shutdown = true,
-            "--dict" => dict = args.next().map(PathBuf::from),
-            "--data-dir" => data_dir = args.next().map(PathBuf::from),
-            "--config-dir" => config_dir = args.next().map(PathBuf::from),
+            "--dict" => dict = Some(require_path_arg(&mut args, "--dict")),
+            "--data-dir" => data_dir = Some(require_path_arg(&mut args, "--data-dir")),
+            "--config-dir" => config_dir = Some(require_path_arg(&mut args, "--config-dir")),
             "--serve" => {}
             other => {
                 log(&format!("unknown argument {other}"));
@@ -68,6 +88,7 @@ fn main() {
             sb.summary(),
             if protected_ready { "ok" } else { "unavailable" }
         ));
+        require_sandbox_if_configured(&sb);
         serve_stdio(&load_or_exit(dict));
         return;
     }
@@ -97,6 +118,7 @@ fn main() {
         sb.summary(),
         if protected_ready { "ok" } else { "unavailable" }
     ));
+    require_sandbox_if_configured(&sb);
     serve_pipe(server, &load_or_exit(dict));
 }
 
@@ -145,16 +167,18 @@ fn collect_sandbox_paths(
     }
     for path in dictionary_paths(dict.cloned()) {
         if path.exists() {
-            if let Some(parent) = path.parent() {
-                push_unique(&mut read_only, parent.to_path_buf());
+            let sidecar = sweet_engine::trust::sidecar_path(&path);
+            if sidecar.exists() {
+                push_unique(&mut read_only, sidecar);
             }
             push_unique(&mut read_only, path);
         }
     }
     for path in zenz_paths() {
         if path.exists() {
-            if let Some(parent) = path.parent() {
-                push_unique(&mut read_only, parent.to_path_buf());
+            let sidecar = sweet_engine::trust::sidecar_path(&path);
+            if sidecar.exists() {
+                push_unique(&mut read_only, sidecar);
             }
             push_unique(&mut read_only, path);
         }
@@ -190,23 +214,51 @@ fn load_or_exit(dict: Option<PathBuf>) -> Arc<Converter> {
 /// Installers use this before replacing files, so the new core takes over
 /// without waiting for sign-out.
 fn shutdown_running() -> i32 {
-    let endpoint = read_endpoint().or_else(|_| {
-        let token =
-            default_token().ok_or_else(|| std::io::Error::other("no core endpoint found"))?;
-        Ok::<Endpoint, std::io::Error>(Endpoint {
-            token,
-            server: std::env::current_exe()?,
-        })
-    });
-    let Ok(endpoint) = endpoint else {
-        log("shutdown: no endpoint");
-        return 0;
+    let token = match read_endpoint() {
+        Ok(ep) => ep.token,
+        Err(_) => match default_token() {
+            Some(token) => token,
+            None => {
+                log("shutdown: no endpoint");
+                return 0;
+            }
+        },
     };
-    let Ok(mut client) = Client::connect(&endpoint) else {
+    let Ok(exe) = std::env::current_exe() else {
+        log("shutdown: cannot locate executable");
+        return 1;
+    };
+    let mut servers = Vec::new();
+    if cfg!(windows)
+        && let Some(dir) = exe.parent()
+    {
+        servers.push(dir.join("sweet-core-broker.exe"));
+        servers.push(dir.join("sweet-core-server.exe"));
+    }
+    if !servers.contains(&exe) {
+        servers.push(exe);
+    }
+
+    let mut matched: Option<(Endpoint, Client)> = None;
+    for server in servers {
+        let ep = Endpoint {
+            token: token.clone(),
+            server,
+        };
+        if let Ok(client) = Client::connect(&ep) {
+            matched = Some((ep, client));
+            break;
+        }
+    }
+    let Some((endpoint, mut client)) = matched else {
         log("shutdown: not running");
         return 0;
     };
-    let _ = client.call(&Request::Shutdown);
+    #[cfg(windows)]
+    let _deadline = sweet_core_ipc::deadline_handle(client.raw_handle(), CALL_TIMEOUT);
+    let _ = client.call_with_timeout(&Request::Shutdown, CALL_TIMEOUT);
+    drop(client);
+
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         if Client::connect(&endpoint).is_err() {
@@ -346,48 +398,93 @@ impl Drop for CancelGuard<'_> {
 }
 
 const MAX_PIPE_READERS: usize = 16;
+const MAX_QUEUED_PIPE_REQUESTS: usize = 16;
 
-struct ReaderSlot(Arc<AtomicUsize>);
-
-impl ReaderSlot {
-    fn try_acquire(counter: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
-        let mut current = counter.load(Ordering::Relaxed);
-        while current < limit {
-            match counter.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return Some(Self(Arc::clone(counter))),
-                Err(actual) => current = actual,
-            }
-        }
-        None
-    }
+#[derive(Default)]
+struct PipeQueueState {
+    items: VecDeque<(Connection, Request)>,
+    shutdown: Option<Connection>,
+    closed: bool,
 }
 
-impl Drop for ReaderSlot {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+struct PipeQueue {
+    lock: Mutex<PipeQueueState>,
+    cv: Condvar,
+}
+
+impl PipeQueue {
+    fn new() -> Self {
+        Self {
+            lock: Mutex::new(PipeQueueState::default()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn push_normal(
+        &self,
+        conn: Connection,
+        req: Request,
+    ) -> Result<(), (Connection, &'static str)> {
+        let mut state = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed || state.shutdown.is_some() {
+            return Err((conn, "the core is shutting down"));
+        }
+        if state.items.len() >= MAX_QUEUED_PIPE_REQUESTS {
+            return Err((conn, "the core queue is full"));
+        }
+        state.items.push_back((conn, req));
+        self.cv.notify_one();
+        Ok(())
+    }
+
+    fn push_shutdown(&self, conn: Connection) {
+        let mut state = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.shutdown.is_none() {
+            state.shutdown = Some(conn);
+        }
+        self.cv.notify_all();
+    }
+
+    fn close(&self) {
+        let mut state = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        self.cv.notify_all();
+    }
+
+    fn pop(&self) -> Option<(Connection, Request)> {
+        let mut state = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(conn) = state.shutdown.take() {
+                return Some((conn, Request::Shutdown));
+            }
+            if let Some(item) = state.items.pop_front() {
+                return Some(item);
+            }
+            if state.closed {
+                return None;
+            }
+            state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 
 fn serve_pipe(server: Server, converter: &Arc<Converter>) {
-    let self_endpoint = server.endpoint().clone();
+    let waker = server.waker();
     let cancels = Arc::new(CancelRegistry::default());
-    let (tx, rx) = mpsc::sync_channel::<(sweet_core_ipc::Connection, Request)>(16);
+    let queue = Arc::new(PipeQueue::new());
     let worker_converter = Arc::clone(converter);
     let worker_cancels = Arc::clone(&cancels);
+    let worker_queue = Arc::clone(&queue);
     let worker = std::thread::Builder::new()
         .name("sweet-core-pipe-worker".into())
         .spawn(move || {
-            for (mut connection, request) in rx {
+            while let Some((mut connection, request)) = worker_queue.pop() {
                 let shutdown = matches!(request, Request::Shutdown);
                 let response = handle_guarded(&worker_converter, &worker_cancels, request);
-                let write_deadline = pipe_deadline(&connection, CALL_TIMEOUT);
-                let _ = connection.respond(&response);
-                drop(write_deadline);
+                {
+                    let _write_deadline = pipe_deadline(&connection, CALL_TIMEOUT);
+                    let _ = connection.respond(&response);
+                }
                 if shutdown {
                     log("shutdown by client");
                     return;
@@ -413,44 +510,45 @@ fn serve_pipe(server: Server, converter: &Arc<Converter>) {
         let Some(slot) = ReaderSlot::try_acquire(&active_readers, MAX_PIPE_READERS) else {
             continue;
         };
-        let tx_clone = tx.clone();
+        let queue_clone = Arc::clone(&queue);
         let cancels = Arc::clone(&cancels);
         let shutting_down = Arc::clone(&shutting_down);
-        let wake_endpoint = self_endpoint.clone();
+        let waker = waker.clone();
         let _ = std::thread::Builder::new()
             .name("sweet-core-pipe-read".into())
             .spawn(move || {
                 let _slot = slot;
-                let read_deadline = pipe_deadline(&connection, READ_TIMEOUT);
-                let request = match connection.receive() {
-                    Ok(request) => request,
-                    Err(_) => return,
+                let request = {
+                    let _read_deadline = pipe_deadline(&connection, READ_TIMEOUT);
+                    match connection.receive() {
+                        Ok(request) => request,
+                        Err(_) => return,
+                    }
                 };
-                drop(read_deadline);
+                if connection.authenticate_peer().is_err() {
+                    return;
+                }
                 if let Request::Cancel { id } = request {
                     cancels.cancel(id);
-                    let write_deadline = pipe_deadline(&connection, CALL_TIMEOUT);
+                    let _write_deadline = pipe_deadline(&connection, CALL_TIMEOUT);
                     let _ = connection.respond(&Response::Ok);
-                    drop(write_deadline);
                     return;
                 }
                 if matches!(request, Request::Shutdown) {
                     shutting_down.store(true, Ordering::Release);
                     cancels.cancel_all();
-                    let _ = tx_clone.send((connection, request));
-                    let _ = Client::connect_app_container(&wake_endpoint);
+                    queue_clone.push_shutdown(connection);
+                    waker.wake();
                     return;
                 }
-                if let Err(mpsc::TrySendError::Full((mut connection, _))) =
-                    tx_clone.try_send((connection, request))
+                if let Err((mut connection, message)) = queue_clone.push_normal(connection, request)
                 {
-                    let write_deadline = pipe_deadline(&connection, CALL_TIMEOUT);
-                    let _ = connection.respond(&Response::Error("the core queue is full".into()));
-                    drop(write_deadline);
+                    let _write_deadline = pipe_deadline(&connection, CALL_TIMEOUT);
+                    let _ = connection.respond(&Response::Error(message.into()));
                 }
             });
     }
-    drop(tx);
+    queue.close();
     let _ = worker.join();
 }
 
@@ -467,9 +565,10 @@ fn serve_stdio(converter: &Arc<Converter>) {
             for request in rx {
                 let shutdown = matches!(request, Request::Shutdown);
                 let response = handle_guarded(&worker_converter, &worker_cancels, request);
-                let write_deadline = deadline_after(CALL_TIMEOUT);
-                let written = write_json(&mut output, &response);
-                drop(write_deadline);
+                let written = {
+                    let _write_deadline = deadline_after(CALL_TIMEOUT);
+                    write_json(&mut output, &response)
+                };
                 if written.is_err() || shutdown {
                     log("stdio shutdown");
                     return;
@@ -616,6 +715,50 @@ const MAX_CANDIDATES: usize = 200;
 const MAX_BOUNDARIES: usize = 128;
 const MAX_READINGS: usize = 128;
 const MAX_CONVERSION_SEGMENTS: usize = 128;
+const MAX_WORDS_PER_SEGMENT: usize = 64;
+const MAX_TOTAL_WORDS: usize = 512;
+const MAX_CONVERSION_CHARS: usize = MAX_TEXT_CHARS * 2;
+
+fn check_conversion(conversion: &sweet_engine::Conversion) -> Result<(), &'static str> {
+    if conversion.segments.len() > MAX_CONVERSION_SEGMENTS {
+        return Err("conversion exceeds segment limit");
+    }
+    let mut total_words = 0usize;
+    let mut total_chars = 0usize;
+    for segment in &conversion.segments {
+        check_text(&segment.reading, MAX_TEXT_CHARS)?;
+        check_text(&segment.surface, MAX_TEXT_CHARS)?;
+        if segment.words.len() > MAX_WORDS_PER_SEGMENT {
+            return Err("conversion segment exceeds word limit");
+        }
+        total_words = total_words.saturating_add(segment.words.len());
+        if total_words > MAX_TOTAL_WORDS {
+            return Err("conversion exceeds total word limit");
+        }
+        let seg_reading_chars = segment.reading.chars().count();
+        let seg_surface_chars = segment.surface.chars().count();
+        let mut words_reading_chars = 0usize;
+        let mut words_surface_chars = 0usize;
+        let mut concat_reading = String::new();
+        for word in &segment.words {
+            check_text(&word.reading, MAX_TEXT_CHARS)?;
+            check_text(&word.surface, MAX_TEXT_CHARS)?;
+            words_reading_chars = words_reading_chars.saturating_add(word.reading.chars().count());
+            words_surface_chars = words_surface_chars.saturating_add(word.surface.chars().count());
+            concat_reading.push_str(&word.reading);
+        }
+        total_chars = total_chars
+            .saturating_add(seg_reading_chars.max(words_reading_chars))
+            .saturating_add(seg_surface_chars.max(words_surface_chars));
+        if total_chars > MAX_CONVERSION_CHARS {
+            return Err("conversion text exceeds safety limit");
+        }
+        if !segment.words.is_empty() && concat_reading != segment.reading {
+            return Err("segment word readings do not match segment reading");
+        }
+    }
+    Ok(())
+}
 
 fn check_text(text: &str, max_chars: usize) -> Result<(), &'static str> {
     if text.chars().count() > max_chars {
@@ -670,9 +813,7 @@ fn sanitize_request(request: Request) -> Result<Request, &'static str> {
             })
         }
         Request::Bunsetsu { conversion } => {
-            if conversion.segments.len() > MAX_CONVERSION_SEGMENTS {
-                return Err("conversion exceeds segment limit");
-            }
+            check_conversion(&conversion)?;
             Ok(Request::Bunsetsu { conversion })
         }
         Request::SegmentCandidates { reading, n } => {
@@ -716,11 +857,8 @@ fn sanitize_request(request: Request) -> Result<Request, &'static str> {
             min_tail_chars,
         } => {
             check_text(&text, MAX_TEXT_CHARS)?;
-            if best
-                .as_ref()
-                .is_some_and(|c| c.segments.len() > MAX_CONVERSION_SEGMENTS)
-            {
-                return Err("conversion exceeds segment limit");
+            if let Some(conversion) = best.as_ref() {
+                check_conversion(conversion)?;
             }
             Ok(Request::PredictWithConversion {
                 text,
@@ -949,6 +1087,85 @@ mod tests {
             Request::Convert { n, .. } => assert_eq!(n, MAX_CANDIDATES),
             other => panic!("unexpected {other:?}"),
         }
+
+        let mut bad_conv = sweet_engine::Conversion {
+            segments: vec![sweet_engine::Segment {
+                reading: "かな".into(),
+                surface: "仮名".into(),
+                words: vec![sweet_engine::Word {
+                    reading: "ちがう".into(),
+                    surface: "違う".into(),
+                    lid: 0,
+                    rid: 0,
+                    cost: 0,
+                    learned: false,
+                    user: false,
+                }],
+            }],
+            cost: 0,
+        };
+        assert!(
+            sanitize_request(Request::Bunsetsu {
+                conversion: bad_conv.clone()
+            })
+            .is_err()
+        );
+        bad_conv.segments[0].words[0].reading = "かな".into();
+        assert!(
+            sanitize_request(Request::Bunsetsu {
+                conversion: bad_conv
+            })
+            .is_ok()
+        );
+
+        let long_conv = sweet_engine::Conversion {
+            segments: vec![sweet_engine::Segment {
+                reading: "あ".repeat(400),
+                surface: "亜".repeat(400),
+                words: vec![sweet_engine::Word {
+                    reading: "あ".repeat(400),
+                    surface: "亜".repeat(400),
+                    lid: 0,
+                    rid: 0,
+                    cost: 0,
+                    learned: false,
+                    user: false,
+                }],
+            }],
+            cost: 0,
+        };
+        assert!(
+            sanitize_request(Request::Bunsetsu {
+                conversion: long_conv
+            })
+            .is_ok()
+        );
+
+        let huge_word_conv = sweet_engine::Conversion {
+            segments: vec![sweet_engine::Segment {
+                reading: "あ".repeat(10),
+                surface: "ア".into(),
+                words: vec![sweet_engine::Word {
+                    reading: "あ".repeat(MAX_TEXT_CHARS + 1),
+                    surface: "ア".into(),
+                    lid: 0,
+                    rid: 0,
+                    cost: 0,
+                    learned: false,
+                    user: false,
+                }],
+            }],
+            cost: 0,
+        };
+        assert!(
+            sanitize_request(Request::PredictWithConversion {
+                text: "あ".into(),
+                n: 3,
+                best: Some(huge_word_conv),
+                min_tail_chars: 1,
+            })
+            .is_err()
+        );
     }
 
     #[test]
