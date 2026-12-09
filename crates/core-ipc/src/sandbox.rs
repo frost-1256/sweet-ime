@@ -170,12 +170,12 @@ pub mod windows_app_container {
 
     use widestring::U16CString;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_SUCCESS, GetLastError, HANDLE, HANDLE_FLAG_INHERIT,
-        INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation,
+        CloseHandle, ERROR_SUCCESS, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree,
+        SetHandleInformation,
     };
     use windows_sys::Win32::Security::Authorization::{
-        EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, SE_FILE_OBJECT, SetEntriesInAclW,
-        SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+        EXPLICIT_ACCESS_W, GRANT_ACCESS, GetSecurityInfo, SE_FILE_OBJECT, SetEntriesInAclW,
+        SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
     };
     use windows_sys::Win32::Security::Isolation::{
         CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
@@ -186,21 +186,30 @@ pub mod windows_app_container {
         TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation, TokenIsAppContainer,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, GetFileAttributesW, OPEN_EXISTING,
+        READ_CONTROL, WRITE_DAC,
     };
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject,
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_UILIMIT_DESKTOP,
+        JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS,
+        JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES,
+        JOB_OBJECT_UILIMIT_READCLIPBOARD, JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS,
+        JOB_OBJECT_UILIMIT_WRITECLIPBOARD, JOBOBJECT_BASIC_UI_RESTRICTIONS,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicUIRestrictions,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
     };
     use windows_sys::Win32::System::Pipes::CreatePipe;
     use windows_sys::Win32::System::Threading::{
-        CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList,
-        EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, InitializeProcThreadAttributeList,
-        OpenProcess, OpenProcessToken, PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
+        CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS,
+        DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+        InitializeProcThreadAttributeList, OpenProcess, OpenProcessToken,
+        PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
         PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-        PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTF_USESTDHANDLES,
-        STARTUPINFOEXW, UpdateProcThreadAttribute,
+        PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
+        STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
     };
 
     use super::SandboxPaths;
@@ -307,12 +316,8 @@ pub mod windows_app_container {
                     allow(path, sid, path.is_dir(), false)?;
                 }
             }
-            let (stdin, stdout, pid, process) =
+            let (stdin, stdout, pid, process, job) =
                 create_app_container_process(application, arguments, sid)?;
-            let job = create_job(process).map_err(|error| {
-                unsafe { CloseHandle(process) };
-                error
-            })?;
             Ok(AppContainerChild {
                 stdin,
                 stdout,
@@ -456,10 +461,16 @@ pub mod windows_app_container {
         (ok != 0).then_some(value != 0)
     }
 
+    fn normalize_windows_path(path: &Path) -> String {
+        let raw = path.to_string_lossy().replace('/', "\\");
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        stripped.trim_end_matches('\\').to_ascii_lowercase()
+    }
+
     /// Program Files and Windows are readable/executable by AppContainers by
     /// default; changing their DACL requires administrator rights.
-    fn is_system_path(path: &Path) -> bool {
-        let path = path.to_string_lossy().to_ascii_lowercase();
+    pub(crate) fn is_system_path(path: &Path) -> bool {
+        let normalized = normalize_windows_path(path);
         [
             "ProgramFiles",
             "ProgramFiles(x86)",
@@ -469,8 +480,8 @@ pub mod windows_app_container {
         .into_iter()
         .filter_map(|name| std::env::var(name).ok())
         .any(|root| {
-            let root = root.to_ascii_lowercase();
-            !root.is_empty() && path.starts_with(&format!("{root}\\"))
+            let root = normalize_windows_path(Path::new(&root));
+            !root.is_empty() && (normalized == root || normalized.starts_with(&format!("{root}\\")))
         })
     }
 
@@ -509,14 +520,141 @@ pub mod windows_app_container {
         }
     }
 
+    struct LocalMemGuard(*mut c_void);
+
+    impl Drop for LocalMemGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { LocalFree(self.0) };
+            }
+        }
+    }
+
+    struct RawHandleGuard(HANDLE);
+
+    impl Drop for RawHandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
+    struct ProcThreadAttrList {
+        buffer: Vec<usize>,
+        initialized: bool,
+    }
+
+    impl ProcThreadAttrList {
+        fn new(count: u32) -> io::Result<Self> {
+            let mut size = 0usize;
+            unsafe {
+                InitializeProcThreadAttributeList(null_mut(), count, 0, &mut size);
+            }
+            let mut buffer = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
+            let ok = unsafe {
+                InitializeProcThreadAttributeList(buffer.as_mut_ptr().cast(), count, 0, &mut size)
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self {
+                buffer,
+                initialized: true,
+            })
+        }
+
+        fn as_mut_ptr(&mut self) -> *mut c_void {
+            self.buffer.as_mut_ptr().cast()
+        }
+
+        fn update<T>(&mut self, attribute: u32, value: &T) -> io::Result<()> {
+            let ok = unsafe {
+                UpdateProcThreadAttribute(
+                    self.as_mut_ptr(),
+                    0,
+                    attribute as usize,
+                    (value as *const T).cast(),
+                    std::mem::size_of::<T>(),
+                    null_mut(),
+                    null(),
+                )
+            };
+            if ok == 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        }
+
+        fn update_handles(&mut self, handles: &[HANDLE]) -> io::Result<()> {
+            let ok = unsafe {
+                UpdateProcThreadAttribute(
+                    self.as_mut_ptr(),
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                    handles.as_ptr().cast(),
+                    std::mem::size_of_val(handles),
+                    null_mut(),
+                    null(),
+                )
+            };
+            if ok == 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl Drop for ProcThreadAttrList {
+        fn drop(&mut self) {
+            if self.initialized {
+                unsafe { DeleteProcThreadAttributeList(self.buffer.as_mut_ptr().cast()) };
+            }
+        }
+    }
+
     fn allow(path: &Path, sid: PSID, directory: bool, writable: bool) -> io::Result<()> {
         let wide = U16CString::from_os_str(path.as_os_str())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+        if attrs == u32::MAX {
+            return Err(io::Error::last_os_error());
+        }
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing to change permissions on a reparse point",
+            ));
+        }
+        let flags = FILE_FLAG_OPEN_REPARSE_POINT
+            | if directory {
+                FILE_FLAG_BACKUP_SEMANTICS
+            } else {
+                0
+            };
+        let target_handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                READ_CONTROL | WRITE_DAC,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null(),
+                OPEN_EXISTING,
+                flags,
+                null_mut(),
+            )
+        };
+        if target_handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let target = RawHandleGuard(target_handle);
+
         let mut old_dacl = null_mut();
         let mut descriptor: *mut c_void = null_mut();
         let status = unsafe {
-            GetNamedSecurityInfoW(
-                wide.as_ptr(),
+            GetSecurityInfo(
+                target.0,
                 SE_FILE_OBJECT,
                 DACL_SECURITY_INFORMATION,
                 null_mut(),
@@ -529,9 +667,13 @@ pub mod windows_app_container {
         if status != ERROR_SUCCESS {
             return Err(io::Error::from_raw_os_error(status as i32));
         }
+        let _descriptor_guard = LocalMemGuard(descriptor);
+
         let mut access: EXPLICIT_ACCESS_W = unsafe { std::mem::zeroed() };
-        access.grfAccessPermissions = if writable {
-            GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE | DELETE
+        access.grfAccessPermissions = if writable && directory {
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE | FILE_DELETE_CHILD | FILE_TRAVERSE
+        } else if writable {
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE
         } else {
             GENERIC_READ | GENERIC_EXECUTE
         };
@@ -551,12 +693,12 @@ pub mod windows_app_container {
         let mut new_dacl = null_mut();
         let result = unsafe { SetEntriesInAclW(1, &access, old_dacl, &mut new_dacl) };
         if result != ERROR_SUCCESS {
-            unsafe { LocalFree(descriptor) };
             return Err(io::Error::from_raw_os_error(result as i32));
         }
+        let _dacl_guard = LocalMemGuard(new_dacl.cast());
         let result = unsafe {
-            SetNamedSecurityInfoW(
-                wide.as_ptr(),
+            SetSecurityInfo(
+                target.0,
                 SE_FILE_OBJECT,
                 DACL_SECURITY_INFORMATION,
                 null_mut(),
@@ -565,10 +707,6 @@ pub mod windows_app_container {
                 null_mut(),
             )
         };
-        unsafe {
-            LocalFree(new_dacl as *mut _);
-            LocalFree(descriptor);
-        }
         if result == ERROR_SUCCESS {
             Ok(())
         } else {
@@ -576,11 +714,57 @@ pub mod windows_app_container {
         }
     }
 
+    pub(crate) fn build_minimal_windows_env() -> Vec<u16> {
+        // `CreateProcessW` with `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`
+        // requires `LOCALAPPDATA` (failing with error 203 if absent) and
+        // automatically redirects it to the AppContainer profile.
+        const ALLOW_EXACT: &[&str] = &[
+            "SystemRoot",
+            "SystemDrive",
+            "WINDIR",
+            "LOCALAPPDATA",
+            "OS",
+            "NUMBER_OF_PROCESSORS",
+            "PROCESSOR_ARCHITECTURE",
+            "PROCESSOR_IDENTIFIER",
+            "PROCESSOR_LEVEL",
+            "PROCESSOR_REVISION",
+            "RUST_BACKTRACE",
+        ];
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        for (k, v) in std::env::vars_os() {
+            let Ok(ks) = k.into_string() else { continue };
+            let Ok(vs) = v.into_string() else { continue };
+            if ks.is_empty() || ks.contains('\0') || ks.contains('=') || vs.contains('\0') {
+                continue;
+            }
+            let keep = ALLOW_EXACT.iter().any(|name| ks.eq_ignore_ascii_case(name))
+                || ks.len() >= 10 && ks[..10].eq_ignore_ascii_case("SWEET_IME_")
+                || cfg!(test) && ks.len() >= 11 && ks[..11].eq_ignore_ascii_case("SWEET_TEST_");
+            if keep {
+                pairs.push((ks, vs));
+            }
+        }
+        pairs.sort_by_cached_key(|(k, _)| k.to_ascii_uppercase());
+        let mut block = Vec::new();
+        for (k, v) in pairs {
+            block.extend(k.encode_utf16());
+            block.push(b'=' as u16);
+            block.extend(v.encode_utf16());
+            block.push(0);
+        }
+        if block.is_empty() {
+            block.push(0);
+        }
+        block.push(0);
+        block
+    }
+
     fn create_app_container_process<S: AsRef<OsStr>>(
         application: &Path,
         arguments: &[S],
         sid: PSID,
-    ) -> io::Result<(File, File, u32, HANDLE)> {
+    ) -> io::Result<(File, File, u32, HANDLE, HANDLE)> {
         let attributes = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: null_mut(),
@@ -607,30 +791,16 @@ pub mod windows_app_container {
                 return Err(error);
             }
         }
-        let nul = nuls().map_err(|error| {
+        let nul = nuls().inspect_err(|_| {
             close(&[child_stdin, parent_stdin, parent_stdout, child_stdout]);
-            error
         })?;
+        let _child_in_guard = RawHandleGuard(child_stdin);
+        let _child_out_guard = RawHandleGuard(child_stdout);
+        let _nul_guard = RawHandleGuard(nul);
+        let mut parent_in_guard = RawHandleGuard(parent_stdin);
+        let mut parent_out_guard = RawHandleGuard(parent_stdout);
 
-        let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
-        startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
-        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        startup.StartupInfo.hStdInput = child_stdin;
-        startup.StartupInfo.hStdOutput = child_stdout;
-        startup.StartupInfo.hStdError = nul;
-
-        let mut size = 0usize;
-        unsafe {
-            InitializeProcThreadAttributeList(null_mut(), 3, 0, &mut size);
-        }
-        let mut list_buffer = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
-        let list = list_buffer.as_mut_ptr().cast::<c_void>();
-        unsafe {
-            if InitializeProcThreadAttributeList(list, 3, 0, &mut size) == 0 {
-                close(&[child_stdin, parent_stdin, parent_stdout, child_stdout, nul]);
-                return Err(io::Error::last_os_error());
-            }
-        }
+        let mut attr_list = ProcThreadAttrList::new(4)?;
         let capabilities = SECURITY_CAPABILITIES {
             AppContainerSid: sid,
             Capabilities: null_mut(),
@@ -639,64 +809,32 @@ pub mod windows_app_container {
         };
         let mitigation_policy = APP_CONTAINER_MITIGATION_POLICY;
         let child_process_policy = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
-        let updated = unsafe {
-            UpdateProcThreadAttribute(
-                list,
-                0,
-                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
-                (&capabilities as *const SECURITY_CAPABILITIES).cast(),
-                std::mem::size_of::<SECURITY_CAPABILITIES>(),
-                null_mut(),
-                null(),
-            ) != 0
-                && UpdateProcThreadAttribute(
-                    list,
-                    0,
-                    PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY as usize,
-                    (&mitigation_policy as *const u64).cast(),
-                    std::mem::size_of::<u64>(),
-                    null_mut(),
-                    null(),
-                ) != 0
-                && UpdateProcThreadAttribute(
-                    list,
-                    0,
-                    PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY as usize,
-                    (&child_process_policy as *const u32).cast(),
-                    std::mem::size_of::<u32>(),
-                    null_mut(),
-                    null(),
-                ) != 0
-        };
-        if !updated {
-            let error = io::Error::last_os_error();
-            unsafe { DeleteProcThreadAttributeList(list) };
-            close(&[child_stdin, parent_stdin, parent_stdout, child_stdout, nul]);
-            return Err(error);
-        }
-        startup.lpAttributeList = list;
+        let inherited_handles = [child_stdin, child_stdout, nul];
+        attr_list.update(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &capabilities)?;
+        attr_list.update(PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, &mitigation_policy)?;
+        attr_list.update(
+            PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
+            &child_process_policy,
+        )?;
+        attr_list.update_handles(&inherited_handles)?;
+
+        let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+        startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = child_stdin;
+        startup.StartupInfo.hStdOutput = child_stdout;
+        startup.StartupInfo.hStdError = nul;
+        startup.lpAttributeList = attr_list.as_mut_ptr();
 
         let mut application_wide: Vec<u16> = application.as_os_str().encode_wide().collect();
         application_wide.push(0);
-        let mut wide = match build_windows_command_line(application, arguments) {
-            Ok(wide) => wide,
-            Err(error) => {
-                unsafe { DeleteProcThreadAttributeList(list) };
-                close(&[child_stdin, parent_stdin, parent_stdout, child_stdout, nul]);
-                return Err(error);
-            }
-        };
+        let mut wide = build_windows_command_line(application, arguments)?;
+        let env_block = build_minimal_windows_env();
         let system_dir = std::env::var_os("SystemRoot")
             .map(|root| PathBuf::from(root).join("System32"))
             .unwrap_or_else(|| PathBuf::from("C:\\Windows\\System32"));
-        let system_dir = match U16CString::from_os_str(system_dir.as_os_str()) {
-            Ok(dir) => dir,
-            Err(error) => {
-                unsafe { DeleteProcThreadAttributeList(list) };
-                close(&[child_stdin, parent_stdin, parent_stdout, child_stdout, nul]);
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, error));
-            }
-        };
+        let system_dir = U16CString::from_os_str(system_dir.as_os_str())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
         let created = unsafe {
             CreateProcessW(
@@ -705,26 +843,48 @@ pub mod windows_app_container {
                 null(),
                 null(),
                 1,
-                EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS,
-                null(),
+                EXTENDED_STARTUPINFO_PRESENT
+                    | DETACHED_PROCESS
+                    | CREATE_SUSPENDED
+                    | CREATE_UNICODE_ENVIRONMENT,
+                env_block.as_ptr().cast(),
                 system_dir.as_ptr(),
                 &startup.StartupInfo,
                 &mut process,
             )
         };
-        let create_error = unsafe { GetLastError() };
-        unsafe {
-            DeleteProcThreadAttributeList(list);
-            close(&[child_stdin, child_stdout, nul]);
-        }
         if created == 0 {
-            close(&[parent_stdin, parent_stdout]);
-            return Err(io::Error::from_raw_os_error(create_error as i32));
+            return Err(io::Error::last_os_error());
+        }
+        // Keep `inherited_handles` alive across `CreateProcessW` (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`).
+        let _ = &inherited_handles;
+        let job = match create_job(process.hProcess) {
+            Ok(job) => job,
+            Err(error) => {
+                unsafe {
+                    let _ = TerminateProcess(process.hProcess, 1);
+                    let _ = CloseHandle(process.hThread);
+                    let _ = CloseHandle(process.hProcess);
+                }
+                return Err(error);
+            }
+        };
+        if unsafe { ResumeThread(process.hThread) } == u32::MAX {
+            let error = io::Error::last_os_error();
+            unsafe {
+                let _ = TerminateProcess(process.hProcess, 1);
+                let _ = CloseHandle(process.hThread);
+                let _ = CloseHandle(process.hProcess);
+                let _ = CloseHandle(job);
+            }
+            return Err(error);
         }
         unsafe { CloseHandle(process.hThread) };
+        parent_in_guard.0 = null_mut();
+        parent_out_guard.0 = null_mut();
         let stdin = unsafe { File::from_raw_handle(parent_stdin as RawHandle) };
         let stdout = unsafe { File::from_raw_handle(parent_stdout as RawHandle) };
-        Ok((stdin, stdout, process.dwProcessId, process.hProcess))
+        Ok((stdin, stdout, process.dwProcessId, process.hProcess, job))
     }
 
     fn create_job(process: HANDLE) -> io::Result<HANDLE> {
@@ -734,13 +894,31 @@ pub mod windows_app_container {
                 return Err(io::Error::last_os_error());
             }
             let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            limits.BasicLimitInformation.LimitFlags =
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+            limits.BasicLimitInformation.ActiveProcessLimit = 1;
+            let ui_limits = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+                UIRestrictionsClass: JOB_OBJECT_UILIMIT_HANDLES
+                    | JOB_OBJECT_UILIMIT_READCLIPBOARD
+                    | JOB_OBJECT_UILIMIT_WRITECLIPBOARD
+                    | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+                    | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+                    | JOB_OBJECT_UILIMIT_GLOBALATOMS
+                    | JOB_OBJECT_UILIMIT_DESKTOP
+                    | JOB_OBJECT_UILIMIT_EXITWINDOWS,
+            };
             if SetInformationJobObject(
                 job,
                 JobObjectExtendedLimitInformation,
                 (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
                 std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             ) == 0
+                || SetInformationJobObject(
+                    job,
+                    JobObjectBasicUIRestrictions,
+                    (&ui_limits as *const JOBOBJECT_BASIC_UI_RESTRICTIONS).cast(),
+                    std::mem::size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
+                ) == 0
                 || AssignProcessToJobObject(job, process) == 0
             {
                 let error = io::Error::last_os_error();
@@ -838,11 +1016,7 @@ pub(crate) fn build_macos_profile(paths: &SandboxPaths) -> String {
          (allow file-write* (literal \"/dev/null\"))\n",
     );
     if paths.allow_unix_socket {
-        profile.push_str(
-            "(allow network-inbound (local unix-socket))\n\
-             (allow network-outbound (local unix-socket))\n\
-             (allow network-bind (local unix-socket))\n",
-        );
+        profile.push_str("(allow network-inbound (local unix-socket))\n");
     }
 
     let mut ro = Vec::new();
@@ -919,6 +1093,8 @@ pub(crate) mod seccomp_bpf {
     pub const BPF_W: u16 = 0x00;
     pub const BPF_ABS: u16 = 0x20;
     pub const BPF_JEQ: u16 = 0x10;
+    pub const BPF_JGE: u16 = 0x30;
+    pub const BPF_JSET: u16 = 0x40;
     pub const BPF_K: u16 = 0x00;
 
     pub const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
@@ -930,7 +1106,12 @@ pub(crate) mod seccomp_bpf {
     pub const OFFSET_ARG0_LO: u32 = 16;
 
     pub const EPERM: u32 = 1;
-    pub const AF_UNIX: u32 = 1;
+    pub const ENOSYS: u32 = 38;
+    pub const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+    pub const CLONE_THREAD: u32 = 0x0001_0000;
+    // CLONE_NEWTIME | CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS |
+    // CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET
+    pub const CLONE_NEW_ANY: u32 = 0x7E02_0080;
 
     #[allow(dead_code)]
     pub const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
@@ -938,20 +1119,21 @@ pub(crate) mod seccomp_bpf {
     pub const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
 
     /// Builds a seccomp-BPF filter that:
-    /// 1. Kills the process on architecture mismatch (blocks compat ABI bypass).
-    /// 2. Returns `EPERM` for every syscall in `denied_syscalls`.
-    /// 3. When `allow_unix_socket` is `true`, permits `socket(AF_UNIX, ...)`
-    ///    and returns `EPERM` for all other address families. When `false`
-    ///    (`--stdio` mode), `socket_nr` should be in `denied_syscalls` and no
-    ///    `AF_UNIX` exception is emitted.
-    /// 4. Allows all other syscalls.
+    /// 1. Kills the process on architecture mismatch (or x32 ABI syscalls on x86_64).
+    /// 2. Returns `ENOSYS` for `clone3` so libc cleanly falls back to `clone`.
+    /// 3. Returns `EPERM` for every syscall in `denied_syscalls`.
+    /// 4. Restricts `clone` to thread creation without new namespaces.
+    /// 5. Allows all other syscalls.
     pub fn build(
         audit_arch: u32,
-        socket_nr: u32,
-        allow_unix_socket: bool,
+        clone_nr: u32,
+        clone3_nr: u32,
         denied_syscalls: &[u32],
     ) -> Vec<SockFilter> {
-        let mut prog = Vec::with_capacity(denied_syscalls.len() + 10);
+        let deny_x32 = audit_arch == AUDIT_ARCH_X86_64;
+        let header_len = if deny_x32 { 6 } else { 4 };
+        let d = denied_syscalls.len();
+        let mut prog = Vec::with_capacity(header_len + d + 8);
         // 0: load seccomp_data.arch
         prog.push(SockFilter {
             code: BPF_LD | BPF_W | BPF_ABS,
@@ -980,61 +1162,55 @@ pub(crate) mod seccomp_bpf {
             jf: 0,
             k: OFFSET_NR,
         });
-
-        let d = denied_syscalls.len();
-        if !allow_unix_socket {
-            let allow_idx = 4 + d;
-            let deny_idx = 4 + d + 1;
-            for (i, &nr) in denied_syscalls.iter().enumerate() {
-                let cur = 4 + i;
-                let jump_to_deny =
-                    u8::try_from(deny_idx - (cur + 1)).expect("seccomp filter too long");
-                prog.push(SockFilter {
-                    code: BPF_JMP | BPF_JEQ | BPF_K,
-                    jt: jump_to_deny,
-                    jf: 0,
-                    k: nr,
-                });
-            }
+        if deny_x32 {
+            // 4-5: kill x32 ABI syscalls (`nr >= 0x4000_0000`)
             prog.push(SockFilter {
-                code: BPF_RET | BPF_K,
+                code: BPF_JMP | BPF_JGE | BPF_K,
                 jt: 0,
-                jf: 0,
-                k: SECCOMP_RET_ALLOW,
+                jf: 1,
+                k: X32_SYSCALL_BIT,
             });
             prog.push(SockFilter {
                 code: BPF_RET | BPF_K,
                 jt: 0,
                 jf: 0,
-                k: SECCOMP_RET_ERRNO | EPERM,
+                k: SECCOMP_RET_KILL_PROCESS,
             });
-            debug_assert_eq!(prog.len(), deny_idx + 1);
-            debug_assert_eq!(prog[allow_idx].k, SECCOMP_RET_ALLOW);
-            return prog;
         }
 
-        let deny_idx = 4 + d + 3;
-        let allow_idx = 4 + d + 4;
+        let clone3_idx = header_len;
+        let clone_check_idx = header_len + 1 + d;
+        let ret_allow_idx = clone_check_idx + 4;
+        let ret_eperm_idx = ret_allow_idx + 1;
+        let ret_enosys_idx = ret_eperm_idx + 1;
+
+        let jump_to_enosys =
+            u8::try_from(ret_enosys_idx - (clone3_idx + 1)).expect("seccomp filter too long");
+        prog.push(SockFilter {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: jump_to_enosys,
+            jf: 0,
+            k: clone3_nr,
+        });
 
         for (i, &nr) in denied_syscalls.iter().enumerate() {
-            let cur = 4 + i;
-            let jump_to_deny = u8::try_from(deny_idx - (cur + 1)).expect("seccomp filter too long");
+            let cur = header_len + 1 + i;
+            let jump_to_eperm =
+                u8::try_from(ret_eperm_idx - (cur + 1)).expect("seccomp filter too long");
             prog.push(SockFilter {
                 code: BPF_JMP | BPF_JEQ | BPF_K,
-                jt: jump_to_deny,
+                jt: jump_to_eperm,
                 jf: 0,
                 k: nr,
             });
         }
 
-        let sock_cur = 4 + d;
-        let jump_to_allow_from_sock =
-            u8::try_from(allow_idx - (sock_cur + 1)).expect("seccomp jump");
+        // Check `clone`: require `CLONE_THREAD` and no `CLONE_NEW*` flags.
         prog.push(SockFilter {
             code: BPF_JMP | BPF_JEQ | BPF_K,
             jt: 0,
-            jf: jump_to_allow_from_sock,
-            k: socket_nr,
+            jf: 3,
+            k: clone_nr,
         });
         prog.push(SockFilter {
             code: BPF_LD | BPF_W | BPF_ABS,
@@ -1043,10 +1219,23 @@ pub(crate) mod seccomp_bpf {
             k: OFFSET_ARG0_LO,
         });
         prog.push(SockFilter {
-            code: BPF_JMP | BPF_JEQ | BPF_K,
+            code: BPF_JMP | BPF_JSET | BPF_K,
+            jt: 0,
+            jf: 2,
+            k: CLONE_THREAD,
+        });
+        prog.push(SockFilter {
+            code: BPF_JMP | BPF_JSET | BPF_K,
             jt: 1,
             jf: 0,
-            k: AF_UNIX,
+            k: CLONE_NEW_ANY,
+        });
+
+        prog.push(SockFilter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
         });
         prog.push(SockFilter {
             code: BPF_RET | BPF_K,
@@ -1058,9 +1247,9 @@ pub(crate) mod seccomp_bpf {
             code: BPF_RET | BPF_K,
             jt: 0,
             jf: 0,
-            k: SECCOMP_RET_ALLOW,
+            k: SECCOMP_RET_ERRNO | ENOSYS,
         });
-        debug_assert_eq!(prog.len(), allow_idx + 1);
+        debug_assert_eq!(prog.len(), ret_enosys_idx + 1);
         prog
     }
 }
@@ -1096,9 +1285,13 @@ mod linux {
     const ACCESS_FS_MAKE_SYM: u64 = 1 << 12;
     const ACCESS_FS_REFER: u64 = 1 << 13; // ABI >= 2
     const ACCESS_FS_TRUNCATE: u64 = 1 << 14; // ABI >= 3
+    const ACCESS_FS_IOCTL_DEV: u64 = 1 << 15; // ABI >= 5
 
     const ACCESS_NET_BIND_TCP: u64 = 1 << 0; // ABI >= 4
     const ACCESS_NET_CONNECT_TCP: u64 = 1 << 1; // ABI >= 4
+
+    const LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0; // ABI >= 6
+    const LANDLOCK_SCOPE_SIGNAL: u64 = 1 << 1; // ABI >= 6
 
     const ACCESS_FS_ALL_V1: u64 = ACCESS_FS_EXECUTE
         | ACCESS_FS_WRITE_FILE
@@ -1118,6 +1311,7 @@ mod linux {
     struct LandlockRulesetAttr {
         handled_access_fs: u64,
         handled_access_net: u64,
+        scoped: u64,
     }
 
     #[repr(C, packed)]
@@ -1140,12 +1334,6 @@ mod linux {
         let _ = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &zero_core) };
 
         let mut status = SandboxStatus::default();
-
-        let zero_core = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        let _ = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &zero_core) };
 
         if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } == 0 {
             status.dumpable_cleared = true;
@@ -1201,18 +1389,31 @@ mod linux {
         if abi >= 3 {
             handled_fs |= ACCESS_FS_TRUNCATE;
         }
-        let (handled_net, attr_size) = if abi >= 4 {
-            (
-                ACCESS_NET_BIND_TCP | ACCESS_NET_CONNECT_TCP,
-                std::mem::size_of::<LandlockRulesetAttr>(),
-            )
+        if abi >= 5 {
+            handled_fs |= ACCESS_FS_IOCTL_DEV;
+        }
+        let handled_net = if abi >= 4 {
+            ACCESS_NET_BIND_TCP | ACCESS_NET_CONNECT_TCP
         } else {
-            (0, std::mem::size_of::<u64>())
+            0
+        };
+        let scoped = if abi >= 6 {
+            LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL
+        } else {
+            0
+        };
+        let attr_size = if abi >= 6 {
+            std::mem::size_of::<LandlockRulesetAttr>()
+        } else if abi >= 4 {
+            std::mem::size_of::<u64>() * 2
+        } else {
+            std::mem::size_of::<u64>()
         };
 
         let attr = LandlockRulesetAttr {
             handled_access_fs: handled_fs,
             handled_access_net: handled_net,
+            scoped,
         };
         let ruleset_fd = unsafe {
             libc::syscall(
@@ -1310,84 +1511,116 @@ mod linux {
         const SECCOMP_FILTER_FLAG_TSYNC: libc::c_ulong = 1;
 
         #[cfg(target_arch = "x86_64")]
-        let (arch, sys_seccomp, socket_nr, base_denied, socket_denied): (
+        let (arch, sys_seccomp, clone_nr, clone3_nr, always_denied, stdio_denied): (
             u32,
             libc::c_long,
+            u32,
             u32,
             &[u32],
             &[u32],
         ) = (
             seccomp_bpf::AUDIT_ARCH_X86_64,
             317, // seccomp
-            41,  // socket
-            &[
-                57,  // fork
-                58,  // vfork
-                59,  // execve
-                322, // execveat
-                101, // ptrace
-                165, // mount
-                272, // unshare
-                308, // setns
-                321, // bpf
-                425, // io_uring_setup
-                426, // io_uring_enter
-                427, // io_uring_register
-                323, // userfaultfd
-                246, // kexec_load
-                320, // kexec_file_load
-                175, // init_module
-                313, // finit_module
-                310, // process_vm_readv
-                311, // process_vm_writev
-            ],
+            56,  // clone
+            435, // clone3
             &[
                 41,  // socket
                 42,  // connect
-                43,  // accept
                 49,  // bind
                 50,  // listen
                 53,  // socketpair
+                57,  // fork
+                58,  // vfork
+                59,  // execve
+                62,  // kill
+                101, // ptrace
+                135, // personality
+                155, // pivot_root
+                161, // chroot
+                165, // mount
+                166, // umount2
+                175, // init_module
+                176, // delete_module
+                246, // kexec_load
+                248, // add_key
+                249, // request_key
+                250, // keyctl
+                272, // unshare
+                298, // perf_event_open
+                304, // open_by_handle_at
+                308, // setns
+                310, // process_vm_readv
+                311, // process_vm_writev
+                313, // finit_module
+                319, // memfd_create
+                320, // kexec_file_load
+                321, // bpf
+                322, // execveat
+                323, // userfaultfd
+                424, // pidfd_send_signal
+                425, // io_uring_setup
+                426, // io_uring_enter
+                427, // io_uring_register
+                434, // pidfd_open
+            ],
+            &[
+                43,  // accept
                 288, // accept4
             ],
         );
         #[cfg(target_arch = "aarch64")]
-        let (arch, sys_seccomp, socket_nr, base_denied, socket_denied): (
+        let (arch, sys_seccomp, clone_nr, clone3_nr, always_denied, stdio_denied): (
             u32,
             libc::c_long,
+            u32,
             u32,
             &[u32],
             &[u32],
         ) = (
             seccomp_bpf::AUDIT_ARCH_AARCH64,
             277, // seccomp
-            198, // socket
+            220, // clone
+            435, // clone3
             &[
-                221, // execve
-                281, // execveat
-                117, // ptrace
+                39,  // umount2
                 40,  // mount
+                41,  // pivot_root
+                51,  // chroot
+                92,  // personality
                 97,  // unshare
-                268, // setns
-                280, // bpf
-                425, // io_uring_setup
-                426, // io_uring_enter
-                427, // io_uring_register
-                282, // userfaultfd
                 104, // kexec_load
-                294, // kexec_file_load
                 105, // init_module
-                273, // finit_module
-                270, // process_vm_readv
-                271, // process_vm_writev
-            ],
-            &[
+                106, // delete_module
+                117, // ptrace
+                129, // kill
                 198, // socket
                 199, // socketpair
                 200, // bind
                 201, // listen
-                202, // accept
                 203, // connect
+                217, // add_key
+                218, // request_key
+                219, // keyctl
+                221, // execve
+                241, // perf_event_open
+                265, // open_by_handle_at
+                268, // setns
+                270, // process_vm_readv
+                271, // process_vm_writev
+                273, // finit_module
+                279, // memfd_create
+                280, // bpf
+                281, // execveat
+                282, // userfaultfd
+                294, // kexec_file_load
+                424, // pidfd_send_signal
+                425, // io_uring_setup
+                426, // io_uring_enter
+                427, // io_uring_register
+                434, // pidfd_open
+            ],
+            &[
+                202, // accept
                 242, // accept4
             ],
         );
@@ -1399,11 +1632,11 @@ mod linux {
 
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
-            let mut denied = base_denied.to_vec();
+            let mut denied = always_denied.to_vec();
             if !allow_unix_socket {
-                denied.extend_from_slice(socket_denied);
+                denied.extend_from_slice(stdio_denied);
             }
-            let filter = seccomp_bpf::build(arch, socket_nr, allow_unix_socket, &denied);
+            let filter = seccomp_bpf::build(arch, clone_nr, clone3_nr, &denied);
             let prog = SockFprog {
                 len: u16::try_from(filter.len()).map_err(|_| "seccomp filter overflow")?,
                 filter: filter.as_ptr(),
@@ -1527,8 +1760,9 @@ mod tests {
         assert!(profile.contains("(literal \"/tmp/sweet-ime-core-abc\")"));
         assert!(profile.contains("(literal \"/private/tmp/sweet-ime-core-abc\")"));
         assert!(profile.contains("(allow network-inbound (local unix-socket))"));
+        assert!(!profile.contains("network-outbound"));
+        assert!(!profile.contains("network-bind"));
         assert!(!profile.contains("process-exec"));
-        assert!(!profile.contains("network-outbound (remote"));
     }
 
     #[test]
@@ -1547,38 +1781,124 @@ mod tests {
         assert!(!profile.contains("process-exec"));
     }
 
-    #[test]
-    fn seccomp_bpf_program_has_valid_jump_targets() {
-        for (arch, sock_nr) in [
-            (seccomp_bpf::AUDIT_ARCH_X86_64, 41),
-            (seccomp_bpf::AUDIT_ARCH_AARCH64, 198),
-        ] {
-            let prog = seccomp_bpf::build(arch, sock_nr, true, &[59, 101, 322]);
-            let deny_idx = prog.len() - 2;
-            let allow_idx = prog.len() - 1;
-            assert_eq!(prog[1].k, arch);
-            assert_eq!(
-                prog[deny_idx].k,
-                seccomp_bpf::SECCOMP_RET_ERRNO | seccomp_bpf::EPERM
-            );
-            assert_eq!(prog[allow_idx].k, seccomp_bpf::SECCOMP_RET_ALLOW);
-            for i in 4..7 {
-                assert_eq!(i + 1 + prog[i].jt as usize, deny_idx);
-            }
-
-            let strict = seccomp_bpf::build(arch, sock_nr, false, &[59, 101, sock_nr]);
-            let strict_allow = strict.len() - 2;
-            let strict_deny = strict.len() - 1;
-            assert_eq!(strict[1].k, arch);
-            assert_eq!(strict[strict_allow].k, seccomp_bpf::SECCOMP_RET_ALLOW);
-            assert_eq!(
-                strict[strict_deny].k,
-                seccomp_bpf::SECCOMP_RET_ERRNO | seccomp_bpf::EPERM
-            );
-            for i in 4..7 {
-                assert_eq!(i + 1 + strict[i].jt as usize, strict_deny);
+    fn eval_bpf(prog: &[SockFilter], arch: u32, nr: u32, arg0: u32) -> u32 {
+        let mut pc = 0usize;
+        let mut a = 0u32;
+        for _ in 0..=prog.len() {
+            let ins = prog[pc];
+            match ins.code {
+                c if c == (seccomp_bpf::BPF_LD | seccomp_bpf::BPF_W | seccomp_bpf::BPF_ABS) => {
+                    a = match ins.k {
+                        seccomp_bpf::OFFSET_ARCH => arch,
+                        seccomp_bpf::OFFSET_NR => nr,
+                        seccomp_bpf::OFFSET_ARG0_LO => arg0,
+                        other => panic!("unexpected offset {other}"),
+                    };
+                    pc += 1;
+                }
+                c if c == (seccomp_bpf::BPF_JMP | seccomp_bpf::BPF_JEQ | seccomp_bpf::BPF_K) => {
+                    let jump = if a == ins.k { ins.jt } else { ins.jf };
+                    pc += 1 + jump as usize;
+                }
+                c if c == (seccomp_bpf::BPF_JMP | seccomp_bpf::BPF_JGE | seccomp_bpf::BPF_K) => {
+                    let jump = if a >= ins.k { ins.jt } else { ins.jf };
+                    pc += 1 + jump as usize;
+                }
+                c if c == (seccomp_bpf::BPF_JMP | seccomp_bpf::BPF_JSET | seccomp_bpf::BPF_K) => {
+                    let jump = if (a & ins.k) != 0 { ins.jt } else { ins.jf };
+                    pc += 1 + jump as usize;
+                }
+                c if c == (seccomp_bpf::BPF_RET | seccomp_bpf::BPF_K) => return ins.k,
+                other => panic!("unexpected BPF opcode 0x{other:04x}"),
             }
         }
+        panic!("BPF program did not terminate")
+    }
+
+    #[test]
+    fn seccomp_bpf_program_enforces_arch_x32_clone_and_denied_syscalls() {
+        for (arch, clone_nr, clone3_nr, accept_nr, execve_nr, socket_nr) in [
+            (seccomp_bpf::AUDIT_ARCH_X86_64, 56, 435, 288, 59, 41),
+            (seccomp_bpf::AUDIT_ARCH_AARCH64, 220, 435, 242, 221, 198),
+        ] {
+            let serve = seccomp_bpf::build(arch, clone_nr, clone3_nr, &[execve_nr, socket_nr]);
+            assert_eq!(
+                eval_bpf(&serve, 0xDEAD_BEEF, 0, 0),
+                seccomp_bpf::SECCOMP_RET_KILL_PROCESS
+            );
+            assert_eq!(
+                eval_bpf(&serve, arch, clone3_nr, 0),
+                seccomp_bpf::SECCOMP_RET_ERRNO | seccomp_bpf::ENOSYS
+            );
+            assert_eq!(
+                eval_bpf(&serve, arch, execve_nr, 0),
+                seccomp_bpf::SECCOMP_RET_ERRNO | seccomp_bpf::EPERM
+            );
+            assert_eq!(
+                eval_bpf(&serve, arch, socket_nr, 1),
+                seccomp_bpf::SECCOMP_RET_ERRNO | seccomp_bpf::EPERM
+            );
+            // Fork-like `clone(SIGCHLD)` lacks `CLONE_THREAD` -> EPERM.
+            assert_eq!(
+                eval_bpf(&serve, arch, clone_nr, 17),
+                seccomp_bpf::SECCOMP_RET_ERRNO | seccomp_bpf::EPERM
+            );
+            // `clone(CLONE_THREAD | CLONE_NEWUSER)` attempts new namespace -> EPERM.
+            assert_eq!(
+                eval_bpf(
+                    &serve,
+                    arch,
+                    clone_nr,
+                    seccomp_bpf::CLONE_THREAD | 0x1000_0000
+                ),
+                seccomp_bpf::SECCOMP_RET_ERRNO | seccomp_bpf::EPERM
+            );
+            // Normal thread creation passes.
+            assert_eq!(
+                eval_bpf(
+                    &serve,
+                    arch,
+                    clone_nr,
+                    seccomp_bpf::CLONE_THREAD | 0x003D_0F00
+                ),
+                seccomp_bpf::SECCOMP_RET_ALLOW
+            );
+            assert_eq!(
+                eval_bpf(&serve, arch, accept_nr, 0),
+                seccomp_bpf::SECCOMP_RET_ALLOW
+            );
+
+            if arch == seccomp_bpf::AUDIT_ARCH_X86_64 {
+                assert_eq!(
+                    eval_bpf(&serve, arch, seccomp_bpf::X32_SYSCALL_BIT | execve_nr, 0),
+                    seccomp_bpf::SECCOMP_RET_KILL_PROCESS
+                );
+            }
+
+            let stdio = seccomp_bpf::build(
+                arch,
+                clone_nr,
+                clone3_nr,
+                &[execve_nr, socket_nr, accept_nr],
+            );
+            assert_eq!(
+                eval_bpf(&stdio, arch, accept_nr, 0),
+                seccomp_bpf::SECCOMP_RET_ERRNO | seccomp_bpf::EPERM
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn system_path_normalization_recognizes_verbatim_and_slash_paths() {
+        let win_root = std::env::var("windir").unwrap_or_else(|_| r"C:\Windows".into());
+        assert!(windows_app_container::is_system_path(Path::new(&win_root)));
+        let sample = PathBuf::from(format!(r"\\?\{win_root}/System32/kernel32.dll"));
+        assert!(windows_app_container::is_system_path(&sample));
+        assert!(!windows_app_container::is_system_path(Path::new(
+            r"C:\Users\alice\AppData\Local\SweetIME"
+        )));
+        assert!(windows_app_container::build_minimal_windows_env().len() >= 2);
     }
 
     #[cfg(windows)]
