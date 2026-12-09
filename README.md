@@ -49,12 +49,27 @@
   `SweetIME-Android.apk` をインストールし、アプリからキーボードを有効にします。QWERTY・12キーフリック・ハードウェアキーボードに対応しています。
 
 <details>
-<summary><b>Linux（fcitx5 / IBus）</b> — ビルド済みバイナリ / Nix Flake・Cachix</summary>
+<summary><b>Linux（fcitx5 / IBus）</b> — .deb / .rpm / .tar.gz / Nix Flake・Cachix</summary>
 <br>
 
-**ビルド済みバイナリ（Ubuntu / Arch / Fedora など）:**<br>
-`x86_64` または `aarch64` 向けの `.tar.gz` に、fcitx5 アドオンと IBus エンジンが同梱されています。使う方の入力フレームワークをディストリビューションのパッケージマネージャーからインストールし、アーカイブを展開して `sudo ./install.sh` を実行します。
+使う入力フレームワーク（fcitx5 または IBus）をディストリビューションのパッケージマネージャーからインストールしたうえで、お使いの環境に合った形式で導入します（いずれも fcitx5 アドオン・IBus エンジン・設定アプリ・辞書を同梱しています）。
 
+**ビルド済みパッケージ（`.deb` / `.rpm`・`x86_64` / `aarch64`）:**
+
+- **Ubuntu 24.04 以降 / Debian 13 以降（`.deb`・glibc 2.39 以降）**:
+  ```sh
+  sudo apt install ./SweetIME-Linux-x86_64.deb
+  ```
+- **Fedora 41 以降（`.rpm`・glibc 2.39 以降）**:
+  ```sh
+  sudo dnf install ./SweetIME-Linux-x86_64.rpm
+  ```
+  （ARM64 環境では `aarch64` 版を使用してください。アンインストールは `sudo apt remove sweet-ime` / `sudo dnf remove sweet-ime` です。）
+
+**汎用ビルド済みアーカイブ（`.tar.gz`・glibc 2.39 以降 / Arch など）:**<br>
+`x86_64` または `aarch64` 向けの `.tar.gz` を展開して `sudo ./install.sh` を実行します。より古いディストリビューションでは下記の Nix Flake またはソースからのビルドを利用してください。
+
+インストール後の有効化:
 - **fcitx5** — `fcitx5 -r` で再起動し、`fcitx5-configtool` から **Sweet IME** を追加します。
 - **IBus** — ログアウトして再ログインし、GNOME の **設定 → キーボード → 入力ソース**（その他のデスクトップでは `ibus-setup`）から **日本語 (Sweet IME)** を追加します。候補ウィンドウは IBus 側が描画します。
 
@@ -105,7 +120,7 @@ IBus は再ビルド後に再ログインし、入力ソースに追加します
 
 ### 動作要件
 
-- **OS**: Windows 10/11（64bit）、macOS 15 以降、Linux（64bit・fcitx5 または IBus）、Android 10 以降
+- **OS**: Windows 10/11（64bit）、macOS 15 以降、Linux（64bit・fcitx5 または IBus。ビルド済み `.deb` は Ubuntu 24.04 / Debian 13 以降、`.rpm` は Fedora 41 以降、`.tar.gz` は glibc 2.39 以降）、Android 10 以降
 - **CPU**: 64bit プロセッサ（AI 変換＋ライブ変換には 4 コア以上の比較的新しい CPU を推奨）
 - **メモリ**: 空き約 100 MB（辞書のみ）/ 約 250 MB（`xsmall`）/ 空き 512 MB 以上（`sweet-zenz v1.2 small`）
 - **ストレージ**: 空き約 100 MB（辞書のみ）/ 約 200 MB（`xsmall`）/ 約 500 MB（`sweet-zenz v1.2 small`）

@@ -112,7 +112,7 @@ jobs:
               crates/ibus/*)
                 lnx=true
                 ;;
-              nix/*|flake.nix|flake.lock|scripts/package-linux.sh)
+              nix/*|flake.nix|flake.lock|scripts/package-linux*.sh|scripts/lib-package-linux.sh)
                 lnx=true
                 ;;
               crates/macos/*)
@@ -536,12 +536,12 @@ jobs:
           command -v cmake >/dev/null || tools+=(cmake)
           sudo apt-get "${apt_options[@]}" update
           sudo apt-get "${apt_options[@]}" install -y --no-install-recommends \
-            "${tools[@]}" pkg-config unzip curl libfcitx5core-dev fcitx5-modules-dev \
+            "${tools[@]}" pkg-config unzip curl dpkg-dev rpm libfcitx5core-dev fcitx5-modules-dev \
             libcairo2-dev libpango1.0-dev libwayland-bin libxcb-ewmh-dev \
             libfontconfig1-dev libwayland-dev libxkbcommon-dev \
             libgl1-mesa-dev libegl1-mesa-dev libx11-dev \
             libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libibus-1.0-dev ibus dbus python3-gi gir1.2-ibus-1.0
+            libibus-1.0-dev ibus fcitx5 dbus python3-gi python3-dbus gir1.2-ibus-1.0
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -592,11 +592,78 @@ jobs:
           test ! -e "$prefix/libexec/ibus-engine-sweetime"
           test ! -e "$prefix/libexec/ibus-engine-sweetime.bin"
 
+      - name: Build and test the Debian package (.deb)
+        env:
+          SWEET_IME_ALPHA_FEEDBACK_URL: ${{ vars.SWEET_IME_ALPHA_FEEDBACK_URL }}
+        run: |
+          set -euo pipefail
+          deb="out/SweetIME-Linux-${{ matrix.arch }}.deb"
+          bash scripts/package-linux-deb.sh "${{ matrix.arch }}" "$deb"
+          dpkg-deb --info "$deb"
+          if [ "${{ matrix.arch }}" = "x86_64" ]; then
+            multiarch="x86_64-linux-gnu"
+          else
+            multiarch="aarch64-linux-gnu"
+          fi
+          sudo apt-get install -y "./$deb"
+          for bin in \
+            "/usr/lib/${multiarch}/fcitx5/sweetime.so" \
+            "/usr/lib/${multiarch}/fcitx5/sweetui.so" \
+            /usr/libexec/ibus-engine-sweetime \
+            /usr/bin/sweet-settings \
+            /usr/bin/sweet-server \
+            /usr/bin/sweet-core-server \
+            /usr/bin/sweet-zenz-pack; do
+            test -f "$bin"
+            ! ldd "$bin" | grep -F 'not found'
+          done
+          sh crates/fcitx5/tests/run-dbus-harness.sh /usr
+          sh crates/ibus/tests/run-ibus-harness.sh /usr
+          python3 crates/server/tests/packaged_server.py /usr/bin/sweet-server
+          sudo apt-get purge -y sweet-ime
+          test ! -e /usr/bin/sweet-settings
+          test ! -e /usr/share/ibus/component/sweetime.xml
+
+      - name: Build and test the RPM package (.rpm)
+        env:
+          SWEET_IME_ALPHA_FEEDBACK_URL: ${{ vars.SWEET_IME_ALPHA_FEEDBACK_URL }}
+        run: |
+          set -euo pipefail
+          rpm_pkg="out/SweetIME-Linux-${{ matrix.arch }}.rpm"
+          bash scripts/package-linux-rpm.sh "${{ matrix.arch }}" "$rpm_pkg"
+          rpm -qp --info "$rpm_pkg"
+          rpm -qp --requires "$rpm_pkg"
+          docker run --rm -v "$PWD:/work:ro" fedora:41 bash -euo pipefail -c '
+            dnf install -y --setopt=install_weak_deps=False \
+              "/work/out/SweetIME-Linux-'"${{ matrix.arch }}"'.rpm" \
+              fcitx5 ibus dbus-daemon python3-gobject python3-dbus
+            for bin in \
+              /usr/lib64/fcitx5/sweetime.so \
+              /usr/lib64/fcitx5/sweetui.so \
+              /usr/libexec/ibus-engine-sweetime \
+              /usr/bin/sweet-settings \
+              /usr/bin/sweet-server \
+              /usr/bin/sweet-core-server \
+              /usr/bin/sweet-zenz-pack; do
+              test -f "$bin"
+              ! ldd "$bin" | grep -F "not found"
+            done
+            sh /work/crates/fcitx5/tests/run-dbus-harness.sh /usr
+            sh /work/crates/ibus/tests/run-ibus-harness.sh /usr
+            python3 /work/crates/server/tests/packaged_server.py /usr/bin/sweet-server
+            dnf remove -y sweet-ime
+            test ! -e /usr/bin/sweet-settings
+            test ! -e /usr/share/ibus/component/sweetime.xml
+          '
+
       - name: Store the Linux package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: SweetIME-Linux-${{ matrix.arch }}
-          path: out/SweetIME-Linux-${{ matrix.arch }}.tar.gz
+          path: |
+            out/SweetIME-Linux-${{ matrix.arch }}.tar.gz
+            out/SweetIME-Linux-${{ matrix.arch }}.deb
+            out/SweetIME-Linux-${{ matrix.arch }}.rpm
           compression-level: 0
           if-no-files-found: error
 
@@ -774,7 +841,11 @@ jobs:
               SweetIME-Android.apk \
               SweetIME-macOS.zip \
               SweetIME-Linux-x86_64.tar.gz \
-              SweetIME-Linux-aarch64.tar.gz
+              SweetIME-Linux-x86_64.deb \
+              SweetIME-Linux-x86_64.rpm \
+              SweetIME-Linux-aarch64.tar.gz \
+              SweetIME-Linux-aarch64.deb \
+              SweetIME-Linux-aarch64.rpm
           } > SHA256SUMS
 
       - name: Install cosign
@@ -836,7 +907,11 @@ jobs:
             out/SweetIME-Android.apk
             out/SweetIME-macOS.zip
             out/SweetIME-Linux-x86_64.tar.gz
+            out/SweetIME-Linux-x86_64.deb
+            out/SweetIME-Linux-x86_64.rpm
             out/SweetIME-Linux-aarch64.tar.gz
+            out/SweetIME-Linux-aarch64.deb
+            out/SweetIME-Linux-aarch64.rpm
             out/SHA256SUMS
             out/SHA256SUMS.bundle
             out/SHA256SUMS.sig
@@ -854,7 +929,11 @@ jobs:
             out/SweetIME-Android.apk
             out/SweetIME-macOS.zip
             out/SweetIME-Linux-x86_64.tar.gz
+            out/SweetIME-Linux-x86_64.deb
+            out/SweetIME-Linux-x86_64.rpm
             out/SweetIME-Linux-aarch64.tar.gz
+            out/SweetIME-Linux-aarch64.deb
+            out/SweetIME-Linux-aarch64.rpm
             out/SHA256SUMS
             out/SHA256SUMS.bundle
             out/SHA256SUMS.sig
