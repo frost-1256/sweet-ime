@@ -1,16 +1,19 @@
 //! GPT-2 forward pass with a KV cache, loading HF safetensors (F32/BF16/F16).
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
+use crate::kernels::quantized::matmul_weight_prequantized_blocks;
 use crate::kernels::{
-    GROUP, Q8Matrix, QuantizedRows, apply_rope_interleaved_f32, argmax_with_max_f32,
-    attention_row_f32, attention_row_gqa_f32, log_normalizer_f32, log_sum_exp_with_max_f32,
-    matmul_q8_prequantized, matmul_q8_prequantized_blocks,
+    GROUP, Q8_0Matrix, Q8Matrix, QuantizedRows, WeightMatrix, apply_rope_interleaved_f32,
+    argmax_with_max_f32, attention_row_f32, attention_row_gqa_f32, log_normalizer_f32,
+    log_sum_exp_with_max_f32, matmul_weight_prequantized,
 };
 
 mod gguf;
 mod q8cache;
 mod weights;
+
+pub(crate) use weights::f16_to_f32;
 
 #[derive(Default)]
 struct ForwardScratch {
@@ -26,7 +29,7 @@ struct ForwardScratch {
 }
 
 impl ForwardScratch {
-    fn trim(&mut self, e: usize, vsz: usize) {
+    fn trim(&mut self, e: usize, fc_out: usize, vsz: usize) {
         let trim_buf = |buf: &mut Vec<f32>, cap: usize| {
             if buf.capacity() > cap {
                 buf.clear();
@@ -37,12 +40,12 @@ impl ForwardScratch {
         trim_buf(&mut self.x, row_cap);
         trim_buf(&mut self.att, row_cap);
         trim_buf(&mut self.qkv, 128 * 3 * e);
-        trim_buf(&mut self.ff, 128 * 4 * e);
+        trim_buf(&mut self.ff, 128 * fc_out);
         trim_buf(&mut self.logits, 128 * vsz);
         if e == 0 {
             self.act.trim(0, 0);
         } else {
-            self.act.trim(128 * 4 * e, 128 * (4 * e / GROUP).max(1));
+            self.act.trim(128 * fc_out, 128 * (fc_out / GROUP).max(1));
         }
         if self.anc_data.capacity() > 4096 {
             self.anc_data.clear();
@@ -152,7 +155,11 @@ struct LayerView<'a> {
 /// packed `.swz` file, which lets every process share one copy.
 enum Store {
     Owned(Vec<f32>),
-    Mapped { map: memmap2::Mmap, offset: usize, len: usize },
+    Mapped {
+        map: Arc<memmap2::Mmap>,
+        offset: usize,
+        len: usize,
+    },
 }
 
 impl Store {
@@ -160,6 +167,9 @@ impl Store {
         match self {
             Store::Owned(v) => v,
             Store::Mapped { map, offset, len } => {
+                if *len == 0 {
+                    return &[];
+                }
                 let bytes = &map[*offset..*offset + *len * 4];
                 // SAFETY: offset is 64-byte aligned within a page-aligned
                 // mapping and the length was validated at load time.
@@ -169,22 +179,27 @@ impl Store {
     }
 }
 
-struct Q8Layer {
-    attn_w: Q8Matrix,
-    proj_w: Q8Matrix,
-    fc_w: Q8Matrix,
-    fc2_w: Q8Matrix,
+enum EmbeddingTable {
+    F32(R),
+    Q8_0(Q8_0Matrix),
+}
+
+struct WeightLayer {
+    attn_w: WeightMatrix,
+    proj_w: WeightMatrix,
+    fc_w: WeightMatrix,
+    fc2_w: WeightMatrix,
 }
 
 pub struct Model {
     pub cfg: Config,
     store: Store,
-    wte: R,   // [V, E]
-    wte_t: R, // [E, V] for the LM head
-    wte_t_q8: Q8Matrix,
+    wte: EmbeddingTable, // [V, E]
+    wte_t: R,            // [E, V] for F32 LM head (empty when natively quantized)
+    wte_t_w: WeightMatrix,
     wpe: R, // [P, E]
     layers: Vec<Layer>,
-    q8_layers: Vec<Q8Layer>,
+    weight_layers: Vec<WeightLayer>,
     lnf_w: R,
     lnf_b: R,
 }
@@ -258,12 +273,38 @@ impl Model {
         q8: Option<Vec<Q8Matrix>>,
     ) -> Self {
         let q8 = q8.unwrap_or_else(|| Self::quantize(&cfg, store.data(), &wte_t, &layers));
-        let mut q8 = q8.into_iter();
-        let mut next = || q8.next().expect("one quantized matrix per shape");
-        let wte_t_q8 = next();
-        let q8_layers: Vec<Q8Layer> = layers
+        let weights: Vec<WeightMatrix> = q8.into_iter().map(WeightMatrix::Q8).collect();
+        Self::build_weights(
+            cfg,
+            store,
+            EmbeddingTable::F32(wte),
+            wte_t,
+            wpe,
+            layers,
+            lnf_w,
+            lnf_b,
+            weights,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_weights(
+        cfg: Config,
+        store: Store,
+        wte: EmbeddingTable,
+        wte_t: R,
+        wpe: R,
+        layers: Vec<Layer>,
+        lnf_w: R,
+        lnf_b: R,
+        weights: Vec<WeightMatrix>,
+    ) -> Self {
+        let mut weights = weights.into_iter();
+        let mut next = || weights.next().expect("one weight matrix per shape");
+        let wte_t_w = next();
+        let weight_layers: Vec<WeightLayer> = layers
             .iter()
-            .map(|_| Q8Layer {
+            .map(|_| WeightLayer {
                 attn_w: next(),
                 proj_w: next(),
                 fc_w: next(),
@@ -275,10 +316,10 @@ impl Model {
             store,
             wte,
             wte_t,
-            wte_t_q8,
+            wte_t_w,
             wpe,
             layers,
-            q8_layers,
+            weight_layers,
             lnf_w,
             lnf_b,
         }
@@ -305,7 +346,11 @@ impl Model {
         let Store::Owned(old) = &self.store else {
             return;
         };
-        let total = self.wte.len()
+        let wte_len = match &self.wte {
+            EmbeddingTable::F32(r) => r.len(),
+            EmbeddingTable::Q8_0(_) => 0,
+        };
+        let total = wte_len
             + self.wpe.len()
             + self.lnf_w.len()
             + self.lnf_b.len()
@@ -332,7 +377,9 @@ impl Model {
             compact.extend_from_slice(&old[r.clone()]);
             *r = start..compact.len();
         };
-        take(&mut self.wte);
+        if let EmbeddingTable::F32(r) = &mut self.wte {
+            take(r);
+        }
         self.wte_t = 0..0;
         take(&mut self.wpe);
         for l in &mut self.layers {
@@ -473,7 +520,7 @@ impl Model {
         let hd = e / nh;
         let scale = 1.0 / (hd as f32).sqrt();
         let d = self.store.data();
-        let (wte, wpe) = (&d[self.wte.clone()], &d[self.wpe.clone()]);
+        let wpe = &d[self.wpe.clone()];
         let rows = t - logits_from.min(t - 1);
         // Take scratch out of the shared slot for the duration of this call.
         let mut scratch = FORWARD_SCRATCH
@@ -524,20 +571,35 @@ impl Model {
             let scores = scratch_prefix(scores, max_ctx);
             let logits = scratch_prefix(logits, rows * vsz);
             for (i, &tok) in tokens.iter().enumerate() {
-                let te = &wte[tok as usize * e..][..e];
                 let xr = &mut x[i * e..][..e];
-                if is_llama {
-                    xr.copy_from_slice(te);
-                } else {
-                    let (as_, ae) = anc_ranges[i];
-                    let pos = (past + (ae - as_) - 1).min(self.cfg.n_positions - 1);
-                    let pe = &wpe[pos * e..][..e];
-                    for j in 0..e {
-                        xr[j] = te[j] + pe[j];
+                match &self.wte {
+                    EmbeddingTable::F32(r) => {
+                        let wte = &d[r.clone()];
+                        let te = &wte[tok as usize * e..][..e];
+                        if is_llama {
+                            xr.copy_from_slice(te);
+                        } else {
+                            let (as_, ae) = anc_ranges[i];
+                            let pos = (past + (ae - as_) - 1).min(self.cfg.n_positions - 1);
+                            let pe = &wpe[pos * e..][..e];
+                            for j in 0..e {
+                                xr[j] = te[j] + pe[j];
+                            }
+                        }
+                    }
+                    EmbeddingTable::Q8_0(mat) => {
+                        if is_llama {
+                            mat.dequantize_row(tok as usize, xr);
+                        } else {
+                            let (as_, ae) = anc_ranges[i];
+                            let pos = (past + (ae - as_) - 1).min(self.cfg.n_positions - 1);
+                            let pe = &wpe[pos * e..][..e];
+                            mat.dequantize_row_add(tok as usize, pe, xr);
+                        }
                     }
                 }
             }
-            for (li, (lr, ql)) in self.layers.iter().zip(&self.q8_layers).enumerate() {
+            for (li, (lr, ql)) in self.layers.iter().zip(&self.weight_layers).enumerate() {
                 // Obsolete work stops between layers. The caller discards
                 // the logits and the cache.
                 if sweet_engine::cancel::is_cancelled() {
@@ -559,16 +621,17 @@ impl Model {
                     let total_blocks = qkv_dim / 16;
                     let attn_bias = (!is_llama).then_some(l.attn_b);
                     if is_llama {
-                        act.quantize_rms_norm(&x[..start * e], l.ln1_w, eps, start, e);
+                        act.quantize_rms_norm(x, l.ln1_w, eps, t, e);
                     } else {
-                        act.quantize_layer_norm(&x[..start * e], l.ln1_w, l.ln1_b, eps, start, e);
+                        act.quantize_layer_norm(x, l.ln1_w, l.ln1_b, eps, t, e);
                     }
-                    matmul_q8_prequantized_blocks(
+                    // Compute K and V for all rows in a single pass over the K/V weights.
+                    matmul_weight_prequantized_blocks(
                         act,
                         &ql.attn_w,
                         attn_bias,
-                        &mut qkv[..start * qkv_dim],
-                        start,
+                        qkv,
+                        t,
                         q_blocks,
                         total_blocks,
                         false,
@@ -578,20 +641,23 @@ impl Model {
                     } else {
                         act.quantize_layer_norm(&x[start * e..], l.ln1_w, l.ln1_b, eps, active, e);
                     }
-                    matmul_q8_prequantized(
+                    // Compute Q only for the active rows whose logits are requested.
+                    matmul_weight_prequantized_blocks(
                         act,
                         &ql.attn_w,
                         attn_bias,
                         &mut qkv[start * qkv_dim..],
                         active,
+                        0,
+                        q_blocks,
                         false,
                     );
                 } else if is_llama {
                     act.quantize_rms_norm(x, l.ln1_w, eps, t, e);
-                    matmul_q8_prequantized(act, &ql.attn_w, None, qkv, t, false);
+                    matmul_weight_prequantized(act, &ql.attn_w, None, qkv, t, false);
                 } else {
                     act.quantize_layer_norm(x, l.ln1_w, l.ln1_b, eps, t, e);
-                    matmul_q8_prequantized(act, &ql.attn_w, Some(l.attn_b), qkv, t, false);
+                    matmul_weight_prequantized(act, &ql.attn_w, Some(l.attn_b), qkv, t, false);
                 }
                 if is_llama {
                     for i in 0..t {
@@ -667,7 +733,9 @@ impl Model {
                                 .enumerate()
                                 .for_each_init(
                                     || vec![0f32; max_ctx],
-                                    |row_scores, (i, att_row)| run_row(start + i, att_row, row_scores),
+                                    |row_scores, (i, att_row)| {
+                                        run_row(start + i, att_row, row_scores)
+                                    },
                                 );
                         }
                     } else {
@@ -691,17 +759,17 @@ impl Model {
                 let ff = &mut ff[..active * fc_out];
                 act.quantize(att, active, e);
                 if is_llama {
-                    matmul_q8_prequantized(act, &ql.proj_w, None, x, active, true);
+                    matmul_weight_prequantized(act, &ql.proj_w, None, x, active, true);
                     act.quantize_rms_norm(x, l.ln2_w, eps, active, e);
-                    matmul_q8_prequantized(act, &ql.fc_w, None, ff, active, false);
+                    matmul_weight_prequantized(act, &ql.fc_w, None, ff, active, false);
                     act.quantize_swiglu(ff, active, n_ff);
-                    matmul_q8_prequantized(act, &ql.fc2_w, None, x, active, true);
+                    matmul_weight_prequantized(act, &ql.fc2_w, None, x, active, true);
                 } else {
-                    matmul_q8_prequantized(act, &ql.proj_w, Some(l.proj_b), x, active, true);
+                    matmul_weight_prequantized(act, &ql.proj_w, Some(l.proj_b), x, active, true);
                     act.quantize_layer_norm(x, l.ln2_w, l.ln2_b, eps, active, e);
-                    matmul_q8_prequantized(act, &ql.fc_w, Some(l.fc_b), ff, active, false);
+                    matmul_weight_prequantized(act, &ql.fc_w, Some(l.fc_b), ff, active, false);
                     act.quantize_gelu(ff, active, n_ff);
-                    matmul_q8_prequantized(act, &ql.fc2_w, Some(l.fc2_b), x, active, true);
+                    matmul_weight_prequantized(act, &ql.fc2_w, Some(l.fc2_b), x, active, true);
                 }
             }
             if cancelled {
@@ -726,16 +794,16 @@ impl Model {
                         e,
                     );
                 }
-                matmul_q8_prequantized(act, &self.wte_t_q8, None, logits, rows, false);
+                matmul_weight_prequantized(act, &self.wte_t_w, None, logits, rows, false);
             }
             consume(logits)
         };
         // Keep steady-state memory bounded after unusually large batches,
         // and release scratch buffers immediately under memory pressure.
         if sweet_engine::system_load::state().high_memory {
-            scratch.trim(0, 0);
+            scratch.trim(0, 0, 0);
         } else {
-            scratch.trim(e, vsz);
+            scratch.trim(e, fc_out, vsz);
         }
         let mut slot = FORWARD_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {

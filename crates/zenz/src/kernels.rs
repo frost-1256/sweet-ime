@@ -4,12 +4,26 @@
 
 use std::sync::{Arc, OnceLock};
 
+pub(crate) mod quantized;
+pub use quantized::{
+    IQ4_XS_BLOCK_BYTES, IQ4_XS_BLOCK_ELEMS, Iq4XsMatrix, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_ELEMS,
+    Q8_0Matrix, WeightMatrix, matmul_weight_prequantized,
+};
+
 pub(crate) fn pool() -> &'static rayon::ThreadPool {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
     POOL.get_or_init(|| {
         let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
-        // Leave headroom on high-SMT CPUs so OS/UI threads do not preempt
-        // Rayon workers at barrier joins (which causes 15ms+ tail spikes).
+        // Leave headroom for OS/UI threads, and on x86/x86_64 avoid oversubscribing
+        // SMT siblings that contend on the same SIMD/FP pipes and can trip
+        // `system_load::high_cpu` throttling under light background load.
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let n = if avail > 8 {
+            (avail / 2).clamp(6, 8)
+        } else {
+            avail.clamp(1, 8)
+        };
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
         let n = if avail > 8 {
             (avail - 2).clamp(6, 10)
         } else {
@@ -552,6 +566,7 @@ impl QuantizedRows {
         self.k_pad = k_pad;
         self.groups = groups;
         self.rows = m;
+        self.qmax = activation_qmax();
         if self.q.len() < q_len {
             self.q.resize(q_len, 0);
         }
@@ -625,6 +640,7 @@ impl QuantizedRows {
         self.k_pad = k_pad;
         self.groups = groups;
         self.rows = m;
+        self.qmax = activation_qmax();
         if self.q.len() < q_len {
             self.q.resize(q_len, 0);
         }
@@ -990,6 +1006,8 @@ pub(crate) fn matmul_q8_prequantized_blocks(
         // Small single-token projections are memory-bandwidth bound and do not
         // benefit from SMT threads; larger batches scale well across all threads.
         let max_t = if m == 1 {
+            pool().current_num_threads().min(4)
+        } else if m <= 8 {
             pool().current_num_threads().min(6)
         } else {
             pool().current_num_threads()
@@ -1013,8 +1031,14 @@ pub(crate) fn matmul_q8_prequantized_blocks(
         run(b_start, b_end);
     } else {
         // Dynamic lock-free strip claiming using stack-allocated rayon::join tasks.
-        // Prefer even step counts so 2-strip microkernels stay aligned.
-        let step = ((active_blocks / (threads * 4)).clamp(1, 8) + 1) & !1;
+        // Keep step even at m == 1 so 1x32 two-strip microkernels stay aligned;
+        // for m > 1 use finer 1..4 block chunks to eliminate tail imbalance on
+        // narrow matrices (proj_w / fc2_w have only 48 blocks).
+        let step = if m == 1 {
+            ((active_blocks / (threads * 4)).clamp(1, 8) + 1) & !1
+        } else {
+            (active_blocks / (threads * 4)).clamp(1, 4)
+        };
         let next = std::sync::atomic::AtomicUsize::new(b_start);
         let worker = || {
             loop {
@@ -2037,24 +2061,81 @@ unsafe fn micro_q8_avx2_1x32(
             let mut i1 = _mm256_setzero_si256();
             let mut i2 = _mm256_setzero_si256();
             let mut i3 = _mm256_setzero_si256();
-            for kk4 in g * GROUP / 4..(g + 1) * GROUP / 4 {
-                let x4 = (xq.add(kk4 * 4) as *const i32).read_unaligned();
-                let xv = _mm256_set1_epi32(x4);
-                let xa = _mm256_abs_epi8(xv);
-                let wp0 = strip0.add(kk4 * 64);
-                let wp1 = strip1.add(kk4 * 64);
-                let w0 = _mm256_loadu_si256(wp0 as *const __m256i);
-                let w1 = _mm256_loadu_si256(wp0.add(32) as *const __m256i);
-                let w2 = _mm256_loadu_si256(wp1 as *const __m256i);
-                let w3 = _mm256_loadu_si256(wp1.add(32) as *const __m256i);
-                let p0 = _mm256_maddubs_epi16(xa, _mm256_sign_epi8(w0, xv));
-                let p1 = _mm256_maddubs_epi16(xa, _mm256_sign_epi8(w1, xv));
-                let p2 = _mm256_maddubs_epi16(xa, _mm256_sign_epi8(w2, xv));
-                let p3 = _mm256_maddubs_epi16(xa, _mm256_sign_epi8(w3, xv));
-                i0 = _mm256_add_epi32(i0, _mm256_madd_epi16(p0, ones));
-                i1 = _mm256_add_epi32(i1, _mm256_madd_epi16(p1, ones));
-                i2 = _mm256_add_epi32(i2, _mm256_madd_epi16(p2, ones));
-                i3 = _mm256_add_epi32(i3, _mm256_madd_epi16(p3, ones));
+            if a.qmax <= 63 {
+                for kk4 in (g * GROUP / 4..(g + 1) * GROUP / 4).step_by(2) {
+                    let xva = _mm256_set1_epi32((xq.add(kk4 * 4) as *const i32).read_unaligned());
+                    let xaa = _mm256_abs_epi8(xva);
+                    let xvb =
+                        _mm256_set1_epi32((xq.add((kk4 + 1) * 4) as *const i32).read_unaligned());
+                    let xab = _mm256_abs_epi8(xvb);
+                    let wp0 = strip0.add(kk4 * 64);
+                    let p0 = _mm256_add_epi16(
+                        _mm256_maddubs_epi16(
+                            xaa,
+                            _mm256_sign_epi8(_mm256_loadu_si256(wp0 as *const __m256i), xva),
+                        ),
+                        _mm256_maddubs_epi16(
+                            xab,
+                            _mm256_sign_epi8(_mm256_loadu_si256(wp0.add(64) as *const __m256i), xvb),
+                        ),
+                    );
+                    let p1 = _mm256_add_epi16(
+                        _mm256_maddubs_epi16(
+                            xaa,
+                            _mm256_sign_epi8(_mm256_loadu_si256(wp0.add(32) as *const __m256i), xva),
+                        ),
+                        _mm256_maddubs_epi16(
+                            xab,
+                            _mm256_sign_epi8(_mm256_loadu_si256(wp0.add(96) as *const __m256i), xvb),
+                        ),
+                    );
+                    i0 = _mm256_add_epi32(i0, _mm256_madd_epi16(p0, ones));
+                    i1 = _mm256_add_epi32(i1, _mm256_madd_epi16(p1, ones));
+
+                    let wp1 = strip1.add(kk4 * 64);
+                    let p2 = _mm256_add_epi16(
+                        _mm256_maddubs_epi16(
+                            xaa,
+                            _mm256_sign_epi8(_mm256_loadu_si256(wp1 as *const __m256i), xva),
+                        ),
+                        _mm256_maddubs_epi16(
+                            xab,
+                            _mm256_sign_epi8(_mm256_loadu_si256(wp1.add(64) as *const __m256i), xvb),
+                        ),
+                    );
+                    let p3 = _mm256_add_epi16(
+                        _mm256_maddubs_epi16(
+                            xaa,
+                            _mm256_sign_epi8(_mm256_loadu_si256(wp1.add(32) as *const __m256i), xva),
+                        ),
+                        _mm256_maddubs_epi16(
+                            xab,
+                            _mm256_sign_epi8(_mm256_loadu_si256(wp1.add(96) as *const __m256i), xvb),
+                        ),
+                    );
+                    i2 = _mm256_add_epi32(i2, _mm256_madd_epi16(p2, ones));
+                    i3 = _mm256_add_epi32(i3, _mm256_madd_epi16(p3, ones));
+                }
+            } else {
+                for kk4 in g * GROUP / 4..(g + 1) * GROUP / 4 {
+                    let x4 = (xq.add(kk4 * 4) as *const i32).read_unaligned();
+                    let xv = _mm256_set1_epi32(x4);
+                    let xa = _mm256_abs_epi8(xv);
+                    let wp0 = strip0.add(kk4 * 64);
+                    let wp1 = strip1.add(kk4 * 64);
+                    let w0 = _mm256_loadu_si256(wp0 as *const __m256i);
+                    let w1 = _mm256_loadu_si256(wp0.add(32) as *const __m256i);
+                    let w2 = _mm256_loadu_si256(wp1 as *const __m256i);
+                    let w3 = _mm256_loadu_si256(wp1.add(32) as *const __m256i);
+                    let p0 = _mm256_maddubs_epi16(xa, _mm256_sign_epi8(w0, xv));
+                    let p1 = _mm256_maddubs_epi16(xa, _mm256_sign_epi8(w1, xv));
+                    let p2 = _mm256_maddubs_epi16(xa, _mm256_sign_epi8(w2, xv));
+                    let p3 = _mm256_maddubs_epi16(xa, _mm256_sign_epi8(w3, xv));
+                    i0 = _mm256_add_epi32(i0, _mm256_madd_epi16(p0, ones));
+                    i1 = _mm256_add_epi32(i1, _mm256_madd_epi16(p1, ones));
+                    i2 = _mm256_add_epi32(i2, _mm256_madd_epi16(p2, ones));
+                    i3 = _mm256_add_epi32(i3, _mm256_madd_epi16(p3, ones));
+                }
             }
             let sx = _mm256_set1_ps(*xs.add(g));
             f0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i0), sx, f0);

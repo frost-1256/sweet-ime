@@ -29,7 +29,7 @@ pub mod user_dict;
 pub mod user_file;
 pub mod width;
 
-pub use converter::{Conversion, Converter, Reranker, Segment, Word};
+pub use converter::{Conversion, Converter, FastDecision, Reranker, Segment, Word};
 pub use dict::Dictionary;
 pub use keymap::Keymap;
 pub use learning::UserHistory;
