@@ -7,14 +7,20 @@
 
 use std::process::Command;
 
-/// Removes the curl variables that can change TLS trust or the proxy.
+/// Removes the curl variables that can change TLS trust or the proxy, and
+/// enforces TLS 1.2+ with a bounded connect timeout.
 pub fn secure_curl(command: &mut Command) {
     for name in [
         "CURL_CA_BUNDLE",
+        "CURL_CA_PATH",
         "CURL_SSL_BACKEND",
         "CURL_HOME",
         "SSL_CERT_FILE",
         "SSL_CERT_DIR",
+        "SSLKEYLOGFILE",
+        "OPENSSL_CONF",
+        "OPENSSL_MODULES",
+        "OPENSSL_ENGINES",
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "ALL_PROXY",
@@ -26,6 +32,7 @@ pub fn secure_curl(command: &mut Command) {
     ] {
         command.env_remove(name);
     }
+    command.args(["--tlsv1.2", "--connect-timeout", "15"]);
 }
 
 #[cfg(test)]
@@ -41,8 +48,21 @@ mod tests {
             .filter(|(_, value)| value.is_none())
             .map(|(name, _)| name.to_string_lossy().into_owned())
             .collect();
-        assert!(removed.iter().any(|name| name == "CURL_CA_BUNDLE"));
-        assert!(removed.iter().any(|name| name == "HTTPS_PROXY"));
-        assert!(removed.iter().any(|name| name == "SSL_CERT_FILE"));
+        for var in [
+            "CURL_CA_BUNDLE",
+            "CURL_CA_PATH",
+            "HTTPS_PROXY",
+            "SSL_CERT_FILE",
+            "SSLKEYLOGFILE",
+            "OPENSSL_CONF",
+        ] {
+            assert!(removed.iter().any(|name| name == var), "missing {var}");
+        }
+        let args: Vec<_> = command.get_args().collect();
+        assert!(args.windows(1).any(|w| w[0] == "--tlsv1.2"));
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--connect-timeout" && w[1] == "15")
+        );
     }
 }

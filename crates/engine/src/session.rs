@@ -115,7 +115,8 @@ pub struct CandidateList {
 
 impl CandidateList {
     pub fn page_start(&self) -> usize {
-        self.selected / self.page_size * self.page_size
+        let page_size = self.page_size.max(1);
+        self.selected / page_size * page_size
     }
 }
 
@@ -272,7 +273,9 @@ impl Composing {
             return;
         }
         let kana = self.kana();
-        if special::open_shortcode(&kana) == Some(kana.len() - 1) {
+        if let Some(last) = kana.len().checked_sub(1)
+            && special::open_shortcode(&kana) == Some(last)
+        {
             self.settle();
         }
     }
@@ -347,8 +350,15 @@ impl Composing {
         // vrちゃtであそぶ): little kana follows the last letter that isn't romaji.
         // Likewise little kana comes before the first one: "kyouhadisc"
         // is Japanese followed by a word being typed, not one word.
-        let tail = reading.chars().rev().take_while(|c| !c.is_ascii_alphabetic()).count();
-        let lead = reading.chars().take_while(|c| !c.is_ascii_alphabetic()).count();
+        let tail = reading
+            .chars()
+            .rev()
+            .take_while(|c| !c.is_ascii_alphabetic())
+            .count();
+        let lead = reading
+            .chars()
+            .take_while(|c| !c.is_ascii_alphabetic())
+            .count();
         (!corrected
             && tail <= 2
             && lead <= 2
@@ -370,9 +380,17 @@ impl Composing {
         }
         // Delete a key from a mixed spelling. Replaying the remainder can
         // reopen a consonant that the deleted key made the composer emit.
-        let mixed = self.composer.kana().bytes().any(|b| b.is_ascii_alphabetic())
+        let mixed = self
+            .composer
+            .kana()
+            .bytes()
+            .any(|b| b.is_ascii_alphabetic())
             || (self.composer.pending() != "n"
-                && self.composer.pending().bytes().any(|b| b.is_ascii_alphabetic()));
+                && self
+                    .composer
+                    .pending()
+                    .bytes()
+                    .any(|b| b.is_ascii_alphabetic()));
         if mixed
             && self.raw.ends_with(|ch: char| ch.is_ascii_alphabetic())
             && self.raw_spells(&self.kana())
@@ -461,8 +479,28 @@ const PARTICLES: &[&str] = &[
 /// Other short endings that end a word typed after Shift at Space or Enter
 /// ("Macdayo" -> Mac + だよ, "Applesan" -> Apple + さん).
 const ENDINGS: &[&str] = &[
-    "です", "でした", "だ", "だよ", "だね", "だった", "じゃ", "さん", "くん", "ちゃん", "など", "とか",
-    "なら", "だけ", "しか", "でも", "には", "では", "とは", "にも", "ね", "よ",
+    "です",
+    "でした",
+    "だ",
+    "だよ",
+    "だね",
+    "だった",
+    "じゃ",
+    "さん",
+    "くん",
+    "ちゃん",
+    "など",
+    "とか",
+    "なら",
+    "だけ",
+    "しか",
+    "でも",
+    "には",
+    "では",
+    "とは",
+    "にも",
+    "ね",
+    "よ",
 ];
 
 pub struct Session {
@@ -583,10 +621,12 @@ impl Session {
 
     /// The original kana reading, including while the candidate list is open.
     pub fn simeji_reading(&self) -> Option<String> {
-        (!self.comp.literal && self.is_active()).then(|| self.comp.kana()).filter(|reading| {
-            (2..=32).contains(&reading.chars().count())
-                && reading.chars().all(|ch| matches!(ch, 'ぁ'..='ゖ' | 'ー'))
-        })
+        (!self.comp.literal && self.is_active() && !self.is_restricted())
+            .then(|| self.comp.kana())
+            .filter(|reading| {
+                (2..=32).contains(&reading.chars().count())
+                    && reading.chars().all(|ch| matches!(ch, 'ぁ'..='ゖ' | 'ー'))
+            })
     }
 
     /// Applies this session's punctuation to composers until dropped.
@@ -611,10 +651,10 @@ impl Session {
         }
     }
 
-    /// Sets the document text preceding the composition.
+    /// Sets the document text preceding the composition, bounded to the most recent tail.
     pub fn set_left_context(&mut self, text: &str) {
         self.left_context.clear();
-        self.left_context.push_str(text);
+        append_left_context(&mut self.left_context, text);
     }
 
     /// Text committed since the last call.
@@ -638,7 +678,11 @@ impl Session {
     /// resolved kana again.
     pub fn commit_all(&mut self, conv: Option<&dyn ConverterApi>) {
         let _punctuation = self.punctuation_scope();
-        if self.conv.is_none() && self.options.emoji && !self.comp.literal && self.comp.reopen_shortcode() {
+        if self.conv.is_none()
+            && self.options.emoji
+            && !self.comp.literal
+            && self.comp.reopen_shortcode()
+        {
             match conv {
                 Some(conv) => self.refresh(conv),
                 None => self.comp.live = None,
@@ -687,7 +731,11 @@ impl Session {
             for (i, s) in cv.segs.iter().enumerate() {
                 let st = p.text.len();
                 p.text.push_str(&s.cands[s.selected]);
-                let attr = if i == cv.focus { SpanAttr::Focused } else { SpanAttr::Converted };
+                let attr = if i == cv.focus {
+                    SpanAttr::Focused
+                } else {
+                    SpanAttr::Converted
+                };
                 p.spans.push((st, p.text.len(), attr));
             }
             p.caret = p.text.len();
@@ -702,8 +750,16 @@ impl Session {
                 c.live_composer().pending()
             };
             let text = format!("{}{}", live.surface, pending);
-            let spans = if text.is_empty() { vec![] } else { vec![(0, text.len(), SpanAttr::Input)] };
-            return Preedit { caret: text.len(), text, spans };
+            let spans = if text.is_empty() {
+                vec![]
+            } else {
+                vec![(0, text.len(), SpanAttr::Input)]
+            };
+            return Preedit {
+                caret: text.len(),
+                text,
+                spans,
+            };
         }
         let text = format!("{}{}{}", c.before, c.composer.preedit(), c.after);
         let caret = c.before.len() + c.composer.preedit().len();
@@ -929,22 +985,34 @@ impl Session {
     pub fn handle(&mut self, conv: &dyn ConverterApi, key: Key) -> bool {
         let _punctuation = self.punctuation_scope();
         self.note_restriction();
-        if !matches!(key, Key::Space | Key::Up | Key::Down | Key::Tab | Key::PageUp | Key::PageDown) {
+        if !matches!(
+            key,
+            Key::Space | Key::Up | Key::Down | Key::Tab | Key::PageUp | Key::PageDown
+        ) {
             self.cancel_simeji();
         }
         // Only the key right after a commit can take it back.
         if key == Key::ReportCommit {
-            let Some(last) = self.last_commit.as_ref().filter(|_| self.reportable_commit().is_some()) else {
+            let Some(last) = self
+                .last_commit
+                .as_ref()
+                .filter(|_| self.reportable_commit().is_some())
+            else {
                 return false;
             };
             // The commit can still be taken back after reporting it.
-            self.report = Some(crate::reports::Report { reading: last.kana.clone(), text: last.text.clone() });
+            self.report = Some(crate::reports::Report {
+                reading: last.kana.clone(),
+                text: last.text.clone(),
+            });
             return true;
         }
         let reopen = key == Key::ReopenCommit && self.backspace_reopens();
         let last = self.last_commit.take();
         if key == Key::UndoCommit || reopen {
-            let Some(last) = last.filter(|_| self.options.undo_commit && !self.is_active()) else { return false };
+            let Some(last) = last.filter(|_| self.options.undo_commit && !self.is_active()) else {
+                return false;
+            };
             self.comp = Composing::default();
             // The restored reading keeps the restriction it was typed under.
             self.comp.private = last.private;
@@ -1067,7 +1135,7 @@ impl Session {
         // A single key can commit the previous text and begin a new reading
         // (for example when Shift-started English gives way to Japanese).
         if self.is_active() && self.commit.len() > commit_start {
-            self.left_context.push_str(&self.commit[commit_start..]);
+            append_left_context(&mut self.left_context, &self.commit[commit_start..]);
         }
         self.refresh(conv);
         consumed || half_space
@@ -1108,7 +1176,8 @@ impl Session {
                 let kana = c.kana();
                 ch == ':' && special::open_shortcode(&format!("{kana}:")) == Some(kana.len())
             };
-        (continues_url || starts_scheme || spelling || shortcode) && self.handle(conv, Key::Char(ch))
+        (continues_url || starts_scheme || spelling || shortcode)
+            && self.handle(conv, Key::Char(ch))
     }
 
     /// Ends a word typed after Shift once Japanese follows it: when the
@@ -1177,7 +1246,8 @@ impl Session {
             .filter_map(|end| romaji_after(end).map(|r| (end, r)))
             .filter(|(end, (kana, _))| {
                 let w = &text[..*end];
-                english::is_known_word(w) || (w.ends_with(|c: char| c.is_ascii_uppercase()) && particle(kana))
+                english::is_known_word(w)
+                    || (w.ends_with(|c: char| c.is_ascii_uppercase()) && particle(kana))
             })
             .collect();
         let known = splits
@@ -1306,7 +1376,14 @@ impl Session {
                 let kana = self.comp.live_kana();
                 let cands = std::mem::take(&mut self.comp.suggestions);
                 self.conv = Some(Converting {
-                    segs: vec![SegState { reading: kana, cands, expanded: true, selected: 0, predicted: true, cloud: 0..0 }],
+                    segs: vec![SegState {
+                        reading: kana,
+                        cands,
+                        expanded: true,
+                        selected: 0,
+                        predicted: true,
+                        cloud: 0..0,
+                    }],
                     focus: 0,
                     window: true,
                     corrected: self.comp.live_typo.is_some(),
@@ -1362,7 +1439,11 @@ impl Session {
                 self.comp.before.push_str(&a);
                 true
             }
-            Key::ToHiragana | Key::ToKatakana | Key::ToHalfKatakana | Key::ToFullAscii | Key::ToHalfAscii => {
+            Key::ToHiragana
+            | Key::ToKatakana
+            | Key::ToHalfKatakana
+            | Key::ToFullAscii
+            | Key::ToHalfAscii => {
                 if self.comp.literal {
                     return false;
                 }
@@ -1371,7 +1452,14 @@ impl Session {
                 // Collapse to a single segment showing the transliteration.
                 let text = transliterate(key, &kana, &raw);
                 self.conv = Some(Converting {
-                    segs: vec![SegState { reading: kana, cands: vec![text], expanded: false, selected: 0, predicted: false, cloud: 0..0 }],
+                    segs: vec![SegState {
+                        reading: kana,
+                        cands: vec![text],
+                        expanded: false,
+                        selected: 0,
+                        predicted: false,
+                        cloud: 0..0,
+                    }],
                     focus: 0,
                     window: false,
                     corrected: false,
@@ -1384,7 +1472,11 @@ impl Session {
 }
 
 fn transliterate(key: Key, kana: &str, raw: &str) -> String {
-    let ascii = if !raw.is_empty() && romaji::to_hiragana(raw) == kana { raw.to_string() } else { kana.to_string() };
+    let ascii = if !raw.is_empty() && romaji::to_hiragana(raw) == kana {
+        raw.to_string()
+    } else {
+        kana.to_string()
+    };
     match key {
         Key::ToHiragana => kana.to_string(),
         Key::ToKatakana => romaji::to_katakana(kana),
@@ -1395,22 +1487,61 @@ fn transliterate(key: Key, kana: &str, raw: &str) -> String {
     }
 }
 
+const MAX_LEFT_CONTEXT_CHARS: usize = 256;
+
+fn slice_tail_chars(text: &str, max_chars: usize) -> &str {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text;
+    }
+    text.char_indices()
+        .nth(total - max_chars)
+        .map_or("", |(idx, _)| &text[idx..])
+}
+
+fn append_left_context(buf: &mut String, text: &str) {
+    let added = text.chars().count();
+    if added >= MAX_LEFT_CONTEXT_CHARS {
+        buf.clear();
+        buf.push_str(slice_tail_chars(text, MAX_LEFT_CONTEXT_CHARS));
+        return;
+    }
+    buf.push_str(text);
+    let excess = buf.chars().count().saturating_sub(MAX_LEFT_CONTEXT_CHARS);
+    if excess > 0
+        && let Some((cut, _)) = buf.char_indices().nth(excess)
+    {
+        buf.drain(..cut);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn transliteration() {
-        assert_eq!(transliterate(Key::ToKatakana, "こーひー", "ko-hi-"), "コーヒー");
-        assert_eq!(transliterate(Key::ToHalfAscii, "こーひー", "ko-hi-"), "ko-hi-");
-        assert_eq!(transliterate(Key::ToFullAscii, "こーひー", "ko-hi-"), "ｋｏ－ｈｉ－");
+        assert_eq!(
+            transliterate(Key::ToKatakana, "こーひー", "ko-hi-"),
+            "コーヒー"
+        );
+        assert_eq!(
+            transliterate(Key::ToHalfAscii, "こーひー", "ko-hi-"),
+            "ko-hi-"
+        );
+        assert_eq!(
+            transliterate(Key::ToFullAscii, "こーひー", "ko-hi-"),
+            "ｋｏ－ｈｉ－"
+        );
         assert_eq!(transliterate(Key::ToHalfKatakana, "がっこう", ""), "ｶﾞｯｺｳ");
     }
 
     #[test]
     fn simeji_candidates_keep_the_local_selection() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/system.dict");
-        let Ok(dict) = crate::Dictionary::open(path) else { return };
+        let Ok(dict) = crate::Dictionary::open(path) else {
+            return;
+        };
         let conv = crate::Converter::new(dict);
         let mut session = Session::new();
         session.comp.before = "えがお".into();
@@ -1419,7 +1550,10 @@ mod tests {
         session.private = true;
         assert!(session.simeji_conversion_reading(Key::Space).is_none());
         session.private = false;
-        assert_eq!(session.simeji_conversion_reading(Key::Space).as_deref(), Some("えがお"));
+        assert_eq!(
+            session.simeji_conversion_reading(Key::Space).as_deref(),
+            Some("えがお")
+        );
         session.options.private_mode = true;
         assert!(session.simeji_conversion_reading(Key::Space).is_none());
         session.options.private_mode = false;
@@ -1431,7 +1565,13 @@ mod tests {
         assert!(session.handle(&conv, Key::Space));
         let local = session.candidates().unwrap();
         let item = "(◕‿◕)".to_string();
-        assert!(!session.apply_simeji(&conv, crate::simeji::Response { id: 1, items: vec![item.clone()] }));
+        assert!(!session.apply_simeji(
+            &conv,
+            crate::simeji::Response {
+                id: 1,
+                items: vec![item.clone()]
+            }
+        ));
         let mut items = local.items.clone();
         items.push(item.clone());
         assert!(session.apply_simeji(&conv, crate::simeji::Response { id: 2, items }));
@@ -1441,5 +1581,117 @@ mod tests {
         assert_eq!(combined.items.last(), Some(&item));
         assert!(session.select_candidate(&conv, local.items.len()));
         assert_eq!(session.take_commit(), item);
+    }
+
+    #[test]
+    fn page_start_handles_zero_page_size_and_left_context_caps_tail() {
+        let list = CandidateList {
+            items: vec!["a".into()],
+            selected: 3,
+            page_size: 0,
+            kind: ListKind::Conversion,
+        };
+        assert_eq!(list.page_start(), 3);
+
+        let mut session = Session::new();
+        let long: String = (0..300)
+            .map(|i| if i % 2 == 0 { 'あ' } else { '漢' })
+            .collect();
+        session.set_left_context(&long);
+        assert_eq!(session.left_context.chars().count(), MAX_LEFT_CONTEXT_CHARS);
+        let expected_tail: String = long.chars().skip(300 - MAX_LEFT_CONTEXT_CHARS).collect();
+        assert_eq!(session.left_context, expected_tail);
+
+        session.comp.before = "えがお".into();
+        assert_eq!(session.simeji_reading().as_deref(), Some("えがお"));
+        assert!(session.simeji_conversion_reading(Key::Space).is_none());
+        session.options.simeji_cloud = true;
+        assert_eq!(
+            session.simeji_conversion_reading(Key::Space).as_deref(),
+            Some("えがお")
+        );
+
+        session.private = true;
+        assert!(session.simeji_reading().is_none());
+        assert!(session.simeji_conversion_reading(Key::Space).is_none());
+        session.private = false;
+
+        session.options.private_mode = true;
+        assert!(session.simeji_reading().is_none());
+        session.options.private_mode = false;
+
+        session.comp.private = true;
+        assert!(session.simeji_reading().is_none());
+        session.comp.private = false;
+        assert_eq!(session.simeji_reading().as_deref(), Some("えがお"));
+    }
+
+    #[test]
+    fn resize_clamps_focus_if_segments_shrink() {
+        let dir =
+            std::env::temp_dir().join(format!("sweet-ime-resize-focus-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut bytes = Vec::new();
+        crate::dict::build(
+            &mut bytes,
+            vec![
+                crate::dict::SourceEntry {
+                    reading: "あい".into(),
+                    lid: 0,
+                    rid: 0,
+                    cost: 100,
+                    surface: "愛".into(),
+                },
+                crate::dict::SourceEntry {
+                    reading: "あいう".into(),
+                    lid: 0,
+                    rid: 0,
+                    cost: 100,
+                    surface: "相生".into(),
+                },
+            ],
+            &["名詞,一般,*,*,*,*,*".into()],
+            &[0i16],
+        )
+        .unwrap();
+        let p = dir.join("tiny.dict");
+        std::fs::write(&p, bytes).unwrap();
+        let conv = crate::Converter::new(crate::Dictionary::open(&p).unwrap());
+        let mut session = Session::new();
+        session.conv = Some(Converting {
+            segs: vec![
+                SegState {
+                    reading: "あ".into(),
+                    cands: vec!["あ".into()],
+                    expanded: false,
+                    selected: 0,
+                    predicted: false,
+                    cloud: 0..0,
+                },
+                SegState {
+                    reading: "い".into(),
+                    cands: vec!["い".into()],
+                    expanded: false,
+                    selected: 0,
+                    predicted: false,
+                    cloud: 0..0,
+                },
+                SegState {
+                    reading: "う".into(),
+                    cands: vec!["う".into()],
+                    expanded: false,
+                    selected: 0,
+                    predicted: false,
+                    cloud: 0..0,
+                },
+            ],
+            focus: 2,
+            window: false,
+            corrected: false,
+        });
+        session.handle(&conv, Key::ExtendSegment);
+        let cv = session.conv.as_ref().unwrap();
+        assert!(cv.focus < cv.segs.len());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

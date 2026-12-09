@@ -22,7 +22,8 @@ pub const POLICY_URL: &str = "https://github.com/frost-1256/sweet-ime/blob/main/
 
 /// Which fields the desktop frontends leave out, as the consent screen says.
 #[cfg(not(target_os = "linux"))]
-const EXCLUDED_FIELDS: &str = "パスワード・PIN・プライベート欄と、ふつうの文章用だと確認できない入力欄は対象外です。";
+const EXCLUDED_FIELDS: &str =
+    "パスワード・PIN・プライベート欄と、ふつうの文章用だと確認できない入力欄は対象外です。";
 #[cfg(target_os = "linux")]
 const EXCLUDED_FIELDS: &str = "アプリがパスワード・機密・メールアドレス・URL・氏名・電話番号・数字・日付などの欄だと伝えている入力欄は対象外です。種類を伝えていない入力欄は対象になります。";
 
@@ -111,15 +112,9 @@ fn fresh_consent() -> Option<Consent> {
 /// share the input method's settings directory.
 pub fn consent_at(path: &Path) -> Option<Consent> {
     let endpoint = endpoint()?;
-    if !std::fs::metadata(path).ok()?.is_file() {
-        return None;
-    }
+    let file = crate::user_file::open_regular(path).ok()?;
     let mut receipt = String::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(513)
-        .read_to_string(&mut receipt)
-        .ok()?;
+    file.take(513).read_to_string(&mut receipt).ok()?;
     valid_receipt(&receipt, endpoint).then_some(Consent(receipt))
 }
 
@@ -517,9 +512,7 @@ fn system_post(url: &str, body: &str) -> io::Result<()> {
     #[cfg(windows)]
     let (mut command, null) = {
         use std::os::windows::process::CommandExt;
-        let system =
-            std::env::var_os("SystemRoot").ok_or_else(|| io::Error::other("no SystemRoot"))?;
-        let mut c = Command::new(PathBuf::from(system).join(r"System32\curl.exe"));
+        let mut c = Command::new(crate::paths::system_dir().join("curl.exe"));
         c.creation_flags(0x0800_0000);
         (c, "NUL")
     };
@@ -561,9 +554,10 @@ fn system_post(url: &str, body: &str) -> io::Result<()> {
         .spawn()
         .map_err(|e| io::Error::other(format!("curl を実行できません: {e}")))?;
     let escaped = body.replace('\\', "\\\\").replace('"', "\\\"");
-    let result = child.stdin.take().unwrap().write_all(format!(
-        "header = \"Content-Type: application/json\"\ndata-binary = \"{escaped}\"\n"
-    ).as_bytes());
+    let result = child.stdin.take().unwrap().write_all(
+        format!("header = \"Content-Type: application/json\"\ndata-binary = \"{escaped}\"\n")
+            .as_bytes(),
+    );
     let mut code = String::new();
     if let Some(mut out) = child.stdout.take() {
         let _ = out.read_to_string(&mut code);
@@ -640,7 +634,7 @@ mod shared_log {
             let old = std::fs::read_to_string(&path).unwrap_or_default();
             let lines: Vec<&str> = old.lines().collect();
             let kept = lines[lines.len().saturating_sub(KEEP_LINES)..].join("\n");
-            write_log(&path, format!("{kept}\n{line}").as_bytes())
+            crate::user_file::write_bytes(&path, format!("{kept}\n{line}").as_bytes())
         } else {
             let mut options = std::fs::OpenOptions::new();
             options.create(true).append(true);
@@ -651,17 +645,6 @@ mod shared_log {
             }
             options.open(&path)?.write_all(line.as_bytes())
         }
-    }
-
-    fn write_log(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        options.open(path)?.write_all(bytes)
     }
 }
 
@@ -752,12 +735,16 @@ mod tests {
         let older = format!("policy {}\n{url}\n1234", POLICY_VERSION - 1);
         assert!(!valid_receipt(&older, url));
         // Consent given with an Alpha invitation needs consent to the policy.
-        assert!(!valid_receipt(&format!("{}\n{url}\n1234", "p".repeat(32)), url));
+        assert!(!valid_receipt(
+            &format!("{}\n{url}\n1234", "p".repeat(32)),
+            url
+        ));
     }
 
     #[test]
     fn batches_carry_the_policy_version() {
-        let body: Value = serde_json::from_str(&batch_body(&[json!({ "reading": "あ", "text": "亜" })])).unwrap();
+        let body: Value =
+            serde_json::from_str(&batch_body(&[json!({ "reading": "あ", "text": "亜" })])).unwrap();
         assert_eq!(body["schema"], 2);
         assert_eq!(body["policy"], POLICY_VERSION);
         assert_eq!(body["version"], VERSION);

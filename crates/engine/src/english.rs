@@ -35,7 +35,9 @@ pub fn katakana_name(reading: &str) -> Option<(&'static str, &'static str)> {
     let names = NAMES.get_or_init(|| {
         let mut pairs: Vec<(String, &'static str, &'static str)> = Vec::new();
         for line in ENGLISH_WORDS.lines().filter(|line| !line.starts_with('#')) {
-            if let Some((spelling, kana)) = line.split_once('\t').filter(|(_, kana)| !kana.is_empty()) {
+            if let Some((spelling, kana)) =
+                line.split_once('\t').filter(|(_, kana)| !kana.is_empty())
+            {
                 pairs.push((to_hiragana(kana), kana, spelling));
             }
         }
@@ -347,7 +349,9 @@ fn marked_spellings() -> &'static [(String, &'static str)] {
         let mut readings = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for (spelling, _) in spellings().filter(|(s, _)| {
-            s.is_ascii() && s.bytes().any(|b| b.is_ascii_digit() || b.is_ascii_punctuation())
+            s.is_ascii()
+                && s.bytes()
+                    .any(|b| b.is_ascii_digit() || b.is_ascii_punctuation())
         }) {
             let mut inputs = vec![String::new()];
             for key in spelling.bytes().filter(|&key| key != b' ') {
@@ -365,7 +369,10 @@ fn marked_spellings() -> &'static [(String, &'static str)] {
             }
             for input in inputs {
                 // Compact spellings without any markers already use the word index.
-                if !input.bytes().any(|b| b.is_ascii_digit() || b.is_ascii_punctuation()) {
+                if !input
+                    .bytes()
+                    .any(|b| b.is_ascii_digit() || b.is_ascii_punctuation())
+                {
                     continue;
                 }
                 let reading = romaji::to_hiragana(&input);
@@ -381,9 +388,11 @@ fn marked_spellings() -> &'static [(String, &'static str)] {
     })
 }
 
-fn marked_spellings_split() -> (&'static [(String, &'static str)], &'static [(String, &'static str)]) {
-    static SPLIT: OnceLock<(Vec<(String, &'static str)>, Vec<(String, &'static str)>)> =
-        OnceLock::new();
+type MarkingPair = (String, &'static str);
+type MarkingSlice = &'static [MarkingPair];
+
+fn marked_spellings_split() -> (MarkingSlice, MarkingSlice) {
+    static SPLIT: OnceLock<(Vec<MarkingPair>, Vec<MarkingPair>)> = OnceLock::new();
     let (non_ascii, ascii) = SPLIT.get_or_init(|| {
         let mut non_ascii = Vec::new();
         let mut ascii = Vec::new();
@@ -447,7 +456,10 @@ pub fn kana_spelled_readings() -> &'static [(String, &'static str)] {
     READINGS.get_or_init(|| {
         let mut out: Vec<(String, &'static str)> = Vec::new();
         for (spelling, _) in spellings() {
-            let keys: String = spelling.chars().filter(|c| !matches!(c, ' ' | '.' | '-')).collect();
+            let keys: String = spelling
+                .chars()
+                .filter(|c| !matches!(c, ' ' | '.' | '-'))
+                .collect();
             if keys.len() < 3 || !keys.bytes().all(|b| b.is_ascii_alphabetic()) {
                 continue;
             }
@@ -463,7 +475,9 @@ pub fn kana_spelled_readings() -> &'static [(String, &'static str)] {
             if kana.next() == kana.next() {
                 continue;
             }
-            if !reading.bytes().any(|b| b.is_ascii_alphabetic()) && !out.iter().any(|(r, _)| *r == reading) {
+            if !reading.bytes().any(|b| b.is_ascii_alphabetic())
+                && !out.iter().any(|(r, _)| *r == reading)
+            {
                 out.push((reading, spelling));
             }
         }
@@ -508,10 +522,14 @@ pub fn split_words(raw: &str, reading: &str) -> Vec<(String, String)> {
             joined = true;
         }
         if joined {
-            let (from, to) = (chars[start].0, chars.get(end).map_or(reading.len(), |c| c.0));
+            let (from, to) = (
+                chars[start].0,
+                chars.get(end).map_or(reading.len(), |c| c.0),
+            );
             let span = &reading[from..to];
             // Bundled and listed words already convert with their spelling.
-            let known = romaji_reading_index().get(span).is_some() || word_index().get(span).is_some();
+            let known =
+                romaji_reading_index().get(span).is_some() || word_index().get(span).is_some();
             if let Some(keys) = keys_for(raw, &reading[..from], &reading[..to]).filter(|_| !known) {
                 out.push((span.to_string(), keys));
             }
@@ -524,11 +542,14 @@ pub fn split_words(raw: &str, reading: &str) -> Vec<(String, String)> {
 /// The keys of `raw` that type the part of the reading between the
 /// prefixes `before` and `upto`.
 fn keys_for(raw: &str, before: &str, upto: &str) -> Option<String> {
-    let prefix = |text: &str| (0..=raw.len()).filter(|&i| raw.is_char_boundary(i)).find(|&i| romaji::to_hiragana(&raw[..i]) == text);
+    let prefix = |text: &str| {
+        (0..=raw.len())
+            .filter(|&i| raw.is_char_boundary(i))
+            .find(|&i| romaji::to_hiragana(&raw[..i]) == text)
+    };
     let (a, b) = (prefix(before)?, prefix(upto)?);
     (a < b).then(|| raw[a..b].to_string())
 }
-
 
 /// Readings of the word list's words whose keys are not romaji, mapped to
 /// the word (てst -> test). Bundled spellings are not included. The build
@@ -822,9 +843,13 @@ pub fn is_spelling(reading: &str, surface: &str) -> bool {
             || romaji_reading_index().contains_pair(reading, surface)))
         || {
             let reading = romaji::canonical_punctuation(reading);
-            marked_spellings().iter().any(|(r, s)| *r == reading && *s == surface)
+            marked_spellings()
+                .iter()
+                .any(|(r, s)| *r == reading && *s == surface)
         }
-        || kana_spelled_readings().iter().any(|(r, s)| r == reading && *s == surface)
+        || kana_spelled_readings()
+            .iter()
+            .any(|(r, s)| r == reading && *s == surface)
 }
 
 /// Whether `surface` is the English word typed as `reading`: ASCII
@@ -938,7 +963,8 @@ mod split_tests {
 
     #[test]
     fn prebuilt_index_matches_the_word_list() {
-        let bundled: std::collections::HashSet<&str> = romaji_readings().iter().map(|(r, _)| r.as_str()).collect();
+        let bundled: std::collections::HashSet<&str> =
+            romaji_readings().iter().map(|(r, _)| r.as_str()).collect();
         let (readings, entries) = word_keys::build_index(WORD_LIST, &bundled);
         assert_eq!(readings, INDEX.readings);
         assert_eq!(word_keys::encode(&entries), INDEX.entries);
@@ -967,7 +993,10 @@ mod split_tests {
     fn letter_runs_join_across_little_kana() {
         let raw = "kyouhasystemctl";
         let reading = romaji::to_hiragana(raw);
-        assert_eq!(split_words(raw, &reading), vec![("sysてmctl".to_string(), "systemctl".to_string())]);
+        assert_eq!(
+            split_words(raw, &reading),
+            vec![("sysてmctl".to_string(), "systemctl".to_string())]
+        );
         // One run alone, or runs far apart, are not joined.
         assert!(split_words("kinoutest", &romaji::to_hiragana("kinoutest")).is_empty());
         let raw = "bxkaisyanox";

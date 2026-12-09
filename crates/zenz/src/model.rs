@@ -113,11 +113,17 @@ impl Config {
         self.n_embd + 2 * self.kv_dim()
     }
 
-    pub fn fc_out_dim(&self) -> usize {
+    /// Computes `2 * n_ff` for `Arch::Llama` and `n_ff` for `Arch::Gpt2`,
+    /// returning `None` if the dimensions overflow `usize`.
+    pub fn checked_fc_out_dim(&self) -> Option<usize> {
         match self.arch {
-            Arch::Gpt2 => self.n_ff,
-            Arch::Llama => 2 * self.n_ff,
+            Arch::Gpt2 => Some(self.n_ff),
+            Arch::Llama => self.n_ff.checked_mul(2),
         }
+    }
+
+    pub fn fc_out_dim(&self) -> usize {
+        self.checked_fc_out_dim().expect("n_ff overflow")
     }
 }
 
@@ -209,17 +215,31 @@ pub struct Model {
 pub struct KvCache {
     k: Vec<Vec<f32>>, // per layer, [len, E]
     v: Vec<Vec<f32>>,
-    pub len: usize,
+    len: usize,
 }
 
 impl KvCache {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     pub fn truncate(&mut self, len: usize) {
-        let e = if self.len == 0 { 0 } else { self.k[0].len() / self.len };
-        for l in 0..self.k.len() {
-            self.k[l].truncate(len * e);
-            self.v[l].truncate(len * e);
+        let len = len.min(self.len);
+        if self.len == 0 || self.k.is_empty() {
+            self.len = 0;
+            return;
         }
-        self.len = len.min(self.len);
+        let e = self.k[0].len() / self.len;
+        let kept = len.checked_mul(e).expect("kv cache length overflow");
+        for l in 0..self.k.len() {
+            self.k[l].truncate(kept);
+            self.v[l].truncate(kept);
+        }
+        self.len = len;
     }
 
     pub(crate) fn trim_to(&mut self, max_elems: usize) {
@@ -253,14 +273,18 @@ impl Model {
     }
 
     fn quantize(cfg: &Config, d: &[f32], wte_t: &R, layers: &[Layer]) -> Vec<Q8Matrix> {
-        let ranges = std::iter::once(wte_t)
-            .chain(layers.iter().flat_map(|l| [&l.attn_w, &l.proj_w, &l.fc_w, &l.fc2_w]));
+        let ranges = std::iter::once(wte_t).chain(
+            layers
+                .iter()
+                .flat_map(|l| [&l.attn_w, &l.proj_w, &l.fc_w, &l.fc2_w]),
+        );
         ranges
             .zip(Self::q8_shapes(cfg))
             .map(|(r, (k, n))| Q8Matrix::from_f32(&d[r.clone()], k, n))
             .collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_q8(
         cfg: Config,
         store: Store,
@@ -402,7 +426,11 @@ impl Model {
     }
 
     pub fn new_cache(&self) -> KvCache {
-        KvCache { k: vec![Vec::new(); self.cfg.n_layer], v: vec![Vec::new(); self.cfg.n_layer], len: 0 }
+        KvCache {
+            k: vec![Vec::new(); self.cfg.n_layer],
+            v: vec![Vec::new(); self.cfg.n_layer],
+            len: 0,
+        }
     }
 
     /// Runs `tokens` after the cached prefix and appends them to the cache.
@@ -419,7 +447,11 @@ impl Model {
         want_all: bool,
         consume: impl FnOnce(&[f32]) -> T + Send,
     ) -> T {
-        let from = if want_all { 0 } else { tokens.len().saturating_sub(1) };
+        let from = if want_all {
+            0
+        } else {
+            tokens.len().saturating_sub(1)
+        };
         self.forward_with_from(tokens, cache, from, consume)
     }
 
@@ -448,8 +480,16 @@ impl Model {
     /// directly follows the cached prefix. Parents must precede children.
     /// The cache is left unchanged. Returns logits `[tokens.len() - logits_from, V]`
     /// for the nodes from index `logits_from` on.
-    pub fn forward_tree(&self, tokens: &[u32], parents: &[Option<usize>], cache: &mut KvCache, logits_from: usize) -> Vec<f32> {
-        self.forward_tree_with(tokens, parents, cache, logits_from, |logits| logits.to_vec())
+    pub fn forward_tree(
+        &self,
+        tokens: &[u32],
+        parents: &[Option<usize>],
+        cache: &mut KvCache,
+        logits_from: usize,
+    ) -> Vec<f32> {
+        self.forward_tree_with(tokens, parents, cache, logits_from, |logits| {
+            logits.to_vec()
+        })
     }
 
     /// Like [`Self::forward_tree`], but borrows the reusable scratch logits
@@ -517,6 +557,21 @@ impl Model {
         }
         let mut cancelled = false;
         let past = cache.len;
+        assert_eq!(cache.k.len(), self.cfg.n_layer, "kv cache layer mismatch");
+        assert_eq!(cache.v.len(), self.cfg.n_layer, "kv cache layer mismatch");
+        let cached_elems = past.checked_mul(kv_dim).expect("kv cache length overflow");
+        for li in 0..self.cfg.n_layer {
+            assert_eq!(
+                cache.k[li].len(),
+                cached_elems,
+                "kv cache key length mismatch"
+            );
+            assert_eq!(
+                cache.v[li].len(),
+                cached_elems,
+                "kv cache value length mismatch"
+            );
+        }
         let hd = e / nh;
         let scale = 1.0 / (hd as f32).sqrt();
         let d = self.store.data();
@@ -727,14 +782,10 @@ impl Model {
                                     run_row(start + i, att_row, &mut row_scores[..max_ctx]);
                                 });
                         } else {
-                            att.par_chunks_exact_mut(e)
-                                .enumerate()
-                                .for_each_init(
-                                    || vec![0f32; max_ctx],
-                                    |row_scores, (i, att_row)| {
-                                        run_row(start + i, att_row, row_scores)
-                                    },
-                                );
+                            att.par_chunks_exact_mut(e).enumerate().for_each_init(
+                                || vec![0f32; max_ctx],
+                                |row_scores, (i, att_row)| run_row(start + i, att_row, row_scores),
+                            );
                         }
                     } else {
                         for (i, att_row) in att.chunks_exact_mut(e).enumerate() {
@@ -747,7 +798,8 @@ impl Model {
                     cache.k[li].reserve(save_n * kv_dim);
                     cache.v[li].reserve(save_n * kv_dim);
                     for i in 0..save_n {
-                        cache.k[li].extend_from_slice(&qkv[i * qkv_dim + e..i * qkv_dim + e + kv_dim]);
+                        cache.k[li]
+                            .extend_from_slice(&qkv[i * qkv_dim + e..i * qkv_dim + e + kv_dim]);
                         cache.v[li].extend_from_slice(
                             &qkv[i * qkv_dim + e + kv_dim..i * qkv_dim + e + 2 * kv_dim],
                         );
@@ -849,7 +901,32 @@ pub(crate) fn log_prob_at_max(logits: &[f32], max_val: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::gelu_new;
+    use super::{KvCache, gelu_new};
+
+    #[test]
+    fn kv_cache_truncate_handles_empty_and_larger_lengths() {
+        let mut empty = KvCache {
+            k: Vec::new(),
+            v: Vec::new(),
+            len: 0,
+        };
+        empty.truncate(10);
+        assert_eq!(empty.len(), 0);
+        assert!(empty.is_empty());
+
+        let mut cache = KvCache {
+            k: vec![vec![1.0, 2.0, 3.0, 4.0]],
+            v: vec![vec![5.0, 6.0, 7.0, 8.0]],
+            len: 2,
+        };
+        cache.truncate(99);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.k[0].len(), 4);
+        cache.truncate(1);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.k[0], [1.0, 2.0]);
+        assert_eq!(cache.v[0], [5.0, 6.0]);
+    }
 
     #[test]
     fn sigmoid_gelu_matches_tanh_form() {

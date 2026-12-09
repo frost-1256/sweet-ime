@@ -25,8 +25,14 @@ impl DateTime {
 
     /// The date `days` days later (earlier if negative), same time.
     fn add_days(self, days: i64) -> Self {
-        let (year, month, day) = civil_from_days(days_from_civil(self.year, self.month, self.day) + days);
-        Self { year, month, day, ..self }
+        let (year, month, day) =
+            civil_from_days(days_from_civil(self.year, self.month, self.day) + days);
+        Self {
+            year,
+            month,
+            day,
+            ..self
+        }
     }
 
     fn weekday(self) -> &'static str {
@@ -90,42 +96,48 @@ fn local_now() -> DateTime {
 
 #[cfg(unix)]
 fn local_now() -> DateTime {
-    // struct tm starts with nine ints on every Unix libc.
-    #[repr(C)]
-    struct Tm {
-        sec: i32,
-        min: i32,
-        hour: i32,
-        mday: i32,
-        mon: i32,
-        year: i32,
-        wday: i32,
-        yday: i32,
-        isdst: i32,
-        // tm_gmtoff and tm_zone (glibc, BSD); room to spare.
-        _rest: [u64; 4],
-    }
-    unsafe extern "C" {
-        fn time(t: *mut i64) -> i64;
-        fn localtime_r(t: *const i64, out: *mut Tm) -> *mut Tm;
-    }
-    let mut tm = Tm { sec: 0, min: 0, hour: 0, mday: 1, mon: 0, year: 70, wday: 0, yday: 0, isdst: 0, _rest: [0; 4] };
+    // SAFETY: `time` returns the current epoch timestamp (or `-1` on failure)
+    // and `localtime_r` populates a zero-initialized `libc::tm`.
     unsafe {
-        let t = time(std::ptr::null_mut());
-        localtime_r(&t, &mut tm);
-    }
-    DateTime {
-        year: tm.year + 1900,
-        month: (tm.mon + 1) as u32,
-        day: tm.mday as u32,
-        hour: tm.hour as u32,
-        minute: tm.min as u32,
+        let t = libc::time(std::ptr::null_mut());
+        if t == -1 as libc::time_t {
+            return DateTime {
+                year: 1970,
+                month: 1,
+                day: 1,
+                hour: 0,
+                minute: 0,
+            };
+        }
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            return DateTime {
+                year: 1970,
+                month: 1,
+                day: 1,
+                hour: 0,
+                minute: 0,
+            };
+        }
+        DateTime {
+            year: tm.tm_year + 1900,
+            month: (tm.tm_mon + 1).max(1) as u32,
+            day: tm.tm_mday.max(1) as u32,
+            hour: tm.tm_hour.max(0) as u32,
+            minute: tm.tm_min.max(0) as u32,
+        }
     }
 }
 
 #[cfg(not(any(windows, unix)))]
 fn local_now() -> DateTime {
-    DateTime { year: 1970, month: 1, day: 1, hour: 0, minute: 0 }
+    DateTime {
+        year: 1970,
+        month: 1,
+        day: 1,
+        hour: 0,
+        minute: 0,
+    }
 }
 
 /// 令和 year for dates from 2019-05-01.
@@ -141,14 +153,27 @@ fn date_forms(t: DateTime) -> Vec<String> {
         format!("{}-{:02}-{:02}", t.year, t.month, t.day),
     ];
     if let Some(r) = reiwa(t) {
-        v.push(format!("令和{}年{}月{}日", if r == 1 { "元".to_string() } else { r.to_string() }, t.month, t.day));
+        v.push(format!(
+            "令和{}年{}月{}日",
+            if r == 1 {
+                "元".to_string()
+            } else {
+                r.to_string()
+            },
+            t.month,
+            t.day
+        ));
     }
     v.push(format!("{}曜日", t.weekday()));
     v
 }
 
 fn time_forms(t: DateTime) -> Vec<String> {
-    let (ampm, h12) = if t.hour < 12 { ("午前", t.hour) } else { ("午後", t.hour - 12) };
+    let (ampm, h12) = if t.hour < 12 {
+        ("午前", t.hour)
+    } else {
+        ("午後", t.hour - 12)
+    };
     vec![
         format!("{}:{:02}", t.hour, t.minute),
         format!("{}時{}分", t.hour, t.minute),
@@ -319,7 +344,10 @@ pub fn date_candidates(reading: &str, now: DateTime) -> Vec<String> {
             }
             v
         }
-        "こんげつ" => vec![format!("{}月", now.month), format!("{}年{}月", now.year, now.month)],
+        "こんげつ" => vec![
+            format!("{}月", now.month),
+            format!("{}年{}月", now.year, now.month),
+        ],
         "ようび" => vec![format!("{}曜日", now.weekday())],
         _ => Vec::new(),
     }
@@ -334,7 +362,11 @@ pub fn emoji_candidates(reading: &str) -> Vec<String> {
         .filter(|l| !l.starts_with('#'))
         .filter_map(|l| l.split_once('\t'))
         .filter(|(r, _)| r.split(',').any(|r| r == reading))
-        .flat_map(|(_, list)| list.split(' ').filter(|s| !s.is_empty()).map(str::to_string))
+        .flat_map(|(_, list)| {
+            list.split(' ')
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
         .collect()
 }
 
@@ -430,7 +462,9 @@ pub fn emoji_shortcode_spans(text: &str) -> Vec<(usize, usize, &'static str)> {
     scan_shortcodes(text)
         .0
         .into_iter()
-        .filter_map(|(start, end)| emoji_shortcode(&text[start..end]).map(|emoji| (start, end, emoji)))
+        .filter_map(|(start, end)| {
+            emoji_shortcode(&text[start..end]).map(|emoji| (start, end, emoji))
+        })
         .collect()
 }
 
@@ -444,7 +478,12 @@ pub fn open_shortcode(text: &str) -> Option<usize> {
 /// `=` ("123・456=" from 123/456=), as candidates: the value, then the
 /// expression with it.
 pub fn calculator_candidates(reading: &str) -> Vec<String> {
-    let Some(expr) = reading.strip_suffix('=').or_else(|| reading.strip_suffix('＝')) else { return Vec::new() };
+    let Some(expr) = reading
+        .strip_suffix('=')
+        .or_else(|| reading.strip_suffix('＝'))
+    else {
+        return Vec::new();
+    };
     // Kana input turns some operators into Japanese punctuation.
     let ascii: String = expr
         .chars()
@@ -463,12 +502,22 @@ pub fn calculator_candidates(reading: &str) -> Vec<String> {
         .collect();
     // An expression, not just a number: at least one operator after a digit.
     if ascii.is_empty()
-        || !ascii.chars().all(|c| c.is_ascii_digit() || "+-*/().^%".contains(c))
+        || ascii.len() > 256
+        || !ascii
+            .chars()
+            .all(|c| c.is_ascii_digit() || "+-*/().^%".contains(c))
         || !ascii.chars().skip(1).any(|c| "+-*/^%".contains(c))
     {
         return Vec::new();
     }
-    let Some(v) = Parser { s: ascii.as_bytes(), i: 0 }.parse() else { return Vec::new() };
+    let Some(v) = (Parser {
+        s: ascii.as_bytes(),
+        i: 0,
+        depth: 0,
+    })
+    .parse() else {
+        return Vec::new();
+    };
     if !v.is_finite() {
         return Vec::new();
     }
@@ -485,16 +534,29 @@ fn format_number(v: f64) -> String {
     s.to_string()
 }
 
+const MAX_CALC_DEPTH: usize = 64;
+
 /// Recursive descent over + - * / % ^ and parentheses.
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
+    depth: usize,
 }
 
 impl Parser<'_> {
     fn parse(mut self) -> Option<f64> {
         let v = self.sum()?;
         (self.i == self.s.len()).then_some(v)
+    }
+    fn enter(&mut self) -> Option<()> {
+        if self.depth >= MAX_CALC_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        Some(())
+    }
+    fn leave(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
     }
     fn peek(&self) -> Option<u8> {
         self.s.get(self.i).copied()
@@ -524,22 +586,31 @@ impl Parser<'_> {
     fn power(&mut self) -> Option<f64> {
         let base = self.unary()?;
         if self.peek() == Some(b'^') {
+            self.enter()?;
             self.i += 1;
-            return Some(base.powf(self.power()?));
+            let exp = self.power();
+            self.leave();
+            return Some(base.powf(exp?));
         }
         Some(base)
     }
     fn unary(&mut self) -> Option<f64> {
         if self.peek() == Some(b'-') {
+            self.enter()?;
             self.i += 1;
-            return Some(-self.unary()?);
+            let val = self.unary();
+            self.leave();
+            return Some(-val?);
         }
         self.atom()
     }
     fn atom(&mut self) -> Option<f64> {
         if self.peek() == Some(b'(') {
+            self.enter()?;
             self.i += 1;
-            let v = self.sum()?;
+            let v = self.sum();
+            self.leave();
+            let v = v?;
             if self.peek() != Some(b')') {
                 return None;
             }
@@ -550,7 +621,10 @@ impl Parser<'_> {
         while self.peek().is_some_and(|c| c.is_ascii_digit() || c == b'.') {
             self.i += 1;
         }
-        std::str::from_utf8(&self.s[start..self.i]).ok()?.parse().ok()
+        std::str::from_utf8(&self.s[start..self.i])
+            .ok()?
+            .parse()
+            .ok()
     }
 }
 
@@ -558,21 +632,46 @@ impl Parser<'_> {
 mod tests {
     use super::*;
 
-    const T: DateTime = DateTime { year: 2026, month: 11, day: 22, hour: 14, minute: 5 };
+    const T: DateTime = DateTime {
+        year: 2026,
+        month: 11,
+        day: 22,
+        hour: 14,
+        minute: 5,
+    };
 
     #[test]
     fn dates_relative_to_today() {
-        assert_eq!(date_candidates("きょう", T)[..3], ["2026/11/22", "2026年11月22日", "11月22日(日)"]);
+        assert_eq!(
+            date_candidates("きょう", T)[..3],
+            ["2026/11/22", "2026年11月22日", "11月22日(日)"]
+        );
         assert!(date_candidates("きょう", T).contains(&"令和8年11月22日".to_string()));
         assert_eq!(date_candidates("あした", T)[0], "2026/11/23");
-        assert_eq!(date_candidates("きのう", DateTime { day: 1, month: 3, ..T })[0], "2026/02/28");
-        assert_eq!(date_candidates("いま", T)[..3], ["14:05", "14時5分", "午後2時5分"]);
+        assert_eq!(
+            date_candidates(
+                "きのう",
+                DateTime {
+                    day: 1,
+                    month: 3,
+                    ..T
+                }
+            )[0],
+            "2026/02/28"
+        );
+        assert_eq!(
+            date_candidates("いま", T)[..3],
+            ["14:05", "14時5分", "午後2時5分"]
+        );
         assert!(date_candidates("ねこ", T).is_empty());
     }
 
     #[test]
     fn calculator_reads_kana_operators() {
-        assert_eq!(calculator_candidates("123・456="), ["0.2697368421", "123/456=0.2697368421"]);
+        assert_eq!(
+            calculator_candidates("123・456="),
+            ["0.2697368421", "123/456=0.2697368421"]
+        );
         assert_eq!(calculator_candidates("1+2*3="), ["7", "1+2*3=7"]);
         assert_eq!(calculator_candidates("(1+2)*3="), ["9", "(1+2)*3=9"]);
         assert_eq!(calculator_candidates("10ー4="), ["6", "10-4=6"]);
@@ -580,6 +679,11 @@ mod tests {
         assert!(calculator_candidates("123=").is_empty());
         assert!(calculator_candidates("1・0=").is_empty());
         assert!(calculator_candidates("あ=").is_empty());
+
+        let deep = format!("{}1+1{}=", "(".repeat(80), ")".repeat(80));
+        assert!(calculator_candidates(&deep).is_empty());
+        let long = format!("1{}+1=", "+1".repeat(140));
+        assert!(calculator_candidates(&long).is_empty());
     }
 
     #[test]
@@ -601,7 +705,10 @@ mod tests {
             .into_iter()
             .map(|(s, e, emoji)| (&text[s..e], emoji))
             .collect();
-        assert_eq!(spans, [(":hugs:", "🤗"), (":smile:", "😄"), (":tada:", "🎉")]);
+        assert_eq!(
+            spans,
+            [(":hugs:", "🤗"), (":smile:", "😄"), (":tada:", "🎉")]
+        );
         // A time, a URL or a word before the colon is not a shortcode.
         assert!(emoji_shortcode_spans("10:30:smile:").is_empty());
         assert!(emoji_shortcode_spans("https:smile:").is_empty());
@@ -640,7 +747,11 @@ mod tests {
                 assert!(is_ephemeral_candidate(r, &c), "{r} -> {c}");
             }
         }
-        let morning = DateTime { hour: 9, minute: 5, ..T };
+        let morning = DateTime {
+            hour: 9,
+            minute: 5,
+            ..T
+        };
         for c in date_candidates("いま", morning) {
             assert!(is_ephemeral_candidate("いま", &c), "いま (9:05) -> {c}");
         }

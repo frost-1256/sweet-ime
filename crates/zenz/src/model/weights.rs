@@ -117,19 +117,29 @@ pub(super) fn checked_config(cfg: &Config) -> io::Result<()> {
         || !cfg.n_embd.is_multiple_of(cfg.n_head)
         || !cfg.n_head.is_multiple_of(cfg.n_kv_head)
         || cfg.n_ff == 0
+        || !cfg.eps.is_finite()
+        || cfg.eps <= 0.0
     {
         return Err(invalid("model dimensions out of range"));
     }
+    let fc_out = cfg
+        .checked_fc_out_dim()
+        .ok_or_else(|| invalid("model dimensions out of range"))?;
     let e = cfg.n_embd;
     let hd = e / cfg.n_head;
-    if cfg.arch == Arch::Llama && (cfg.rope_dim == 0 || cfg.rope_dim > hd || cfg.rope_dim % 2 != 0)
+    if cfg.arch == Arch::Llama
+        && (cfg.rope_dim == 0
+            || cfg.rope_dim > hd
+            || !cfg.rope_dim.is_multiple_of(2)
+            || !cfg.rope_theta.is_finite()
+            || cfg.rope_theta <= 0.0)
     {
         return Err(invalid("invalid llama rope dimensions"));
     }
     let embed = product(cfg.vocab_size, e)?;
     let layer = product(e, cfg.qkv_dim())?
         .checked_add(product(e, e)?)
-        .and_then(|n| n.checked_add(product(e, cfg.fc_out_dim()).ok()?))
+        .and_then(|n| n.checked_add(product(e, fc_out).ok()?))
         .and_then(|n| n.checked_add(product(cfg.n_ff, e).ok()?))
         .ok_or_else(|| invalid("model size out of range"))?;
     let layers = product(cfg.n_layer, layer)?;
@@ -149,6 +159,8 @@ pub(super) fn checked_config(cfg: &Config) -> io::Result<()> {
     Ok(())
 }
 
+type TensorMap = HashMap<String, (Vec<usize>, Vec<f32>)>;
+
 fn tensor_range(value: &serde_json::Value) -> Option<R> {
     let [start, end] = value.as_array()?.as_slice() else {
         return None;
@@ -160,7 +172,7 @@ fn tensor_range(value: &serde_json::Value) -> Option<R> {
     (start <= end).then_some(start..end)
 }
 
-fn load_tensors(path: &Path) -> io::Result<HashMap<String, (Vec<usize>, Vec<f32>)>> {
+fn load_tensors(path: &Path) -> io::Result<TensorMap> {
     let data = std::fs::read(path)?;
     if data.len() < 8 {
         return Err(invalid("safetensors too small"));
@@ -175,22 +187,42 @@ fn load_tensors(path: &Path) -> io::Result<HashMap<String, (Vec<usize>, Vec<f32>
             continue;
         }
         let dtype = info["dtype"].as_str().unwrap_or("");
-        let shape: Vec<usize> = info["shape"]
+        let elem_size = match dtype {
+            "F32" => 4usize,
+            "BF16" | "F16" => 2usize,
+            other => return Err(invalid(format!("unsupported dtype {other}"))),
+        };
+        let shape_arr = info["shape"]
             .as_array()
-            .ok_or_else(|| invalid("bad shape"))?
-            .iter()
-            .map(|v| v.as_u64().unwrap_or(0) as usize)
-            .collect();
+            .ok_or_else(|| invalid("bad shape"))?;
+        let mut shape = Vec::with_capacity(shape_arr.len());
+        let mut expected_elems = 1usize;
+        for v in shape_arr {
+            let dim = v
+                .as_u64()
+                .and_then(|d| usize::try_from(d).ok())
+                .ok_or_else(|| invalid("bad shape"))?;
+            expected_elems = expected_elems
+                .checked_mul(dim)
+                .ok_or_else(|| invalid("shape overflow"))?;
+            shape.push(dim);
+        }
         let range = tensor_range(&info["data_offsets"]).ok_or_else(|| invalid("bad offsets"))?;
         if body.get(range.clone()).is_none() {
             return Err(invalid("tensor out of range"));
+        }
+        let expected_bytes = product(expected_elems, elem_size)?;
+        if range.len() != expected_bytes {
+            return Err(invalid(format!("tensor {name} byte size mismatch")));
         }
         tensors.push((name, dtype, shape, range));
     }
     // Overlapping tensors would let a small file expand into many copies.
     // Check every range before decoding any of them.
-    let mut ranges: Vec<(usize, usize)> =
-        tensors.iter().map(|(_, _, _, r)| (r.start, r.end)).collect();
+    let mut ranges: Vec<(usize, usize)> = tensors
+        .iter()
+        .map(|(_, _, _, r)| (r.start, r.end))
+        .collect();
     ranges.sort_unstable();
     if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
         return Err(invalid("overlapping tensors"));
@@ -200,16 +232,22 @@ fn load_tensors(path: &Path) -> io::Result<HashMap<String, (Vec<usize>, Vec<f32>
         let raw = &body[range];
         let vals: Vec<f32> = match dtype {
             "F32" => raw
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| f32::from_le_bytes(b))
                 .collect(),
             "BF16" => raw
-                .chunks_exact(2)
-                .map(|b| f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&[b0, b1]| f32::from_bits((u16::from_le_bytes([b0, b1]) as u32) << 16))
                 .collect(),
             "F16" => raw
-                .chunks_exact(2)
-                .map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]])))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&[b0, b1]| f16_to_f32(u16::from_le_bytes([b0, b1])))
                 .collect(),
             other => return Err(invalid(format!("unsupported dtype {other}"))),
         };
@@ -435,13 +473,15 @@ impl Model {
             WeightMatrix::Q8(_) => {
                 if wte_was_tied && let EmbeddingTable::Q8_0(m) = &wte {
                     (0..0, WeightMatrix::Q8_0(m.clone()))
-                } else if let Some(q) =
-                    Q8_0Matrix::from_f32_row_major(&d[self.wte_t.clone()], e, v)
+                } else if let Some(q) = Q8_0Matrix::from_f32_row_major(&d[self.wte_t.clone()], e, v)
                 {
                     (0..0, WeightMatrix::Q8_0(q))
                 } else {
                     let r = copy_f32(&mut f32_buf, d, &self.wte_t);
-                    (r.clone(), WeightMatrix::Q8(Q8Matrix::from_f32(&d[self.wte_t.clone()], e, v)))
+                    (
+                        r.clone(),
+                        WeightMatrix::Q8(Q8Matrix::from_f32(&d[self.wte_t.clone()], e, v)),
+                    )
                 }
             }
         };
@@ -484,7 +524,14 @@ impl Model {
             };
             let ln1_w = copy_f32(&mut f32_buf, d, &l.ln1_w);
             let ln1_b = copy_f32(&mut f32_buf, d, &l.ln1_b);
-            let attn_w = conv(&mut f32_buf, &mut weights, &l.attn_w, &wl.attn_w, e, qkv_dim);
+            let attn_w = conv(
+                &mut f32_buf,
+                &mut weights,
+                &l.attn_w,
+                &wl.attn_w,
+                e,
+                qkv_dim,
+            );
             let attn_b = copy_f32(&mut f32_buf, d, &l.attn_b);
             let proj_w = conv(&mut f32_buf, &mut weights, &l.proj_w, &wl.proj_w, e, e);
             let proj_b = copy_f32(&mut f32_buf, d, &l.proj_b);
@@ -645,10 +692,10 @@ impl Model {
                     }
                 }
             }
-            header
-                .as_object_mut()
-                .unwrap()
-                .insert("quantized_tensors".to_string(), serde_json::Value::Object(qmap));
+            header.as_object_mut().unwrap().insert(
+                "quantized_tensors".to_string(),
+                serde_json::Value::Object(qmap),
+            );
         }
 
         let hb = serde_json::to_vec(&header).map_err(|e| invalid(e.to_string()))?;
@@ -918,7 +965,11 @@ impl Model {
             (0..0, mat)
         } else {
             let range = r("wte_t", embed)?;
-            let mat = WeightMatrix::Q8(Q8Matrix::from_f32(&f32_data[range.clone()], e, cfg.vocab_size));
+            let mat = WeightMatrix::Q8(Q8Matrix::from_f32(
+                &f32_data[range.clone()],
+                e,
+                cfg.vocab_size,
+            ));
             (range, mat)
         };
         let wpe = r(
@@ -999,7 +1050,10 @@ mod tests {
     #[test]
     fn rejects_reversed_tensor_ranges() {
         assert!(super::tensor_range(&serde_json::json!([100, 50])).is_none());
-        assert_eq!(super::tensor_range(&serde_json::json!([0, 10])), Some(0..10));
+        assert_eq!(
+            super::tensor_range(&serde_json::json!([0, 10])),
+            Some(0..10)
+        );
     }
 
     #[test]
@@ -1031,6 +1085,38 @@ mod tests {
             matches!(Model::load_packed(&path, None), Err(e) if e.kind() == std::io::ErrorKind::InvalidData)
         );
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn checked_config_rejects_overflow_n_ff_and_invalid_scalars() {
+        let mut cfg = crate::model::Config {
+            arch: crate::model::Arch::Llama,
+            n_embd: 4,
+            n_head: 2,
+            n_kv_head: 2,
+            n_ff: usize::MAX / 2 + 1,
+            n_layer: 1,
+            n_positions: 2,
+            vocab_size: 2,
+            eps: 1e-5,
+            rope_theta: 10_000.0,
+            rope_dim: 2,
+            bos_token_id: None,
+            eos_token_id: None,
+        };
+        assert!(super::checked_config(&cfg).is_err());
+        cfg.n_ff = 8;
+        cfg.eps = f32::NAN;
+        assert!(super::checked_config(&cfg).is_err());
+        cfg.eps = -1e-5;
+        assert!(super::checked_config(&cfg).is_err());
+        cfg.eps = 1e-5;
+        cfg.rope_theta = 0.0;
+        assert!(super::checked_config(&cfg).is_err());
+        cfg.rope_theta = f32::INFINITY;
+        assert!(super::checked_config(&cfg).is_err());
+        cfg.rope_theta = 10_000.0;
+        assert!(super::checked_config(&cfg).is_ok());
     }
 
     #[test]

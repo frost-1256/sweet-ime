@@ -141,6 +141,8 @@ fn for_each_piece<'a>(mut text: &'a str, mut emit: impl FnMut(&'a str)) {
     }
 }
 
+const MAX_VOCAB_SIZE: usize = 200_000;
+
 impl Tokenizer {
     pub fn load(dir: impl AsRef<Path>) -> io::Result<Self> {
         let dir = dir.as_ref();
@@ -151,7 +153,7 @@ impl Tokenizer {
     }
 
     pub fn from_strings(vocab_json: &str, merges_text: &str) -> io::Result<Self> {
-        Self::from_strings_with_limit(vocab_json, merges_text, usize::MAX)
+        Self::from_strings_with_limit(vocab_json, merges_text, MAX_VOCAB_SIZE)
     }
 
     pub(crate) fn from_strings_with_limit(
@@ -159,9 +161,15 @@ impl Tokenizer {
         merges_text: &str,
         limit: usize,
     ) -> io::Result<Self> {
-        let vocab: HashMap<String, u32> =
-            serde_json::from_str(vocab_json).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let decoder_len = vocab.values().max().map_or(Some(0), |&id| (id as usize).checked_add(1));
+        let limit = limit.min(MAX_VOCAB_SIZE);
+        let vocab: HashMap<String, u32> = serde_json::from_str(vocab_json)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let decoder_len = vocab.values().try_fold(0usize, |max_len, &id| {
+            if id == MISSING_ID {
+                return None;
+            }
+            Some(max_len.max((id as usize).checked_add(1)?))
+        });
         let bos = *vocab.get("<s>").unwrap_or(&1);
         let eos = *vocab.get("</s>").unwrap_or(&2);
         let decoder_len = decoder_len
@@ -170,15 +178,19 @@ impl Tokenizer {
         let merge_cap = merges_text.bytes().filter(|&b| b == b'\n').count() + 1;
         let mut merges = PairMap::with_capacity_and_hasher(merge_cap, Default::default());
         let mut merged_buf = String::new();
-        for (r, line) in merges_text.lines().filter(|l| !l.starts_with("#version")).enumerate() {
-            if let Some((a, b)) = line.split_once(' ') {
-                if let (Some(&la), Some(&rb)) = (vocab.get(a), vocab.get(b)) {
-                    merged_buf.clear();
-                    merged_buf.push_str(a);
-                    merged_buf.push_str(b);
-                    if let Some(&merged_id) = vocab.get(&merged_buf) {
-                        merges.insert((la, rb), (r as u32, merged_id));
-                    }
+        for (r, line) in merges_text
+            .lines()
+            .filter(|l| !l.starts_with("#version"))
+            .enumerate()
+        {
+            if let Some((a, b)) = line.split_once(' ')
+                && let (Some(&la), Some(&rb)) = (vocab.get(a), vocab.get(b))
+            {
+                merged_buf.clear();
+                merged_buf.push_str(a);
+                merged_buf.push_str(b);
+                if let Some(&merged_id) = vocab.get(&merged_buf) {
+                    merges.insert((la, rb), (r as u32, merged_id));
                 }
             }
         }
@@ -200,14 +212,20 @@ impl Tokenizer {
                 char_has_byte[code] = true;
             }
         }
-        let mut raw_tokens: Vec<Option<&str>> = vec![None; decoder_len];
+        let mut raw_tokens: Vec<Option<&str>> = Vec::new();
+        raw_tokens
+            .try_reserve_exact(decoder_len)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "vocab too large"))?;
+        raw_tokens.resize(decoder_len, None);
         for (k, &v) in &vocab {
             raw_tokens[v as usize] = Some(k.as_str());
         }
         let mut decoder_bytes = Vec::with_capacity(decoder_len * 4);
         let mut decoder_offs = Vec::with_capacity(decoder_len + 1);
         for entry in &raw_tokens {
-            decoder_offs.push(decoder_bytes.len() as u32);
+            let off = u32::try_from(decoder_bytes.len())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "vocab bytes overflow"))?;
+            decoder_offs.push(off);
             if let Some(tok) = entry {
                 for c in tok.chars() {
                     let code = c as usize;
@@ -217,7 +235,9 @@ impl Tokenizer {
                 }
             }
         }
-        decoder_offs.push(decoder_bytes.len() as u32);
+        let end_off = u32::try_from(decoder_bytes.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "vocab bytes overflow"))?;
+        decoder_offs.push(end_off);
         let table_len = (decoder_len * 2).max(16).next_power_of_two();
         let mut tok = Self {
             decoder_bytes: decoder_bytes.into_boxed_slice(),
@@ -266,7 +286,11 @@ impl Tokenizer {
         parts.extend(bytes.iter().map(|&b| self.byte_to_id[b as usize]));
         let n = parts.len();
         if n <= 1 {
-            out.extend(parts.iter().map(|&id| if id == MISSING_ID { 0 } else { id }));
+            out.extend(
+                parts
+                    .iter()
+                    .map(|&id| if id == MISSING_ID { 0 } else { id }),
+            );
             return;
         }
         // Intrusive doubly-linked list + cached adjacent pair ranks: each merge
@@ -282,7 +306,11 @@ impl Tokenizer {
         let mut heap_next = Vec::new();
         let mut heap_pairs = Vec::new();
         let (prev, next, pairs): (&mut [u32], &mut [u32], &mut [(u32, u32)]) = if n <= STACK_CAP {
-            (&mut stack_prev[..n], &mut stack_next[..n], &mut stack_pairs[..n])
+            (
+                &mut stack_prev[..n],
+                &mut stack_next[..n],
+                &mut stack_pairs[..n],
+            )
         } else {
             heap_prev.resize(n, NONE);
             heap_next.resize(n, NONE);
@@ -420,12 +448,23 @@ mod tests {
             Err(error) if error.kind() == io::ErrorKind::InvalidData
         ));
         assert!(Tokenizer::from_strings_with_limit(vocab, "", 4).is_ok());
+        assert!(matches!(
+            Tokenizer::from_strings(r#"{"a": 4294967294}"#, ""),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData
+        ));
+        assert!(matches!(
+            Tokenizer::from_strings(r#"{"a": 4294967295}"#, ""),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData
+        ));
     }
 
     #[test]
     fn pretokenize() {
         assert_eq!(pre_tokenize("hello world"), vec!["hello", " world"]);
-        assert_eq!(pre_tokenize("今日は\u{3000}晴れ"), vec!["今日は", "\u{3000}", "晴れ"]);
+        assert_eq!(
+            pre_tokenize("今日は\u{3000}晴れ"),
+            vec!["今日は", "\u{3000}", "晴れ"]
+        );
         assert_eq!(pre_tokenize("a  b"), vec!["a", " ", " b"]);
         assert_eq!(
             pre_tokenize("日\t\u{3000} b  "),
@@ -435,6 +474,9 @@ mod tests {
             pre_tokenize("can't 12 'd"),
             vec!["can", "'t", " 12", " '", "d"]
         );
-        assert_eq!(pre_tokenize("\u{EE00}カタ\u{EE01}"), vec!["\u{EE00}", "カタ", "\u{EE01}"]);
+        assert_eq!(
+            pre_tokenize("\u{EE00}カタ\u{EE01}"),
+            vec!["\u{EE00}", "カタ", "\u{EE01}"]
+        );
     }
 }

@@ -55,8 +55,9 @@ fn near_stray_letters(b: &[char]) -> Vec<bool> {
     let mut composer = Composer::new();
     let letters = |c: &Composer| c.kana().bytes().filter(u8::is_ascii_alphabetic).count();
     let mark = |i: usize, at: &mut Vec<bool>| {
-        for j in i.saturating_sub(4)..=(i + 1).min(b.len()) {
-            at[j] = true;
+        let end = (i + 1).min(b.len());
+        for slot in &mut at[i.saturating_sub(4)..=end] {
+            *slot = true;
         }
     };
     romaji::with_active(|table| {

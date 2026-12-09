@@ -71,8 +71,7 @@ fn curl() -> Command {
     #[cfg(windows)]
     let mut command = {
         use std::os::windows::process::CommandExt;
-        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-        let mut command = Command::new(std::path::PathBuf::from(root).join("System32/curl.exe"));
+        let mut command = Command::new(crate::paths::system_dir().join("curl.exe"));
         command.creation_flags(0x0800_0000);
         command
     };
@@ -91,7 +90,8 @@ fn lookup(reading: &str) -> Option<Vec<String>> {
 /// Google conversions for the whole reading. The trailing comma keeps the
 /// server from splitting the reading into segments.
 fn google_lookup(reading: &str) -> Option<Vec<String>> {
-    fetch(&format!("{reading},"), "text@-", GOOGLE_ENDPOINT).map(|body| parse_google(reading, &body))
+    fetch(&format!("{reading},"), "text@-", GOOGLE_ENDPOINT)
+        .map(|body| parse_google(reading, &body))
 }
 
 /// GETs `endpoint` with `text` URL-encoded from stdin as `field` (for
@@ -160,7 +160,12 @@ fn parse_google(reading: &str, body: &[u8]) -> Vec<String> {
         return Vec::new();
     }
     let mut items: Vec<String> = Vec::new();
-    for word in segment[1].as_array().into_iter().flatten().filter_map(|w| w.as_str()) {
+    for word in segment[1]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|w| w.as_str())
+    {
         if acceptable(word) && !items.iter().any(|item| item == word) {
             items.push(word.to_owned());
             if items.len() == MAX_CANDIDATES {
@@ -178,8 +183,10 @@ fn invisible(c: char) -> bool {
             c,
             '\u{200B}'..='\u{200F}'
                 | '\u{202A}'..='\u{202E}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{2028}' | '\u{2029}' | '\u{FEFF}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{FEFF}'
         )
 }
 
@@ -199,11 +206,7 @@ fn parse(reading: &str, body: &[u8]) -> Vec<String> {
             let Some(word) = candidate["word"].as_str() else {
                 continue;
             };
-            if word.trim().is_empty()
-                || word.encode_utf16().count() > 160
-                || word.chars().any(invisible)
-                || items.iter().any(|item| item == word)
-            {
+            if !acceptable(word) || items.iter().any(|item| item == word) {
                 continue;
             }
             items.push(word.to_owned());
@@ -234,9 +237,18 @@ mod tests {
     #[test]
     fn accepts_google_candidates_for_the_requested_reading_only() {
         let body = r#"[["へんかん",["変換","返還","変換","\n",123,"偏官"]]]"#;
-        assert_eq!(parse_google("へんかん", body.as_bytes()), ["変換", "返還", "偏官"]);
+        assert_eq!(
+            parse_google("へんかん", body.as_bytes()),
+            ["変換", "返還", "偏官"]
+        );
         // Split into segments, another reading, or not the expected shape.
-        assert!(parse_google("へんかん", r#"[["へん",["変"]],["かん",["缶"]]]"#.as_bytes()).is_empty());
+        assert!(
+            parse_google(
+                "へんかん",
+                r#"[["へん",["変"]],["かん",["缶"]]]"#.as_bytes()
+            )
+            .is_empty()
+        );
         assert!(parse_google("へんかん", r#"[["ねこ",["猫"]]]"#.as_bytes()).is_empty());
         assert!(parse_google("へんかん", br#"{"error":1}"#).is_empty());
         assert!(parse_google("へんかん", b"not json").is_empty());

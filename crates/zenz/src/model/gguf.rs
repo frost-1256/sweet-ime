@@ -260,7 +260,7 @@ fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
 
 fn dequantize(raw: &[u8], ggml_type: u32, n_elems: usize) -> io::Result<Vec<f32>> {
     let (block_elems, block_bytes) = ggml_type_layout(ggml_type)?;
-    if n_elems % block_elems != 0 {
+    if !n_elems.is_multiple_of(block_elems) {
         return Err(invalid(format!(
             "tensor element count {n_elems} not divisible by block size {block_elems}"
         )));
@@ -276,22 +276,22 @@ fn dequantize(raw: &[u8], ggml_type: u32, n_elems: usize) -> io::Result<Vec<f32>
     let mut out = vec![0.0f32; n_elems];
     match ggml_type {
         GGML_TYPE_F32 => {
-            for (dst, chunk) in out.iter_mut().zip(raw.chunks_exact(4)) {
-                *dst = f32::from_le_bytes(chunk.try_into().unwrap());
+            for (dst, &chunk) in out.iter_mut().zip(raw.as_chunks::<4>().0) {
+                *dst = f32::from_le_bytes(chunk);
             }
         }
         GGML_TYPE_F16 => {
-            for (dst, chunk) in out.iter_mut().zip(raw.chunks_exact(2)) {
+            for (dst, chunk) in out.iter_mut().zip(raw.as_chunks::<2>().0) {
                 *dst = read_f16(chunk);
             }
         }
         GGML_TYPE_BF16 => {
-            for (dst, chunk) in out.iter_mut().zip(raw.chunks_exact(2)) {
+            for (dst, chunk) in out.iter_mut().zip(raw.as_chunks::<2>().0) {
                 *dst = read_bf16(chunk);
             }
         }
         GGML_TYPE_Q8_0 => {
-            for (b, block) in raw.chunks_exact(34).enumerate() {
+            for (b, block) in raw.as_chunks::<34>().0.iter().enumerate() {
                 let d = read_f16(&block[0..2]);
                 let dst = &mut out[b * 32..(b + 1) * 32];
                 for (i, &q) in block[2..34].iter().enumerate() {
@@ -300,7 +300,7 @@ fn dequantize(raw: &[u8], ggml_type: u32, n_elems: usize) -> io::Result<Vec<f32>
             }
         }
         GGML_TYPE_Q4_0 => {
-            for (b, block) in raw.chunks_exact(18).enumerate() {
+            for (b, block) in raw.as_chunks::<18>().0.iter().enumerate() {
                 let d = read_f16(&block[0..2]);
                 let dst = &mut out[b * 32..(b + 1) * 32];
                 for (j, &byte) in block[2..18].iter().enumerate() {
@@ -312,7 +312,7 @@ fn dequantize(raw: &[u8], ggml_type: u32, n_elems: usize) -> io::Result<Vec<f32>
             }
         }
         GGML_TYPE_Q4_1 => {
-            for (b, block) in raw.chunks_exact(20).enumerate() {
+            for (b, block) in raw.as_chunks::<20>().0.iter().enumerate() {
                 let d = read_f16(&block[0..2]);
                 let m = read_f16(&block[2..4]);
                 let dst = &mut out[b * 32..(b + 1) * 32];
@@ -325,7 +325,7 @@ fn dequantize(raw: &[u8], ggml_type: u32, n_elems: usize) -> io::Result<Vec<f32>
             }
         }
         GGML_TYPE_Q5_0 => {
-            for (b, block) in raw.chunks_exact(22).enumerate() {
+            for (b, block) in raw.as_chunks::<22>().0.iter().enumerate() {
                 let d = read_f16(&block[0..2]);
                 let qh = u32::from_le_bytes(block[2..6].try_into().unwrap());
                 let dst = &mut out[b * 32..(b + 1) * 32];
@@ -340,7 +340,7 @@ fn dequantize(raw: &[u8], ggml_type: u32, n_elems: usize) -> io::Result<Vec<f32>
             }
         }
         GGML_TYPE_Q5_1 => {
-            for (b, block) in raw.chunks_exact(24).enumerate() {
+            for (b, block) in raw.as_chunks::<24>().0.iter().enumerate() {
                 let d = read_f16(&block[0..2]);
                 let m = read_f16(&block[2..4]);
                 let qh = u32::from_le_bytes(block[4..8].try_into().unwrap());
@@ -356,7 +356,7 @@ fn dequantize(raw: &[u8], ggml_type: u32, n_elems: usize) -> io::Result<Vec<f32>
             }
         }
         GGML_TYPE_Q4_K => {
-            for (b, block) in raw.chunks_exact(144).enumerate() {
+            for (b, block) in raw.as_chunks::<144>().0.iter().enumerate() {
                 let d = read_f16(&block[0..2]);
                 let dmin = read_f16(&block[2..4]);
                 let scales = &block[4..16];
@@ -364,7 +364,7 @@ fn dequantize(raw: &[u8], ggml_type: u32, n_elems: usize) -> io::Result<Vec<f32>
                 let dst = &mut out[b * 256..(b + 1) * 256];
                 let mut is = 0;
                 let mut y = 0;
-                for chunk in qs.chunks_exact(32) {
+                for chunk in qs.as_chunks::<32>().0 {
                     let (sc1, m1) = get_scale_min_k4(is, scales);
                     let d1 = d * sc1 as f32;
                     let min1 = dmin * m1 as f32;
@@ -383,7 +383,7 @@ fn dequantize(raw: &[u8], ggml_type: u32, n_elems: usize) -> io::Result<Vec<f32>
             }
         }
         GGML_TYPE_Q5_K => {
-            for (b, block) in raw.chunks_exact(176).enumerate() {
+            for (b, block) in raw.as_chunks::<176>().0.iter().enumerate() {
                 let d = read_f16(&block[0..2]);
                 let dmin = read_f16(&block[2..4]);
                 let scales = &block[4..16];
@@ -394,7 +394,7 @@ fn dequantize(raw: &[u8], ggml_type: u32, n_elems: usize) -> io::Result<Vec<f32>
                 let mut y = 0;
                 let mut u1: u8 = 1;
                 let mut u2: u8 = 2;
-                for chunk in qs.chunks_exact(32) {
+                for chunk in qs.as_chunks::<32>().0 {
                     let (sc1, m1) = get_scale_min_k4(is, scales);
                     let d1 = d * sc1 as f32;
                     let min1 = dmin * m1 as f32;
@@ -417,7 +417,7 @@ fn dequantize(raw: &[u8], ggml_type: u32, n_elems: usize) -> io::Result<Vec<f32>
             }
         }
         GGML_TYPE_Q6_K => {
-            for (b, block) in raw.chunks_exact(210).enumerate() {
+            for (b, block) in raw.as_chunks::<210>().0.iter().enumerate() {
                 let ql = &block[0..128];
                 let qh = &block[128..192];
                 let scales = &block[192..208];
@@ -430,7 +430,7 @@ fn dequantize(raw: &[u8], ggml_type: u32, n_elems: usize) -> io::Result<Vec<f32>
                     let y = &mut dst[n * 128..(n + 1) * 128];
                     for l in 0..32 {
                         let is = l / 16;
-                        let q1 = ((ql[l] & 0x0f) | (((qh[l] >> 0) & 3) << 4)) as i8 - 32;
+                        let q1 = ((ql[l] & 0x0f) | ((qh[l] & 3) << 4)) as i8 - 32;
                         let q2 = ((ql[l + 32] & 0x0f) | (((qh[l] >> 2) & 3) << 4)) as i8 - 32;
                         let q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i8 - 32;
                         let q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i8 - 32;
@@ -448,7 +448,7 @@ fn dequantize(raw: &[u8], ggml_type: u32, n_elems: usize) -> io::Result<Vec<f32>
             const KVALUES_IQ4NL: [i8; 16] = [
                 -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
             ];
-            for (b, block) in raw.chunks_exact(136).enumerate() {
+            for (b, block) in raw.as_chunks::<136>().0.iter().enumerate() {
                 let d = read_f16(&block[0..2]);
                 let scales_h = u16::from_le_bytes(block[2..4].try_into().unwrap());
                 let scales_l = &block[4..8];
@@ -597,29 +597,38 @@ impl Model {
                 }
                 ("general.alignment", _) => return Err(invalid("invalid gguf alignment type")),
                 ("gpt2.embedding_length" | "llama.embedding_length", MetaValue::Uint(v)) => {
-                    n_embd = Some(v as usize)
+                    n_embd = Some(usize::try_from(v).map_err(|_| invalid("gguf n_embd overflow"))?)
                 }
-                ("gpt2.attention.head_count" | "llama.attention.head_count", MetaValue::Uint(v)) => {
-                    n_head = Some(v as usize)
+                (
+                    "gpt2.attention.head_count" | "llama.attention.head_count",
+                    MetaValue::Uint(v),
+                ) => {
+                    n_head = Some(usize::try_from(v).map_err(|_| invalid("gguf n_head overflow"))?)
                 }
                 ("llama.attention.head_count_kv", MetaValue::Uint(v)) => {
-                    n_kv_head = Some(v as usize)
+                    n_kv_head =
+                        Some(usize::try_from(v).map_err(|_| invalid("gguf n_kv_head overflow"))?)
                 }
                 ("gpt2.feed_forward_length" | "llama.feed_forward_length", MetaValue::Uint(v)) => {
-                    n_ff = Some(v as usize)
+                    n_ff = Some(usize::try_from(v).map_err(|_| invalid("gguf n_ff overflow"))?)
                 }
                 ("gpt2.block_count" | "llama.block_count", MetaValue::Uint(v)) => {
-                    n_layer = Some(v as usize)
+                    n_layer =
+                        Some(usize::try_from(v).map_err(|_| invalid("gguf n_layer overflow"))?)
                 }
                 ("gpt2.context_length" | "llama.context_length", MetaValue::Uint(v)) => {
-                    n_positions = Some(v as usize)
+                    n_positions =
+                        Some(usize::try_from(v).map_err(|_| invalid("gguf n_positions overflow"))?)
                 }
                 (
                     "gpt2.attention.layer_norm_epsilon" | "llama.attention.layer_norm_rms_epsilon",
                     MetaValue::Float(v),
                 ) => eps = v as f32,
                 ("llama.rope.freq_base", MetaValue::Float(v)) => rope_theta = v as f32,
-                ("llama.rope.dimension_count", MetaValue::Uint(v)) => rope_dim = Some(v as usize),
+                ("llama.rope.dimension_count", MetaValue::Uint(v)) => {
+                    rope_dim =
+                        Some(usize::try_from(v).map_err(|_| invalid("gguf rope_dim overflow"))?)
+                }
                 ("tokenizer.ggml.bos_token_id", MetaValue::Uint(v)) => {
                     bos_token_id = u32::try_from(v).ok();
                 }
@@ -667,9 +676,7 @@ impl Model {
                     .checked_mul(4)
                     .ok_or_else(|| invalid("gguf feed_forward_length overflow"))?,
             },
-            Arch::Llama => {
-                n_ff.ok_or_else(|| invalid("gguf missing llama.feed_forward_length"))?
-            }
+            Arch::Llama => n_ff.ok_or_else(|| invalid("gguf missing llama.feed_forward_length"))?,
         };
         let rope_dim = match arch_kind {
             Arch::Gpt2 => 0,
@@ -755,6 +762,36 @@ impl Model {
             return Err(invalid("truncated gguf tensor section"));
         }
         let tensor_data = &bytes[data_start..];
+        // Overlapping tensors would let a tiny file expand into many gigabytes
+        // of decoded weights. Verify all tensor spans before decoding any.
+        let mut spans: Vec<(usize, usize)> = Vec::with_capacity(infos.len());
+        for (name, info) in &infos {
+            let n_elems = info.dims.iter().try_fold(1usize, |acc, &d| {
+                acc.checked_mul(d)
+                    .ok_or_else(|| invalid(format!("gguf tensor {name} shape overflow")))
+            })?;
+            let (block_elems, block_bytes) = ggml_type_layout(info.ggml_type)?;
+            if !n_elems.is_multiple_of(block_elems) {
+                return Err(invalid(format!(
+                    "tensor element count {n_elems} not divisible by block size {block_elems}"
+                )));
+            }
+            let need = (n_elems / block_elems)
+                .checked_mul(block_bytes)
+                .ok_or_else(|| invalid("gguf tensor byte size overflow"))?;
+            let end = info
+                .offset
+                .checked_add(need)
+                .ok_or_else(|| invalid(format!("gguf tensor {name} offset overflow")))?;
+            if end > tensor_data.len() {
+                return Err(invalid(format!("truncated gguf tensor {name}")));
+            }
+            spans.push((info.offset, end));
+        }
+        spans.sort_unstable();
+        if spans.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+            return Err(invalid("overlapping gguf tensors"));
+        }
 
         let mut flat: Vec<f32> = Vec::new();
         let mut push_aligned = |vals: &[f32]| -> R {
@@ -951,10 +988,16 @@ impl Model {
             Arch::Gpt2 => {
                 let n_ff = cfg.n_ff;
                 for i in 0..cfg.n_layer {
-                    let ln1_w =
-                        push_aligned(&read_tensor(&format!("blk.{i}.attn_norm.weight"), &[e], false)?);
-                    let ln1_b =
-                        push_aligned(&read_tensor(&format!("blk.{i}.attn_norm.bias"), &[e], false)?);
+                    let ln1_w = push_aligned(&read_tensor(
+                        &format!("blk.{i}.attn_norm.weight"),
+                        &[e],
+                        false,
+                    )?);
+                    let ln1_b = push_aligned(&read_tensor(
+                        &format!("blk.{i}.attn_norm.bias"),
+                        &[e],
+                        false,
+                    )?);
                     let load_2d = |name: String,
                                    k: usize,
                                    n: usize,
@@ -995,10 +1038,16 @@ impl Model {
                         &[e],
                         false,
                     )?);
-                    let ln2_w =
-                        push_aligned(&read_tensor(&format!("blk.{i}.ffn_norm.weight"), &[e], false)?);
-                    let ln2_b =
-                        push_aligned(&read_tensor(&format!("blk.{i}.ffn_norm.bias"), &[e], false)?);
+                    let ln2_w = push_aligned(&read_tensor(
+                        &format!("blk.{i}.ffn_norm.weight"),
+                        &[e],
+                        false,
+                    )?);
+                    let ln2_b = push_aligned(&read_tensor(
+                        &format!("blk.{i}.ffn_norm.bias"),
+                        &[e],
+                        false,
+                    )?);
                     let fc_w = load_2d(
                         format!("blk.{i}.ffn_up.weight"),
                         e,
@@ -1006,8 +1055,11 @@ impl Model {
                         &mut push_aligned,
                         &mut layer_weights,
                     )?;
-                    let fc_b =
-                        push_aligned(&read_tensor(&format!("blk.{i}.ffn_up.bias"), &[n_ff], false)?);
+                    let fc_b = push_aligned(&read_tensor(
+                        &format!("blk.{i}.ffn_up.bias"),
+                        &[n_ff],
+                        false,
+                    )?);
                     let fc2_w = load_2d(
                         format!("blk.{i}.ffn_down.weight"),
                         n_ff,
@@ -1015,8 +1067,11 @@ impl Model {
                         &mut push_aligned,
                         &mut layer_weights,
                     )?;
-                    let fc2_b =
-                        push_aligned(&read_tensor(&format!("blk.{i}.ffn_down.bias"), &[e], false)?);
+                    let fc2_b = push_aligned(&read_tensor(
+                        &format!("blk.{i}.ffn_down.bias"),
+                        &[e],
+                        false,
+                    )?);
                     let ranges = [
                         ln1_w, ln1_b, attn_w, attn_b, proj_w, proj_b, ln2_w, ln2_b, fc_w, fc_b,
                         fc2_w, fc2_b,
@@ -1032,8 +1087,11 @@ impl Model {
                 let qkv_dim = cfg.qkv_dim();
                 let n_ff = cfg.n_ff;
                 for i in 0..cfg.n_layer {
-                    let ln1_w =
-                        push_aligned(&read_tensor(&format!("blk.{i}.attn_norm.weight"), &[e], false)?);
+                    let ln1_w = push_aligned(&read_tensor(
+                        &format!("blk.{i}.attn_norm.weight"),
+                        &[e],
+                        false,
+                    )?);
                     let q_name = format!("blk.{i}.attn_q.weight");
                     let k_name = format!("blk.{i}.attn_k.weight");
                     let v_name = format!("blk.{i}.attn_v.weight");
@@ -1068,8 +1126,11 @@ impl Model {
                         layer_weights.push(WeightMatrix::Q8(Q8Matrix::from_f32(&proj_vals, e, e)));
                         r
                     };
-                    let ln2_w =
-                        push_aligned(&read_tensor(&format!("blk.{i}.ffn_norm.weight"), &[e], false)?);
+                    let ln2_w = push_aligned(&read_tensor(
+                        &format!("blk.{i}.ffn_norm.weight"),
+                        &[e],
+                        false,
+                    )?);
                     let gate_name = format!("blk.{i}.ffn_gate.weight");
                     let up_name = format!("blk.{i}.ffn_up.weight");
                     let fc_w = if let Some(mat) =
@@ -1086,8 +1147,11 @@ impl Model {
                             gate_up.extend_from_slice(&up[r * n_ff..(r + 1) * n_ff]);
                         }
                         let r = push_aligned(&gate_up);
-                        layer_weights
-                            .push(WeightMatrix::Q8(Q8Matrix::from_f32(&gate_up, e, 2 * n_ff)));
+                        layer_weights.push(WeightMatrix::Q8(Q8Matrix::from_f32(
+                            &gate_up,
+                            e,
+                            2 * n_ff,
+                        )));
                         r
                     };
                     let fc2_name = format!("blk.{i}.ffn_down.weight");
@@ -1097,7 +1161,8 @@ impl Model {
                     } else {
                         let fc2_vals = read_tensor(&fc2_name, &[n_ff, e], true)?;
                         let r = push_aligned(&fc2_vals);
-                        layer_weights.push(WeightMatrix::Q8(Q8Matrix::from_f32(&fc2_vals, n_ff, e)));
+                        layer_weights
+                            .push(WeightMatrix::Q8(Q8Matrix::from_f32(&fc2_vals, n_ff, e)));
                         r
                     };
                     let ranges = [
@@ -1434,27 +1499,106 @@ mod tests {
             }
             out
         };
-        let f32_bytes = |vals: &[f32]| -> Vec<u8> {
-            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-        };
+        let f32_bytes =
+            |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
 
         let raw_specs: Vec<(&str, Vec<usize>, u32, Vec<u8>)> = vec![
-            ("token_embd.weight", vec![QE, QV], GGML_TYPE_Q8_0, make_q8_0(QE, QV, 1)),
-            ("position_embd.weight", vec![QE, QP], GGML_TYPE_F32, f32_bytes(&vec![0.02; QP * QE])),
-            ("blk.0.attn_norm.weight", vec![QE], GGML_TYPE_F32, f32_bytes(&vec![1.0; QE])),
-            ("blk.0.attn_norm.bias", vec![QE], GGML_TYPE_F32, f32_bytes(&vec![0.0; QE])),
-            ("blk.0.attn_qkv.weight", vec![QE, 3 * QE], GGML_TYPE_IQ4_XS, make_iq4_xs(QE, 3 * QE, 2)),
-            ("blk.0.attn_qkv.bias", vec![3 * QE], GGML_TYPE_F32, f32_bytes(&vec![0.0; 3 * QE])),
-            ("blk.0.attn_output.weight", vec![QE, QE], GGML_TYPE_IQ4_XS, make_iq4_xs(QE, QE, 3)),
-            ("blk.0.attn_output.bias", vec![QE], GGML_TYPE_F32, f32_bytes(&vec![0.0; QE])),
-            ("blk.0.ffn_norm.weight", vec![QE], GGML_TYPE_F32, f32_bytes(&vec![1.0; QE])),
-            ("blk.0.ffn_norm.bias", vec![QE], GGML_TYPE_F32, f32_bytes(&vec![0.0; QE])),
-            ("blk.0.ffn_up.weight", vec![QE, QFF], GGML_TYPE_IQ4_XS, make_iq4_xs(QE, QFF, 4)),
-            ("blk.0.ffn_up.bias", vec![QFF], GGML_TYPE_F32, f32_bytes(&vec![0.0; QFF])),
-            ("blk.0.ffn_down.weight", vec![QFF, QE], GGML_TYPE_IQ4_XS, make_iq4_xs(QFF, QE, 5)),
-            ("blk.0.ffn_down.bias", vec![QE], GGML_TYPE_F32, f32_bytes(&vec![0.0; QE])),
-            ("output_norm.weight", vec![QE], GGML_TYPE_F32, f32_bytes(&vec![1.0; QE])),
-            ("output_norm.bias", vec![QE], GGML_TYPE_F32, f32_bytes(&vec![0.0; QE])),
+            (
+                "token_embd.weight",
+                vec![QE, QV],
+                GGML_TYPE_Q8_0,
+                make_q8_0(QE, QV, 1),
+            ),
+            (
+                "position_embd.weight",
+                vec![QE, QP],
+                GGML_TYPE_F32,
+                f32_bytes(&vec![0.02; QP * QE]),
+            ),
+            (
+                "blk.0.attn_norm.weight",
+                vec![QE],
+                GGML_TYPE_F32,
+                f32_bytes(&vec![1.0; QE]),
+            ),
+            (
+                "blk.0.attn_norm.bias",
+                vec![QE],
+                GGML_TYPE_F32,
+                f32_bytes(&vec![0.0; QE]),
+            ),
+            (
+                "blk.0.attn_qkv.weight",
+                vec![QE, 3 * QE],
+                GGML_TYPE_IQ4_XS,
+                make_iq4_xs(QE, 3 * QE, 2),
+            ),
+            (
+                "blk.0.attn_qkv.bias",
+                vec![3 * QE],
+                GGML_TYPE_F32,
+                f32_bytes(&vec![0.0; 3 * QE]),
+            ),
+            (
+                "blk.0.attn_output.weight",
+                vec![QE, QE],
+                GGML_TYPE_IQ4_XS,
+                make_iq4_xs(QE, QE, 3),
+            ),
+            (
+                "blk.0.attn_output.bias",
+                vec![QE],
+                GGML_TYPE_F32,
+                f32_bytes(&vec![0.0; QE]),
+            ),
+            (
+                "blk.0.ffn_norm.weight",
+                vec![QE],
+                GGML_TYPE_F32,
+                f32_bytes(&vec![1.0; QE]),
+            ),
+            (
+                "blk.0.ffn_norm.bias",
+                vec![QE],
+                GGML_TYPE_F32,
+                f32_bytes(&vec![0.0; QE]),
+            ),
+            (
+                "blk.0.ffn_up.weight",
+                vec![QE, QFF],
+                GGML_TYPE_IQ4_XS,
+                make_iq4_xs(QE, QFF, 4),
+            ),
+            (
+                "blk.0.ffn_up.bias",
+                vec![QFF],
+                GGML_TYPE_F32,
+                f32_bytes(&vec![0.0; QFF]),
+            ),
+            (
+                "blk.0.ffn_down.weight",
+                vec![QFF, QE],
+                GGML_TYPE_IQ4_XS,
+                make_iq4_xs(QFF, QE, 5),
+            ),
+            (
+                "blk.0.ffn_down.bias",
+                vec![QE],
+                GGML_TYPE_F32,
+                f32_bytes(&vec![0.0; QE]),
+            ),
+            (
+                "output_norm.weight",
+                vec![QE],
+                GGML_TYPE_F32,
+                f32_bytes(&vec![1.0; QE]),
+            ),
+            (
+                "output_norm.bias",
+                vec![QE],
+                GGML_TYPE_F32,
+                f32_bytes(&vec![0.0; QE]),
+            ),
         ];
 
         let mut buf = Vec::new();
@@ -1510,28 +1654,36 @@ mod tests {
         let (model, vocab, merges) = Model::load_gguf_bytes(&buf).expect("load native iq4_xs gguf");
         assert!(matches!(model.wte, EmbeddingTable::Q8_0(_)));
         assert!(matches!(model.wte_t_w, WeightMatrix::Q8_0(_)));
-        assert!(matches!(model.weight_layers[0].attn_w, WeightMatrix::Iq4Xs(_)));
-        assert!(matches!(model.weight_layers[0].fc2_w, WeightMatrix::Iq4Xs(_)));
+        assert!(matches!(
+            model.weight_layers[0].attn_w,
+            WeightMatrix::Iq4Xs(_)
+        ));
+        assert!(matches!(
+            model.weight_layers[0].fc2_w,
+            WeightMatrix::Iq4Xs(_)
+        ));
 
         let mut cache = model.new_cache();
         let logits = model.forward(&[0, 1, 2], &mut cache, false);
         assert_eq!(logits.len(), QV);
         assert!(logits.iter().all(|x| x.is_finite()));
 
-        let swz_path = std::env::temp_dir().join(format!(
-            "sweet-zenz-iq4xs-v2-{}.swz",
-            std::process::id()
-        ));
-        let cache_dir = std::env::temp_dir().join(format!(
-            "sweet-zenz-iq4xs-v2-cache-{}",
-            std::process::id()
-        ));
+        let swz_path =
+            std::env::temp_dir().join(format!("sweet-zenz-iq4xs-v2-{}.swz", std::process::id()));
+        let cache_dir =
+            std::env::temp_dir().join(format!("sweet-zenz-iq4xs-v2-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&cache_dir);
-        model.pack(&vocab, &merges, &swz_path).expect("pack swzenz02");
+        model
+            .pack(&vocab, &merges, &swz_path)
+            .expect("pack swzenz02");
         let swz_bytes = std::fs::read(&swz_path).unwrap();
         assert_eq!(&swz_bytes[..8], b"SWZENZ02");
         // Compact: must be well below the F32 equivalent (~1.6 MiB for 6 * 256*256 * 4).
-        assert!(swz_bytes.len() < 300_000, "unexpectedly large SWZENZ02: {}", swz_bytes.len());
+        assert!(
+            swz_bytes.len() < 300_000,
+            "unexpectedly large SWZENZ02: {}",
+            swz_bytes.len()
+        );
 
         let (packed, _, _) =
             Model::load_packed(&swz_path, Some(&cache_dir)).expect("load swzenz02");
@@ -1564,22 +1716,76 @@ mod tests {
             }
             out
         };
-        let f32_bytes = |vals: &[f32]| -> Vec<u8> {
-            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-        };
+        let f32_bytes =
+            |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
 
         let raw_specs: Vec<(&str, Vec<usize>, u32, Vec<u8>)> = vec![
-            ("token_embd.weight", vec![LE, LV], GGML_TYPE_Q8_0, make_q8_0(LE, LV, 1)),
-            ("blk.0.attn_norm.weight", vec![LE], GGML_TYPE_F32, f32_bytes(&vec![1.0; LE])),
-            ("blk.0.attn_q.weight", vec![LE, LE], GGML_TYPE_Q8_0, make_q8_0(LE, LE, 2)),
-            ("blk.0.attn_k.weight", vec![LE, LKV], GGML_TYPE_Q8_0, make_q8_0(LE, LKV, 3)),
-            ("blk.0.attn_v.weight", vec![LE, LKV], GGML_TYPE_Q8_0, make_q8_0(LE, LKV, 4)),
-            ("blk.0.attn_output.weight", vec![LE, LE], GGML_TYPE_Q8_0, make_q8_0(LE, LE, 5)),
-            ("blk.0.ffn_norm.weight", vec![LE], GGML_TYPE_F32, f32_bytes(&vec![1.0; LE])),
-            ("blk.0.ffn_gate.weight", vec![LE, LFF], GGML_TYPE_Q8_0, make_q8_0(LE, LFF, 6)),
-            ("blk.0.ffn_up.weight", vec![LE, LFF], GGML_TYPE_Q8_0, make_q8_0(LE, LFF, 7)),
-            ("blk.0.ffn_down.weight", vec![LFF, LE], GGML_TYPE_Q8_0, make_q8_0(LFF, LE, 8)),
-            ("output_norm.weight", vec![LE], GGML_TYPE_F32, f32_bytes(&vec![1.0; LE])),
+            (
+                "token_embd.weight",
+                vec![LE, LV],
+                GGML_TYPE_Q8_0,
+                make_q8_0(LE, LV, 1),
+            ),
+            (
+                "blk.0.attn_norm.weight",
+                vec![LE],
+                GGML_TYPE_F32,
+                f32_bytes(&vec![1.0; LE]),
+            ),
+            (
+                "blk.0.attn_q.weight",
+                vec![LE, LE],
+                GGML_TYPE_Q8_0,
+                make_q8_0(LE, LE, 2),
+            ),
+            (
+                "blk.0.attn_k.weight",
+                vec![LE, LKV],
+                GGML_TYPE_Q8_0,
+                make_q8_0(LE, LKV, 3),
+            ),
+            (
+                "blk.0.attn_v.weight",
+                vec![LE, LKV],
+                GGML_TYPE_Q8_0,
+                make_q8_0(LE, LKV, 4),
+            ),
+            (
+                "blk.0.attn_output.weight",
+                vec![LE, LE],
+                GGML_TYPE_Q8_0,
+                make_q8_0(LE, LE, 5),
+            ),
+            (
+                "blk.0.ffn_norm.weight",
+                vec![LE],
+                GGML_TYPE_F32,
+                f32_bytes(&vec![1.0; LE]),
+            ),
+            (
+                "blk.0.ffn_gate.weight",
+                vec![LE, LFF],
+                GGML_TYPE_Q8_0,
+                make_q8_0(LE, LFF, 6),
+            ),
+            (
+                "blk.0.ffn_up.weight",
+                vec![LE, LFF],
+                GGML_TYPE_Q8_0,
+                make_q8_0(LE, LFF, 7),
+            ),
+            (
+                "blk.0.ffn_down.weight",
+                vec![LFF, LE],
+                GGML_TYPE_Q8_0,
+                make_q8_0(LFF, LE, 8),
+            ),
+            (
+                "output_norm.weight",
+                vec![LE],
+                GGML_TYPE_F32,
+                f32_bytes(&vec![1.0; LE]),
+            ),
         ];
 
         let mut buf = Vec::new();
@@ -1636,21 +1842,30 @@ mod tests {
         let (model, vocab, merges) = Model::load_gguf_bytes(&buf).expect("load native llama q8_0");
         assert!(matches!(model.wte, EmbeddingTable::Q8_0(_)));
         assert!(matches!(model.wte_t_w, WeightMatrix::Q8_0(_)));
-        assert!(matches!(model.weight_layers[0].attn_w, WeightMatrix::Q8_0(_)));
-        assert!(matches!(model.weight_layers[0].proj_w, WeightMatrix::Q8_0(_)));
+        assert!(matches!(
+            model.weight_layers[0].attn_w,
+            WeightMatrix::Q8_0(_)
+        ));
+        assert!(matches!(
+            model.weight_layers[0].proj_w,
+            WeightMatrix::Q8_0(_)
+        ));
         assert!(matches!(model.weight_layers[0].fc_w, WeightMatrix::Q8_0(_)));
-        assert!(matches!(model.weight_layers[0].fc2_w, WeightMatrix::Q8_0(_)));
+        assert!(matches!(
+            model.weight_layers[0].fc2_w,
+            WeightMatrix::Q8_0(_)
+        ));
 
         let mut cache = model.new_cache();
         let logits = model.forward(&[0, 1, 2], &mut cache, false);
         assert_eq!(logits.len(), LV);
         assert!(logits.iter().all(|x| x.is_finite()));
 
-        let swz_path = std::env::temp_dir().join(format!(
-            "sweet-zenz-llama-q8-v2-{}.swz",
-            std::process::id()
-        ));
-        model.pack(&vocab, &merges, &swz_path).expect("pack llama q8_0");
+        let swz_path =
+            std::env::temp_dir().join(format!("sweet-zenz-llama-q8-v2-{}.swz", std::process::id()));
+        model
+            .pack(&vocab, &merges, &swz_path)
+            .expect("pack llama q8_0");
         let (packed, _, _) = Model::load_packed(&swz_path, None).expect("load llama q8_0 swz");
         let _ = std::fs::remove_file(&swz_path);
         let mut pcache = packed.new_cache();
@@ -1675,15 +1890,27 @@ mod tests {
             ("position_embd.weight", vec![QE, QP], f32_vals(QP * QE, 2)),
             ("blk.0.attn_norm.weight", vec![QE], vec![1.0; QE]),
             ("blk.0.attn_norm.bias", vec![QE], vec![0.0; QE]),
-            ("blk.0.attn_qkv.weight", vec![QE, 3 * QE], f32_vals(3 * QE * QE, 3)),
+            (
+                "blk.0.attn_qkv.weight",
+                vec![QE, 3 * QE],
+                f32_vals(3 * QE * QE, 3),
+            ),
             ("blk.0.attn_qkv.bias", vec![3 * QE], vec![0.0; 3 * QE]),
-            ("blk.0.attn_output.weight", vec![QE, QE], f32_vals(QE * QE, 4)),
+            (
+                "blk.0.attn_output.weight",
+                vec![QE, QE],
+                f32_vals(QE * QE, 4),
+            ),
             ("blk.0.attn_output.bias", vec![QE], vec![0.0; QE]),
             ("blk.0.ffn_norm.weight", vec![QE], vec![1.0; QE]),
             ("blk.0.ffn_norm.bias", vec![QE], vec![0.0; QE]),
             ("blk.0.ffn_up.weight", vec![QE, QFF], f32_vals(QE * QFF, 5)),
             ("blk.0.ffn_up.bias", vec![QFF], vec![0.0; QFF]),
-            ("blk.0.ffn_down.weight", vec![QFF, QE], f32_vals(QFF * QE, 6)),
+            (
+                "blk.0.ffn_down.weight",
+                vec![QFF, QE],
+                f32_vals(QFF * QE, 6),
+            ),
             ("blk.0.ffn_down.bias", vec![QE], vec![0.0; QE]),
             ("output_norm.weight", vec![QE], vec![1.0; QE]),
             ("output_norm.bias", vec![QE], vec![0.0; QE]),
@@ -1756,11 +1983,17 @@ mod tests {
         let _ = std::fs::remove_file(&swz_path);
         assert!(matches!(packed.wte, EmbeddingTable::Q8_0(_)));
         assert!(matches!(packed.wte_t_w, WeightMatrix::Q8_0(_)));
-        assert!(matches!(packed.weight_layers[0].attn_w, WeightMatrix::Q8_0(_)));
+        assert!(matches!(
+            packed.weight_layers[0].attn_w,
+            WeightMatrix::Q8_0(_)
+        ));
         let mut pcache = packed.new_cache();
         let q_logits = packed.forward(&[0, 1, 2], &mut pcache, false);
         for (a, b) in ref_logits.iter().zip(&q_logits) {
-            assert!((a - b).abs() < 0.05, "pack_q8_0 logits mismatch: {a} vs {b}");
+            assert!(
+                (a - b).abs() < 0.05,
+                "pack_q8_0 logits mismatch: {a} vs {b}"
+            );
         }
     }
 
@@ -1845,7 +2078,8 @@ mod tests {
 
     #[test]
     fn loads_minimal_llama_gqa_gguf_and_packs_to_swz() {
-        let (e, nh, nkv, n_ff, l, p, v) = (8usize, 4usize, 2usize, 12usize, 1usize, 16usize, 4usize);
+        let (e, nh, nkv, n_ff, l, p, v) =
+            (8usize, 4usize, 2usize, 12usize, 1usize, 16usize, 4usize);
         let kv_dim = nkv * (e / nh);
         let specs: Vec<(&str, Vec<usize>, Vec<f32>)> = vec![
             (
@@ -1855,8 +2089,16 @@ mod tests {
             ),
             ("blk.0.attn_norm.weight", vec![e], vec![1.0; e]),
             ("blk.0.attn_q.weight", vec![e, e], vec![0.05; e * e]),
-            ("blk.0.attn_k.weight", vec![e, kv_dim], vec![0.04; e * kv_dim]),
-            ("blk.0.attn_v.weight", vec![e, kv_dim], vec![0.03; e * kv_dim]),
+            (
+                "blk.0.attn_k.weight",
+                vec![e, kv_dim],
+                vec![0.04; e * kv_dim],
+            ),
+            (
+                "blk.0.attn_v.weight",
+                vec![e, kv_dim],
+                vec![0.03; e * kv_dim],
+            ),
             ("blk.0.attn_output.weight", vec![e, e], vec![0.02; e * e]),
             ("blk.0.ffn_norm.weight", vec![e], vec![1.0; e]),
             ("blk.0.ffn_gate.weight", vec![e, n_ff], vec![0.03; e * n_ff]),
@@ -1878,7 +2120,11 @@ mod tests {
         push_kv_u32(&mut buf, "llama.context_length", p as u32);
         push_kv_u32(&mut buf, "tokenizer.ggml.bos_token_id", 0);
         push_kv_u32(&mut buf, "tokenizer.ggml.eos_token_id", 3);
-        push_kv_str_arr(&mut buf, "tokenizer.ggml.tokens", &["<bos>", "a", "b", "<eos>"]);
+        push_kv_str_arr(
+            &mut buf,
+            "tokenizer.ggml.tokens",
+            &["<bos>", "a", "b", "<eos>"],
+        );
         push_kv_str_arr(&mut buf, "tokenizer.ggml.merges", &["a b"]);
 
         let mut data_section = Vec::new();
@@ -1910,11 +2156,11 @@ mod tests {
         assert_eq!(logits_gguf.len(), v);
         assert!(logits_gguf.iter().all(|x| x.is_finite()));
 
-        let swz_path = std::env::temp_dir().join(format!(
-            "sweet-zenz-llama-test-{}.swz",
-            std::process::id()
-        ));
-        model.pack(&vocab, &merges, &swz_path).expect("pack llama swz");
+        let swz_path =
+            std::env::temp_dir().join(format!("sweet-zenz-llama-test-{}.swz", std::process::id()));
+        model
+            .pack(&vocab, &merges, &swz_path)
+            .expect("pack llama swz");
         let (packed, _, _) = Model::load_packed(&swz_path, None).expect("load llama swz");
         let _ = std::fs::remove_file(&swz_path);
         assert_eq!(packed.cfg.arch, Arch::Llama);
@@ -1924,5 +2170,43 @@ mod tests {
         let mut packed_cache = packed.new_cache();
         let logits_swz = packed.forward(&[0, 1, 2], &mut packed_cache, false);
         assert_eq!(logits_gguf, logits_swz);
+    }
+
+    #[test]
+    fn rejects_overlapping_gguf_tensors() {
+        let mut specs = base_tensors();
+        let buf = build_gguf(&specs, H as u32);
+        assert!(Model::load_gguf_bytes(&buf).is_ok());
+
+        // Craft a GGUF where every tensor reuses offset 0.
+        let (e, l) = (E, L);
+        let mut bad = Vec::new();
+        bad.extend_from_slice(GGUF_MAGIC);
+        bad.extend_from_slice(&3u32.to_le_bytes());
+        bad.extend_from_slice(&(specs.len() as u64).to_le_bytes());
+        bad.extend_from_slice(&7u64.to_le_bytes());
+        push_kv_str(&mut bad, "general.architecture", "gpt2");
+        push_kv_u32(&mut bad, "gpt2.embedding_length", e as u32);
+        push_kv_u32(&mut bad, "gpt2.attention.head_count", H as u32);
+        push_kv_u32(&mut bad, "gpt2.block_count", l as u32);
+        push_kv_u32(&mut bad, "gpt2.context_length", P as u32);
+        push_kv_str_arr(&mut bad, "tokenizer.ggml.tokens", &["a", "b", "ab", "</s>"]);
+        push_kv_str_arr(&mut bad, "tokenizer.ggml.merges", &["a b"]);
+        let mut max_bytes = 0usize;
+        for (name, dims, vals) in &mut specs {
+            max_bytes = max_bytes.max(vals.len() * 4);
+            push_str(&mut bad, name);
+            bad.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims.iter() {
+                bad.extend_from_slice(&(d as u64).to_le_bytes());
+            }
+            bad.extend_from_slice(&GGML_TYPE_F32.to_le_bytes());
+            bad.extend_from_slice(&0u64.to_le_bytes());
+        }
+        bad.resize(bad.len().div_ceil(32) * 32, 0);
+        bad.resize(bad.len() + max_bytes, 0);
+        assert!(
+            matches!(Model::load_gguf_bytes(&bad), Err(e) if e.kind() == io::ErrorKind::InvalidData)
+        );
     }
 }

@@ -1,11 +1,10 @@
-//! Reading of user files that v1.0.0-beta.8 encrypted: the learning history
-//! (`history.dat`), the user dictionary and the conversion reports.
+//! Reading and writing user files (`history.tsv`, the user dictionary,
+//! settings, and conversion reports), including encrypted files.
 //!
-//! That version protected these files with DPAPI on Windows, and on macOS
+//! [`write_protected`] encrypts user data with DPAPI on Windows, and on macOS
 //! and Linux with ChaCha20-Poly1305 under a random key in the login keychain
-//! or the Secret Service. Later versions store them as plain text again.
-//! They still decrypt such files, and [`unprotect_existing`] writes them back
-//! as plain text.
+//! or the Secret Service. Plain files use [`write`] / [`write_bytes`], and
+//! [`unprotect_existing`] converts legacy encrypted files back to plain text.
 //!
 //! An encrypted file starts with [`MAGIC`], a format byte and a scheme byte.
 //! A file that is encrypted but cannot be decrypted is an error with
@@ -167,7 +166,7 @@ pub fn write_protected(path: &Path, text: &str) -> io::Result<()> {
     write_bytes(path, &bytes)
 }
 
-fn write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
     // A file this large could not be read back, so refuse to replace the
@@ -199,7 +198,7 @@ fn write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
             Err(e) => return Err(e),
         }
     };
-    let written = file.write_all(bytes);
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
     // Close the temporary file before replacing the destination on Windows.
     drop(file);
     if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, path)) {
@@ -218,15 +217,39 @@ pub fn unprotect_existing(path: &Path) -> io::Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::InvalidData => return Ok(false),
         Err(e) => return Err(e),
     };
-    // Only read the header here: a plain file may be large, and callers run
+    // Only inspect the header first: plain files may be large, and callers run
     // this for every user file on startup.
     let mut head = [0u8; HEADER_LEN];
-    let n = file.read(&mut head)?;
+    let mut n = 0;
+    while n < HEADER_LEN {
+        match file.read(&mut head[n..]) {
+            Ok(0) => break,
+            Ok(read) => n += read,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
     if !is_encrypted_bytes(&head[..n]) {
         return Ok(false);
     }
-    drop(file);
-    let text = read(path)?;
+    if file.metadata()?.len() > MAX_USER_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the user file is larger than 8 MiB",
+        ));
+    }
+    let mut bytes = head[..n].to_vec();
+    file.take(MAX_USER_FILE_BYTES + 1 - n as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_USER_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the user file is larger than 8 MiB",
+        ));
+    }
+    let plain = decrypt(&bytes)?;
+    let text = String::from_utf8(plain)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "the file is not UTF-8"))?;
     write(path, &text)?;
     Ok(true)
 }
@@ -332,14 +355,24 @@ mod dpapi {
         }
     }
 
-    fn take(out: CRYPT_INTEGER_BLOB) -> Vec<u8> {
+    pub(super) fn take(out: CRYPT_INTEGER_BLOB) -> Vec<u8> {
         // SAFETY: DPAPI returned `cbData` bytes at `pbData`, allocated with
-        // LocalAlloc, which we free after copying them.
+        // LocalAlloc, which we zero and free after copying them.
         unsafe {
-            let bytes = if out.cbData == 0 {
+            if out.pbData.is_null() {
+                return Vec::new();
+            }
+            let len = out.cbData as usize;
+            let bytes = if len == 0 {
                 Vec::new()
             } else {
-                std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec()
+                let slice = std::slice::from_raw_parts_mut(out.pbData, len);
+                let copied = slice.to_vec();
+                for byte in slice.iter_mut() {
+                    std::ptr::write_volatile(byte, 0);
+                }
+                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+                copied
             };
             LocalFree(out.pbData.cast());
             bytes
@@ -425,6 +458,17 @@ mod key_store {
         failed_at: None,
     });
 
+    fn clear_key(slot: &mut Option<[u8; 32]>) {
+        if let Some(key) = slot.as_mut() {
+            for byte in key.iter_mut() {
+                // SAFETY: exclusive mutable reference to key bytes.
+                unsafe { std::ptr::write_volatile(byte, 0) };
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        }
+        *slot = None;
+    }
+
     pub fn enable() {
         STATE.lock().unwrap_or_else(|e| e.into_inner()).enabled = true;
     }
@@ -447,7 +491,8 @@ mod key_store {
                 state.key = Some(key);
                 state.failed_at = None;
             }
-            Ok(None) | Err(()) => state.failed_at = Some(Instant::now()),
+            Ok(None) => {}
+            Err(()) => state.failed_at = Some(Instant::now()),
         }
         state.key
     }
@@ -456,7 +501,7 @@ mod key_store {
     pub fn reload() -> Option<[u8; 32]> {
         {
             let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-            state.key = None;
+            clear_key(&mut state.key);
             state.failed_at = None;
         }
         key(false)
@@ -655,5 +700,21 @@ mod tests {
         write(&path, &exact).unwrap();
         assert_eq!(read(&path).unwrap().len(), exact.len());
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dpapi_handles_empty_payload_safely() {
+        let sealed = dpapi::protect(b"").unwrap();
+        assert!(dpapi::unprotect(&sealed).unwrap().is_empty());
+        assert!(
+            dpapi::take(
+                windows_sys::Win32::Security::Cryptography::CRYPT_INTEGER_BLOB {
+                    cbData: 0,
+                    pbData: std::ptr::null_mut(),
+                }
+            )
+            .is_empty()
+        );
     }
 }

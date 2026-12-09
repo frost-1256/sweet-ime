@@ -7,7 +7,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock, RwLock};
 
 #[derive(Default)]
@@ -34,61 +34,252 @@ type FastSet<K> = HashSet<K, BuildHasherDefault<FastHasher>>;
 
 /// (input, output) rows of the built-in table.
 const BASE: &[(&str, &str)] = &[
-    ("a", "あ"), ("i", "い"), ("u", "う"), ("e", "え"), ("o", "お"),
-    ("ka", "か"), ("ki", "き"), ("ku", "く"), ("ke", "け"), ("ko", "こ"),
-    ("sa", "さ"), ("si", "し"), ("shi", "し"), ("su", "す"), ("se", "せ"), ("so", "そ"),
-    ("ta", "た"), ("ti", "ち"), ("chi", "ち"), ("tu", "つ"), ("tsu", "つ"), ("te", "て"), ("to", "と"),
-    ("na", "な"), ("ni", "に"), ("nu", "ぬ"), ("ne", "ね"), ("no", "の"),
-    ("ha", "は"), ("hi", "ひ"), ("hu", "ふ"), ("fu", "ふ"), ("he", "へ"), ("ho", "ほ"),
-    ("ma", "ま"), ("mi", "み"), ("mu", "む"), ("me", "め"), ("mo", "も"),
-    ("ya", "や"), ("yu", "ゆ"), ("yo", "よ"), ("ye", "いぇ"), ("yi", "い"),
-    ("ra", "ら"), ("ri", "り"), ("ru", "る"), ("re", "れ"), ("ro", "ろ"),
-    ("wa", "わ"), ("wi", "うぃ"), ("wu", "う"), ("we", "うぇ"), ("wo", "を"),
-    ("ga", "が"), ("gi", "ぎ"), ("gu", "ぐ"), ("ge", "げ"), ("go", "ご"),
-    ("za", "ざ"), ("zi", "じ"), ("ji", "じ"), ("zu", "ず"), ("ze", "ぜ"), ("zo", "ぞ"),
-    ("da", "だ"), ("di", "ぢ"), ("du", "づ"), ("de", "で"), ("do", "ど"),
-    ("ba", "ば"), ("bi", "び"), ("bu", "ぶ"), ("be", "べ"), ("bo", "ぼ"),
-    ("pa", "ぱ"), ("pi", "ぴ"), ("pu", "ぷ"), ("pe", "ぺ"), ("po", "ぽ"),
-    ("va", "ゔぁ"), ("vi", "ゔぃ"), ("vu", "ゔ"), ("ve", "ゔぇ"), ("vo", "ゔぉ"),
+    ("a", "あ"),
+    ("i", "い"),
+    ("u", "う"),
+    ("e", "え"),
+    ("o", "お"),
+    ("ka", "か"),
+    ("ki", "き"),
+    ("ku", "く"),
+    ("ke", "け"),
+    ("ko", "こ"),
+    ("sa", "さ"),
+    ("si", "し"),
+    ("shi", "し"),
+    ("su", "す"),
+    ("se", "せ"),
+    ("so", "そ"),
+    ("ta", "た"),
+    ("ti", "ち"),
+    ("chi", "ち"),
+    ("tu", "つ"),
+    ("tsu", "つ"),
+    ("te", "て"),
+    ("to", "と"),
+    ("na", "な"),
+    ("ni", "に"),
+    ("nu", "ぬ"),
+    ("ne", "ね"),
+    ("no", "の"),
+    ("ha", "は"),
+    ("hi", "ひ"),
+    ("hu", "ふ"),
+    ("fu", "ふ"),
+    ("he", "へ"),
+    ("ho", "ほ"),
+    ("ma", "ま"),
+    ("mi", "み"),
+    ("mu", "む"),
+    ("me", "め"),
+    ("mo", "も"),
+    ("ya", "や"),
+    ("yu", "ゆ"),
+    ("yo", "よ"),
+    ("ye", "いぇ"),
+    ("yi", "い"),
+    ("ra", "ら"),
+    ("ri", "り"),
+    ("ru", "る"),
+    ("re", "れ"),
+    ("ro", "ろ"),
+    ("wa", "わ"),
+    ("wi", "うぃ"),
+    ("wu", "う"),
+    ("we", "うぇ"),
+    ("wo", "を"),
+    ("ga", "が"),
+    ("gi", "ぎ"),
+    ("gu", "ぐ"),
+    ("ge", "げ"),
+    ("go", "ご"),
+    ("za", "ざ"),
+    ("zi", "じ"),
+    ("ji", "じ"),
+    ("zu", "ず"),
+    ("ze", "ぜ"),
+    ("zo", "ぞ"),
+    ("da", "だ"),
+    ("di", "ぢ"),
+    ("du", "づ"),
+    ("de", "で"),
+    ("do", "ど"),
+    ("ba", "ば"),
+    ("bi", "び"),
+    ("bu", "ぶ"),
+    ("be", "べ"),
+    ("bo", "ぼ"),
+    ("pa", "ぱ"),
+    ("pi", "ぴ"),
+    ("pu", "ぷ"),
+    ("pe", "ぺ"),
+    ("po", "ぽ"),
+    ("va", "ゔぁ"),
+    ("vi", "ゔぃ"),
+    ("vu", "ゔ"),
+    ("ve", "ゔぇ"),
+    ("vo", "ゔぉ"),
     // Yoon
-    ("kya", "きゃ"), ("kyi", "きぃ"), ("kyu", "きゅ"), ("kye", "きぇ"), ("kyo", "きょ"),
-    ("gya", "ぎゃ"), ("gyi", "ぎぃ"), ("gyu", "ぎゅ"), ("gye", "ぎぇ"), ("gyo", "ぎょ"),
-    ("sya", "しゃ"), ("syi", "しぃ"), ("syu", "しゅ"), ("sye", "しぇ"), ("syo", "しょ"),
-    ("sha", "しゃ"), ("shu", "しゅ"), ("she", "しぇ"), ("sho", "しょ"),
-    ("zya", "じゃ"), ("zyi", "じぃ"), ("zyu", "じゅ"), ("zye", "じぇ"), ("zyo", "じょ"),
-    ("ja", "じゃ"), ("ju", "じゅ"), ("je", "じぇ"), ("jo", "じょ"),
-    ("jya", "じゃ"), ("jyi", "じぃ"), ("jyu", "じゅ"), ("jye", "じぇ"), ("jyo", "じょ"),
-    ("tya", "ちゃ"), ("tyi", "ちぃ"), ("tyu", "ちゅ"), ("tye", "ちぇ"), ("tyo", "ちょ"),
-    ("cha", "ちゃ"), ("chu", "ちゅ"), ("che", "ちぇ"), ("cho", "ちょ"),
-    ("cya", "ちゃ"), ("cyi", "ちぃ"), ("cyu", "ちゅ"), ("cye", "ちぇ"), ("cyo", "ちょ"),
-    ("dya", "ぢゃ"), ("dyi", "ぢぃ"), ("dyu", "ぢゅ"), ("dye", "ぢぇ"), ("dyo", "ぢょ"),
-    ("nya", "にゃ"), ("nyi", "にぃ"), ("nyu", "にゅ"), ("nye", "にぇ"), ("nyo", "にょ"),
-    ("hya", "ひゃ"), ("hyi", "ひぃ"), ("hyu", "ひゅ"), ("hye", "ひぇ"), ("hyo", "ひょ"),
-    ("bya", "びゃ"), ("byi", "びぃ"), ("byu", "びゅ"), ("bye", "びぇ"), ("byo", "びょ"),
-    ("pya", "ぴゃ"), ("pyi", "ぴぃ"), ("pyu", "ぴゅ"), ("pye", "ぴぇ"), ("pyo", "ぴょ"),
-    ("mya", "みゃ"), ("myi", "みぃ"), ("myu", "みゅ"), ("mye", "みぇ"), ("myo", "みょ"),
-    ("rya", "りゃ"), ("ryi", "りぃ"), ("ryu", "りゅ"), ("rye", "りぇ"), ("ryo", "りょ"),
-    ("fa", "ふぁ"), ("fi", "ふぃ"), ("fe", "ふぇ"), ("fo", "ふぉ"),
-    ("fya", "ふゃ"), ("fyu", "ふゅ"), ("fyo", "ふょ"),
-    ("tsa", "つぁ"), ("tsi", "つぃ"), ("tse", "つぇ"), ("tso", "つぉ"),
-    ("thi", "てぃ"), ("thu", "てゅ"), ("dhi", "でぃ"), ("dhu", "でゅ"),
-    ("twu", "とぅ"), ("dwu", "どぅ"), ("whi", "うぃ"), ("whe", "うぇ"), ("who", "うぉ"),
-    ("wyi", "ゐ"), ("wye", "ゑ"),
-    ("qa", "くぁ"), ("qi", "くぃ"), ("qu", "くぅ"), ("qe", "くぇ"), ("qo", "くぉ"), ("kwa", "くぁ"),
+    ("kya", "きゃ"),
+    ("kyi", "きぃ"),
+    ("kyu", "きゅ"),
+    ("kye", "きぇ"),
+    ("kyo", "きょ"),
+    ("gya", "ぎゃ"),
+    ("gyi", "ぎぃ"),
+    ("gyu", "ぎゅ"),
+    ("gye", "ぎぇ"),
+    ("gyo", "ぎょ"),
+    ("sya", "しゃ"),
+    ("syi", "しぃ"),
+    ("syu", "しゅ"),
+    ("sye", "しぇ"),
+    ("syo", "しょ"),
+    ("sha", "しゃ"),
+    ("shu", "しゅ"),
+    ("she", "しぇ"),
+    ("sho", "しょ"),
+    ("zya", "じゃ"),
+    ("zyi", "じぃ"),
+    ("zyu", "じゅ"),
+    ("zye", "じぇ"),
+    ("zyo", "じょ"),
+    ("ja", "じゃ"),
+    ("ju", "じゅ"),
+    ("je", "じぇ"),
+    ("jo", "じょ"),
+    ("jya", "じゃ"),
+    ("jyi", "じぃ"),
+    ("jyu", "じゅ"),
+    ("jye", "じぇ"),
+    ("jyo", "じょ"),
+    ("tya", "ちゃ"),
+    ("tyi", "ちぃ"),
+    ("tyu", "ちゅ"),
+    ("tye", "ちぇ"),
+    ("tyo", "ちょ"),
+    ("cha", "ちゃ"),
+    ("chu", "ちゅ"),
+    ("che", "ちぇ"),
+    ("cho", "ちょ"),
+    ("cya", "ちゃ"),
+    ("cyi", "ちぃ"),
+    ("cyu", "ちゅ"),
+    ("cye", "ちぇ"),
+    ("cyo", "ちょ"),
+    ("dya", "ぢゃ"),
+    ("dyi", "ぢぃ"),
+    ("dyu", "ぢゅ"),
+    ("dye", "ぢぇ"),
+    ("dyo", "ぢょ"),
+    ("nya", "にゃ"),
+    ("nyi", "にぃ"),
+    ("nyu", "にゅ"),
+    ("nye", "にぇ"),
+    ("nyo", "にょ"),
+    ("hya", "ひゃ"),
+    ("hyi", "ひぃ"),
+    ("hyu", "ひゅ"),
+    ("hye", "ひぇ"),
+    ("hyo", "ひょ"),
+    ("bya", "びゃ"),
+    ("byi", "びぃ"),
+    ("byu", "びゅ"),
+    ("bye", "びぇ"),
+    ("byo", "びょ"),
+    ("pya", "ぴゃ"),
+    ("pyi", "ぴぃ"),
+    ("pyu", "ぴゅ"),
+    ("pye", "ぴぇ"),
+    ("pyo", "ぴょ"),
+    ("mya", "みゃ"),
+    ("myi", "みぃ"),
+    ("myu", "みゅ"),
+    ("mye", "みぇ"),
+    ("myo", "みょ"),
+    ("rya", "りゃ"),
+    ("ryi", "りぃ"),
+    ("ryu", "りゅ"),
+    ("rye", "りぇ"),
+    ("ryo", "りょ"),
+    ("fa", "ふぁ"),
+    ("fi", "ふぃ"),
+    ("fe", "ふぇ"),
+    ("fo", "ふぉ"),
+    ("fya", "ふゃ"),
+    ("fyu", "ふゅ"),
+    ("fyo", "ふょ"),
+    ("tsa", "つぁ"),
+    ("tsi", "つぃ"),
+    ("tse", "つぇ"),
+    ("tso", "つぉ"),
+    ("thi", "てぃ"),
+    ("thu", "てゅ"),
+    ("dhi", "でぃ"),
+    ("dhu", "でゅ"),
+    ("twu", "とぅ"),
+    ("dwu", "どぅ"),
+    ("whi", "うぃ"),
+    ("whe", "うぇ"),
+    ("who", "うぉ"),
+    ("wyi", "ゐ"),
+    ("wye", "ゑ"),
+    ("qa", "くぁ"),
+    ("qi", "くぃ"),
+    ("qu", "くぅ"),
+    ("qe", "くぇ"),
+    ("qo", "くぉ"),
+    ("kwa", "くぁ"),
     ("gwa", "ぐぁ"),
     // Small kana
-    ("xa", "ぁ"), ("xi", "ぃ"), ("xu", "ぅ"), ("xe", "ぇ"), ("xo", "ぉ"),
-    ("la", "ぁ"), ("li", "ぃ"), ("lu", "ぅ"), ("le", "ぇ"), ("lo", "ぉ"),
-    ("xya", "ゃ"), ("xyu", "ゅ"), ("xyo", "ょ"), ("lya", "ゃ"), ("lyu", "ゅ"), ("lyo", "ょ"),
-    ("xtu", "っ"), ("xtsu", "っ"), ("ltu", "っ"), ("ltsu", "っ"),
-    ("xwa", "ゎ"), ("lwa", "ゎ"), ("xka", "ゕ"), ("xke", "ゖ"),
+    ("xa", "ぁ"),
+    ("xi", "ぃ"),
+    ("xu", "ぅ"),
+    ("xe", "ぇ"),
+    ("xo", "ぉ"),
+    ("la", "ぁ"),
+    ("li", "ぃ"),
+    ("lu", "ぅ"),
+    ("le", "ぇ"),
+    ("lo", "ぉ"),
+    ("xya", "ゃ"),
+    ("xyu", "ゅ"),
+    ("xyo", "ょ"),
+    ("lya", "ゃ"),
+    ("lyu", "ゅ"),
+    ("lyo", "ょ"),
+    ("xtu", "っ"),
+    ("xtsu", "っ"),
+    ("ltu", "っ"),
+    ("ltsu", "っ"),
+    ("xwa", "ゎ"),
+    ("lwa", "ゎ"),
+    ("xka", "ゕ"),
+    ("xke", "ゖ"),
     // N
-    ("nn", "ん"), ("n'", "ん"), ("xn", "ん"),
+    ("nn", "ん"),
+    ("n'", "ん"),
+    ("xn", "ん"),
     // Symbols
-    ("-", "ー"), (",", "、"), (".", "。"), ("[", "「"), ("]", "」"),
-    ("~", "〜"), ("/", "・"), ("z/", "・"), ("z.", "…"), ("z,", "‥"),
-    ("zh", "←"), ("zj", "↓"), ("zk", "↑"), ("zl", "→"), ("z-", "〜"), ("z[", "『"), ("z]", "』"),
-    ("!", "！"), ("?", "？"),
+    ("-", "ー"),
+    (",", "、"),
+    (".", "。"),
+    ("[", "「"),
+    ("]", "」"),
+    ("~", "〜"),
+    ("/", "・"),
+    ("z/", "・"),
+    ("z.", "…"),
+    ("z,", "‥"),
+    ("zh", "←"),
+    ("zj", "↓"),
+    ("zk", "↑"),
+    ("zl", "→"),
+    ("z-", "〜"),
+    ("z[", "『"),
+    ("z]", "』"),
+    ("!", "！"),
+    ("?", "？"),
 ];
 
 /// One table row, as in Mozc's romaji table: typing `input` emits `output`
@@ -103,7 +294,11 @@ pub struct Rule {
 
 impl Rule {
     pub fn new(input: &str, output: &str, next: &str) -> Self {
-        Self { input: input.into(), output: output.into(), next: next.into() }
+        Self {
+            input: input.into(),
+            output: output.into(),
+            next: next.into(),
+        }
     }
 }
 
@@ -264,7 +459,7 @@ static CUSTOM: RwLock<Option<Arc<Table>>> = RwLock::new(None);
 /// built-in table is in use.
 #[inline]
 pub(crate) fn with_active<R>(f: impl FnOnce(&Table) -> R) -> R {
-    if !HAS_CUSTOM.load(Relaxed) {
+    if !HAS_CUSTOM.load(std::sync::atomic::Ordering::Acquire) {
         return f(builtin());
     }
     let custom = CUSTOM.read().unwrap_or_else(|e| e.into_inner()).clone();
@@ -432,7 +627,9 @@ impl Composer {
     /// separator ("5.5", "1,000"); elsewhere they stay Japanese ("5。").
     fn number_separator(&mut self) {
         let mut tail = self.kana.chars().rev();
-        let (Some(last), Some(sep), Some(before)) = (tail.next(), tail.next(), tail.next()) else { return };
+        let (Some(last), Some(sep), Some(before)) = (tail.next(), tail.next(), tail.next()) else {
+            return;
+        };
         if !is_digit(last) || !is_digit(before) {
             return;
         }
@@ -442,7 +639,8 @@ impl Composer {
             _ => return,
         };
         let at = self.kana.len() - last.len_utf8() - sep.len_utf8();
-        self.kana.replace_range(at..at + sep.len_utf8(), ascii.encode_utf8(&mut [0; 4]));
+        self.kana
+            .replace_range(at..at + sep.len_utf8(), ascii.encode_utf8(&mut [0; 4]));
     }
 
     pub fn push_str(&mut self, s: &str) {
@@ -553,11 +751,25 @@ pub(crate) fn display_romaji(reading: &str) -> String {
             table.entry(kana).or_insert(keys);
         }
         table.extend([
-            ("し", "shi"), ("ち", "chi"), ("つ", "tsu"), ("ふ", "fu"), ("じ", "ji"),
-            ("しゃ", "sha"), ("しゅ", "shu"), ("しょ", "sho"), ("しぇ", "she"),
-            ("ちゃ", "cha"), ("ちゅ", "chu"), ("ちょ", "cho"), ("ちぇ", "che"),
-            ("じゃ", "ja"), ("じゅ", "ju"), ("じょ", "jo"), ("じぇ", "je"),
-            ("，", ","), ("．", "."),
+            ("し", "shi"),
+            ("ち", "chi"),
+            ("つ", "tsu"),
+            ("ふ", "fu"),
+            ("じ", "ji"),
+            ("しゃ", "sha"),
+            ("しゅ", "shu"),
+            ("しょ", "sho"),
+            ("しぇ", "she"),
+            ("ちゃ", "cha"),
+            ("ちゅ", "chu"),
+            ("ちょ", "cho"),
+            ("ちぇ", "che"),
+            ("じゃ", "ja"),
+            ("じゅ", "ju"),
+            ("じょ", "jo"),
+            ("じぇ", "je"),
+            ("，", ","),
+            ("．", "."),
         ]);
         table
     });
@@ -569,7 +781,11 @@ pub(crate) fn display_romaji(reading: &str) -> String {
         })
         .collect();
     let syllable = |text: &str| {
-        let mut ends = text.char_indices().skip(1).map(|(i, _)| i).chain([text.len()]);
+        let mut ends = text
+            .char_indices()
+            .skip(1)
+            .map(|(i, _)| i)
+            .chain([text.len()]);
         let first = ends.next()?;
         ends.next()
             .and_then(|second| table.get(&text[..second]).map(|&keys| (keys, second)))
@@ -708,11 +924,17 @@ mod tests {
         let rules = default_rules();
         assert_eq!(parse_rules(&format_rules(&rules)), rules);
         let mozc = "\u{feff}a\tあ\r\nkk\tっ\tk\r\n\r\nno tab\n";
-        assert_eq!(parse_rules(mozc), vec![Rule::new("a", "あ", ""), Rule::new("kk", "っ", "k")]);
+        assert_eq!(
+            parse_rules(mozc),
+            vec![Rule::new("a", "あ", ""), Rule::new("kk", "っ", "k")]
+        );
         let long = "k".repeat(MAX_KEY_CHARS + 1);
         let long_out = "あ".repeat(MAX_OUTPUT_CHARS + 1);
         let text = format!("{long}\tか\nka\tか\t{long}\nka\t{long_out}\na\0\tあ\n\tえ\nko\tこ\n");
-        assert_eq!(parse_rules_counted(&text), (vec![Rule::new("ko", "こ", "")], 5));
+        assert_eq!(
+            parse_rules_counted(&text),
+            (vec![Rule::new("ko", "こ", "")], 5)
+        );
     }
 
     #[test]

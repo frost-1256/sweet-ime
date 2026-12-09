@@ -81,7 +81,8 @@ pub fn words(dir: &Path, features: &[String], entries: &[SourceEntry]) -> Result
                 .iter()
                 .position(|f| f == mozc)
                 .with_context(|| format!("no POS id for {mozc}"))?;
-            Ok((sudachi, id as u16))
+            let id = u16::try_from(id).with_context(|| format!("POS id overflow for {mozc}"))?;
+            Ok((sudachi, id))
         })
         .collect::<Result<_>>()?;
     let mut seen = HashSet::new();
@@ -119,7 +120,11 @@ pub fn words(dir: &Path, features: &[String], entries: &[SourceEntry]) -> Result
             {
                 continue;
             }
-            let cost = if pos == "名詞,固有名詞,人名,一般" { cost - FULL_NAME_BONUS } else { cost };
+            let cost = if pos == "名詞,固有名詞,人名,一般" {
+                cost - FULL_NAME_BONUS
+            } else {
+                cost
+            };
             out.push(SourceEntry {
                 reading,
                 lid: id,
