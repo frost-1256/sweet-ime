@@ -11,6 +11,7 @@ set -euo pipefail
 #     --gpg-key-file FILE \
 #     [--gpg-passphrase-file FILE] \
 #     [--expected-fingerprint FPR] \
+#     [--rpm-container IMAGE] \
 #     [--deb FILE]... \
 #     [--rpm FILE]...
 
@@ -19,6 +20,7 @@ BASE_URL=""
 GPG_KEY_FILE=""
 GPG_PASSPHRASE_FILE=""
 EXPECTED_FPR=""
+RPM_CONTAINER=""
 DEBS=()
 RPMS=()
 
@@ -42,6 +44,10 @@ while [ $# -gt 0 ]; do
             ;;
         --expected-fingerprint)
             EXPECTED_FPR="$2"
+            shift 2
+            ;;
+        --rpm-container)
+            RPM_CONTAINER="$2"
             shift 2
             ;;
         --deb)
@@ -236,18 +242,6 @@ if [ "${#RPMS[@]}" -gt 0 ]; then
     mkdir -p "$RPM_DIR"
     declare -A RPM_ARCH_SET=()
 
-    # rpmsign invokes execve(argv[0], argv + 1, ...), so the binary path must be
-    # followed by argv[0] ("gpg") before any gpg options.
-    RPM_GPG_SIGN_CMD="/usr/bin/gpg gpg --homedir %{_gpg_path} --batch --yes --no-verbose --no-armor --pinentry-mode loopback --digest-algo ${RPM_DIGEST}"
-    if [ -n "${PASS_COPY:-}" ]; then
-        RPM_GPG_SIGN_CMD+=" --passphrase-file ${PASS_COPY}"
-    fi
-    RPM_GPG_SIGN_CMD+=' -u "%{_gpg_name}" -sbo %{__signature_filename} %{__plaintext_filename}'
-
-    TMP_RPMDB="$WORK_DIR/rpmdb"
-    mkdir -p "$TMP_RPMDB"
-    rpm --dbpath "$TMP_RPMDB" --import "$OUT_DIR/sweet-ime.asc"
-
     for rpm_file in "${RPMS[@]}"; do
         if [ ! -f "$rpm_file" ]; then
             echo "ERROR: .rpm not found: $rpm_file" >&2
@@ -264,24 +258,6 @@ if [ "${#RPMS[@]}" -gt 0 ]; then
         mkdir -p "$arch_dir"
         dst_rpm="$arch_dir/${name}-${ver}-${rel}.${arch}.rpm"
         cp -f "$rpm_file" "$dst_rpm"
-
-        rpmsign \
-            --define "_gpg_path $GNUPGHOME" \
-            --define "_gpg_name $KEY_FPR" \
-            --define "_gpg_digest_algo $RPM_DIGEST" \
-            --define "__gpg_sign_cmd $RPM_GPG_SIGN_CMD" \
-            --addsign "$dst_rpm"
-
-        sig_out="$(rpm --dbpath "$TMP_RPMDB" --checksig "$dst_rpm")"
-        echo "$sig_out"
-        case "$sig_out" in
-            *"digests signatures OK"*) ;;
-            *)
-                echo "ERROR: RPM signature verification failed for $dst_rpm" >&2
-                exit 1
-                ;;
-        esac
-
         RPM_ARCH_SET["$arch"]=1
         if [ -z "$PUBLISHED_VERSION" ]; then
             PUBLISHED_VERSION="$ver"
@@ -289,9 +265,113 @@ if [ "${#RPMS[@]}" -gt 0 ]; then
     done
 
     mapfile -t RPM_ARCHES < <(printf '%s\n' "${!RPM_ARCH_SET[@]}" | sort)
+
+    if [ -n "$RPM_CONTAINER" ]; then
+        # Sign and verify RPMs inside a modern RPM/rpm-sequoia container (e.g. fedora:41),
+        # since Ubuntu 24.04's rpm 4.18 cannot import NIST P-384 OpenPGP keys.
+        SIGN_INPUTS="$WORK_DIR/rpm-sign-inputs"
+        mkdir -p "$SIGN_INPUTS"
+        chmod 700 "$SIGN_INPUTS"
+        cp -f "$GPG_KEY_FILE" "$SIGN_INPUTS/key.sec"
+        chmod 600 "$SIGN_INPUTS/key.sec"
+        cp -f "$OUT_DIR/sweet-ime.asc" "$SIGN_INPUTS/key.asc"
+        chmod 644 "$SIGN_INPUTS/key.asc"
+        HAS_PASS=0
+        if [ -n "${PASS_COPY:-}" ]; then
+            cp -f "$PASS_COPY" "$SIGN_INPUTS/pass"
+            chmod 600 "$SIGN_INPUTS/pass"
+            HAS_PASS=1
+        fi
+        RPM_DIR_ABS="$(cd "$RPM_DIR" && pwd)"
+        docker run --rm \
+            -v "$RPM_DIR_ABS:/rpm:rw" \
+            -v "$SIGN_INPUTS:/inputs:ro" \
+            -e KEY_FPR="$KEY_FPR" \
+            -e RPM_DIGEST="$RPM_DIGEST" \
+            -e HAS_PASS="$HAS_PASS" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            "$RPM_CONTAINER" bash -euo pipefail -c '
+                dnf install -y --setopt=install_weak_deps=False rpm-sign gnupg2 createrepo_c
+                work=$(mktemp -d)
+                trap "rm -rf \"$work\"" EXIT
+                export GNUPGHOME="$work/gnupg"
+                mkdir -p "$GNUPGHOME"
+                chmod 700 "$GNUPGHOME"
+                gpg_opts=(--batch --yes --pinentry-mode loopback)
+                rpm_gpg_cmd="/usr/bin/gpg gpg --homedir %{_gpg_path} --batch --yes --no-verbose --no-armor --pinentry-mode loopback --digest-algo ${RPM_DIGEST}"
+                if [ "$HAS_PASS" = "1" ]; then
+                    gpg_opts+=(--passphrase-file /inputs/pass)
+                    rpm_gpg_cmd+=" --passphrase-file /inputs/pass"
+                fi
+                rpm_gpg_cmd+=" -u \"%{_gpg_name}\" -sbo %{__signature_filename} %{__plaintext_filename}"
+                gpg "${gpg_opts[@]}" --import /inputs/key.sec
+                rpmdb="$work/rpmdb"
+                mkdir -p "$rpmdb"
+                rpm --dbpath "$rpmdb" --import /inputs/key.asc
+                shopt -s nullglob
+                for arch_dir in /rpm/*/; do
+                    [ -d "$arch_dir" ] || continue
+                    for dst_rpm in "$arch_dir"*.rpm; do
+                        rpmsign \
+                            --define "_gpg_path $GNUPGHOME" \
+                            --define "_gpg_name $KEY_FPR" \
+                            --define "_gpg_digest_algo $RPM_DIGEST" \
+                            --define "__gpg_sign_cmd $rpm_gpg_cmd" \
+                            --addsign "$dst_rpm"
+                        sig_out="$(rpm --dbpath "$rpmdb" --checksig "$dst_rpm")"
+                        echo "$sig_out"
+                        case "$sig_out" in
+                            *"digests signatures OK"*) ;;
+                            *)
+                                echo "ERROR: RPM signature verification failed for $dst_rpm" >&2
+                                exit 1
+                                ;;
+                        esac
+                    done
+                    createrepo_c "$arch_dir"
+                done
+                chown -R "$HOST_UID:$HOST_GID" /rpm
+            '
+    else
+        # rpmsign invokes execve(argv[0], argv + 1, ...), so the binary path must be
+        # followed by argv[0] ("gpg") before any gpg options.
+        RPM_GPG_SIGN_CMD="/usr/bin/gpg gpg --homedir %{_gpg_path} --batch --yes --no-verbose --no-armor --pinentry-mode loopback --digest-algo ${RPM_DIGEST}"
+        if [ -n "${PASS_COPY:-}" ]; then
+            RPM_GPG_SIGN_CMD+=" --passphrase-file ${PASS_COPY}"
+        fi
+        RPM_GPG_SIGN_CMD+=' -u "%{_gpg_name}" -sbo %{__signature_filename} %{__plaintext_filename}'
+
+        TMP_RPMDB="$WORK_DIR/rpmdb"
+        mkdir -p "$TMP_RPMDB"
+        rpm --dbpath "$TMP_RPMDB" --import "$OUT_DIR/sweet-ime.asc"
+
+        for arch in "${RPM_ARCHES[@]}"; do
+            arch_dir="$RPM_DIR/$arch"
+            for dst_rpm in "$arch_dir"/*.rpm; do
+                rpmsign \
+                    --define "_gpg_path $GNUPGHOME" \
+                    --define "_gpg_name $KEY_FPR" \
+                    --define "_gpg_digest_algo $RPM_DIGEST" \
+                    --define "__gpg_sign_cmd $RPM_GPG_SIGN_CMD" \
+                    --addsign "$dst_rpm"
+
+                sig_out="$(rpm --dbpath "$TMP_RPMDB" --checksig "$dst_rpm")"
+                echo "$sig_out"
+                case "$sig_out" in
+                    *"digests signatures OK"*) ;;
+                    *)
+                        echo "ERROR: RPM signature verification failed for $dst_rpm" >&2
+                        exit 1
+                        ;;
+                esac
+            done
+            createrepo_c "$arch_dir"
+        done
+    fi
+
     for arch in "${RPM_ARCHES[@]}"; do
         arch_dir="$RPM_DIR/$arch"
-        createrepo_c "$arch_dir"
         gpg "${GPG_COMMON[@]}" --local-user "$KEY_FPR" --digest-algo "$GPG_DIGEST" \
             --detach-sign --armor \
             --output "$arch_dir/repodata/repomd.xml.asc" \

@@ -686,6 +686,7 @@ jobs:
             --out "$site_dir" \
             --base-url "$base_url" \
             --gpg-key-file "$gpg_key" \
+            --rpm-container fedora:41 \
             --deb "out/SweetIME-Linux-${{ matrix.arch }}.deb" \
             --rpm "out/SweetIME-Linux-${{ matrix.arch }}.rpm"
 
@@ -1130,6 +1131,7 @@ jobs:
             --out site
             --base-url "$PAGES_BASE_URL"
             --gpg-key-file "$key_dir/gpg.key"
+            --rpm-container fedora:41
             --deb out/SweetIME-Linux-x86_64.deb
             --deb out/SweetIME-Linux-aarch64.deb
             --rpm out/SweetIME-Linux-x86_64.rpm
