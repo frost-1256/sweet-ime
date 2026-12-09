@@ -1,4 +1,4 @@
-//! The WAI version of the v2.0.0 core: a medium-IL broker owns the named
+//! The AppContainer-backed v2.0.0 core broker: a medium-IL broker owns the named
 //! pipe and forwards framed requests to an AppContainer `sweet-core-server
 //! --stdio`. The broker never parses dictionaries or models.
 //!
@@ -109,16 +109,16 @@ mod win {
                         Ok(response) => response,
                         Err(error) if core_deadline.expired() => {
                             replace_core = true;
-                            Response::Error(format!("WAI core timed out: {error}"))
+                            Response::Error(format!("AppContainer core timed out: {error}"))
                         }
-                        Err(error) => Response::Error(format!("WAI core: {error}")),
+                        Err(error) => Response::Error(format!("AppContainer core: {error}")),
                     };
                     drop(core_deadline);
                     let write_deadline = deadline_handle(connection.raw_handle(), CALL_TIMEOUT);
                     let _ = connection.respond(&response);
                     drop(write_deadline);
                     if replace_core {
-                        crate::log("WAI core timed out; restarting it");
+                        crate::log("AppContainer core timed out; restarting it");
                         let replacement = spawn_core()?;
                         *worker_sink.lock().unwrap_or_else(|e| e.into_inner()) =
                             Some(Arc::clone(&replacement.stdin));
@@ -175,7 +175,7 @@ mod win {
                 ReaderSlot::try_acquire(&desktop_readers, MAX_DESKTOP_READERS)
             };
             let Some(slot) = slot else {
-                crate::log("WAI client: dropped connection because reader slots are full");
+                crate::log("broker client: dropped connection because reader slots are full");
                 continue;
             };
 
@@ -191,7 +191,7 @@ mod win {
                     let request = match connection.receive() {
                         Ok(request) => request,
                         Err(error) => {
-                            crate::log(&format!("WAI client read: {error}"));
+                            crate::log(&format!("broker client read: {error}"));
                             return;
                         }
                     };
@@ -203,7 +203,7 @@ mod win {
                             "this request is not permitted for an AppContainer client".into(),
                         ));
                         drop(write_deadline);
-                        crate::log("WAI client: rejected a sensitive request from an AppContainer");
+                        crate::log("broker client: rejected a sensitive request from an AppContainer");
                         return;
                     }
 
@@ -237,8 +237,8 @@ mod win {
                         tx_clone.try_send((connection, request))
                     {
                         let write_deadline = deadline_handle(connection.raw_handle(), CALL_TIMEOUT);
-                        let _ =
-                            connection.respond(&Response::Error("WAI broker queue is full".into()));
+                        let _ = connection
+                            .respond(&Response::Error("core broker queue is full".into()));
                         drop(write_deadline);
                     }
                 });

@@ -3,7 +3,7 @@
 //! All three desktop sandbox backends live here behind a shared [`SandboxPaths`]
 //! policy and [`SandboxStatus`] reporter:
 //!
-//! - **Windows (Win32 App Isolation / AppContainer)**: [`windows_app_container`]
+//! - **Windows (AppContainer + Win32 process mitigations)**: [`windows_app_container`]
 //!   creates or derives the `SweetIME.Core` AppContainer profile, applies
 //!   least-privilege read-only / read-write ACLs from [`SandboxPaths`], spawns
 //!   `sweet-core-server.exe --stdio` inside the AppContainer with Win32
@@ -157,7 +157,7 @@ pub fn is_process_app_container(pid: u32) -> Option<bool> {
     windows_app_container::is_process_app_container(pid)
 }
 
-/// Win32 App Isolation (AppContainer) launcher and token helpers.
+/// Standalone Win32 AppContainer launcher and token helpers (not MSIX `appSilo`).
 #[cfg(windows)]
 pub mod windows_app_container {
     use std::ffi::{OsStr, c_void};

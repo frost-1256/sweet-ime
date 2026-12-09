@@ -1,9 +1,10 @@
 # Sweet IME v2.0.0 prototype: follow-up priorities
 
 This memo tracks follow-up items and accepted trade-offs for the
-out-of-process sandboxed core (default WAI AppContainer build on Windows via
-`scripts/build.ps1`, and private `--stdio` `socketpair` on Linux and macOS).
-It complements `docs/V2-PROTOTYPE.md`.
+out-of-process sandboxed core (default standalone AppContainer build on Windows
+via `scripts/build.ps1` — historically labeled `wai` in `core-mode.txt` — and
+private `--stdio` `socketpair` on Linux and macOS). It complements
+`docs/V2-PROTOTYPE.md`.
 
 P0 items are release blockers for a WAI build that is distributed beyond the
 test VM. P1 items are quality work. P2 items are roadmap work and are out of

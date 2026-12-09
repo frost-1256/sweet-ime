@@ -3,17 +3,20 @@
 This document describes the out-of-process sandboxed conversion core across
 Windows, Linux, and macOS.
 
-On Windows, `scripts\build.ps1` defaults to the **WAI (AppContainer)** build
-(`out\SweetIME-Setup.exe`, `core-mode.txt = wai`). Pass `-NoWai` to build the
-WAI-free medium-IL installer (`out\SweetIME-Setup-NoWai.exe`,
-`core-mode.txt = remote`). On Linux (fcitx5 / IBus) and macOS (IMK), the
-frontends default to spawning a private sandboxed `sweet-core-server --stdio`
-child over an unnamed `AF_UNIX` `socketpair`.
+On Windows, `scripts\build.ps1` defaults to the **hardened AppContainer** build
+(`out\SweetIME-Setup.exe`; `core-mode.txt = wai` is retained as the legacy mode
+token for compatibility). This uses a standalone Win32 AppContainer with
+zero capabilities and Win32 process mitigation policies, not MSIX Win32 App
+Isolation (`appSilo`). Pass `-NoWai` to build the non-AppContainer medium-IL
+installer (`out\SweetIME-Setup-NoWai.exe`, `core-mode.txt = remote`). On Linux
+(fcitx5 / IBus) and macOS (IMK), the frontends default to spawning a private
+sandboxed `sweet-core-server --stdio` child over an unnamed `AF_UNIX`
+`socketpair`.
 
 | Build | Core | Command |
 |---|---|---|
-| WAI (default) | medium-IL `sweet-core-broker.exe` + AppContainer `sweet-core-server.exe --stdio` | `scripts\build.ps1` → `out\SweetIME-Setup.exe` |
-| WAI-free | medium-IL `sweet-core-server.exe` | `scripts\build.ps1 -NoWai` → `out\SweetIME-Setup-NoWai.exe` |
+| AppContainer (default) | medium-IL `sweet-core-broker.exe` + AppContainer `sweet-core-server.exe --stdio` | `scripts\build.ps1` → `out\SweetIME-Setup.exe` |
+| Medium-IL (`-NoWai`) | medium-IL `sweet-core-server.exe` | `scripts\build.ps1 -NoWai` → `out\SweetIME-Setup-NoWai.exe` |
 
 Both installers ship both server binaries; `core-mode.txt` (or
 `SWEET_IME_CORE=remote|wai`) selects the mode. The installer registers the
@@ -27,7 +30,7 @@ uninstall.
 |---|---|
 | `crates/core-ipc` | Per-user local transport, request/response protocol, DACLs / `SO_PEERCRED` + image checks, timeouts, and unified OS sandboxing (`sandbox.rs`: Windows AppContainer, Linux Landlock+seccomp, macOS Seatbelt) |
 | `crates/core-server` | `sweet-core-server`: owns the dictionary, user data and zenz; AppContainer (`--stdio`) on Windows, Landlock + seccomp-BPF on Linux, Seatbelt on macOS |
-| `crates/core-broker` | Windows WAI version: medium-IL broker that owns the pipe and forwards framed requests to the AppContainer core |
+| `crates/core-broker` | Windows AppContainer broker: medium-IL broker that owns the pipe and forwards framed requests to the AppContainer core |
 | `crates/core-client` | `RemoteConverter`, used by Windows TSF, Linux fcitx5/IBus, and macOS InputMethodKit |
 | `crates/engine` | `ConverterApi` trait, history encryption, trusted-input sidecars |
 
@@ -78,8 +81,8 @@ handshakes, and the child exits immediately on EOF if the frontend exits.
 Before loading the dictionary, neural model, or user files, `sweet-core-server`
 warms any cached user-data key from Secret Service / Login Keychain and locks
 itself down via the shared `crates/core-ipc/src/sandbox.rs` module (which also
-owns Windows Win32 App Isolation / AppContainer launching, process mitigation
-policies, and token checks):
+owns Windows AppContainer launching, process mitigation policies, and token
+checks):
 
 - **Linux (`x86_64` / `aarch64`)**:
   - `RLIMIT_CORE = 0`, `PR_SET_DUMPABLE(0)` (blocks core dumps and same-user
@@ -307,19 +310,22 @@ same-user attacker.
 The existing system dictionary in Program Files keeps its current handling; the
 sidecar requirement is for user-writable external inputs.
 
-## Win32 App Isolation notes
+## Why standalone AppContainer (not MSIX Win32 App Isolation / `appSilo`)
 
-- Full `appSilo` packaging of Sweet IME is not applicable: the TSF IME is an
-  in-proc COM DLL loaded into other apps. WAI isolates packaged apps, not a DLL.
-- The WAI build uses the AppContainer isolation primitive that WAI is built on,
-  not an MSIX `appSilo` package. The broker remains medium-IL by design so it
-  can own the pipe that a medium-IL TSF can reach.
-- A WAI-hosted TSF connects to the broker through the AppContainer-compatible
-  pipe; the parser (core) is isolated in an AppContainer.
-- Third-party IMEs must be Authenticode-signed to run in Windows apps; the
-  existing M-1 finding is a prerequisite for testing this in a WAI host.
-- Full MSIX `appSilo` packaging for the settings/companion app is not part of
-  this prototype.
+- Full Win32 App Isolation (`appSilo` MSIX packaging) does not apply to Sweet
+  IME: the TSF IME is an in-proc COM DLL loaded into other apps, and `appSilo`
+  isolates packaged apps, not an in-proc DLL.
+- Instead, the default Windows build uses a standalone Win32 AppContainer
+  (`CreateAppContainerProfile`, zero capabilities, Win32k syscall disable, ACG,
+  child-process restriction, kill-on-close Job object) for
+  `sweet-core-server.exe --stdio`. The broker remains medium-IL by design so it
+  can own the pipe that desktop and UWP/AppContainer TSF hosts reach.
+- An AppContainer / UWP-hosted TSF connects to the broker through the
+  AppContainer-compatible pipe while the dictionary and neural parser stay
+  isolated in the `SweetIME.Core` AppContainer.
+- Third-party IMEs must be Authenticode-signed to run in packaged Windows apps;
+  the existing M-1 finding is a prerequisite for testing in packaged UWP hosts.
+- Full MSIX `appSilo` packaging for the settings/companion app is out of scope.
 
 ## Tests
 

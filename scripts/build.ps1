@@ -11,7 +11,7 @@
   dist\sweet-core-server.exe, dist\sweet-core-broker.exe, dist\core-mode.txt
 
   By default the installer is out\SweetIME-Setup.exe and core-mode.txt
-  selects the WAI broker + AppContainer core (`wai`). Pass -NoWai to build
+  selects the AppContainer core broker (legacy mode token `wai`). Pass -NoWai to build
   out\SweetIME-Setup-NoWai.exe with the medium-IL core (`remote`).
 
   The zenz neural model is NOT bundled (it is CC BY-SA 4.0); users fetch
