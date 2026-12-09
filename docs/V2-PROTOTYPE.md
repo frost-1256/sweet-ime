@@ -85,10 +85,12 @@ policies, and token checks):
   - `RLIMIT_CORE = 0`, `PR_SET_DUMPABLE(0)` (blocks core dumps and same-user
     `ptrace` attachment), and `PR_SET_NO_NEW_PRIVS`.
   - **Landlock LSM** (kernel 5.13+, ABI v1–v4): read-only access to the
-    dictionary, model, and external-dictionary directories plus CPU/mem procfs
-    files; read-write access only to Sweet IME's config (for `history.tsv`),
-    data, and cache directories; TCP bind/connect blocked on ABI v4+. Older
-    kernels log a note and still apply seccomp.
+    dictionary, model, `data_dir` (in default `--stdio` mode), and
+    external-dictionary directories plus CPU/mem procfs files; read-write
+    access only to Sweet IME's `config_dir` (for atomic `history.tsv` writes),
+    `zenz_cache_dir`, and `core-server.log` (or `data_dir` in `--serve` mode);
+    TCP bind/connect blocked on ABI v4+. Older kernels log a note and still
+    apply seccomp.
   - **seccomp-BPF** (installed across all threads with
     `SECCOMP_FILTER_FLAG_TSYNC`): validates `AUDIT_ARCH_*` and returns `EPERM`
     for `execve`/`execveat`, `fork`/`vfork`, `ptrace`, `mount`,

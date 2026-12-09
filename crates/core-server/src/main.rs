@@ -228,17 +228,26 @@ fn log(message: &str) {
         return;
     };
     let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join("core-server.log");
+    append_log_line(&dir.join("core-server.log"), message);
+}
+
+fn append_log_line(path: &std::path::Path, message: &str) {
+    // Truncate in-place with a write (non-append) handle so Windows grants
+    // `FILE_WRITE_DATA` for truncation without requiring delete permission on
+    // the read-only parent `data_dir`.
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > 512 * 1024) {
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path);
+    }
     let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&path)
+        .open(path)
     else {
         return;
     };
-    if file.metadata().is_ok_and(|m| m.len() > 512 * 1024) {
-        let _ = file.set_len(0);
-    }
     // Windows PowerShell 5.1 reads BOM-less UTF-8 as ANSI, which turns the
     // localized Windows error text into mojibake.
     if file.metadata().is_ok_and(|m| m.len() == 0) {
@@ -940,5 +949,23 @@ mod tests {
             Request::Convert { n, .. } => assert_eq!(n, MAX_CANDIDATES),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn append_log_line_truncates_oversized_log_in_place() {
+        let path = std::env::temp_dir().join(format!(
+            "sweet-core-server-log-cap-{}.log",
+            std::process::id()
+        ));
+        std::fs::write(&path, vec![b'x'; 600 * 1024]).unwrap();
+        append_log_line(&path, "after-cap");
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            content.len() < 1024,
+            "log was not truncated: {}",
+            content.len()
+        );
+        assert!(content.contains("after-cap"));
+        let _ = std::fs::remove_file(&path);
     }
 }
