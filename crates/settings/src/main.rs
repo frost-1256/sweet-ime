@@ -1143,6 +1143,7 @@ impl eframe::App for App {
                 }
                 });
             });
+            close_popups_on_scroll(ui.ctx(), scroll.id, scroll.state.clamped_offset());
             // egui slides the scroll bar in when a scroll area first finds
             // its content too tall. On a page's first frame, show the bar as
             // it ends up, and draw the frame again with it.
@@ -1567,4 +1568,64 @@ fn default_theme_file() -> String {
         .and_then(|p| p.parent().map(|dir| dir.join("theme.txt")))
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default()
+}
+
+/// Closes open popups (such as dropdown lists) when the page scroll area moves,
+/// so a popup never stays orphaned at the top edge after its anchor scrolls away.
+/// Scrolling inside a tall popup's own scroll area leaves the page's offset
+/// unchanged and keeps that popup open.
+fn close_popups_on_scroll(ctx: &egui::Context, scroll_id: egui::Id, offset: egui::Vec2) {
+    let key = scroll_id.with("sweet_last_offset");
+    let prev = ctx.data(|d| d.get_temp::<egui::Vec2>(key));
+    ctx.data_mut(|d| d.insert_temp(key, offset));
+    if let Some(prev) = prev
+        && (offset - prev).length_sq() > 0.25
+        && egui::Popup::is_any_open(ctx)
+    {
+        egui::Popup::close_all(ctx);
+        ctx.request_discard("close popup on page scroll");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_scroll_closes_open_dropdown_popup_and_idle_keeps_it_open() {
+        let ctx = egui::Context::default();
+        let scroll_id = egui::Id::unique("page_scroll_test");
+        let combo_id = egui::Id::unique("dropdown_combo_test");
+
+        let render = |open: bool, offset_y: f32| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let resp = sweet_ui::dropdown(ui, combo_id, "Sweet IME デフォルト")
+                        .show_ui(ui, |ui| {
+                            let _ = ui.selectable_label(true, "Sweet IME デフォルト");
+                            let _ = ui.selectable_label(false, "ATOK");
+                        })
+                        .response;
+                    if open {
+                        egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&resp));
+                    }
+                    close_popups_on_scroll(ui.ctx(), scroll_id, egui::vec2(0.0, offset_y));
+                });
+            });
+            out.textures_delta.clear();
+        };
+
+        // Frame 1 opens the dropdown popup; frame 2 renders it open at offset 0.
+        render(true, 0.0);
+        render(false, 0.0);
+        assert!(egui::Popup::is_any_open(&ctx));
+
+        // Same page scroll offset (e.g., scrolling inside a tall dropdown): stays open.
+        render(false, 0.0);
+        assert!(egui::Popup::is_any_open(&ctx));
+
+        // Page scrolls: popup closes immediately.
+        render(false, 24.0);
+        assert!(!egui::Popup::is_any_open(&ctx));
+    }
 }
