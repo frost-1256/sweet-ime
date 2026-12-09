@@ -32,7 +32,7 @@ pub mod width;
 
 pub use converter::{Conversion, Converter, ConverterApi, FastDecision, Reranker, Segment, Word};
 pub use dict::Dictionary;
-pub use keymap::Keymap;
+pub use keymap::{Keymap, KeymapPreset};
 pub use learning::UserHistory;
 pub use user_dict::UserDictionary;
 pub use theme::{Theme, UserTheme};

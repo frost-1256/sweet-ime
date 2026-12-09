@@ -2,17 +2,21 @@
 
 use eframe::egui::{self, Align, Layout, RichText, Vec2};
 use sweet_engine::keymap::{
-    ACTIONS, Action, Binding, Chord, KEYS, WHENS, When, action_label, is_modifier_key, key_label,
-    when_label,
+    ACTIONS, Action, Binding, Chord, KEYS, KeymapPreset, WHENS, When, action_label,
+    is_modifier_key, key_label, when_label,
 };
 use sweet_engine::{Keymap, paths};
-use sweet_ui::{card_frame, eframe, keycap, pill_chip, setting_divider};
+use sweet_ui::{
+    card_frame, card_group, eframe, keycap, metrics::S, pill_chip, setting_divider, setting_row,
+};
 
 pub struct KeysPage {
     map: Keymap,
     /// Row whose editor is open.
     editing: Option<usize>,
     filter: String,
+    /// Template waiting for confirmation before overwriting custom bindings.
+    pending_preset: Option<KeymapPreset>,
 }
 
 impl KeysPage {
@@ -21,6 +25,7 @@ impl KeysPage {
             map: paths::load_keymap(),
             editing: None,
             filter: String::new(),
+            pending_preset: None,
         }
     }
 
@@ -34,15 +39,95 @@ impl KeysPage {
         }
     }
 
+    fn apply_preset(&mut self, preset: KeymapPreset) -> (String, bool) {
+        let next = preset.keymap();
+        let res = if preset == KeymapPreset::SweetDefault {
+            paths::reset_keymap()
+        } else {
+            paths::save_keymap(&next)
+        };
+        match res {
+            Ok(()) => {
+                self.map = next;
+                self.editing = None;
+                self.pending_preset = None;
+                (
+                    format!(
+                        "「{}」に切り替えました。アプリを切り替えると反映されます。",
+                        preset.label()
+                    ),
+                    true,
+                )
+            }
+            Err(e) => (format!("切り替えられませんでした: {e}"), false),
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, status: &mut Option<(String, bool)>) {
         ui.label(
             RichText::new(
                 "キーと動作の組み合わせです。割り当てのない文字キーはそのまま入力されます。\
-                 「入力中のみ」の割り当ては、同じキーの「常に」より優先されます。",
+                 同じキーでは「変換中のみ」→「入力中のみ」→「常に」の順で優先されます。",
             )
             .weak(),
         );
-        ui.add_space(4.0);
+        ui.add_space(S);
+
+        let active_preset = self.map.matching_preset();
+        let mut picked = None;
+        card_group(ui, |ui| {
+            let desc = active_preset.map_or(
+                "個別に編集されたカスタム割り当てです。テンプレートを選ぶと一括で切り替えられます。",
+                KeymapPreset::description,
+            );
+            let selected_label = active_preset.map_or("カスタム", KeymapPreset::label);
+            setting_row(ui, "キー設定テンプレート", desc, |ui| {
+                sweet_ui::dropdown(ui, "keymap-preset", selected_label)
+                    .width(210.0)
+                    .show_ui(ui, |ui| {
+                        for &preset in KeymapPreset::ALL {
+                            if ui
+                                .selectable_label(active_preset == Some(preset), preset.label())
+                                .clicked()
+                            {
+                                picked = Some(preset);
+                            }
+                        }
+                    });
+            });
+            if let Some(pending) = self.pending_preset {
+                setting_divider(ui);
+                setting_row(
+                    ui,
+                    &format!("「{}」に切り替えますか?", pending.label()),
+                    "現在のカスタム割り当ては上書きされます。",
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.add(sweet_ui::primary_button(ui, "切り替える")).clicked() {
+                                *status = Some(self.apply_preset(pending));
+                            }
+                            if ui
+                                .add(egui::Button::new("やめる").min_size(Vec2::new(0.0, 34.0)))
+                                .clicked()
+                            {
+                                self.pending_preset = None;
+                            }
+                        });
+                    },
+                );
+            }
+        });
+        if let Some(preset) = picked {
+            if active_preset == Some(preset) {
+                self.pending_preset = None;
+            } else if active_preset.is_none() {
+                self.pending_preset = Some(preset);
+            } else {
+                *status = Some(self.apply_preset(preset));
+            }
+        }
+        ui.add_space(S);
+
         let mut changed = false;
         ui.horizontal(|ui| {
             if ui
@@ -63,6 +148,7 @@ impl KeysPage {
                     },
                 );
                 self.editing = Some(0);
+                self.pending_preset = None;
                 self.filter.clear();
                 changed = true;
             }
@@ -71,11 +157,14 @@ impl KeysPage {
                 .clicked()
             {
                 *status = Some(match paths::reset_keymap() {
-                    Ok(()) => ("初期設定に戻しました。".into(), true),
+                    Ok(()) => {
+                        self.map = Keymap::default();
+                        self.editing = None;
+                        self.pending_preset = None;
+                        ("初期設定に戻しました。".into(), true)
+                    }
                     Err(e) => (format!("戻せませんでした: {e}"), false),
                 });
-                self.map = Keymap::default();
-                self.editing = None;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add(
@@ -170,6 +259,7 @@ impl KeysPage {
             changed = true;
         }
         if changed {
+            self.pending_preset = None;
             *status = Some(self.save());
         }
     }

@@ -12,6 +12,10 @@
 //! Henkan       ime_on
 //! ```
 
+mod presets;
+
+pub use presets::KeymapPreset;
+
 use crate::session::Key;
 
 /// What a key does.
@@ -34,6 +38,8 @@ pub enum When {
     Always,
     /// Only while text is being composed or converted.
     Composing,
+    /// Only while explicit conversion candidates are active.
+    Converting,
     /// Only while nothing is being composed.
     Idle,
 }
@@ -169,6 +175,7 @@ pub const ACTIONS: &[(&str, &str, Action)] = &[
 pub const WHENS: &[(&str, &str, When)] = &[
     ("always", "常に", When::Always),
     ("composing", "入力中のみ", When::Composing),
+    ("converting", "変換中のみ", When::Converting),
     ("idle", "入力していない時のみ", When::Idle),
 ];
 
@@ -291,6 +298,14 @@ impl Chord {
         Self { vk, ctrl: false, shift: true, alt: false }
     }
 
+    pub const fn ctrl(vk: u16) -> Self {
+        Self { vk, ctrl: true, shift: false, alt: false }
+    }
+
+    pub const fn ctrl_shift(vk: u16) -> Self {
+        Self { vk, ctrl: true, shift: true, alt: false }
+    }
+
     /// "Ctrl+Shift+変換"
     pub fn label(&self) -> String {
         let mut s = String::new();
@@ -401,26 +416,46 @@ impl Default for Keymap {
 }
 
 impl Keymap {
+    /// Returns the built-in template matching this keymap, or `None` if customized.
+    pub fn matching_preset(&self) -> Option<KeymapPreset> {
+        KeymapPreset::ALL.iter().copied().find(|p| p.keymap() == *self)
+    }
+
     /// The action for `chord`, or `None` to type the key's character.
     ///
-    /// A binding for the current state (composing / idle) wins over an
-    /// `Always` one. A Shift chord of a non-character key with no binding
-    /// of its own uses the unshifted binding.
+    /// Equivalent to [`Self::lookup_in`] with `converting = false`.
     pub fn lookup(&self, chord: Chord, composing: bool) -> Option<Action> {
+        self.lookup_in(chord, composing, false)
+    }
+
+    /// The action for `chord` in the current input state, or `None` to type
+    /// the key's character.
+    ///
+    /// Specificity order: `Converting` (when converting) > `Composing` (when
+    /// composing or converting) / `Idle` (when idle) > `Always`. A Shift chord
+    /// of a non-character key with no binding of its own uses the unshifted
+    /// binding.
+    pub fn lookup_in(&self, chord: Chord, composing: bool, converting: bool) -> Option<Action> {
         let chord = Chord { vk: normalize_vk(chord.vk), ..chord };
+        let active = composing || converting;
         let find = |c: Chord| {
-            let applies = |w: When| match w {
-                When::Always => true,
-                When::Composing => composing,
-                When::Idle => !composing,
+            let rank = |w: When| -> Option<u8> {
+                match w {
+                    When::Converting if converting => Some(3),
+                    When::Composing if active => Some(2),
+                    When::Idle if !active => Some(2),
+                    When::Always => Some(1),
+                    _ => None,
+                }
             };
-            let mut best: Option<&Binding> = None;
-            for b in self.bindings.iter().filter(|b| b.chord == c && applies(b.when)) {
-                if best.is_none_or(|x| x.when == When::Always && b.when != When::Always) {
-                    best = Some(b);
+            let mut best: Option<(u8, Action)> = None;
+            for b in self.bindings.iter().filter(|b| b.chord == c) {
+                let Some(r) = rank(b.when) else { continue };
+                if best.is_none_or(|(br, _)| r > br) {
+                    best = Some((r, b.action));
                 }
             }
-            best.map(|b| b.action)
+            best.map(|(_, action)| action)
         };
         find(chord)
             .or_else(|| {
@@ -649,5 +684,71 @@ Ctrl+Shift+A ime_toggle
             None
         );
         assert_eq!(Keymap::parse(&map.to_text()), map);
+    }
+
+    #[test]
+    fn presets_round_trip_are_unique_and_have_no_duplicate_slots() {
+        assert_eq!(KeymapPreset::SweetDefault.keymap(), Keymap::default());
+        for &preset in KeymapPreset::ALL {
+            let map = preset.keymap();
+            assert_eq!(Keymap::parse(&map.to_text()), map, "round-trip failed for {:?}", preset);
+            assert_eq!(map.matching_preset(), Some(preset));
+            for (i, a) in map.bindings.iter().enumerate() {
+                for b in &map.bindings[i + 1..] {
+                    assert!(
+                        !(a.chord == b.chord && a.when == b.when),
+                        "duplicate ({:?}, {:?}) in {:?}",
+                        a.chord,
+                        a.when,
+                        preset
+                    );
+                }
+            }
+            // Ctrl+<letter> shortcuts must not hijack applications while idle.
+            for vk in [
+                0x41u16, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4B, 0x4C, 0x4D, 0x4E, 0x4F, 0x50,
+                0x53, 0x54, 0x55, 0x58, 0x5A,
+            ] {
+                assert_eq!(
+                    map.lookup_in(Chord::ctrl(vk), false, false),
+                    None,
+                    "Ctrl+0x{vk:02X} hijacked idle in {:?}",
+                    preset
+                );
+            }
+        }
+        let mut custom = KeymapPreset::Atok.keymap();
+        custom.bindings.pop();
+        assert_eq!(custom.matching_preset(), None);
+    }
+
+    #[test]
+    fn converting_specificity_and_preset_differences() {
+        let google = KeymapPreset::Google.keymap();
+        assert_eq!(google.lookup_in(Chord::shift(0x20), false, false), Some(Action::Key(Key::HalfSpace)));
+        assert_eq!(google.lookup_in(Chord::shift(0x20), true, false), Some(Action::Key(Key::HalfSpace)));
+        assert_eq!(google.lookup_in(Chord::shift(0x20), true, true), Some(Action::Key(Key::Up)));
+        assert_eq!(google.lookup_in(Chord::key(0x1D), false, false), Some(Action::ImeOff));
+        assert_eq!(google.lookup_in(Chord::key(0x1D), true, false), Some(Action::Key(Key::ToHiragana)));
+
+        let ms = KeymapPreset::MsIme.keymap();
+        assert_eq!(ms.lookup_in(Chord::shift(0x20), false, false), Some(Action::Key(Key::HalfSpace)));
+        assert_eq!(ms.lookup_in(Chord::shift(0x20), true, false), Some(Action::Key(Key::Space)));
+        assert_eq!(ms.lookup_in(Chord::shift(0x20), true, true), Some(Action::Key(Key::Up)));
+        assert_eq!(ms.lookup_in(Chord::key(0x1D), true, false), Some(Action::Key(Key::ToKatakana)));
+        assert_eq!(ms.lookup_in(Chord::ctrl(0x4B), true, false), Some(Action::Key(Key::Left)));
+        assert_eq!(ms.lookup_in(Chord::ctrl(0x4B), true, true), Some(Action::Key(Key::ShrinkSegment)));
+
+        let atok = KeymapPreset::Atok.keymap();
+        assert_eq!(atok.lookup_in(Chord::key(0x25), true, false), Some(Action::Key(Key::Left)));
+        assert_eq!(atok.lookup_in(Chord::key(0x25), true, true), Some(Action::Key(Key::ShrinkSegment)));
+        assert_eq!(atok.lookup_in(Chord::shift(0x25), true, true), Some(Action::Key(Key::Left)));
+        assert_eq!(atok.lookup_in(Chord::key(0x27), true, true), Some(Action::Key(Key::ExtendSegment)));
+        assert_eq!(atok.lookup_in(Chord::shift(0x27), true, true), Some(Action::Key(Key::Right)));
+        assert_eq!(atok.lookup_in(Chord::key(0x1C), false, false), Some(Action::ImeOn));
+        assert_eq!(atok.lookup_in(Chord::key(0x1C), true, false), Some(Action::Key(Key::Space)));
+        assert_eq!(atok.lookup_in(Chord::key(0x1C), true, true), Some(Action::Key(Key::PageDown)));
+        assert_eq!(atok.lookup_in(Chord::shift(0x1C), true, true), Some(Action::Key(Key::PageUp)));
+        assert_eq!(atok.lookup_in(Chord::key(0x2D), true, true), Some(Action::Key(Key::Escape)));
     }
 }

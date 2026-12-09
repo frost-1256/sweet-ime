@@ -152,7 +152,8 @@ impl Context {
             ctrl: modifiers & 2 != 0,
             alt: modifiers & 4 != 0,
         };
-        let action = self.keymap.lookup(chord, self.session.is_active());
+        let action =
+            self.keymap.lookup_in(chord, self.session.is_active(), self.session.is_converting());
         let key = match action {
             Some(Action::ImeOn) => {
                 self.enabled = true;
