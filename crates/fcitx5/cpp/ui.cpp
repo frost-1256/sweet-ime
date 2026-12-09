@@ -1397,6 +1397,8 @@ public:
             }
         }
 
+        attachSurfaceExtensions();
+
         const uint32_t scale120 = effectiveScale120();
         const bool useViewport = (viewport_ != nullptr);
         const int intScale =
@@ -1655,23 +1657,20 @@ private:
     }
 
     void attachSurfaceExtensions() {
+        if (!surface_ || !viewporter_ || !fractionalScaleManager_ || viewport_ ||
+            fractionalScale_) {
+            return;
+        }
         preferredScale120_ = 0;
-        if (viewporter_ && fractionalScaleManager_) {
-            if (!viewport_) {
-                viewport_ = wp_viewporter_get_viewport(viewporter_, surface_);
-            }
-            if (viewport_ && !fractionalScale_) {
-                fractionalScale_ =
-                    wp_fractional_scale_manager_v1_get_fractional_scale(fractionalScaleManager_,
-                                                                        surface_);
-                if (fractionalScale_) {
-                    wp_fractional_scale_v1_add_listener(fractionalScale_, &kFractionalScaleListener,
-                                                        this);
-                } else {
-                    wp_viewport_destroy(viewport_);
-                    viewport_ = nullptr;
-                }
-            }
+        viewport_ = wp_viewporter_get_viewport(viewporter_, surface_);
+        if (!viewport_) return;
+        fractionalScale_ =
+            wp_fractional_scale_manager_v1_get_fractional_scale(fractionalScaleManager_, surface_);
+        if (fractionalScale_) {
+            wp_fractional_scale_v1_add_listener(fractionalScale_, &kFractionalScaleListener, this);
+        } else {
+            wp_viewport_destroy(viewport_);
+            viewport_ = nullptr;
         }
     }
 
@@ -1745,10 +1744,18 @@ private:
         } else if (std::strcmp(iface, wp_viewporter_interface.name) == 0 && !self->viewporter_) {
             self->viewporter_ = static_cast<wp_viewporter *>(
                 wl_registry_bind(reg, name, &wp_viewporter_interface, 1));
+            if (self->surface_ && !self->viewport_ && self->fractionalScaleManager_) {
+                self->attachSurfaceExtensions();
+                if (self->display_) wl_display_flush(self->display_);
+            }
         } else if (std::strcmp(iface, wp_fractional_scale_manager_v1_interface.name) == 0 &&
                    !self->fractionalScaleManager_) {
             self->fractionalScaleManager_ = static_cast<wp_fractional_scale_manager_v1 *>(
                 wl_registry_bind(reg, name, &wp_fractional_scale_manager_v1_interface, 1));
+            if (self->surface_ && !self->viewport_ && self->viewporter_) {
+                self->attachSurfaceExtensions();
+                if (self->display_) wl_display_flush(self->display_);
+            }
         } else if (std::strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
             self->layerShellVersion_ = std::min(version, 3u);
             self->layerShell_ = static_cast<zwlr_layer_shell_v1 *>(wl_registry_bind(
