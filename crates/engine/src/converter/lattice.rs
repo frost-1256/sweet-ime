@@ -160,6 +160,7 @@ fn extra_cost(text: &str, x: &Extra) -> i32 {
         + if x.origin == Origin::Learned {
             standalone_penalty(text, &x.surface)
                 - context_bonus(
+                    "",
                     &text[..x.start],
                     &text[x.start..x.end],
                     &text[x.end..],
@@ -364,31 +365,64 @@ fn bos_particle_penalty(reading: &str, text: &str, surface: &str, class: PosClas
     }
 }
 
-/// Prefer common homophones where the surrounding reading already supplies
-/// unambiguous collocation context.
-fn context_bonus(before: &str, reading: &str, after: &str, surface: &str) -> i32 {
+/// Text on the current line before the composition. Newlines start a new
+/// paragraph/line, so text before the last line break does not continue into
+/// the current reading.
+pub(super) fn active_context_line(left_context: &str) -> &str {
+    left_context.rsplit(['\n', '\r']).next().unwrap_or("")
+}
+
+/// Prefer common homophones where the surrounding reading or committed left
+/// context already supplies unambiguous collocation context.
+fn context_bonus(
+    left_context: &str,
+    before: &str,
+    reading: &str,
+    after: &str,
+    surface: &str,
+) -> i32 {
+    let ctx = if before.is_empty() {
+        active_context_line(left_context)
+    } else {
+        ""
+    };
+    let prev_ends = |kana: &str, committed: &str| {
+        before.ends_with(kana)
+            || (before.is_empty()
+                && !ctx.is_empty()
+                && (ctx.ends_with(kana) || (!committed.is_empty() && ctx.ends_with(committed))))
+    };
+    let prev_contains = |kana: &str, committed: &str| {
+        before.contains(kana)
+            || (before.is_empty()
+                && !ctx.is_empty()
+                && (ctx.contains(kana) || (!committed.is_empty() && ctx.contains(committed))))
+    };
+    let is_digit = |ch: char| ch.is_ascii_digit() || ('０'..='９').contains(&ch);
     if surface == "元" && reading == "もと" && after.starts_with("にもど") {
         1800
     } else if surface == "円"
         && reading == "えん"
-        && before.ends_with(|ch: char| ch.is_ascii_digit() || ('０'..='９').contains(&ch))
+        && (before.ends_with(is_digit) || (before.is_empty() && ctx.ends_with(is_digit)))
     {
         1200
     } else if surface.starts_with('降')
         && reading.starts_with('ふ')
-        && (before.ends_with("あめが") || before.ends_with("ゆきが"))
+        && (prev_ends("あめが", "雨が") || prev_ends("ゆきが", "雪が"))
     {
         1200
     } else if (surface.starts_with('止') || surface.starts_with("やん") || surface.starts_with("やむ"))
         && reading.starts_with('や')
-        && (before.ends_with("あめが") || before.ends_with("ゆきが") || before.ends_with("かぜが"))
+        && (prev_ends("あめが", "雨が")
+            || prev_ends("ゆきが", "雪が")
+            || prev_ends("かぜが", "風が"))
     {
         1200
     } else if surface.starts_with('撮')
         && reading.starts_with('と')
-        && (before.ends_with("しゃしんを")
-            || before.ends_with("どうがを")
-            || before.ends_with("えいがを"))
+        && (prev_ends("しゃしんを", "写真を")
+            || prev_ends("どうがを", "動画を")
+            || prev_ends("えいがを", "映画を"))
     {
         1200
     } else if surface == "髪"
@@ -417,23 +451,23 @@ fn context_bonus(before: &str, reading: &str, after: &str, surface: &str) -> i32
         1200
     } else if surface.starts_with('渡')
         && reading.starts_with("わた")
-        && before.ends_with("はしを")
+        && prev_ends("はしを", "橋を")
     {
         1200
     } else if surface.starts_with('着')
         && (reading.starts_with("つく") || reading.starts_with("つい"))
-        && (before.ends_with("えきに")
-            || before.ends_with("なんじに")
-            || before.ends_with("くうこうに")
-            || before.ends_with("いえに")
-            || before.ends_with("ほてるに"))
+        && (prev_ends("えきに", "駅に")
+            || prev_ends("なんじに", "何時に")
+            || prev_ends("くうこうに", "空港に")
+            || prev_ends("いえに", "家に")
+            || prev_ends("ほてるに", "ホテルに"))
     {
         1200
     } else if (surface.starts_with('入') || surface.starts_with('淹'))
         && reading.starts_with("いれ")
-        && (before.ends_with("こーひーを")
-            || before.ends_with("おちゃを")
-            || before.ends_with("こうちゃを"))
+        && (prev_ends("こーひーを", "コーヒーを")
+            || prev_ends("おちゃを", "お茶を")
+            || prev_ends("こうちゃを", "紅茶を"))
     {
         1200
     } else if surface == "機械"
@@ -445,7 +479,7 @@ fn context_bonus(before: &str, reading: &str, after: &str, surface: &str) -> i32
         1200
     } else if surface == "満車"
         && reading == "まんしゃ"
-        && before.ends_with("ちゅうしゃじょうが")
+        && prev_ends("ちゅうしゃじょうが", "駐車場が")
     {
         1500
     } else if surface == "口座"
@@ -457,9 +491,9 @@ fn context_bonus(before: &str, reading: &str, after: &str, surface: &str) -> i32
         1200
     } else if surface == "開設"
         && reading == "かいせつ"
-        && (before.ends_with("こうざを")
-            || before.ends_with("ぎんこうこうざの")
-            || before.ends_with("ふつうこうざの"))
+        && (prev_ends("こうざを", "口座を")
+            || prev_ends("ぎんこうこうざの", "銀行口座の")
+            || prev_ends("ふつうこうざの", "普通口座の"))
     {
         1200
     } else if surface == "漢字"
@@ -468,36 +502,39 @@ fn context_bonus(before: &str, reading: &str, after: &str, surface: &str) -> i32
             || after.starts_with("をけんさく")
             || after.starts_with("をかく")
             || after.starts_with("をおぼ")
-            || before.contains("ひらがな")
-            || before.contains("かたかな")
-            || before.contains("ろーまじ")
-            || before.contains("かなに")
-            || before.contains("かなを")
-            || before.contains("かなと"))
+            || prev_contains("ひらがな", "平仮名")
+            || prev_contains("かたかな", "カタカナ")
+            || prev_contains("ろーまじ", "ローマ字")
+            || prev_contains("かなに", "仮名に")
+            || prev_contains("かなを", "仮名を")
+            || prev_contains("かなと", "仮名と")
+            || (prev_ends("にほんごの", "日本語の")
+                && !after.starts_with("がする")
+                && !after.starts_with("がし")))
     {
         1500
     } else if surface == "感じ"
         && reading == "かんじ"
-        && !(before.contains("ひらがな")
-            || before.contains("かたかな")
-            || before.contains("ろーまじ")
-            || before.contains("かなに")
-            || before.contains("かなを")
-            || before.contains("かなと")
-            || before.contains("もじ"))
-        && (before.ends_with("いい")
-            || before.ends_with("よい")
-            || before.ends_with("こんな")
-            || before.ends_with("そんな")
-            || before.ends_with("あんな")
-            || before.ends_with("どんな")
-            || before.ends_with("おなじ")
-            || before.ends_with("へんな")
-            || before.ends_with("いやな")
-            || before.ends_with("すてきな")
-            || before.ends_with("いう")
-            || before.ends_with("みたいな")
-            || before.ends_with("って")
+        && !(prev_contains("ひらがな", "平仮名")
+            || prev_contains("かたかな", "カタカナ")
+            || prev_contains("ろーまじ", "ローマ字")
+            || prev_contains("かなに", "仮名に")
+            || prev_contains("かなを", "仮名を")
+            || prev_contains("かなと", "仮名と")
+            || prev_contains("もじ", "文字"))
+        && (prev_ends("いい", "良い")
+            || prev_ends("よい", "良い")
+            || prev_ends("こんな", "")
+            || prev_ends("そんな", "")
+            || prev_ends("あんな", "")
+            || prev_ends("どんな", "")
+            || prev_ends("おなじ", "同じ")
+            || prev_ends("へんな", "変な")
+            || prev_ends("いやな", "嫌な")
+            || prev_ends("すてきな", "素敵な")
+            || prev_ends("いう", "言う")
+            || prev_ends("みたいな", "")
+            || prev_ends("って", "")
             || after.starts_with("がする")
             || after.starts_with("がし")
             || after.starts_with("がいい")
@@ -556,13 +593,14 @@ fn context_bonus(before: &str, reading: &str, after: &str, surface: &str) -> i32
         && (after.starts_with("をかく")
             || after.starts_with("をかい")
             || after.starts_with("をかき"))
-        && (before.ends_with("よみにくい") || before.ends_with("よみやすい"))
+        && (prev_ends("よみにくい", "読みにくい") || prev_ends("よみやすい", "読みやすい"))
     {
         1500
     } else if reading == "じしん"
         && surface == "自信"
         && (after.starts_with("がある")
             || after.starts_with("がない")
+            || after.starts_with("がなかっ")
             || after.starts_with("をも")
             || after.starts_with("にな")
             || after.starts_with("をつけ")
@@ -586,79 +624,79 @@ fn context_bonus(before: &str, reading: &str, after: &str, surface: &str) -> i32
         1400
     } else if surface.starts_with('負')
         && reading.starts_with('お')
-        && (before.ends_with("せきにんを")
-            || before.ends_with("きずを")
-            || before.ends_with("ふたんを")
-            || before.ends_with("ぎむを")
-            || before.ends_with("しゃっきんを")
-            || before.ends_with("けがを"))
+        && (prev_ends("せきにんを", "責任を")
+            || prev_ends("きずを", "傷を")
+            || prev_ends("ふたんを", "負担を")
+            || prev_ends("ぎむを", "義務を")
+            || prev_ends("しゃっきんを", "借金を")
+            || prev_ends("けがを", "怪我を"))
     {
         1400
     } else if surface.starts_with('応')
         && reading.starts_with("こたえ")
-        && (before.ends_with("きたいに")
-            || before.ends_with("ようぼうに")
-            || before.ends_with("ようきゅうに")
-            || before.ends_with("こえに")
-            || before.ends_with("しんらいに")
-            || before.ends_with("ねがいに"))
+        && (prev_ends("きたいに", "期待に")
+            || prev_ends("ようぼうに", "要望に")
+            || prev_ends("ようきゅうに", "要求に")
+            || prev_ends("こえに", "声に")
+            || prev_ends("しんらいに", "信頼に")
+            || prev_ends("ねがいに", "願いに"))
     {
         1400
     } else if surface.starts_with('効')
         && reading.starts_with('き')
-        && (before.ends_with("くすりが")
-            || before.ends_with("くすりも")
-            || before.ends_with("くすりは")
-            || before.ends_with("くーらーが")
-            || before.ends_with("えあこんが")
-            || before.ends_with("れいぼうが")
-            || before.ends_with("だんぼうが")
-            || before.ends_with("まほうが")
-            || before.ends_with("こうかが"))
+        && (prev_ends("くすりが", "薬が")
+            || prev_ends("くすりも", "薬も")
+            || prev_ends("くすりは", "薬は")
+            || prev_ends("くーらーが", "クーラーが")
+            || prev_ends("えあこんが", "エアコンが")
+            || prev_ends("れいぼうが", "冷房が")
+            || prev_ends("だんぼうが", "暖房が")
+            || prev_ends("まほうが", "魔法が")
+            || prev_ends("こうかが", "効果が"))
     {
         1400
     } else if surface.starts_with('利')
         && reading.starts_with('き')
-        && (before.ends_with("ぶれーきが")
-            || before.ends_with("ぶれーきも")
-            || before.ends_with("ゆうずうが")
-            || before.ends_with("きが"))
+        && (prev_ends("ぶれーきが", "ブレーキが")
+            || prev_ends("ぶれーきも", "ブレーキも")
+            || prev_ends("ゆうずうが", "融通が")
+            || prev_ends("きが", "気が"))
     {
         2400
     } else if surface.starts_with('聴')
         && reading.starts_with('き')
-        && (before.ends_with("おんがくを")
-            || before.ends_with("きょくを")
-            || before.ends_with("らじおを")
-            || before.ends_with("うたを"))
+        && (prev_ends("おんがくを", "音楽を")
+            || prev_ends("きょくを", "曲を")
+            || prev_ends("らじおを", "ラジオを")
+            || prev_ends("うたを", "歌を"))
     {
         1600
     } else if surface.starts_with('計')
         && reading.starts_with("はか")
-        && (before.ends_with("じかんを")
-            || before.ends_with("おんどを")
-            || before.ends_with("たいおんを")
-            || before.ends_with("たいむを"))
+        && (prev_ends("じかんを", "時間を")
+            || prev_ends("おんどを", "温度を")
+            || prev_ends("たいおんを", "体温を")
+            || prev_ends("たいむを", "タイムを"))
     {
         2400
     } else if surface.starts_with('量')
         && reading.starts_with("はか")
-        && (before.ends_with("たいじゅうを")
-            || before.ends_with("おもさを")
-            || before.ends_with("ぶんりょうを")
-            || before.ends_with("ようりょうを"))
+        && (prev_ends("たいじゅうを", "体重を")
+            || prev_ends("おもさを", "重さを")
+            || prev_ends("ぶんりょうを", "分量を")
+            || prev_ends("ようりょうを", "容量を"))
     {
         2400
     } else if surface.starts_with('測')
         && reading.starts_with("はか")
-        && (before.ends_with("きょりを")
-            || before.ends_with("たかさを")
-            || before.ends_with("ながさを")
-            || before.ends_with("めんせきを")
-            || before.ends_with("すいしんを")
-            || before.ends_with("しりょくを")
-            || before.ends_with("けつあつを")
-            || before.ends_with("しんちょうを"))
+        && (prev_ends("きょりを", "距離を")
+            || prev_ends("たかさを", "高さを")
+            || prev_ends("ながさを", "長さを")
+            || prev_ends("めんせきを", "面積を")
+            || prev_ends("すいしんを", "水深を")
+            || prev_ends("しりょくを", "視力を")
+            || prev_ends("けつあつを", "血圧を")
+            || prev_ends("しんちょうを", "身長を"))
     {
         2400
     } else if reading == "しゅうしゅう"
@@ -668,27 +706,27 @@ fn context_bonus(before: &str, reading: &str, after: &str, surface: &str) -> i32
         2600
     } else if surface.starts_with('納')
         && reading.starts_with("おさめ")
-        && (before.ends_with("ぜいきんを")
-            || before.ends_with("かいひを")
-            || before.ends_with("がくひを")
-            || before.ends_with("じゅぎょうりょうを")
-            || before.ends_with("ねんぐを"))
+        && (prev_ends("ぜいきんを", "税金を")
+            || prev_ends("かいひを", "会費を")
+            || prev_ends("がくひを", "学費を")
+            || prev_ends("じゅぎょうりょうを", "授業料を")
+            || prev_ends("ねんぐを", "年貢を"))
     {
         2000
     } else if surface.starts_with('修')
         && reading.starts_with("おさめ")
-        && (before.ends_with("がくもんを")
-            || before.ends_with("かていを")
-            || before.ends_with("たんいを"))
+        && (prev_ends("がくもんを", "学問を")
+            || prev_ends("かていを", "課程を")
+            || prev_ends("たんいを", "単位を"))
     {
         2400
     } else if reading == "せいさん"
         && surface == "精算"
-        && (before.ends_with("かいけいを")
-            || before.ends_with("こうつうひを")
-            || before.ends_with("けいひを")
-            || before.ends_with("りょうきんを")
-            || before.ends_with("だいきんを")
+        && (prev_ends("かいけいを", "会計を")
+            || prev_ends("こうつうひを", "交通費を")
+            || prev_ends("けいひを", "経費を")
+            || prev_ends("りょうきんを", "料金を")
+            || prev_ends("だいきんを", "代金を")
             || after == "き"
             || after.starts_with("きを")
             || after.starts_with("きで")
@@ -702,7 +740,7 @@ fn context_bonus(before: &str, reading: &str, after: &str, surface: &str) -> i32
         && (after.starts_with("をはら")
             || after.starts_with("をおねがい")
             || after.starts_with("をすま")
-            || before.ends_with("お"))
+            || prev_ends("お", ""))
     {
         2600
     } else if reading == "きょうかい"
@@ -737,12 +775,73 @@ impl Converter {
             .map(|entry| (entry.lid, entry.rid, i32::from(entry.cost)))
     }
 
+    /// Returns `(bos_rid, apply_bos_particle_penalty, apply_bos_aux_penalty)`
+    /// for `left_context`.
+    pub(super) fn context_bos_state(&self, left_context: &str) -> (u16, bool, bool) {
+        let trimmed = active_context_line(left_context).trim_end();
+        let Some(last) = trimmed.chars().next_back() else {
+            return (0, true, true);
+        };
+        // After a noun, katakana word, number, alphanumeric identifier, or
+        // closing bracket, a leading case/topic particle (e.g. 67歳 + の男性方,
+        // 成功 + を収めた, （昭和45年） + に侵入) is natural, so do not add the
+        // +2000 BOS particle penalty. Keep BOS rid = 0 so Mozc's connection
+        // matrix does not prefer noun suffixes (e.g. 強 over 今日) for the
+        // next independent phrase.
+        if matches!(
+            last,
+            '一'..='鿿'
+                | '々'
+                | 'ァ'..='ヺ'
+                | 'ー'
+                | '0'..='9'
+                | '０'..='９'
+                | 'A'..='Z'
+                | 'a'..='z'
+                | 'Ａ'..='Ｚ'
+                | 'ａ'..='ｚ'
+                | '」'
+                | '』'
+                | '）'
+                | ')'
+                | ']'
+                | '】'
+                | '》'
+                | '〉'
+                | '”'
+                | '’'
+        ) {
+            return (0, false, true);
+        }
+        // After て (te-form), auxiliary verbs such as いる/くる/みる/おく/しまう
+        // connect naturally from 助詞,接続助詞 without a BOS auxiliary penalty.
+        if last == 'て' {
+            return (self.te_pos, true, false);
+        }
+        if matches!(last, 'で' | 'っ') {
+            return (0, true, false);
+        }
+        (0, true, true)
+    }
+
     fn build_lattice<'a>(
         &'a self,
         text: &'a str,
         boundaries: &[usize],
         extras: &'a [Extra],
     ) -> Lattice<'a> {
+        self.build_lattice_in_context(text, boundaries, extras, "")
+    }
+
+    fn build_lattice_in_context<'a>(
+        &'a self,
+        text: &'a str,
+        boundaries: &[usize],
+        extras: &'a [Extra],
+        left_context: &str,
+    ) -> Lattice<'a> {
+        let (bos_rid, penalize_bos_particle, penalize_bos_aux) =
+            self.context_bos_state(left_context);
         let len = text.len();
         let cap = (len * 4).max(32);
         let mut lat = Lattice {
@@ -765,7 +864,7 @@ impl Converter {
             start: 0,
             end: 0,
             lid: 0,
-            rid: 0,
+            rid: bos_rid,
             wcost: 0,
             surface: "",
             best: 0,
@@ -906,7 +1005,13 @@ impl Converter {
                         rid: e.rid,
                         wcost: i32::from(e.cost)
                             - if has_context_rule {
-                                context_bonus(&text[..pos], &rest[..l], &rest[l..], e.surface)
+                                context_bonus(
+                                    left_context,
+                                    &text[..pos],
+                                    &rest[..l],
+                                    &rest[l..],
+                                    e.surface,
+                                )
                             } else {
                                 0
                             }
@@ -917,12 +1022,22 @@ impl Converter {
                                 0
                             }
                             + if pos == 0 {
-                                bos_particle_penalty(
-                                    &rest[..l],
-                                    text,
-                                    e.surface,
-                                    self.dict.pos_class(e.lid),
-                                ) + if self.dict.is_bos_auxiliary(e.lid) { 2_000 } else { 0 }
+                                let p = if penalize_bos_particle {
+                                    bos_particle_penalty(
+                                        &rest[..l],
+                                        text,
+                                        e.surface,
+                                        self.dict.pos_class(e.lid),
+                                    )
+                                } else {
+                                    0
+                                };
+                                let a = if penalize_bos_aux && self.dict.is_bos_auxiliary(e.lid) {
+                                    2_000
+                                } else {
+                                    0
+                                };
+                                p + a
                             } else {
                                 0
                             },
@@ -982,6 +1097,7 @@ impl Converter {
                             + if x.origin == Origin::Learned {
                                 standalone_penalty(text, &x.surface)
                                     - context_bonus(
+                                        left_context,
                                         &text[..x.start],
                                         &text[x.start..x.end],
                                         &text[x.end..],
@@ -1953,13 +2069,14 @@ impl Converter {
     /// `boundaries` are byte offsets that segments must break at (user-resized
     /// bunsetsu); pass `&[]` for automatic segmentation.
     pub fn convert(&self, text: &str, boundaries: &[usize], n: usize) -> Vec<Conversion> {
-        self.convert_pool(text, boundaries, n, false)
+        self.convert_pool_in_context(text, boundaries, "", n, false)
     }
 
-    pub(super) fn convert_pool(
+    pub(super) fn convert_pool_in_context(
         &self,
         text: &str,
         boundaries: &[usize],
+        left_context: &str,
         n: usize,
         expand_homophones: bool,
     ) -> Vec<Conversion> {
@@ -1967,7 +2084,7 @@ impl Converter {
             return Vec::new();
         }
         let extras = self.extras(text);
-        let mut lat = self.build_lattice(text, boundaries, &extras);
+        let mut lat = self.build_lattice_in_context(text, boundaries, &extras, left_context);
         self.viterbi(&mut lat);
         if n == 1 {
             let Some(path) = self.best_path(&lat) else {
@@ -2049,13 +2166,24 @@ impl Converter {
     }
 
     /// The cheapest lattice path for `text` whose words spell `surface`, or
-    /// `None` when no path does.
+    /// `None` when no path does. Matches ASCII digits in lattice nodes against
+    /// full-width digits in `surface` while preserving `surface`'s exact text.
+    #[cfg(test)]
     pub(super) fn spell(&self, text: &str, surface: &str) -> Option<Conversion> {
+        self.spell_in_context(text, surface, "")
+    }
+
+    pub(super) fn spell_in_context(
+        &self,
+        text: &str,
+        surface: &str,
+        left_context: &str,
+    ) -> Option<Conversion> {
         if text.is_empty() || surface.is_empty() {
             return None;
         }
         let extras = self.extras(text);
-        let lat = self.build_lattice(text, &[], &extras);
+        let lat = self.build_lattice_in_context(text, &[], &extras, left_context);
         // A state is a node and the length of `surface` spelled through it.
         let mut best: std::collections::HashMap<(u32, usize), (i32, (u32, usize))> =
             std::collections::HashMap::new();
@@ -2081,13 +2209,15 @@ impl Converter {
                     let node_id = id;
                     let node = &lat.nodes[id as usize];
                     id = lat.begin_next[id as usize];
-                    if node.end <= node.start
-                        || node.surface.is_empty()
-                        || !surface[spelled..].starts_with(node.surface)
-                    {
+                    if node.end <= node.start || node.surface.is_empty() {
                         continue;
                     }
-                    let key = (node_id, spelled + node.surface.len());
+                    let Some(matched_len) =
+                        match_surface_prefix(&surface[spelled..], node.surface)
+                    else {
+                        continue;
+                    };
+                    let key = (node_id, spelled + matched_len);
                     let c = cost + self.dict.connection(rid, node.lid) + node.wcost;
                     match best.entry(key) {
                         std::collections::hash_map::Entry::Occupied(mut e) => {
@@ -2106,11 +2236,30 @@ impl Converter {
         let (cost, mut back) = end?;
         let mut path = Vec::new();
         while back.0 != BOS {
-            path.push(back.0);
-            back = best[&back].1;
+            let prev = best[&back].1;
+            path.push((back.0, prev.1, back.1));
+            back = prev;
         }
         path.reverse();
-        let segments = self.segment(self.to_words(&lat, text, &path), &[]);
+        let mut words = Vec::with_capacity(path.len());
+        for (i, s_start, s_end) in path {
+            let n = &lat.nodes[i as usize];
+            let word = Word {
+                reading: text[n.start..n.end].to_string(),
+                surface: surface[s_start..s_end].to_string(),
+                lid: n.lid,
+                rid: n.rid,
+                cost: n.wcost,
+                learned: n.origin == Some(Origin::Learned),
+                user: n.origin == Some(Origin::User),
+            };
+            if let Some(parts) = self.split_motion_compound(&word) {
+                words.extend(parts);
+            } else {
+                words.push(word);
+            }
+        }
+        let segments = self.segment(words, &[]);
         Some(Conversion { segments, cost })
     }
 
@@ -2275,6 +2424,29 @@ fn loanword_spellings(reading: &str, out: &mut Vec<String>) {
     }
 }
 
+/// Matches `node` at the start of `target`, treating ASCII digits in `node`
+/// as equivalent to full-width digits in `target`. Returns the matched byte
+/// length in `target`.
+fn match_surface_prefix(target: &str, node: &str) -> Option<usize> {
+    if target.starts_with(node) {
+        return Some(node.len());
+    }
+    if !node.bytes().any(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut t_chars = target.char_indices();
+    let mut matched = 0;
+    for nc in node.chars() {
+        let (idx, tc) = t_chars.next()?;
+        let digit_eq = nc.is_ascii_digit() && u32::from(tc) == u32::from(nc) + 0xFEE0;
+        if tc != nc && !digit_eq {
+            return None;
+        }
+        matched = idx + tc.len_utf8();
+    }
+    Some(matched)
+}
+
 /// Whether `s` starts with a kanji or katakana, as a content word written
 /// out does; particles and word endings are hiragana.
 fn kanji_or_katakana(s: &str) -> bool {
@@ -2366,5 +2538,62 @@ mod tests {
                 assert_eq!(reused, alone, "{raw}: {typed} -> {kana}");
             }
         }
+    }
+
+    #[test]
+    fn left_context_disambiguates_collocations_and_bos_continuations() {
+        let Some(conv) = converter() else { return };
+        for (ctx, reading, expected) in [
+            ("写真を", "とる", "撮る"),
+            ("体重を", "はかる", "量る"),
+            ("ブレーキが", "きく", "利く"),
+            ("薬が", "きく", "効く"),
+            ("日本語の", "かんじ", "漢字"),
+            ("いい", "かんじ", "感じ"),
+            ("1000", "えん", "円"),
+            // Newline resets left_context so the previous line does not bleed across.
+            ("写真を\n", "とる", "取る"),
+            // Mid-sentence noun/closing-bracket continuations accept leading particles.
+            ("代表作", "にこんせいがっしょう", "に混声合唱"),
+            ("成功", "をおさめた", "を収めた"),
+            // Te-form continuations connect naturally to auxiliary verbs.
+            ("食べて", "みる", "みる"),
+            ("書いて", "おく", "おく"),
+            ("持って", "くる", "くる"),
+            ("終わって", "しまう", "しまう"),
+            // Standalone sentence-start keeps main verb preference.
+            ("", "くるじゃん", "来るじゃん"),
+        ] {
+            let got = conv.convert_best(reading, &[], ctx)[0].surface();
+            assert_eq!(got, expected, "ctx={ctx:?} reading={reading:?}");
+        }
+    }
+
+    #[test]
+    fn spell_matches_fullwidth_digits_and_keeps_surface() {
+        let Some(conv) = converter() else { return };
+        let c = conv.spell("1いが", "１位が").expect("fullwidth digit should spell");
+        assert_eq!(c.surface(), "１位が");
+        let c2 = conv
+            .spell("だい6かいへい", "第６海兵")
+            .expect("fullwidth digit inside phrase should spell");
+        assert_eq!(c2.surface(), "第６海兵");
+        assert!(c2.segments.len() >= 1);
+    }
+
+    #[test]
+    fn multi_digit_numbers_prefer_arabic_while_single_digits_keep_kanji() {
+        let Some(conv) = converter() else { return };
+        assert_eq!(conv.convert_best("にせんきゅうねん", &[], "")[0].surface(), "2009年");
+        assert_eq!(conv.convert_best("さんぜんえん", &[], "")[0].surface(), "3000円");
+        assert_eq!(conv.convert_best("ひとり", &[], "")[0].surface(), "一人");
+        assert_eq!(conv.convert_best("ひとつ", &[], "")[0].surface(), "一つ");
+        // Additional standard counters produce Arabic variants in the candidate pool.
+        let cands = conv.convert("きゅうき", &[], 12);
+        assert!(
+            cands.iter().any(|c| c.surface() == "9基"),
+            "expected 9基 in {:?}",
+            cands.iter().map(|c| c.surface()).collect::<Vec<_>>()
+        );
     }
 }

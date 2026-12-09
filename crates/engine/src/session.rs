@@ -666,7 +666,16 @@ impl Session {
                 live.surface.clone()
             }
             Some(_) => conv
-                .and_then(|conv| conv.convert(&kana, &[], 1).first().map(|r| r.surface()))
+                .and_then(|conv| {
+                    if !self.left_context.is_empty() && !conv.has_reranker() {
+                        conv.convert_best(&kana, &[], &self.left_context)
+                            .into_iter()
+                            .next()
+                    } else {
+                        conv.convert(&kana, &[], 1).into_iter().next()
+                    }
+                    .map(|r| r.surface())
+                })
                 .unwrap_or(kana),
             None => kana,
         }

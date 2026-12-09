@@ -297,10 +297,16 @@ impl Session {
                     reused_live_and_suggestions = true;
                 }
             } else {
-                let used_preconverted = c.live_typo.is_none() && !c.live_pending;
+                let used_preconverted = c.live_typo.is_none()
+                    && !c.live_pending
+                    && (self.left_context.is_empty() || conv.has_reranker());
                 live_best = with_pending.or_else(|| {
                     if used_preconverted && let Some(conv_settled) = preconverted_settled.take() {
                         Some(conv_settled)
+                    } else if !self.left_context.is_empty() && !conv.has_reranker() {
+                        conv.convert_best(live_settled, &[], &self.left_context)
+                            .into_iter()
+                            .next()
                     } else {
                         conv.convert(live_settled, &[], 1).into_iter().next()
                     }

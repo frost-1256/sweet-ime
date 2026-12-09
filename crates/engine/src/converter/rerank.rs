@@ -208,6 +208,7 @@ fn diverse(
     pool: &[Conversion],
     n: usize,
     boundaries: &[usize],
+    bos_rid: u16,
 ) -> Vec<Conversion> {
     if pool.len() <= n {
         return pool.to_vec();
@@ -312,7 +313,7 @@ fn diverse(
                 added_crossovers += 1;
             } else {
                 let mut cost = 0i32;
-                let mut prev_rid = 0u16;
+                let mut prev_rid = bos_rid;
                 for w in &words {
                     cost = cost
                         .saturating_add(conv.dict.connection(prev_rid, w.lid))
@@ -455,14 +456,22 @@ impl Converter {
             .and_then(|r| r.fast_candidates_for(text, left_context))
             .map(|k| k.max(2).min(full_n))
             .filter(|&k| k <= full_n && super::extras::casual_phrases(text).next().is_none());
+        let bos_rid = self.context_bos_state(left_context).0;
         let build_candidates = |target_n: usize, pool_mult: usize| {
             let normal = target_n * pool_mult;
             let expand = self
                 .reranker
                 .as_ref()
                 .is_some_and(|r| r.repeated_homophones());
-            let pool = self.convert_pool(text, boundaries, normal, expand);
-            let mut candidates = diverse(self, &pool[..normal.min(pool.len())], target_n, boundaries);
+            let pool =
+                self.convert_pool_in_context(text, boundaries, left_context, normal, expand);
+            let mut candidates = diverse(
+                self,
+                &pool[..normal.min(pool.len())],
+                target_n,
+                boundaries,
+                bos_rid,
+            );
             if expand
                 && let Some((reading, count)) =
                     pool.first().and_then(Conversion::repeated_kanji_reading)
@@ -478,7 +487,7 @@ impl Converter {
         } else if full_n > 1 {
             build_candidates(full_n, RERANK_POOL)
         } else {
-            self.convert(text, boundaries, 1)
+            self.convert_pool_in_context(text, boundaries, left_context, 1, false)
         };
         if !still_needed() {
             return Vec::new();
@@ -512,7 +521,7 @@ impl Converter {
                     left_context,
                     &res,
                     &|surface| {
-                        let conversion = self.spell(text, surface);
+                        let conversion = self.spell_in_context(text, surface, left_context);
                         let cost = conversion.as_ref().map(|c| c.cost);
                         *spelled.borrow_mut() = Some((surface.to_owned(), conversion));
                         cost
@@ -561,7 +570,7 @@ impl Converter {
                         } else {
                             let conversion = match spelled.into_inner() {
                                 Some((scored, conversion)) if scored == surface => conversion,
-                                _ => self.spell(text, &surface),
+                                _ => self.spell_in_context(text, &surface, left_context),
                             };
                             let best_cost = res[0].cost;
                             if !conversion
@@ -612,9 +621,8 @@ impl Converter {
                 }
             }
             if skip_generate_if_unchanged {
-                let fallback = &res[..res.len().min(4)];
                 if let Some(i) =
-                    self.rerank_index_opt(r.as_ref(), text, left_context, fallback, false)
+                    self.rerank_index_opt(r.as_ref(), text, left_context, &res, false)
                     && i > 0
                 {
                     let c = res.remove(i);
@@ -643,7 +651,7 @@ impl Converter {
                 && let Some(surface) =
                     self.rerank
                         .cached_generate(r.as_ref(), text, left_context, best, &|surface| {
-                            let conversion = self.spell(text, surface);
+                            let conversion = self.spell_in_context(text, surface, left_context);
                             let cost = conversion.as_ref().map(|c| c.cost);
                             *spelled.borrow_mut() = Some((surface.to_owned(), conversion));
                             cost
@@ -654,7 +662,7 @@ impl Converter {
                 // It keeps the best candidate's cost, as before.
                 let conversion = match spelled.into_inner() {
                     Some((scored, conversion)) if scored == surface => conversion,
-                    _ => self.spell(text, &surface),
+                    _ => self.spell_in_context(text, &surface, left_context),
                 };
                 if conversion
                     .as_ref()
@@ -701,20 +709,31 @@ impl Converter {
         res
     }
 
-    /// Whether `c` uses a given name that neither follows a family name nor
-    /// appears in `best`. Given names have many readings, so a model
-    /// generation can read an ordinary word as one (正典 for ただのり).
+    /// Whether `c` uses a given name that neither follows a family name, nor
+    /// sits inside a contiguous kanji compound, nor appears in `best`. Given
+    /// names have many readings, so a model generation can read an ordinary
+    /// word as one (正典 for ただのり), whereas `spell()` can also decompose a
+    /// rare kanji compound (長船首楼型, 凌波性) using a kanji piece tagged as a
+    /// given name.
     fn adds_lone_given_name(&self, c: &Conversion, best: &Conversion) -> bool {
         let Some((family, given)) = self.full_name_pos else {
             return false;
         };
-        let mut prev_rid = None;
-        c.segments.iter().flat_map(|s| &s.words).any(|w| {
-            let after_family = prev_rid == Some(family);
-            prev_rid = Some(w.rid);
-            w.lid == given
-                && w.rid == given
-                && !after_family
+        let is_kanji = |ch: char| matches!(ch, '一'..='鿿' | '々');
+        let words: Vec<&Word> = c.segments.iter().flat_map(|s| &s.words).collect();
+        words.iter().enumerate().any(|(i, w)| {
+            if w.lid != given || w.rid != given {
+                return false;
+            }
+            let after_family = i > 0 && words[i - 1].rid == family;
+            let in_kanji_compound = i
+                .checked_sub(1)
+                .is_some_and(|p| words[p].surface.chars().next_back().is_some_and(is_kanji))
+                || words
+                    .get(i + 1)
+                    .is_some_and(|n| n.surface.chars().next().is_some_and(is_kanji));
+            !after_family
+                && !in_kanji_compound
                 && !best
                     .segments
                     .iter()
@@ -1213,6 +1232,67 @@ mod tests {
             "the fixture must spell a family name followed by a given name"
         );
         assert!(!conv.adds_lone_given_name(&full, &other));
+        // A kanji piece inside a contiguous kanji compound (e.g. 長船首楼型,
+        // 凌波性) is not a lone given name even when the dictionary tags it as one.
+        let ship_reading = "きほんてきにたかいかんげんをもつちょうせんしゅろうがたせんたいでがいようでのりょうはせいはりょうこうであった。";
+        let ship_best = conv.convert(ship_reading, &[], 1)[0].clone();
+        let ship_gen = spell(
+            ship_reading,
+            "基本的に高い乾舷を持つ長船首楼型船体で外洋での凌波性は良好であった。",
+        );
+        assert!(!conv.adds_lone_given_name(&ship_gen, &ship_best));
+    }
+
+    #[test]
+    fn fallback_choose_only_scores_full_fast_pool() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/system.dict");
+        let Ok(dict) = crate::Dictionary::open(path) else {
+            return;
+        };
+        struct FallbackReranker {
+            seen_len: Arc<AtomicUsize>,
+        }
+        impl Reranker for FallbackReranker {
+            fn candidates(&self) -> usize {
+                8
+            }
+            fn fast_candidates_for(&self, _: &str, _: &str) -> Option<usize> {
+                Some(8)
+            }
+            fn fast_decide(
+                &self,
+                _: &str,
+                _: &str,
+                _: &[Conversion],
+                _: &dyn Fn(&str) -> Option<i32>,
+            ) -> Option<FastDecision> {
+                Some(FastDecision::FallbackChooseOnly)
+            }
+            fn choose(&self, _: &str, _: &str, _: &[Conversion]) -> Option<usize> {
+                panic!("FallbackChooseOnly should call choose_without_generate")
+            }
+            fn choose_without_generate(
+                &self,
+                _: &str,
+                _: &str,
+                candidates: &[Conversion],
+            ) -> Option<usize> {
+                self.seen_len.store(candidates.len(), Ordering::SeqCst);
+                (candidates.len() > 5).then_some(5)
+            }
+        }
+        let seen_len = Arc::new(AtomicUsize::new(0));
+        let conv = Converter::new(dict).with_reranker(Box::new(FallbackReranker {
+            seen_len: Arc::clone(&seen_len),
+        }));
+        let reading = "こうせいをかいせつする";
+        let plain = conv.convert(reading, &[], 8);
+        let res = conv.convert_best(reading, &[], "");
+        assert!(
+            seen_len.load(Ordering::SeqCst) >= 8,
+            "FallbackChooseOnly must not truncate the fast pool to 4 candidates"
+        );
+        assert_ne!(res[0].surface(), plain[0].surface());
     }
 
     #[test]
@@ -1228,7 +1308,7 @@ mod tests {
         let fix_b = conv.spell(reading, "講座を開設した").unwrap();
         // Pool omits the joint fix "口座を開設した", yet diverse() must synthesize it.
         let pool = vec![base, fix_a, fix_b];
-        let picked = diverse(&conv, &pool, 2, &[]);
+        let picked = diverse(&conv, &pool, 2, &[], 0);
         assert!(
             picked.iter().any(|c| c.surface() == "口座を開設した"),
             "expected synthesized crossover in {:?}",
@@ -1262,7 +1342,7 @@ mod tests {
         }
         // With n=6, MAX_PER_REGION=4 defers the 5th first-word variant so the
         // second-word alternative enters the primary slots.
-        let picked = diverse(&conv, &pool, 6, &[]);
+        let picked = diverse(&conv, &pool, 6, &[], 0);
         assert!(
             picked[..6].iter().any(|c| c.surface() == "構成を開設する"),
             "expected second-region candidate in primary slots: {:?}",

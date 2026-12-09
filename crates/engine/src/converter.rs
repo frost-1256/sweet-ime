@@ -184,6 +184,8 @@ pub struct Converter {
     number_pos: Option<(u16, u16)>,
     /// Cached POS id for `名詞,一般,*,*,*,*,*` (falls back to `unknown_id`).
     noun_pos: u16,
+    /// Cached POS id for `助詞,接続助詞,*,*,*,*,て` (`0` if absent).
+    te_pos: u16,
     /// Cached POS ids for the release-announcement phrase (`でたね`).
     release_phrase_pos: Option<(u16, u16)>,
     /// Cached POS ids for `(family_name, given_name)` to filter full-name predictions.
@@ -343,6 +345,7 @@ impl Converter {
         let noun_pos = dict
             .pos_id("名詞,一般,*,*,*,*,*")
             .unwrap_or_else(|| dict.unknown_id());
+        let te_pos = dict.pos_id("助詞,接続助詞,*,*,*,*,て").unwrap_or(0);
         let release_phrase_pos = dict
             .pos_id("動詞,自立,*,*,一段,連用形,出る")
             .zip(dict.pos_id("助詞,終助詞,*,*,*,*,ね"));
@@ -365,6 +368,7 @@ impl Converter {
             external: Mutex::default(),
             number_pos,
             noun_pos,
+            te_pos,
             release_phrase_pos,
             full_name_pos,
             user_pos_ids,

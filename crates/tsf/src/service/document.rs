@@ -348,6 +348,9 @@ fn update_document_inner(
             let _ = attr_prop.Clear(ec, &range);
             range.Collapse(ec, TF_ANCHOR_END)?;
             set_selection(ctx, ec, &range)?;
+            if let Some(c) = read_left_context(ec, &range) {
+                st.session.set_left_context(&c);
+            }
             comp.EndComposition(ec)?;
             st.composition = None;
             if let Some(consent) = st.feedback_consent.take() {

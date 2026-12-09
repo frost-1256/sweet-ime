@@ -302,6 +302,24 @@ pub struct QuantizedRows {
 }
 
 impl QuantizedRows {
+    /// Drops the first `start` quantized rows in place so callers can run a
+    /// narrower projection on the tail rows without re-running normalization
+    /// and quantization.
+    pub fn drop_prefix_rows(&mut self, start: usize) {
+        if start == 0 {
+            return;
+        }
+        assert!(start <= self.rows, "cannot drop {start} rows from {}", self.rows);
+        let remain = self.rows - start;
+        if remain > 0 {
+            self.q
+                .copy_within(start * self.k_pad..self.rows * self.k_pad, 0);
+            self.scales
+                .copy_within(start * self.groups..self.rows * self.groups, 0);
+        }
+        self.rows = remain;
+    }
+
     pub fn quantize(&mut self, x: &[f32], m: usize, k: usize) {
         assert!(m.checked_mul(k).is_some_and(|len| x.len() >= len));
         let k_pad = padded_k(k);
@@ -5129,6 +5147,29 @@ mod tests {
                 assert!((rope_buf[h * 4 + 2 * p] - (x0 * c - x1 * s)).abs() < 1e-6);
                 assert!((rope_buf[h * 4 + 2 * p + 1] - (x0 * s + x1 * c)).abs() < 1e-6);
             }
+        }
+    }
+
+    #[test]
+    fn drop_prefix_rows_matches_tail_quantization() {
+        let (rows, k, start) = (6, 64, 2);
+        let x: Vec<f32> = (0..rows * k)
+            .map(|i| ((i * 13 % 29) as f32 - 14.0) * 0.1)
+            .collect();
+        let w: Vec<f32> = (0..k).map(|i| 0.5 + (i % 7) as f32 * 0.1).collect();
+        let b: Vec<f32> = (0..k).map(|i| -0.2 + (i % 5) as f32 * 0.05).collect();
+        let mut full = QuantizedRows::default();
+        full.quantize_layer_norm(&x, &w, &b, 1e-5, rows, k);
+        full.drop_prefix_rows(start);
+
+        let mut tail = QuantizedRows::default();
+        tail.quantize_layer_norm(&x[start * k..], &w, &b, 1e-5, rows - start, k);
+
+        assert_eq!(full.rows, tail.rows);
+        assert_eq!(full.k_pad, tail.k_pad);
+        assert_eq!(full.groups, tail.groups);
+        for r in 0..tail.rows {
+            assert_eq!(full.row(r), tail.row(r), "row {r}");
         }
     }
 }
