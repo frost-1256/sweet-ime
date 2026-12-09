@@ -25,6 +25,9 @@ param(
     [string]$CargoConfig = ''
 )
 $ErrorActionPreference = 'Stop'
+if ($Wai -and $NoWai) {
+    throw 'Specify either -Wai or -NoWai, not both.'
+}
 $root = (Resolve-Path "$PSScriptRoot\..").Path
 $dist = Join-Path $root 'dist'
 $env:Path += ";$env:USERPROFILE\.cargo\bin"

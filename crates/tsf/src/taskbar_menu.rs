@@ -671,13 +671,6 @@ fn render_menu_surface(
         } else {
             D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE
         });
-        rt.BeginDraw();
-        let mut bg = pal.bg;
-        if per_pixel_alpha {
-            bg.a = pal.bg_alpha;
-        }
-        rt.Clear(Some(&bg));
-
         let text_brush = rt.CreateSolidColorBrush(&pal.text, None)?;
         let sub_brush = rt.CreateSolidColorBrush(&pal.sub, None)?;
         let sub_muted = rt.CreateSolidColorBrush(&D2D1_COLOR_F { a: 0.65, ..pal.sub }, None)?;
@@ -710,6 +703,19 @@ fn render_menu_surface(
         let red_halo = rt.CreateSolidColorBrush(&D2D1_COLOR_F { a: 0.20, ..red_col }, None)?;
         let accent_knob_brush = rt.CreateSolidColorBrush(&accent_knob_color(pal.accent), None)?;
         let bg_brush = rt.CreateSolidColorBrush(&pal.bg, None)?;
+        let off_fill = rt.CreateSolidColorBrush(&D2D1_COLOR_F { a: 0.12, ..pal.sub }, None)?;
+        let border = if !has_dwm_border {
+            Some(rt.CreateSolidColorBrush(&D2D1_COLOR_F { a: 0.25, ..pal.sub }, None)?)
+        } else {
+            None
+        };
+
+        rt.BeginDraw();
+        let mut bg = pal.bg;
+        if per_pixel_alpha {
+            bg.a = pal.bg_alpha;
+        }
+        rt.Clear(Some(&bg));
 
         if let Some(top) = highlight_y {
             let pill = D2D1_ROUNDED_RECT {
@@ -858,8 +864,6 @@ fn render_menu_surface(
                             &accent_knob_brush,
                         );
                     } else {
-                        let off_fill =
-                            rt.CreateSolidColorBrush(&D2D1_COLOR_F { a: 0.12, ..pal.sub }, None)?;
                         rt.FillRoundedRectangle(&pill, &off_fill);
                         rt.DrawRoundedRectangle(&pill, &sub_muted, 1.3, None);
                         rt.FillEllipse(
@@ -1013,8 +1017,7 @@ fn render_menu_surface(
             }
         }
 
-        if !has_dwm_border {
-            let border = rt.CreateSolidColorBrush(&D2D1_COLOR_F { a: 0.25, ..pal.sub }, None)?;
+        if let Some(border) = &border {
             rt.DrawRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
@@ -1026,7 +1029,7 @@ fn render_menu_surface(
                     radiusX: 7.5,
                     radiusY: 7.5,
                 },
-                &border,
+                border,
                 1.0,
                 None,
             );
@@ -1071,7 +1074,7 @@ fn register_class() {
 
 fn with_active<R>(hwnd: HWND, f: impl FnOnce(&mut ActiveMenu) -> R) -> Option<R> {
     ACTIVE.with(|slot| {
-        let mut borrow = slot.borrow_mut();
+        let mut borrow = slot.try_borrow_mut().ok()?;
         let active = borrow.as_mut()?;
         if active.hwnd != hwnd {
             return None;
@@ -1375,8 +1378,40 @@ pub(crate) fn show(
     active.waiting_rbutton_release = unsafe { GetAsyncKeyState(VK_RBUTTON.0 as i32) } < 0;
     active.prev_mouse_down = any_mouse_button_down();
 
+    struct ActiveCleanupGuard {
+        hwnd: HWND,
+        backdrop_hwnd: Option<HWND>,
+        blur_queue: Option<std::rc::Rc<BlurQueue>>,
+    }
+
+    impl Drop for ActiveCleanupGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_ANIM);
+                if let Some(bd) = self.backdrop_hwnd {
+                    let _ = ShowWindow(bd, SW_HIDE);
+                }
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+            ACTIVE.with(|slot| {
+                if let Ok(mut b) = slot.try_borrow_mut() {
+                    *b = None;
+                }
+            });
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+            drop(self.blur_queue.take());
+        }
+    }
+
     let backdrop_hwnd = active.backdrop.as_ref().map(Backdrop::hwnd);
     ACTIVE.with(|slot| *slot.borrow_mut() = Some(active));
+    let _cleanup = ActiveCleanupGuard {
+        hwnd,
+        backdrop_hwnd,
+        blur_queue,
+    };
 
     unsafe {
         let _ = SetWindowPos(
@@ -1441,21 +1476,11 @@ pub(crate) fn show(
         }
     }
 
-    unsafe {
-        let _ = KillTimer(Some(hwnd), TIMER_ANIM);
-        if let Some(bd) = backdrop_hwnd {
-            let _ = ShowWindow(bd, SW_HIDE);
-        }
-        let _ = ShowWindow(hwnd, SW_HIDE);
-    }
     let (chosen, closed_by_us) = ACTIVE.with(|slot| {
         let taken = slot.borrow_mut().take();
         taken.map_or((None, false), |m| (m.chosen, m.closed_by_us))
     });
-    unsafe {
-        let _ = DestroyWindow(hwnd);
-    }
-    drop(blur_queue);
+    drop(_cleanup);
 
     if closed_by_us
         && !matches!(chosen, Some(MENU_SETTINGS) | Some(MENU_ABOUT))

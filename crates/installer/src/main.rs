@@ -49,7 +49,31 @@ use workflow::{
     run_uninstall,
 };
 
+fn signal_ready_event(args: &[String]) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
+    use windows::core::HSTRING;
+
+    let cli = Options::parse(args);
+    let Some(name) = cli.ready_event else {
+        return;
+    };
+    if let Ok(handle) = unsafe { OpenEventW(EVENT_MODIFY_STATE, false, &HSTRING::from(name)) } {
+        unsafe {
+            let _ = SetEvent(handle);
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
 fn main() {
+    // Restrict DLL loading to System32 so downloaded installers in
+    // user-writable folders cannot load untrusted sibling DLLs.
+    unsafe {
+        let _ = windows::Win32::System::LibraryLoader::SetDefaultDllDirectories(
+            windows::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
+    }
     // Read the payload through a handle opened before anything else: a
     // process that can write this folder must not be able to swap the file
     // between verification and an elevated run's payload read.
@@ -78,6 +102,7 @@ fn main() {
         eprintln!("installer verification failed: {e}");
         std::process::exit(1);
     }
+    signal_ready_event(&args[1..]);
     if args.get(1).map(String::as_str) == Some("--bundle") {
         let (Some(dir), Some(out)) = (args.get(2), args.get(3)) else {
             eprintln!("usage: sweet-setup --bundle <dir> <out.exe>");
@@ -110,15 +135,24 @@ fn main() {
     std::process::exit(run(&args[1..]));
 }
 
+fn relaunch_args(args: &[String], cli: &Options) -> Vec<String> {
+    let mut out = cli::elevated_args(args);
+    if cli.ui != Ui::Interactive {
+        out.retain(|a| {
+            !a.eq_ignore_ascii_case("--model") && !a.eq_ignore_ascii_case("--remove-data")
+        });
+    }
+    out
+}
+
 /// Runs the installer or uninstaller and returns the process exit code.
 fn run(args: &[String]) -> i32 {
     let cli = Options::parse(args);
-    let log = cli.log.as_deref().and_then(|p| {
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        Log::create(p).ok().map(Arc::new)
-    });
+    let is_elevated = ops::is_elevated();
+    let log = cli
+        .log
+        .as_deref()
+        .and_then(|p| Log::create(p, is_elevated).ok().map(Arc::new));
     if let Some(log) = &log {
         log.line(&format!(
             "Sweet IME {} setup: {}",
@@ -127,19 +161,43 @@ fn run(args: &[String]) -> i32 {
         ));
     }
     // --preview: show the UI without elevating or changing anything.
-    if !cli.preview && !elevated() {
-        // The elevated run appends to the same log.
-        let code = relaunch_elevated(args, log.as_deref());
-        if code == EXIT_OK && !cli.uninstall {
-            // Start the new core from this unelevated process: the broker and
-            // server must not inherit administrator rights. This also makes
-            // UWP work immediately after an update, not only after sign-in.
-            ops::start_core(&ops::target_dir());
+    if !cli.preview && !is_elevated {
+        let target = ops::target_dir();
+        if !cli.uninstall {
+            ops::stop_core_graceful(&target);
+        }
+        // The elevated run drops `--log` and `--ready-event`; this unelevated
+        // parent keeps the log and runs per-user steps after elevation finishes.
+        let child_args = relaunch_args(args, &cli);
+        let code = relaunch_elevated(&child_args, log.as_deref());
+        if code == EXIT_OK {
+            if !cli.uninstall {
+                if cli.ui != Ui::Interactive && cli.model {
+                    let r = ops::download_model(&target, workflow::ZENZ_MODEL, |l| {
+                        if let Some(log) = &log {
+                            log.line(&format!("  {l}"));
+                        }
+                    });
+                    if let Err(e) = r {
+                        if let Some(log) = &log {
+                            log.line(&format!("[result] error: {e}"));
+                        }
+                        ops::start_core(&target);
+                        return EXIT_FAILED;
+                    }
+                }
+                // Start the new core from this unelevated process: the broker and
+                // server must not inherit administrator rights. This also makes
+                // UWP work immediately after an update, not only after sign-in.
+                ops::start_core(&target);
+            } else if cli.ui != Ui::Interactive && cli.remove_data {
+                ops::remove_user_data();
+            }
         }
         return code;
     }
-    // Don't keep the install directory busy (uninstall.exe runs from it).
-    let _ = std::env::set_current_dir(std::env::temp_dir());
+    // Don't keep the install directory (or user-writable %TEMP%) busy.
+    let _ = std::env::set_current_dir(ops::system_dir("System32"));
     if cli.ui == Ui::Silent && !cli.preview {
         return run_silent(&cli, log);
     }
@@ -149,7 +207,11 @@ fn run(args: &[String]) -> i32 {
     } else {
         EXIT_CANCELLED
     }));
-    let title = if cli.uninstall { "Sweet IME のアンインストール" } else { "Sweet IME のセットアップ" };
+    let title = if cli.uninstall {
+        "Sweet IME のアンインストール"
+    } else {
+        "Sweet IME のセットアップ"
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(title)
@@ -230,10 +292,6 @@ fn run_silent(cli: &Options, log: Option<Arc<Log>>) -> i32 {
         .unwrap_or(EXIT_FAILED)
 }
 
-fn elevated() -> bool {
-    unsafe { windows::Win32::UI::Shell::IsUserAnAdmin().as_bool() }
-}
-
 /// Restarts this exe with administrator rights (UAC prompt), waits for it
 /// and returns its exit code, so whoever started the setup (winget, the
 /// settings app) sees when it finishes and how.
@@ -251,7 +309,7 @@ fn relaunch_elevated(args: &[String], log: Option<&Log>) -> i32 {
         }
     };
     note("[elevate] restarting with administrator rights");
-    let Ok(exe) = std::env::current_exe() else {
+    let Ok(exe) = payload::locked_self_path() else {
         note("[result] error: cannot find this program");
         return EXIT_FAILED;
     };
@@ -409,12 +467,20 @@ fn step_row(ui: &mut egui::Ui, label: &str, state: StepState) {
         // Icons are painted: the UI font (Yu Gothic) has no check-mark glyphs.
         let (rect, _) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), egui::Sense::hover());
         if state == StepState::Running {
-            egui::Spinner::new().size(16.0).paint_at(ui, rect.shrink(3.0));
+            egui::Spinner::new()
+                .size(16.0)
+                .paint_at(ui, rect.shrink(3.0));
         } else {
             paint_step_icon(ui.painter(), rect, state, ui.visuals());
         }
         let text = RichText::new(label);
-        ui.label(if matches!(state, StepState::Pending | StepState::Skipped) { text.weak() } else { text });
+        ui.label(
+            if matches!(state, StepState::Pending | StepState::Skipped) {
+                text.weak()
+            } else {
+                text
+            },
+        );
     });
 }
 
@@ -429,7 +495,10 @@ fn paint_step_icon(p: &egui::Painter, rect: egui::Rect, state: StepState, v: &eg
         }
         StepState::Skipped => {
             p.circle_stroke(c, r - 1.0, Stroke::new(1.5, v.weak_text_color()));
-            p.line_segment([at(-3.5, 0.0), at(3.5, 0.0)], Stroke::new(1.5, v.weak_text_color()));
+            p.line_segment(
+                [at(-3.5, 0.0), at(3.5, 0.0)],
+                Stroke::new(1.5, v.weak_text_color()),
+            );
         }
         StepState::Done => {
             p.circle_filled(c, r, Color32::from_rgb(16, 150, 80));
@@ -452,7 +521,11 @@ impl eframe::App for Setup {
         if let Some(rx) = &self.rx {
             while let Ok(m) = rx.try_recv() {
                 match m {
-                    Msg::Step(i, s) => self.steps[i].1 = s,
+                    Msg::Step(i, s) => {
+                        if let Some(step) = self.steps.get_mut(i) {
+                            step.1 = s;
+                        }
+                    }
                     Msg::Detail(d) => self.detail = d,
                     Msg::Finished(r) => {
                         self.exit.store(exit_code(&r), Ordering::SeqCst);
@@ -469,56 +542,84 @@ impl eframe::App for Setup {
             self.auto_start = false;
             self.start(&ctx);
         }
-        egui::Panel::bottom("buttons").show_separator_line(false).show(ui, |ui| {
-            ui.add_space(sweet_ui::metrics::M);
-            let row = Vec2::new(ui.available_width(), 36.0);
-            ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(sweet_ui::metrics::S);
-                match &self.page {
-                    Page::Welcome => {
-                        let label = match (self.uninstall, self.upgrade) {
-                            (true, _) => "アンインストール",
-                            (false, true) => "更新",
-                            (false, false) => "インストール",
-                        };
-                        if ui.add(sweet_ui::primary_button(ui, label)).clicked() {
-                            self.start(&ctx);
+        egui::Panel::bottom("buttons")
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui.add_space(sweet_ui::metrics::M);
+                let row = Vec2::new(ui.available_width(), 36.0);
+                ui.allocate_ui_with_layout(
+                    row,
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        ui.add_space(sweet_ui::metrics::S);
+                        match &self.page {
+                            Page::Welcome => {
+                                let label = match (self.uninstall, self.upgrade) {
+                                    (true, _) => "アンインストール",
+                                    (false, true) => "更新",
+                                    (false, false) => "インストール",
+                                };
+                                if ui.add(sweet_ui::primary_button(ui, label)).clicked() {
+                                    self.start(&ctx);
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new("キャンセル")
+                                            .min_size(Vec2::new(100.0, 34.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                            }
+                            Page::Progress => {
+                                ui.add_enabled(
+                                    false,
+                                    egui::Button::new("お待ちください…")
+                                        .min_size(Vec2::new(120.0, 34.0)),
+                                );
+                            }
+                            Page::Finished(r) => {
+                                if ui.add(sweet_ui::primary_button(ui, "閉じる")).clicked() {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                                if !self.uninstall
+                                    && r.is_ok()
+                                    && ui
+                                        .add(
+                                            egui::Button::new("設定を開く")
+                                                .min_size(Vec2::new(110.0, 34.0)),
+                                        )
+                                        .clicked()
+                                {
+                                    ops::open_settings(&self.target);
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                            }
                         }
-                        if ui.add(egui::Button::new("キャンセル").min_size(Vec2::new(100.0, 34.0))).clicked() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                    }
-                    Page::Progress => {
-                        ui.add_enabled(false, egui::Button::new("お待ちください…").min_size(Vec2::new(120.0, 34.0)));
-                    }
-                    Page::Finished(r) => {
-                        if ui.add(sweet_ui::primary_button(ui, "閉じる")).clicked() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                        if !self.uninstall
-                            && r.is_ok()
-                            && ui.add(egui::Button::new("設定を開く").min_size(Vec2::new(110.0, 34.0))).clicked()
-                        {
-                            ops::open_settings(&self.target);
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                    }
-                }
+                    },
+                );
+                ui.add_space(sweet_ui::metrics::M);
             });
-            ui.add_space(sweet_ui::metrics::M);
-        });
         egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                egui::Frame::new().inner_margin(sweet_ui::margin(sweet_ui::metrics::XL, sweet_ui::metrics::L)).show(ui, |ui| match &self.page {
-                    Page::Welcome if self.uninstall => self.uninstall_welcome(ui),
-                    Page::Welcome => self.install_welcome(ui),
-                    Page::Progress => self.progress(ui),
-                    Page::Finished(r) => {
-                        let r = r.clone();
-                        self.finished(ui, &r);
-                    }
+            egui::ScrollArea::vertical()
+                .auto_shrink(false)
+                .show(ui, |ui| {
+                    egui::Frame::new()
+                        .inner_margin(sweet_ui::margin(
+                            sweet_ui::metrics::XL,
+                            sweet_ui::metrics::L,
+                        ))
+                        .show(ui, |ui| match &self.page {
+                            Page::Welcome if self.uninstall => self.uninstall_welcome(ui),
+                            Page::Welcome => self.install_welcome(ui),
+                            Page::Progress => self.progress(ui),
+                            Page::Finished(r) => {
+                                let r = r.clone();
+                                self.finished(ui, &r);
+                            }
+                        });
                 });
-            });
         });
     }
 }
@@ -527,18 +628,38 @@ impl Setup {
     fn install_welcome(&mut self, ui: &mut egui::Ui) {
         if !payload::has_payload() {
             sweet_ui::title(ui, "Sweet IME");
-            ui.colored_label(ui.visuals().error_fg_color, "このプログラムにはインストールするファイルが含まれていません。");
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                "このプログラムにはインストールするファイルが含まれていません。",
+            );
             return;
         }
-        sweet_ui::title(ui, if self.upgrade { "Sweet IME を更新" } else { "Sweet IME へようこそ" });
+        sweet_ui::title(
+            ui,
+            if self.upgrade {
+                "Sweet IME を更新"
+            } else {
+                "Sweet IME へようこそ"
+            },
+        );
         ui.label(RichText::new("高精度で高速な日本語入力システムです。").weak());
         ui.add_space(sweet_ui::metrics::S);
-        card(ui, "日本語キーボードに追加", "Windows のキーボードの一覧に Sweet IME を追加します。", |ui| {
-            toggle(ui, &mut self.add_keyboard);
-        });
-        card(ui, "スタートメニューに追加", "「Sweet IME の設定」をスタートメニューに追加します。", |ui| {
-            toggle(ui, &mut self.shortcut);
-        });
+        card(
+            ui,
+            "日本語キーボードに追加",
+            "Windows のキーボードの一覧に Sweet IME を追加します。",
+            |ui| {
+                toggle(ui, &mut self.add_keyboard);
+            },
+        );
+        card(
+            ui,
+            "スタートメニューに追加",
+            "「Sweet IME の設定」をスタートメニューに追加します。",
+            |ui| {
+                toggle(ui, &mut self.shortcut);
+            },
+        );
         card(
             ui,
             "AI 変換モデルもダウンロード",
@@ -548,7 +669,11 @@ impl Setup {
             },
         );
         ui.add_space(sweet_ui::metrics::XS);
-        ui.label(RichText::new(format!("インストール先: {}", self.target.display())).small().weak());
+        ui.label(
+            RichText::new(format!("インストール先: {}", self.target.display()))
+                .small()
+                .weak(),
+        );
         ui.label(
             RichText::new("Sweet IME は MIT ライセンスです。同梱の辞書は Mozc OSS 辞書(IPAdic などを含む)と SudachiDict (Apache License 2.0) のライセンスに従います。")
                 .small()
@@ -560,9 +685,14 @@ impl Setup {
         sweet_ui::title(ui, "Sweet IME をアンインストール");
         ui.label(RichText::new("Sweet IME をこのパソコンから削除します。").weak());
         ui.add_space(sweet_ui::metrics::S);
-        card(ui, "学習データと設定も削除", "覚えた単語、設定、ダウンロードした AI 変換モデルを削除します。", |ui| {
-            toggle(ui, &mut self.remove_data);
-        });
+        card(
+            ui,
+            "学習データと設定も削除",
+            "覚えた単語、設定、ダウンロードした AI 変換モデルを削除します。",
+            |ui| {
+                toggle(ui, &mut self.remove_data);
+            },
+        );
     }
 
     fn progress(&mut self, ui: &mut egui::Ui) {
@@ -587,7 +717,14 @@ impl Setup {
     fn finished(&mut self, ui: &mut egui::Ui, r: &Result<bool, String>) {
         match r {
             Ok(clean) => {
-                sweet_ui::title(ui, if self.uninstall { "アンインストールしました" } else { "準備ができました" });
+                sweet_ui::title(
+                    ui,
+                    if self.uninstall {
+                        "アンインストールしました"
+                    } else {
+                        "準備ができました"
+                    },
+                );
                 ui.add_space(sweet_ui::metrics::S);
                 card_frame(ui).show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -609,7 +746,14 @@ impl Setup {
                 });
             }
             Err(e) => {
-                sweet_ui::title(ui, if self.uninstall { "アンインストールできませんでした" } else { "問題が発生しました" });
+                sweet_ui::title(
+                    ui,
+                    if self.uninstall {
+                        "アンインストールできませんでした"
+                    } else {
+                        "問題が発生しました"
+                    },
+                );
                 ui.add_space(sweet_ui::metrics::S);
                 card_frame(ui).show(ui, |ui| {
                     ui.set_width(ui.available_width());

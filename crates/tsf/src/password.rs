@@ -28,11 +28,7 @@ pub fn is_password_control(hwnd: HWND) -> bool {
     if hwnd.0.is_null() {
         return false;
     }
-    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
-    if style & ES_PASSWORD as u32 != 0 {
-        return true;
-    }
-    let mut buffer = [0u16; 64];
+    let mut buffer = [0u16; 256];
     let len = unsafe { GetClassNameW(hwnd, &mut buffer) };
     if len <= 0 {
         return false;
@@ -40,6 +36,10 @@ pub fn is_password_control(hwnd: HWND) -> bool {
     let class = String::from_utf16_lossy(&buffer[..len as usize]);
     if !is_edit_class(&class) {
         return false;
+    }
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    if style & ES_PASSWORD as u32 != 0 {
+        return true;
     }
     // RichEdit and some custom edits set the password character without the
     // ES_PASSWORD style. Ask with a short timeout so a hung control cannot

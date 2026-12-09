@@ -24,7 +24,7 @@ mod uia;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 
 use sweet_core_client::RemoteConverter;
 use sweet_engine::{Converter, ConverterApi, Dictionary};
@@ -48,16 +48,20 @@ pub const GUID_ATTR_FOCUSED: GUID = GUID::from_u128(0x7e1d3c2a_5b8f_4c1e_9a3d_2f
 pub const ACTIVATE_HOT_SWAP: u32 = 0x4000_0000;
 
 static DLL_INSTANCE: AtomicIsize = AtomicIsize::new(0);
-static LOCKS: AtomicI32 = AtomicI32::new(0);
+static LOCKS: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn dll_instance() -> HINSTANCE {
     HINSTANCE(DLL_INSTANCE.load(Ordering::Relaxed) as *mut c_void)
 }
 
-pub(crate) fn dll_path() -> PathBuf {
+pub(crate) fn dll_path() -> Option<PathBuf> {
     let mut buf = [0u16; MAX_PATH as usize * 4];
     let n = unsafe { GetModuleFileNameW(Some(HMODULE(dll_instance().0)), &mut buf) } as usize;
-    PathBuf::from(String::from_utf16_lossy(&buf[..n]))
+    if n == 0 || n >= buf.len() {
+        return None;
+    }
+    let path = PathBuf::from(String::from_utf16_lossy(&buf[..n]));
+    path.is_absolute().then_some(path)
 }
 
 /// The converter is shared by every text service instance in the process.
@@ -71,40 +75,46 @@ pub(crate) fn loaded_converter() -> Option<&'static (dyn ConverterApi + Send + S
 
 pub(crate) fn converter() -> Option<&'static (dyn ConverterApi + Send + Sync)> {
     CONV.get_or_init(|| {
+        let elevated = sweet_core_client::is_elevated();
         if remote_core_enabled() {
             let remote = RemoteConverter::with_server_path(remote_core_server_path());
             if remote.is_available() {
                 return Some(Box::new(remote) as Box<dyn ConverterApi + Send + Sync>);
             }
-            if sweet_core_client::is_app_container() {
-                // A WAI / UWP host must not fall back to an in-process core:
-                // its data writes are virtualized per app. Without the server
-                // the IME stays read-only (no conversions) instead.
-                debug_log!("remote core unavailable inside an app container");
+            if sweet_core_client::is_app_container() || elevated {
+                // An AppContainer or elevated host must not fall back to
+                // in-process user-data parsing/writing when the core is down.
+                debug_log!("remote core unavailable in sandboxed or elevated host");
                 return None;
             }
             debug_log!("remote core unavailable, using the in-process converter");
         }
         let mut candidates = Vec::new();
-        if let Some(dir) = dll_path().parent() {
+        if let Some(dir) = dll_path().as_deref().and_then(|p| p.parent()) {
             candidates.push(dir.join("system.dict"));
             // Install layout: <root>\x64\sweet_tsf.dll + <root>\system.dict
             if let Some(root) = dir.parent() {
                 candidates.push(root.join("system.dict"));
             }
-            candidates.push(dir.join("data").join("system.dict"));
+            if !elevated {
+                candidates.push(dir.join("data").join("system.dict"));
+            }
         }
-        if let Ok(p) = std::env::var("SWEET_IME_DICT") {
+        if !elevated && let Ok(p) = std::env::var("SWEET_IME_DICT") {
             candidates.insert(0, PathBuf::from(p));
         }
         let conv = candidates
             .into_iter()
             .find_map(|p| Dictionary::open(&p).ok())
             .map(Converter::new)?;
-        let conv = sweet_engine::paths::with_user_data(conv);
-        let conv = match load_zenz() {
-            Some(r) => conv.with_reranker(Box::new(r)),
-            None => conv,
+        let conv = if elevated {
+            conv
+        } else {
+            let conv = sweet_engine::paths::with_user_data(conv);
+            match load_zenz() {
+                Some(r) => conv.with_reranker(Box::new(r)),
+                None => conv,
+            }
         };
         Some(Box::new(conv) as Box<dyn ConverterApi + Send + Sync>)
     })
@@ -119,10 +129,13 @@ fn remote_core_enabled() -> bool {
 }
 
 fn remote_core_mode() -> Option<String> {
-    if let Ok(value) = std::env::var("SWEET_IME_CORE") {
+    if !sweet_core_client::is_elevated()
+        && let Ok(value) = std::env::var("SWEET_IME_CORE")
+    {
         return valid_core_mode(&value);
     }
-    let dir = dll_path().parent().map(|dir| dir.to_path_buf())?;
+    let dll = dll_path()?;
+    let dir = dll.parent()?;
     let mut candidates = vec![dir.join("core-mode.txt")];
     if let Some(root) = dir.parent() {
         candidates.push(root.join("core-mode.txt"));
@@ -141,10 +154,12 @@ fn valid_core_mode(value: &str) -> Option<String> {
     }
 }
 
-/// `sweet-core-server.exe`: an explicit override, the DLL folder, the install
-/// root (the layout `scripts/build.ps1` produces), or the per-user data folder.
+/// `sweet-core-server.exe`: an explicit non-elevated override, the DLL folder,
+/// or the install root (the layout `scripts/build.ps1` produces).
 fn remote_core_server_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("SWEET_IME_CORE_SERVER") {
+    if !sweet_core_client::is_elevated()
+        && let Some(path) = std::env::var_os("SWEET_IME_CORE_SERVER")
+    {
         return PathBuf::from(path);
     }
     let name = if remote_core_mode().is_some_and(|mode| mode.eq_ignore_ascii_case("wai")) {
@@ -152,15 +167,15 @@ fn remote_core_server_path() -> PathBuf {
     } else {
         "sweet-core-server.exe"
     };
-    let Some(dir) = dll_path().parent().map(|dir| dir.to_path_buf()) else {
-        return PathBuf::from(name);
+    let Some(dll) = dll_path() else {
+        return PathBuf::new();
+    };
+    let Some(dir) = dll.parent() else {
+        return PathBuf::new();
     };
     let mut candidates = vec![dir.join(name)];
     if let Some(root) = dir.parent() {
         candidates.push(root.join(name));
-    }
-    if let Some(data) = sweet_engine::paths::data_dir() {
-        candidates.push(data.join(name));
     }
     candidates
         .into_iter()
@@ -178,17 +193,16 @@ pub(crate) fn launch_settings() {
 /// left in a small file because the app is started through Explorer so an
 /// elevated host does not hand its administrator token to the settings app.
 pub(crate) fn launch_settings_page(page: Option<&str>) {
-    if let Some(page) = page
-        && let Some(path) = sweet_engine::paths::settings_page_file()
+    if !sweet_core_client::is_elevated()
+        && let Some(page) = page
+        && let Err(e) = sweet_engine::paths::request_settings_page(page)
     {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Err(e) = std::fs::write(&path, page) {
-            debug_log!("settings page: {e}");
-        }
+        debug_log!("settings page: {e}");
     }
-    let Some(dir) = dll_path().parent().map(|d| d.to_path_buf()) else {
+    let Some(dll) = dll_path() else {
+        return;
+    };
+    let Some(dir) = dll.parent() else {
         return;
     };
     let mut candidates = vec![dir.join("sweet-settings.exe")];
@@ -199,10 +213,7 @@ pub(crate) fn launch_settings_page(page: Option<&str>) {
         Some(exe) => {
             // Open through the shell so an elevated host does not hand its
             // administrator token to the settings app.
-            let explorer = std::env::var_os("SystemRoot")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-                .join("explorer.exe");
+            let explorer = sweet_engine::paths::windows_dir().join("explorer.exe");
             let r = std::process::Command::new(explorer)
                 .arg(&exe)
                 .stdin(std::process::Stdio::null())
@@ -289,19 +300,22 @@ pub(crate) fn app_mode() -> sweet_engine::app_modes::AppMode {
 /// user installs it with get-zenz.ps1 into `%LOCALAPPDATA%\SweetIME`.
 /// Also looked up via `SWEET_IME_ZENZ` and next to the DLL (development).
 fn load_zenz() -> Option<sweet_zenz::ZenzReranker> {
+    let elevated = sweet_core_client::is_elevated();
     let mut paths = Vec::new();
-    if let Ok(p) = std::env::var("SWEET_IME_ZENZ") {
+    if !elevated && let Ok(p) = std::env::var("SWEET_IME_ZENZ") {
         paths.push(PathBuf::from(p));
     }
-    if let Some(p) = sweet_engine::paths::zenz_file() {
+    if !elevated && let Some(p) = sweet_engine::paths::zenz_file() {
         paths.push(p);
     }
-    if let Some(dir) = dll_path().parent() {
+    if let Some(dir) = dll_path().as_deref().and_then(|p| p.parent()) {
         paths.push(dir.join("zenz.swz"));
         if let Some(root) = dir.parent() {
             paths.push(root.join("zenz.swz"));
         }
-        paths.push(dir.join("data").join("zenz.swz"));
+        if !elevated {
+            paths.push(dir.join("data").join("zenz.swz"));
+        }
     }
     // Every application with the IME loads the model, so share its quantized
     // weights through the cache.
@@ -353,7 +367,7 @@ impl IClassFactory_Impl for ClassFactory_Impl {
         riid: *const GUID,
         ppv: *mut *mut c_void,
     ) -> Result<()> {
-        if ppv.is_null() {
+        if ppv.is_null() || riid.is_null() {
             return Err(E_POINTER.into());
         }
         crate::guard(|| {
@@ -378,7 +392,7 @@ unsafe extern "system" fn DllGetClassObject(
     riid: *const GUID,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
-    if ppv.is_null() || rclsid.is_null() {
+    if ppv.is_null() || rclsid.is_null() || riid.is_null() {
         return E_POINTER;
     }
     guard_hr(
@@ -423,6 +437,9 @@ extern "system" fn SweetCoreBusy() -> BOOL {
 /// Apps in an app container see their own folder as `%LOCALAPPDATA%`, so
 /// the folder under the user profile is tried as well.
 fn debug_log_dir() -> Option<std::path::PathBuf> {
+    if sweet_core_client::is_elevated() {
+        return None;
+    }
     use sweet_engine::paths;
     [paths::tsf_debug_dir(), paths::tsf_debug_dir_from_profile()]
         .into_iter()
@@ -435,6 +452,9 @@ fn debug_log_dir() -> Option<std::path::PathBuf> {
 /// and removes the file with its diagnostic log switch, so running apps look
 /// for it again every few seconds.
 pub(crate) fn debug_enabled() -> bool {
+    if sweet_core_client::is_elevated() {
+        return false;
+    }
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::{Duration, Instant};
     static START: OnceLock<Instant> = OnceLock::new();
@@ -485,6 +505,9 @@ pub(crate) fn debug_write(message: std::fmt::Arguments) {
                 w.as_ptr(),
             ))
         };
+    }
+    if sweet_core_client::is_elevated() {
+        return;
     }
     let Some(path) = debug_log_dir().map(|d| d.join(sweet_engine::paths::TSF_DEBUG_LOG)) else {
         return;

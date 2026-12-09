@@ -1,7 +1,10 @@
 //! Neural model settings, model switching, deletion, and download progress.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use sweet_engine::paths;
 use sweet_ui::eframe::egui::{self, Color32, Frame, RichText};
@@ -11,6 +14,11 @@ use sweet_ui::{
 };
 
 use super::App;
+
+const MAX_SWZ_HEADER_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_SWZ_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_DOWNLOAD_LOG_LINES: usize = 500;
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ModelKind {
@@ -250,20 +258,9 @@ fn write_marker_raw(data_dir: &Path, content: Option<&str>) -> std::io::Result<(
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         },
-        // Write a new file and rename it, so an interrupted write never
-        // leaves a truncated marker.
         Some(text) => {
-            use std::io::Write;
-
-            let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-            let mut file = std::fs::File::create(&temp)?;
-            let written = file.write_all(text.as_bytes());
-            drop(file);
-            let result = written.and_then(|()| std::fs::rename(&temp, &path));
-            if result.is_err() {
-                let _ = std::fs::remove_file(&temp);
-            }
-            result
+            std::fs::create_dir_all(data_dir)?;
+            sweet_engine::user_file::write(&path, text)
         }
     }
 }
@@ -272,7 +269,6 @@ fn write_marker_raw(data_dir: &Path, content: Option<&str>) -> std::io::Result<(
 /// when its recorded size and prefix hash match the current file, and falling
 /// back to the file size otherwise (older installs or external replacements).
 fn active_model(data_dir: &Path) -> Option<(ActiveModel, u64)> {
-    migrate_legacy_sweet_once(data_dir);
     let active = data_dir.join("zenz.swz");
     let fp = file_fingerprint(&active)?;
     let id = read_marker(data_dir, &fp).unwrap_or_else(|| {
@@ -292,32 +288,81 @@ const SWEET_V12_SHA256: &str = "ad62fa265d0b08911e6bedc20c484ab6ae0f9ae6e1d887a0
 
 /// Whether `path` holds sweet-zenz v1.2, or `None` if it could not be read.
 fn is_sweet_v12(path: &Path) -> Option<bool> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
-    let mut f = std::fs::File::open(path).ok()?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        match f.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => hasher.update(&buf[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
-        }
-    }
-    let hex: String = hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    Some(hex == SWEET_V12_SHA256)
+    sweet_engine::trust::sha256_file(path)
+        .ok()
+        .map(|hex| hex == SWEET_V12_SHA256)
 }
 
-/// Gives a sweet-zenz model stored under the shared legacy name its
-/// version's own name. Hashing a model takes a moment, so this runs once.
-fn migrate_legacy_sweet_once(data_dir: &Path) {
-    static DONE: std::sync::Once = std::sync::Once::new();
-    DONE.call_once(|| migrate_legacy_sweet(data_dir, is_sweet_v12));
+fn has_legacy_sweet(data_dir: &Path) -> bool {
+    if data_dir.join(LEGACY_SWEET_FILE).exists() {
+        return true;
+    }
+    std::fs::read_to_string(data_dir.join(ACTIVE_MARKER))
+        .ok()
+        .and_then(|t| {
+            t.strip_prefix(LEGACY_SWEET_LABEL)
+                .map(|r| r.starts_with(' '))
+        })
+        .unwrap_or(false)
+}
+
+#[derive(Default)]
+struct MigrationState {
+    started: AtomicBool,
+    finished: AtomicBool,
+}
+
+#[derive(Clone)]
+struct InventoryCache {
+    dir: PathBuf,
+    inv: ModelInventory,
+    at: Instant,
+    migration: Arc<MigrationState>,
+}
+
+const INVENTORY_CACHE_KEY: &str = "sweet_neural_inventory_cache";
+
+fn invalidate_inventory_cache(ctx: &egui::Context) {
+    let key = egui::Id::unique(INVENTORY_CACHE_KEY);
+    if let Some(mut cache) = ctx.data(|d| d.get_temp::<InventoryCache>(key)) {
+        cache.at = Instant::now() - Duration::from_secs(60);
+        ctx.data_mut(|d| d.insert_temp(key, cache));
+    }
+}
+
+fn cached_models(ctx: &egui::Context, data_dir: Option<&Path>) -> ModelInventory {
+    let Some(dir) = data_dir else {
+        return ModelInventory::EMPTY;
+    };
+    let key = egui::Id::unique(INVENTORY_CACHE_KEY);
+    let existing = ctx.data(|d| d.get_temp::<InventoryCache>(key));
+    let mut cache = match existing {
+        Some(c) if c.dir == dir => c,
+        _ => InventoryCache {
+            dir: dir.to_path_buf(),
+            inv: inspect_models(dir),
+            at: Instant::now(),
+            migration: Arc::new(MigrationState::default()),
+        },
+    };
+    let migration_done = cache.migration.finished.swap(false, Ordering::AcqRel);
+    if migration_done || cache.at.elapsed() >= Duration::from_secs(2) {
+        cache.inv = inspect_models(dir);
+        cache.at = Instant::now();
+    }
+    if has_legacy_sweet(dir) && !cache.migration.started.swap(true, Ordering::AcqRel) {
+        let dir = dir.to_path_buf();
+        let state = Arc::clone(&cache.migration);
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            migrate_legacy_sweet(&dir, is_sweet_v12);
+            state.finished.store(true, Ordering::Release);
+            ctx2.request_repaint();
+        });
+    }
+    let inv = cache.inv;
+    ctx.data_mut(|d| d.insert_temp(key, cache));
+    inv
 }
 
 /// A file that cannot be read keeps its legacy name or label, so it is
@@ -374,14 +419,20 @@ fn inspect_models(data_dir: &Path) -> ModelInventory {
     inv
 }
 
+fn unique_temp_path(path: &Path, tag: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".{}.{seq}.{tag}", std::process::id()));
+    PathBuf::from(name)
+}
+
 /// Removes a `.swz` file safely even if another process has it memory-mapped
 /// on Windows (renaming an open file on the same volume succeeds).
 fn safe_remove(path: &Path) -> std::io::Result<()> {
     if !path.exists() {
         return Ok(());
     }
-    let old = path.with_extension("swz.old");
-    let _ = std::fs::remove_file(&old);
+    let old = unique_temp_path(path, "old");
     std::fs::rename(path, &old)?;
     let _ = std::fs::remove_file(&old);
     Ok(())
@@ -416,8 +467,7 @@ fn move_active_aside(
             Ok(Some((archive, false)))
         }
         _ => {
-            let temp = active.with_extension("swz.bak");
-            let _ = std::fs::remove_file(&temp);
+            let temp = unique_temp_path(&active, "bak");
             std::fs::rename(&active, &temp).map_err(fail)?;
             Ok(Some((temp, true)))
         }
@@ -470,11 +520,19 @@ fn swap_in(
             format!("{apply_error}: {e}"),
         ));
     }
+    // v2.0.0: the active model needs a sidecar for release builds.
+    if let Err(e) = sweet_engine::trust::write_sidecar(&active) {
+        let _ = std::fs::rename(&active, source);
+        let _ = write_marker_raw(data_dir, old_marker.as_deref());
+        return Err(restore_backup(
+            backup,
+            &active,
+            format!("モデルの整合性ハッシュを保存できませんでした: {e}"),
+        ));
+    }
     if let Some((temp, true)) = &backup {
         let _ = std::fs::remove_file(temp);
     }
-    // v2.0.0: the active model needs a sidecar for release builds.
-    let _ = sweet_engine::trust::write_sidecar(&active);
     Ok(())
 }
 
@@ -510,12 +568,15 @@ fn remove_cache_without_model(data_dir: &Path) {
 fn delete_model(data_dir: &Path, target: ModelKind) -> Result<(), String> {
     let fail = |e: std::io::Error| format!("削除できませんでした: {e}");
     if matches!(active_model(data_dir), Some((ActiveModel::Builtin(k), _)) if k == target) {
-        safe_remove(&data_dir.join("zenz.swz")).map_err(fail)?;
+        let active = data_dir.join("zenz.swz");
+        safe_remove(&active).map_err(fail)?;
+        let _ = std::fs::remove_file(sweet_engine::trust::sidecar_path(&active));
         write_marker_raw(data_dir, None).map_err(fail)?;
     }
     let stored = data_dir.join(target.stored_filename());
     if stored.exists() {
         safe_remove(&stored).map_err(fail)?;
+        let _ = std::fs::remove_file(sweet_engine::trust::sidecar_path(&stored));
     }
     Ok(())
 }
@@ -524,7 +585,9 @@ fn delete_model(data_dir: &Path, target: ModelKind) -> Result<(), String> {
 fn delete_custom_model(data_dir: &Path) -> Result<(), String> {
     let fail = |e: std::io::Error| format!("削除できませんでした: {e}");
     if matches!(active_model(data_dir), Some((ActiveModel::Custom, _))) {
-        safe_remove(&data_dir.join("zenz.swz")).map_err(fail)?;
+        let active = data_dir.join("zenz.swz");
+        safe_remove(&active).map_err(fail)?;
+        let _ = std::fs::remove_file(sweet_engine::trust::sidecar_path(&active));
         write_marker_raw(data_dir, None).map_err(fail)?;
     }
     Ok(())
@@ -564,17 +627,24 @@ const SWZ_LAYER_TENSORS: [(&str, usize, usize); 12] = [
     ("mlp.c_proj.bias", 0, 1),
 ];
 
+fn align64(offset: u64) -> Option<u64> {
+    offset.checked_next_multiple_of(64)
+}
+
 /// Checks that a packed `.swz` file is complete and internally consistent
 /// (header, tokenizer, and every tensor range and size) before it is used.
 fn validate_swz(path: &Path) -> Result<(), String> {
     use std::io::{Read, Seek, SeekFrom};
     let bad = |why: &str| format!("有効な .swz モデルファイルではありません（{why}）。");
-    let mut f =
-        std::fs::File::open(path).map_err(|e| format!("ファイルを開けませんでした: {e}"))?;
+    let mut f = crate::system::open_regular(path)
+        .map_err(|e| format!("ファイルを開けませんでした: {e}"))?;
     let len = f
         .metadata()
         .map_err(|e| format!("ファイルを読み込めませんでした: {e}"))?
         .len();
+    if len > MAX_SWZ_FILE_BYTES {
+        return Err(bad("ファイルサイズが大きすぎます"));
+    }
     let mut head = [0u8; 16];
     f.read_exact(&mut head)
         .map_err(|_| bad("ファイルが短すぎます"))?;
@@ -584,22 +654,32 @@ fn validate_swz(path: &Path) -> Result<(), String> {
         _ => return Err(bad("形式が違います")),
     };
     let hl = u64::from_le_bytes(head[8..16].try_into().unwrap());
+    if hl > MAX_SWZ_HEADER_BYTES {
+        return Err(bad("ヘッダーが大きすぎます"));
+    }
     if hl > len.saturating_sub(16) {
         return Err(bad("ヘッダーが途中で切れています"));
     }
-    let mut hdr_bytes = vec![0u8; hl as usize];
+    let hl_usize = usize::try_from(hl).map_err(|_| bad("ヘッダーが大きすぎます"))?;
+    let mut hdr_bytes = vec![0u8; hl_usize];
     f.read_exact(&mut hdr_bytes)
         .map_err(|_| bad("ヘッダーが途中で切れています"))?;
     let hdr: serde_json::Value =
         serde_json::from_slice(&hdr_bytes).map_err(|_| bad("ヘッダーが壊れています"))?;
-    let off = (16 + hl).div_ceil(64) * 64;
+    let off = 16u64
+        .checked_add(hl)
+        .and_then(align64)
+        .ok_or_else(|| bad("ヘッダーのサイズが不正です"))?;
     f.seek(SeekFrom::Start(off))
         .map_err(|_| bad("重みが途中で切れています"))?;
     let mut nb = [0u8; 8];
     f.read_exact(&mut nb)
         .map_err(|_| bad("重みが途中で切れています"))?;
     let n = u64::from_le_bytes(nb);
-    let data_off = (off + 8).div_ceil(64) * 64;
+    let data_off = off
+        .checked_add(8)
+        .and_then(align64)
+        .ok_or_else(|| bad("重みのサイズが不正です"))?;
     let need = n
         .checked_mul(4)
         .and_then(|b| b.checked_add(data_off))
@@ -608,14 +688,17 @@ fn validate_swz(path: &Path) -> Result<(), String> {
         return Err(bad("重みが途中で切れています"));
     }
     let raw_len = if is_v2 {
-        let raw_len_off = need.div_ceil(64) * 64;
+        let raw_len_off = align64(need).ok_or_else(|| bad("量子化重みの位置が不正です"))?;
         f.seek(SeekFrom::Start(raw_len_off))
             .map_err(|_| bad("量子化重みが途中で切れています"))?;
         let mut rb = [0u8; 8];
         f.read_exact(&mut rb)
             .map_err(|_| bad("量子化重みが途中で切れています"))?;
         let rl = u64::from_le_bytes(rb);
-        let raw_off = (raw_len_off + 8).div_ceil(64) * 64;
+        let raw_off = raw_len_off
+            .checked_add(8)
+            .and_then(align64)
+            .ok_or_else(|| bad("量子化重みの位置が不正です"))?;
         let raw_end = raw_off
             .checked_add(rl)
             .ok_or_else(|| bad("量子化重みのサイズが不正です"))?;
@@ -657,7 +740,9 @@ fn validate_swz(path: &Path) -> Result<(), String> {
         match hdr["n_ff"].as_u64() {
             Some(0) => return Err(bad("モデル設定が不正です")),
             Some(n_ff) => n_ff,
-            None => e.checked_mul(4).ok_or_else(|| bad("モデル設定が不正です"))?,
+            None => e
+                .checked_mul(4)
+                .ok_or_else(|| bad("モデル設定が不正です"))?,
         }
     };
     if n_kv_head == 0 || h % n_kv_head != 0 {
@@ -679,39 +764,40 @@ fn validate_swz(path: &Path) -> Result<(), String> {
     } else {
         None
     };
-    let check_quantized = |name: &str, k: u64, out_n: u64, allow_iq4: bool| -> Result<bool, String> {
-        let Some(entry) = qt.and_then(|m| m.get(name)) else {
-            return Ok(false);
-        };
-        let qtype = entry["type"]
-            .as_str()
-            .ok_or_else(|| bad(&format!("{name} の量子化形式が不正です")))?;
-        if entry["k"].as_u64() != Some(k) || entry["n"].as_u64() != Some(out_n) {
-            return Err(bad(&format!("{name} の次元が不正です")));
-        }
-        let expected_bytes = match qtype {
-            "iq4_xs" if allow_iq4 && k > 0 && k % 256 == 0 => {
-                (k / 256).checked_mul(136).and_then(|b| b.checked_mul(out_n))
+    let check_quantized =
+        |name: &str, k: u64, out_n: u64, allow_iq4: bool| -> Result<bool, String> {
+            let Some(entry) = qt.and_then(|m| m.get(name)) else {
+                return Ok(false);
+            };
+            let qtype = entry["type"]
+                .as_str()
+                .ok_or_else(|| bad(&format!("{name} の量子化形式が不正です")))?;
+            if entry["k"].as_u64() != Some(k) || entry["n"].as_u64() != Some(out_n) {
+                return Err(bad(&format!("{name} の次元が不正です")));
             }
-            "q8_0" if k > 0 && k % 32 == 0 => {
-                (k / 32).checked_mul(34).and_then(|b| b.checked_mul(out_n))
+            let expected_bytes = match qtype {
+                "iq4_xs" if allow_iq4 && k > 0 && k.is_multiple_of(256) => (k / 256)
+                    .checked_mul(136)
+                    .and_then(|b| b.checked_mul(out_n)),
+                "q8_0" if k > 0 && k.is_multiple_of(32) => {
+                    (k / 32).checked_mul(34).and_then(|b| b.checked_mul(out_n))
+                }
+                _ => return Err(bad(&format!("{name} の量子化形式が未対応です"))),
+            };
+            let a = entry["range"]
+                .as_array()
+                .ok_or_else(|| bad(&format!("{name} の範囲が不正です")))?;
+            let (Some(s), Some(t)) = (
+                a.first().and_then(|x| x.as_u64()),
+                a.get(1).and_then(|x| x.as_u64()),
+            ) else {
+                return Err(bad(&format!("{name} の範囲が不正です")));
+            };
+            if s > t || t > raw_len || Some(t - s) != expected_bytes {
+                return Err(bad(&format!("{name} の範囲が不正です")));
             }
-            _ => return Err(bad(&format!("{name} の量子化形式が未対応です"))),
+            Ok(true)
         };
-        let a = entry["range"]
-            .as_array()
-            .ok_or_else(|| bad(&format!("{name} の範囲が不正です")))?;
-        let (Some(s), Some(t)) = (
-            a.first().and_then(|x| x.as_u64()),
-            a.get(1).and_then(|x| x.as_u64()),
-        ) else {
-            return Err(bad(&format!("{name} の範囲が不正です")));
-        };
-        if s > t || t > raw_len || Some(t - s) != expected_bytes {
-            return Err(bad(&format!("{name} の範囲が不正です")));
-        }
-        Ok(true)
-    };
     let check = |name: &str, elems: Option<u64>| -> Result<(), String> {
         let a = hdr["tensors"][name]
             .as_array()
@@ -738,10 +824,15 @@ fn validate_swz(path: &Path) -> Result<(), String> {
     check("lnf_b", Some(if is_llama { 0 } else { e }))?;
     for i in 0..l {
         if is_llama {
-            let llama_layer: [(&str, Option<u64>, Option<(u64, u64)>); 12] = [
+            type LayerSpec<'a> = (&'a str, Option<u64>, Option<(u64, u64)>);
+            let llama_layer: [LayerSpec<'_>; 12] = [
                 ("ln_1.weight", Some(e), None),
                 ("ln_1.bias", Some(0), None),
-                ("attn.c_attn.weight", e.checked_mul(qkv_dim), Some((e, qkv_dim))),
+                (
+                    "attn.c_attn.weight",
+                    e.checked_mul(qkv_dim),
+                    Some((e, qkv_dim)),
+                ),
                 ("attn.c_attn.bias", Some(0), None),
                 ("attn.c_proj.weight", e.checked_mul(e), Some((e, e))),
                 ("attn.c_proj.bias", Some(0), None),
@@ -802,10 +893,7 @@ fn validate_swz(path: &Path) -> Result<(), String> {
         .is_some_and(|m| {
             let bos_id = hdr_bos.unwrap_or_else(|| u64::from(*m.get("<s>").unwrap_or(&1)));
             let eos_id = hdr_eos.unwrap_or_else(|| u64::from(*m.get("</s>").unwrap_or(&2)));
-            !m.is_empty()
-                && m.values().all(|&id| u64::from(id) < v)
-                && bos_id < v
-                && eos_id < v
+            !m.is_empty() && m.values().all(|&id| u64::from(id) < v) && bos_id < v && eos_id < v
         });
     if !vocab_ok || hdr["merges"].as_str().is_none() {
         return Err(bad("トークナイザーが壊れています"));
@@ -815,8 +903,8 @@ fn validate_swz(path: &Path) -> Result<(), String> {
 
 fn read_magic(path: &Path) -> Result<[u8; 8], String> {
     use std::io::Read;
-    let mut f =
-        std::fs::File::open(path).map_err(|e| format!("ファイルを開けませんでした: {e}"))?;
+    let mut f = crate::system::open_regular(path)
+        .map_err(|e| format!("ファイルを開けませんでした: {e}"))?;
     let mut buf = [0u8; 8];
     f.read_exact(&mut buf)
         .map_err(|e| format!("ファイルを読み込めませんでした: {e}"))?;
@@ -829,22 +917,18 @@ const PACK_BIN: &str = "sweet-zenz-pack.exe";
 const PACK_BIN: &str = "sweet-zenz-pack";
 
 fn pack_tool() -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        for candidate in [
-            dir.join("tools").join(PACK_BIN),
-            dir.join(PACK_BIN),
-            dir.join("../MacOS").join(PACK_BIN),
-            dir.join("../bin").join(PACK_BIN),
-            dir.join("../release").join(PACK_BIN),
-        ] {
-            if candidate.exists() {
-                return Some(candidate);
-            }
-        }
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let mut candidates = vec![
+        dir.join("tools").join(PACK_BIN),
+        dir.join(PACK_BIN),
+        dir.join("../MacOS").join(PACK_BIN),
+        dir.join("../bin").join(PACK_BIN),
+    ];
+    if cfg!(debug_assertions) {
+        candidates.push(dir.join("../release").join(PACK_BIN));
     }
-    Some(PathBuf::from(PACK_BIN))
+    candidates.into_iter().find(|c| c.exists())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -880,12 +964,18 @@ fn applied_notice() -> &'static str {
     }
 }
 
+struct CancelHandle {
+    cancelled: Arc<AtomicBool>,
+    child: Arc<Mutex<Option<std::process::Child>>>,
+}
+
 /// A running model download or custom model import/conversion.
 pub(super) struct Download {
     target: DownloadTarget,
     log: Vec<String>,
     lines: Receiver<DownloadEvent>,
     done: Option<bool>,
+    cancel: Option<CancelHandle>,
 }
 
 enum DownloadEvent {
@@ -894,14 +984,30 @@ enum DownloadEvent {
 }
 
 impl Download {
+    fn push_log(&mut self, line: String) {
+        if self.log.len() >= MAX_DOWNLOAD_LOG_LINES {
+            self.log.remove(0);
+        }
+        self.log.push(line);
+    }
+
     fn poll(&mut self) -> Option<bool> {
         let mut finished_now = None;
-        while let Ok(event) = self.lines.try_recv() {
-            match event {
-                DownloadEvent::Output(line) => self.log.push(line),
-                DownloadEvent::Finished(success) => {
+        loop {
+            match self.lines.try_recv() {
+                Ok(DownloadEvent::Output(line)) => self.push_log(line),
+                Ok(DownloadEvent::Finished(success)) => {
                     self.done = Some(success);
                     finished_now = Some(success);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if self.done.is_none() {
+                        self.push_log("バックグラウンド処理が予期せず終了しました。".into());
+                        self.done = Some(false);
+                        finished_now = Some(false);
+                    }
+                    break;
                 }
             }
         }
@@ -910,6 +1016,27 @@ impl Download {
 
     fn is_busy(&self) -> bool {
         self.done.is_none()
+    }
+}
+
+impl Drop for Download {
+    fn drop(&mut self) {
+        if self.done.is_none() {
+            if let Some(cancel) = &self.cancel {
+                cancel.cancelled.store(true, Ordering::Release);
+                if let Some(child) = cancel
+                    .child
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_mut()
+                {
+                    let _ = child.kill();
+                }
+            }
+            if let DownloadTarget::Custom { staged, .. } = &self.target {
+                let _ = std::fs::remove_file(staged);
+            }
+        }
     }
 }
 
@@ -940,63 +1067,45 @@ const GET_ZENZ: &str = "get-zenz.sh";
 fn get_zenz_script() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
-    [
+    let mut candidates = vec![
         dir.join(GET_ZENZ),
         dir.join("../share/sweet-ime").join(GET_ZENZ),
         dir.join("../Resources").join(GET_ZENZ),
-        dir.join("../../scripts").join(GET_ZENZ),
-    ]
-    .into_iter()
-    .find(|p| p.exists())
+    ];
+    if cfg!(debug_assertions) {
+        candidates.push(dir.join("../../scripts").join(GET_ZENZ));
+    }
+    candidates.into_iter().find(|p| p.exists())
 }
 
-fn start_download(
-    target: ModelKind,
-    out_path: &Path,
+fn spawn_logged_command(
+    mut command: std::process::Command,
+    initial_log: Option<&str>,
+    launch_err: &str,
+    staged_validate: Option<PathBuf>,
     ctx: egui::Context,
-) -> Result<Download, String> {
+) -> Result<(Receiver<DownloadEvent>, CancelHandle), String> {
     use std::io::BufRead;
-    let script = get_zenz_script().ok_or_else(|| format!("{GET_ZENZ} が見つかりません"))?;
-    #[cfg(windows)]
-    let mut command = {
-        use std::os::windows::process::CommandExt;
-        let system = std::env::var_os("SystemRoot")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        let mut c = std::process::Command::new(
-            system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
-        );
-        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-            .arg(&script)
-            .args(["-Model", target.repo()])
-            .arg("-Out")
-            .arg(out_path)
-            .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        if let Some(file) = target.gguf_file() {
-            c.args(["-File", file]);
-        }
-        c
-    };
-    #[cfg(not(windows))]
-    let mut command = {
-        let mut c = crate::system::command("sh");
-        c.arg(&script).arg(target.repo()).arg(out_path);
-        if let Some(file) = target.gguf_file() {
-            c.arg(file);
-        }
-        c
-    };
+
     let mut child = command
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .map_err(|e| format!("ダウンロードを開始できません: {e}"))?;
+        .map_err(|e| format!("{launch_err}: {e}"))?;
     let (tx, rx) = channel();
-    let out = child.stdout.take().unwrap();
-    let err = child.stderr.take().unwrap();
+    if let Some(msg) = initial_log {
+        let _ = tx.send(DownloadEvent::Output(msg.into()));
+    }
+    let out = child.stdout.take().expect("piped stdout");
+    let err = child.stderr.take().expect("piped stderr");
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let child_slot = Arc::new(Mutex::new(Some(child)));
+    let cancel_worker = Arc::clone(&cancelled);
+    let slot_worker = Arc::clone(&child_slot);
     let tx2 = tx.clone();
     let ctx2 = ctx.clone();
-    std::thread::spawn(move || {
+    let err_handle = std::thread::spawn(move || {
         for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
             let _ = tx2.send(DownloadEvent::Output(line));
             ctx2.request_repaint();
@@ -1007,22 +1116,76 @@ fn start_download(
             let _ = tx.send(DownloadEvent::Output(line));
             ctx.request_repaint();
         }
-        let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+        let _ = err_handle.join();
+        let waited = slot_worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .and_then(|mut child| child.wait().ok());
+        let mut ok = !cancel_worker.load(Ordering::Acquire) && waited.is_some_and(|s| s.success());
+        if let Some(staged) = &staged_validate {
+            if ok && let Err(e) = validate_swz(staged) {
+                let _ = tx.send(DownloadEvent::Output(e));
+                ok = false;
+            }
+            if !ok {
+                let _ = std::fs::remove_file(staged);
+            }
+        }
         let _ = tx.send(DownloadEvent::Finished(ok));
         ctx.request_repaint();
     });
+    Ok((
+        rx,
+        CancelHandle {
+            cancelled,
+            child: child_slot,
+        },
+    ))
+}
+
+fn start_download(
+    target: ModelKind,
+    out_path: &Path,
+    ctx: egui::Context,
+) -> Result<Download, String> {
+    let script = get_zenz_script().ok_or_else(|| format!("{GET_ZENZ} が見つかりません"))?;
+    #[cfg(windows)]
+    let command = {
+        let mut c = crate::system::hidden_command(crate::system::windows_system_exe(
+            r"WindowsPowerShell\v1.0\powershell.exe",
+        ));
+        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&script)
+            .args(["-Model", target.repo()])
+            .arg("-Out")
+            .arg(out_path);
+        if let Some(file) = target.gguf_file() {
+            c.args(["-File", file]);
+        }
+        c
+    };
+    #[cfg(not(windows))]
+    let command = {
+        let mut c = crate::system::command("sh");
+        c.arg(&script).arg(target.repo()).arg(out_path);
+        if let Some(file) = target.gguf_file() {
+            c.arg(file);
+        }
+        c
+    };
+    let (rx, cancel) =
+        spawn_logged_command(command, None, "ダウンロードを開始できません", None, ctx)?;
     Ok(Download {
         target: DownloadTarget::Builtin(target),
         log: Vec::new(),
         lines: rx,
         done: None,
+        cancel: Some(cancel),
     })
 }
 
 fn start_import(src_path: &Path, data_dir: &Path, ctx: egui::Context) -> Result<Download, String> {
-    if !src_path.is_file() {
-        return Err("指定されたファイルが見つかりません。".into());
-    }
     let ext = src_path
         .extension()
         .and_then(|e| e.to_str())
@@ -1034,8 +1197,7 @@ fn start_import(src_path: &Path, data_dir: &Path, ctx: egui::Context) -> Result<
         .unwrap_or_else(|| "カスタムモデル".into());
     std::fs::create_dir_all(data_dir)
         .map_err(|e| format!("モデル保存フォルダを作成できませんでした: {e}"))?;
-    static IMPORT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = IMPORT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -1060,11 +1222,51 @@ fn start_import(src_path: &Path, data_dir: &Path, ctx: egui::Context) -> Result<
             let src = src_path.to_path_buf();
             let dst = staged.clone();
             let (tx, rx) = channel();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let cancel_worker = Arc::clone(&cancelled);
             std::thread::spawn(move || {
+                use std::io::{Read, Write};
                 let _ = tx.send(DownloadEvent::Output("モデルファイルをコピー中…".into()));
                 ctx.request_repaint();
-                match std::fs::copy(&src, &dst) {
-                    Ok(_) => match validate_swz(&dst) {
+                let copy_res = (|| -> std::io::Result<()> {
+                    let mut input = crate::system::open_regular(&src)?;
+                    let meta = input.metadata()?;
+                    if meta.len() > MAX_SWZ_FILE_BYTES {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "モデルファイルが大きすぎます",
+                        ));
+                    }
+                    let mut out = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&dst)?;
+                    let mut buf = vec![0u8; 256 * 1024];
+                    let mut total: u64 = 0;
+                    loop {
+                        if cancel_worker.load(Ordering::Acquire) {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                "キャンセルされました",
+                            ));
+                        }
+                        let n = input.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        total = total.saturating_add(n as u64);
+                        if total > MAX_SWZ_FILE_BYTES {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "モデルファイルが大きすぎます",
+                            ));
+                        }
+                        out.write_all(&buf[..n])?;
+                    }
+                    Ok(())
+                })();
+                match copy_res {
+                    Ok(()) => match validate_swz(&dst) {
                         Ok(()) => {
                             let _ = tx.send(DownloadEvent::Finished(true));
                         }
@@ -1088,10 +1290,13 @@ fn start_import(src_path: &Path, data_dir: &Path, ctx: egui::Context) -> Result<
                 log: Vec::new(),
                 lines: rx,
                 done: None,
+                cancel: Some(CancelHandle {
+                    cancelled,
+                    child: Arc::new(Mutex::new(None)),
+                }),
             })
         }
         "gguf" => {
-            use std::io::BufRead;
             let magic = read_magic(src_path)?;
             if &magic[..4] != b"GGUF" {
                 return Err("有効な .gguf モデルファイルではありません。".into());
@@ -1099,57 +1304,30 @@ fn start_import(src_path: &Path, data_dir: &Path, ctx: egui::Context) -> Result<
             let tool = pack_tool().ok_or_else(|| format!("{PACK_BIN} が見つかりません"))?;
             let _ = std::fs::remove_file(&staged);
             #[cfg(windows)]
-            let mut command = {
-                use std::os::windows::process::CommandExt;
-                let mut c = std::process::Command::new(&tool);
-                c.arg(src_path).arg(&staged).creation_flags(0x0800_0000);
+            let command = {
+                let mut c = crate::system::hidden_command(&tool);
+                c.arg(src_path).arg(&staged);
                 c
             };
             #[cfg(not(windows))]
-            let mut command = {
+            let command = {
                 let mut c = std::process::Command::new(&tool);
                 c.arg(src_path).arg(&staged);
                 c
             };
-            let mut child = command
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .map_err(|e| format!("GGUF 変換ツール ({PACK_BIN}) を起動できません: {e}"))?;
-            let (tx, rx) = channel();
-            let _ = tx.send(DownloadEvent::Output("GGUF モデルを .swz へ変換中…".into()));
-            let out = child.stdout.take().unwrap();
-            let err = child.stderr.take().unwrap();
-            let tx2 = tx.clone();
-            let ctx2 = ctx.clone();
-            std::thread::spawn(move || {
-                for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
-                    let _ = tx2.send(DownloadEvent::Output(line));
-                    ctx2.request_repaint();
-                }
-            });
-            let staged_cleanup = staged.clone();
-            std::thread::spawn(move || {
-                for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
-                    let _ = tx.send(DownloadEvent::Output(line));
-                    ctx.request_repaint();
-                }
-                let mut ok = child.wait().map(|s| s.success()).unwrap_or(false);
-                if ok && let Err(e) = validate_swz(&staged_cleanup) {
-                    let _ = tx.send(DownloadEvent::Output(e));
-                    ok = false;
-                }
-                if !ok {
-                    let _ = std::fs::remove_file(&staged_cleanup);
-                }
-                let _ = tx.send(DownloadEvent::Finished(ok));
-                ctx.request_repaint();
-            });
+            let (rx, cancel) = spawn_logged_command(
+                command,
+                Some("GGUF モデルを .swz へ変換中…"),
+                &format!("GGUF 変換ツール ({PACK_BIN}) を起動できません"),
+                Some(staged.clone()),
+                ctx,
+            )?;
             Ok(Download {
                 target: DownloadTarget::Custom { label, staged },
                 log: Vec::new(),
                 lines: rx,
                 done: None,
+                cancel: Some(cancel),
             })
         }
         _ => Err(".swz または .gguf ファイルを選択してください。".into()),
@@ -1157,10 +1335,11 @@ fn start_import(src_path: &Path, data_dir: &Path, ctx: egui::Context) -> Result<
 }
 
 impl App {
-    pub(super) fn poll_download(&mut self) {
+    pub(super) fn poll_download(&mut self, ctx: &egui::Context) {
         let finished = self.download.as_mut().and_then(Download::poll);
         if let Some(true) = finished {
-            let target = self.download.take().unwrap().target;
+            invalidate_inventory_cache(ctx);
+            let target = self.download.take().unwrap().target.clone();
             if let Some(dir) = paths::data_dir() {
                 match target {
                     DownloadTarget::Builtin(kind) => match activate_model(&dir, kind) {
@@ -1195,10 +1374,7 @@ impl App {
 
     pub(super) fn neural_page(&mut self, ui: &mut egui::Ui) {
         let data_dir = paths::data_dir();
-        let inv = data_dir
-            .as_deref()
-            .map(inspect_models)
-            .unwrap_or(ModelInventory::EMPTY);
+        let inv = cached_models(ui.ctx(), data_dir.as_deref());
 
         let mut changed = false;
         card_group(ui, |ui| {
@@ -1409,6 +1585,7 @@ impl App {
         });
 
         if let Some(act) = action {
+            invalidate_inventory_cache(ui.ctx());
             match (act, data_dir.as_deref()) {
                 (ModelAction::Activate(kind), Some(dir)) => match activate_model(dir, kind) {
                     Ok(()) => {
@@ -1904,9 +2081,7 @@ mod tests {
         for i in 0..l {
             for (t, _, lin) in SWZ_LAYER_TENSORS {
                 let n = match t {
-                    "attn.c_attn.weight"
-                    | "attn.c_proj.weight"
-                    | "mlp.c_fc.weight"
+                    "attn.c_attn.weight" | "attn.c_proj.weight" | "mlp.c_fc.weight"
                     | "mlp.c_proj.weight" => 0,
                     "mlp.c_fc.bias" => n_ff,
                     _ => e * lin as u64,
@@ -1928,10 +2103,34 @@ mod tests {
             (s, raw_at)
         };
         let (ws, we) = add_q("wte".into(), "q8_0", e, v, (e / 32) * 34 * v);
-        add_q("h.0.attn.c_attn.weight".into(), "iq4_xs", e, 3 * e, (e / 256) * 136 * 3 * e);
-        add_q("h.0.attn.c_proj.weight".into(), "iq4_xs", e, e, (e / 256) * 136 * e);
-        add_q("h.0.mlp.c_fc.weight".into(), "iq4_xs", e, n_ff, (e / 256) * 136 * n_ff);
-        add_q("h.0.mlp.c_proj.weight".into(), "iq4_xs", n_ff, e, (n_ff / 256) * 136 * e);
+        add_q(
+            "h.0.attn.c_attn.weight".into(),
+            "iq4_xs",
+            e,
+            3 * e,
+            (e / 256) * 136 * 3 * e,
+        );
+        add_q(
+            "h.0.attn.c_proj.weight".into(),
+            "iq4_xs",
+            e,
+            e,
+            (e / 256) * 136 * e,
+        );
+        add_q(
+            "h.0.mlp.c_fc.weight".into(),
+            "iq4_xs",
+            e,
+            n_ff,
+            (e / 256) * 136 * n_ff,
+        );
+        add_q(
+            "h.0.mlp.c_proj.weight".into(),
+            "iq4_xs",
+            n_ff,
+            e,
+            (n_ff / 256) * 136 * e,
+        );
         qmap.insert(
             "wte_t".into(),
             serde_json::json!({ "type": "q8_0", "k": e, "n": v, "range": [ws, we] }),
@@ -1963,7 +2162,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-
     #[test]
     fn stale_marker_ignored_after_external_replacement_and_marker_failure_rolls_back() {
         let dir = temp_dir("marker-safety");
@@ -1989,6 +2187,31 @@ mod tests {
             inspect_models(&dir).xsmall,
             ModelSlot::Downloaded(98_000_000)
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_swz_rejects_oversized_header_and_overflowing_offsets() {
+        let dir = temp_dir("validate-limits");
+
+        let huge_hdr = dir.join("huge-hdr.swz");
+        let mut buf = b"SWZENZ01".to_vec();
+        buf.extend_from_slice(&(MAX_SWZ_HEADER_BYTES + 1).to_le_bytes());
+        buf.extend_from_slice(&[0u8; 64]);
+        std::fs::write(&huge_hdr, &buf).unwrap();
+        assert!(validate_swz(&huge_hdr).is_err());
+
+        let overflow = dir.join("overflow.swz");
+        let hdr = br#"{"n_embd":4,"n_head":2,"n_layer":1,"n_positions":2,"vocab_size":2,"eps":1e-5,"tensors":{},"vocab":"{\"a\":0,\"</s>\":1}","merges":""}"#;
+        let mut buf = b"SWZENZ01".to_vec();
+        buf.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+        buf.extend_from_slice(hdr);
+        buf.resize(buf.len().div_ceil(64) * 64, 0);
+        buf.extend_from_slice(&(u64::MAX / 2).to_le_bytes());
+        buf.resize(buf.len().div_ceil(64) * 64, 0);
+        std::fs::write(&overflow, &buf).unwrap();
+        assert!(validate_swz(&overflow).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

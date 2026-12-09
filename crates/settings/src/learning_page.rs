@@ -93,7 +93,7 @@ impl App {
             self.save();
         }
         let Some(_) = self.history else {
-            ui.label("学習データの場所がわかりません(APPDATA が未設定)。");
+            ui.label("学習データの保存場所がわかりません。");
             return;
         };
         if let Some((secs, label)) = forget_within {

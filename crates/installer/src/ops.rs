@@ -5,16 +5,36 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use windows::Win32::Security::{
+    ACL, ACL_REVISION, AddAccessAllowedAceEx, CONTAINER_INHERIT_ACE, CreateWellKnownSid,
+    DuplicateTokenEx, GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor,
+    OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
+    SECURITY_DESCRIPTOR, SecurityImpersonation, SetSecurityDescriptorControl,
+    SetSecurityDescriptorDacl, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY,
+    TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation, TokenPrimary,
+    WinBuiltinAdministratorsSid, WinLocalSystemSid,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateDirectoryW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT, MOVEFILE_DELAY_UNTIL_REBOOT,
+    MoveFileExW,
+};
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IPersistFile,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoUninitialize, IPersistFile,
 };
 use windows::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
-    RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteTreeW, RegOpenKeyExW, RegSetValueExW,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteTreeW, RegOpenKeyExW,
+    RegSetValueExW,
 };
-use windows::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
+use windows::Win32::System::Threading::{
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessWithTokenW, GetExitCodeProcess, INFINITE,
+    LOGON_WITH_PROFILE, OpenProcess, OpenProcessToken, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW, WaitForSingleObject,
+};
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
-use windows::core::{HSTRING, Interface, PCWSTR};
+use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
+use windows::core::{HSTRING, Interface, PCWSTR, PWSTR};
 
 use crate::payload::Entry;
 
@@ -23,15 +43,26 @@ const UNINSTALL_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstal
 const RUN_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
 const UPDATE_CHECK_VALUE: &str = "SweetIMEUpdateCheck";
 const CORE_RUN_VALUE: &str = "SweetIMECore";
-const TIP: &str = "0411:{7E1D3C2A-5B8F-4C1E-9A3D-2F6B8C4E1A01}{7E1D3C2A-5B8F-4C1E-9A3D-2F6B8C4E1A02}";
+const TIP: &str =
+    "0411:{7E1D3C2A-5B8F-4C1E-9A3D-2F6B8C4E1A01}{7E1D3C2A-5B8F-4C1E-9A3D-2F6B8C4E1A02}";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub type Result<T> = std::result::Result<T, String>;
+
+pub fn is_elevated() -> bool {
+    unsafe { windows::Win32::UI::Shell::IsUserAnAdmin().as_bool() }
+}
 
 pub fn target_dir() -> PathBuf {
     known_folder(&windows::Win32::UI::Shell::FOLDERID_ProgramFiles)
         .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
         .join("SweetIME")
+}
+
+fn admin_cleanup_dir_path() -> PathBuf {
+    known_folder(&windows::Win32::UI::Shell::FOLDERID_ProgramFiles)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
+        .join("SweetIME.cleanup")
 }
 
 pub fn has_shortcut() -> bool {
@@ -47,8 +78,16 @@ fn shortcut_path() -> PathBuf {
 
 pub fn is_installed() -> bool {
     let mut key = HKEY::default();
-    let ok = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, &HSTRING::from(UNINSTALL_KEY), None, KEY_READ, &mut key) }
-        .is_ok();
+    let ok = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            &HSTRING::from(UNINSTALL_KEY),
+            None,
+            KEY_READ,
+            &mut key,
+        )
+    }
+    .is_ok();
     if ok {
         unsafe {
             let _ = RegCloseKey(key);
@@ -58,7 +97,9 @@ pub fn is_installed() -> bool {
 }
 
 fn timestamp() -> u128 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis())
 }
 
 /// Returns true when `path` already exists with the exact bytes of `data`.
@@ -90,6 +131,15 @@ fn file_matches(path: &Path, data: &[u8]) -> bool {
     true
 }
 
+fn old_backup_path(dst: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed);
+    let mut name = dst.as_os_str().to_os_string();
+    name.push(format!(".{}.{n}.old", timestamp()));
+    PathBuf::from(name)
+}
+
 /// Writes `data` to `dst`. Skips rewriting when `dst` already has identical
 /// bytes (saving disk space for unchanged large files like `system.dict`).
 /// Always moves any existing file aside before writing so a failed write (such
@@ -103,7 +153,7 @@ fn replace_file(dst: &Path, data: &[u8]) -> Result<()> {
     }
     let mut backup = None;
     if dst.exists() {
-        let old = dst.with_extension(format!("{}.old", timestamp()));
+        let old = old_backup_path(dst);
         std::fs::rename(dst, &old).map_err(|e| format!("{}: {e}", dst.display()))?;
         backup = Some(old);
     }
@@ -120,12 +170,27 @@ fn replace_file(dst: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Deletes now, or at the next restart if the file is in use.
+/// Deletes now, or at the next restart if the file is in use (never scheduling
+/// delayed deletion on user-writable paths or paths traversing reparse points).
 fn delete_later(p: &Path) {
-    let r = if p.is_dir() { std::fs::remove_dir(p) } else { std::fs::remove_file(p) };
-    if r.is_err() {
+    let Ok(meta) = std::fs::symlink_metadata(p) else {
+        return;
+    };
+    let link = is_link(&meta);
+    let r = if meta.file_type().is_dir() && !link {
+        std::fs::remove_dir(p)
+    } else if link {
+        std::fs::remove_file(p).or_else(|_| std::fs::remove_dir(p))
+    } else {
+        std::fs::remove_file(p)
+    };
+    if r.is_err() && is_elevated() && !is_user_writable_path(p) && !has_reparse_ancestor(p) {
         unsafe {
-            let _ = MoveFileExW(&HSTRING::from(p.as_os_str()), PCWSTR::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
+            let _ = MoveFileExW(
+                &HSTRING::from(p.as_os_str()),
+                PCWSTR::null(),
+                MOVEFILE_DELAY_UNTIL_REBOOT,
+            );
         }
     }
 }
@@ -144,14 +209,25 @@ pub fn copy_files(files: &[Entry], target: &Path) -> Result<()> {
     }
     // core.txt last: running applications switch to the core it names, so
     // that core must already be in place.
-    let is_core_txt = |f: &&Entry| Path::new(&f.name).file_name().is_some_and(|n| n == "core.txt");
-    for f in files.iter().filter(|f| !is_core_txt(f)).chain(files.iter().filter(is_core_txt)) {
+    let is_core_txt = |f: &&Entry| {
+        Path::new(&f.name)
+            .file_name()
+            .is_some_and(|n| n == "core.txt")
+    };
+    for f in files
+        .iter()
+        .filter(|f| !is_core_txt(f))
+        .chain(files.iter().filter(is_core_txt))
+    {
         replace_file(&target.join(&f.name), &f.data)?;
     }
     // Leftovers from earlier updates that are no longer in use.
     remove_old_files(target);
     for arch in ["x64", "x86"] {
         remove_old_cores(&target.join(arch), &[]);
+    }
+    if is_elevated() {
+        let _ = std::fs::remove_dir(admin_cleanup_dir_path());
     }
     Ok(())
 }
@@ -160,9 +236,13 @@ pub fn copy_files(files: &[Entry], target: &Path) -> Result<()> {
 /// `keep`). Applications that have not switched to the new core yet keep
 /// theirs loaded, so those go at the next restart.
 fn remove_old_cores(dir: &Path, keep: &[&str]) {
-    let Ok(current) = std::fs::read_to_string(dir.join("core.txt")) else { return };
+    let Ok(current) = std::fs::read_to_string(dir.join("core.txt")) else {
+        return;
+    };
     let current = current.trim();
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let lower = name.to_ascii_lowercase();
@@ -177,10 +257,18 @@ fn remove_old_cores(dir: &Path, keep: &[&str]) {
 }
 
 fn remove_old_files(dir: &Path) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in rd.flatten() {
         let p = e.path();
-        if p.is_dir() {
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if is_link(&meta) {
+            continue;
+        }
+        if meta.file_type().is_dir() {
             remove_old_files(&p);
         } else if p.extension().is_some_and(|x| x == "old") {
             let _ = std::fs::remove_file(&p);
@@ -194,7 +282,7 @@ pub fn write_uninstaller(target: &Path) -> Result<()> {
     replace_file(&target.join("uninstall.exe"), &exe)
 }
 
-fn system_dir(name: &str) -> PathBuf {
+pub fn system_dir(name: &str) -> PathBuf {
     known_folder(&windows::Win32::UI::Shell::FOLDERID_Windows)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
         .join(name)
@@ -215,22 +303,42 @@ fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
 
 /// Registers (or with `unregister` removes) the DLL for one architecture.
 pub fn regsvr32(x86: bool, dll: &Path, unregister: bool) -> Result<()> {
-    let exe = system_dir(if x86 { r"SysWOW64\regsvr32.exe" } else { r"System32\regsvr32.exe" });
+    let exe = system_dir(if x86 {
+        r"SysWOW64\regsvr32.exe"
+    } else {
+        r"System32\regsvr32.exe"
+    });
     let mut cmd = Command::new(exe);
     cmd.arg("/s");
     if unregister {
         cmd.arg("/u");
     }
-    let status = cmd.arg(dll).status().map_err(|e| format!("regsvr32: {e}"))?;
-    if status.success() { Ok(()) } else { Err(format!("regsvr32 failed ({status})")) }
+    let status = cmd
+        .arg(dll)
+        .status()
+        .map_err(|e| format!("regsvr32: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("regsvr32 failed ({status})"))
+    }
 }
 
 fn powershell(script: &str) -> Result<String> {
-    let out = Command::new(system_dir(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("powershell: {e}"))?;
+    let out = Command::new(system_dir(
+        r"System32\WindowsPowerShell\v1.0\powershell.exe",
+    ))
+    .args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        script,
+    ])
+    .creation_flags(CREATE_NO_WINDOW)
+    .output()
+    .map_err(|e| format!("powershell: {e}"))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
@@ -261,17 +369,35 @@ pub fn create_shortcut(target: &Path) -> Result<()> {
     save_shortcut(&shortcut_path(), &target.join("sweet-settings.exe"), target)
 }
 
+struct ComGuard(bool);
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 /// Saves a .lnk through IShellLinkW (Unicode paths, unlike WScript.Shell).
 fn save_shortcut(lnk: &Path, exe: &Path, target: &Path) -> Result<()> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if hr.is_err() && hr != windows::Win32::Foundation::RPC_E_CHANGED_MODE {
+            return Err(hr.message());
+        }
+        let _com = ComGuard(hr.is_ok());
         let link: IShellLinkW =
             CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?;
-        link.SetPath(&HSTRING::from(exe.as_os_str())).map_err(|e| e.to_string())?;
-        link.SetWorkingDirectory(&HSTRING::from(target.as_os_str())).map_err(|e| e.to_string())?;
-        link.SetDescription(&HSTRING::from("Sweet IME の設定")).map_err(|e| e.to_string())?;
+        link.SetPath(&HSTRING::from(exe.as_os_str()))
+            .map_err(|e| e.to_string())?;
+        link.SetWorkingDirectory(&HSTRING::from(target.as_os_str()))
+            .map_err(|e| e.to_string())?;
+        link.SetDescription(&HSTRING::from("Sweet IME の設定"))
+            .map_err(|e| e.to_string())?;
         let file: IPersistFile = link.cast().map_err(|e| e.to_string())?;
-        file.Save(&HSTRING::from(lnk.as_os_str()), true).map_err(|e| format!("{}: {e}", lnk.display()))
+        file.Save(&HSTRING::from(lnk.as_os_str()), true)
+            .map_err(|e| format!("{}: {e}", lnk.display()))
     }
 }
 
@@ -287,7 +413,13 @@ fn set_value(key: HKEY, name: &str, value: &Value) -> Result<()> {
                 let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
                 RegSetValueExW(key, &HSTRING::from(name), None, REG_SZ, Some(bytes))
             }
-            Value::Dword(d) => RegSetValueExW(key, &HSTRING::from(name), None, REG_DWORD, Some(&d.to_le_bytes())),
+            Value::Dword(d) => RegSetValueExW(
+                key,
+                &HSTRING::from(name),
+                None,
+                REG_DWORD,
+                Some(&d.to_le_bytes()),
+            ),
         }
     };
     r.ok().map_err(|e| format!("registry {name}: {e}"))
@@ -303,7 +435,16 @@ fn dir_size(dir: &Path) -> u64 {
         rd.flatten()
             .map(|e| {
                 let p = e.path();
-                if p.is_dir() { dir_size(&p) } else { e.metadata().map_or(0, |m| m.len()) }
+                let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                    return 0;
+                };
+                if is_link(&meta) {
+                    0
+                } else if meta.file_type().is_dir() {
+                    dir_size(&p)
+                } else {
+                    meta.len()
+                }
             })
             .sum()
     })
@@ -314,22 +455,40 @@ pub fn register_uninstall(target: &Path) -> Result<()> {
     let t = target.display().to_string();
     let values = [
         ("DisplayName", Value::Str(DISPLAY_NAME.into())),
-        ("DisplayVersion", Value::Str(env!("CARGO_PKG_VERSION").into())),
+        (
+            "DisplayVersion",
+            Value::Str(env!("CARGO_PKG_VERSION").into()),
+        ),
         ("Publisher", Value::Str("Sweet IME contributors".into())),
         ("InstallLocation", Value::Str(t.clone())),
-        ("DisplayIcon", Value::Str(format!("{t}\\sweet-settings.exe"))),
-        ("UninstallString", Value::Str(format!("\"{t}\\uninstall.exe\" --uninstall"))),
+        (
+            "DisplayIcon",
+            Value::Str(format!("{t}\\sweet-settings.exe")),
+        ),
+        (
+            "UninstallString",
+            Value::Str(format!("\"{t}\\uninstall.exe\" --uninstall")),
+        ),
         // Package managers such as winget run this one to uninstall unattended.
-        ("QuietUninstallString", Value::Str(format!("\"{t}\\uninstall.exe\" --uninstall --silent"))),
+        (
+            "QuietUninstallString",
+            Value::Str(format!("\"{t}\\uninstall.exe\" --uninstall --silent")),
+        ),
         ("NoModify", Value::Dword(1)),
         ("NoRepair", Value::Dword(1)),
-        ("EstimatedSize", Value::Dword((dir_size(target) / 1024) as u32)),
+        (
+            "EstimatedSize",
+            Value::Dword((dir_size(target) / 1024) as u32),
+        ),
     ];
     write_values(UNINSTALL_KEY, &values)?;
     // Run enabled per-user tasks at sign-in: the conversion core (or the WAI
     // broker, which starts the AppContainer core) and the update check.
     let check = [
-        (UPDATE_CHECK_VALUE, Value::Str(format!("\"{t}\\sweet-settings.exe\" --sign-in"))),
+        (
+            UPDATE_CHECK_VALUE,
+            Value::Str(format!("\"{t}\\sweet-settings.exe\" --sign-in")),
+        ),
         (CORE_RUN_VALUE, Value::Str(core_command(target))),
     ];
     write_values(RUN_KEY, &check)
@@ -348,13 +507,123 @@ fn core_command(target: &Path) -> String {
     format!("\"{}\" --serve", target.join(name).display())
 }
 
-/// Stops the running core before files are replaced or removed. The helper
-/// also stops a WAI broker, because both own the same per-user pipe name.
-pub fn stop_core(target: &Path) {
+struct OwnedHandle(windows::Win32::Foundation::HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Runs `exe` with the interactive desktop shell user's non-elevated token.
+fn spawn_unelevated(exe: &Path, args: &[&str], wait: bool) -> Result<()> {
+    let shell_hwnd = unsafe { GetShellWindow() };
+    if shell_hwnd.is_invalid() {
+        return Err("対話的なデスクトップシェルが見つかりません".into());
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(shell_hwnd, Some(&mut pid)) };
+    if pid == 0 {
+        return Err("デスクトップシェルのプロセス ID を取得できません".into());
+    }
+    let proc_handle = OwnedHandle(
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+            .map_err(|e| format!("shell process: {e}"))?,
+    );
+    let mut raw_token = windows::Win32::Foundation::HANDLE::default();
+    unsafe { OpenProcessToken(proc_handle.0, TOKEN_DUPLICATE, &mut raw_token) }
+        .map_err(|e| format!("shell token: {e}"))?;
+    let shell_token = OwnedHandle(raw_token);
+
+    let mut raw_primary = windows::Win32::Foundation::HANDLE::default();
+    unsafe {
+        DuplicateTokenEx(
+            shell_token.0,
+            TOKEN_ASSIGN_PRIMARY
+                | TOKEN_DUPLICATE
+                | TOKEN_QUERY
+                | TOKEN_ADJUST_DEFAULT
+                | TOKEN_ADJUST_SESSIONID,
+            None,
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut raw_primary,
+        )
+    }
+    .map_err(|e| format!("duplicate token: {e}"))?;
+    let primary = OwnedHandle(raw_primary);
+
+    // Never run user-context helpers through an elevated shell token.
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut needed = 0u32;
+    let ok = unsafe {
+        GetTokenInformation(
+            primary.0,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut core::ffi::c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut needed,
+        )
+    };
+    if ok.is_err() || elevation.TokenIsElevated != 0 {
+        return Err("非管理者トークンを取得できませんでした".into());
+    }
+
+    let mut full_args = Vec::with_capacity(1 + args.len());
+    full_args.push(exe.to_string_lossy().into_owned());
+    full_args.extend(args.iter().map(|s| (*s).to_string()));
+    let mut cmd_wide: Vec<u16> = crate::cli::command_line(&full_args)
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let cwd = HSTRING::from(system_dir("System32").as_os_str());
+    let si = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut pi = PROCESS_INFORMATION::default();
+    unsafe {
+        CreateProcessWithTokenW(
+            primary.0,
+            LOGON_WITH_PROFILE,
+            &HSTRING::from(exe.as_os_str()),
+            Some(PWSTR(cmd_wide.as_mut_ptr())),
+            PROCESS_CREATION_FLAGS(CREATE_NO_WINDOW) | CREATE_UNICODE_ENVIRONMENT,
+            None,
+            &cwd,
+            &si,
+            &mut pi,
+        )
+    }
+    .map_err(|e| format!("create unelevated process: {e}"))?;
+
+    let _thread = OwnedHandle(pi.hThread);
+    let process = OwnedHandle(pi.hProcess);
+    if wait {
+        unsafe { WaitForSingleObject(process.0, INFINITE) };
+        let mut code = 1u32;
+        if unsafe { GetExitCodeProcess(process.0, &mut code) }.is_err() {
+            return Err("子プロセスの終了コードを取得できませんでした".into());
+        }
+        if code != 0 {
+            return Err(format!("終了コード {code} で失敗しました"));
+        }
+    }
+    Ok(())
+}
+
+/// Gracefully shuts down the current interactive user's core without elevating
+/// `sweet-core-server.exe`.
+pub fn stop_core_graceful(target: &Path) {
     let exe = target.join("sweet-core-server.exe");
-    if exe.is_file() {
-        // Graceful shutdown for the user running the installer. This also
-        // flushes pending history writes for that user.
+    if !exe.is_file() {
+        return;
+    }
+    if !is_elevated() {
         let _ = Command::new(&exe)
             .arg("--shutdown")
             .creation_flags(CREATE_NO_WINDOW)
@@ -362,7 +631,17 @@ pub fn stop_core(target: &Path) {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+    } else {
+        let _ = spawn_unelevated(&exe, &["--shutdown"], true);
     }
+}
+
+/// Stops the running core before files are replaced or removed. The helper
+/// also stops a WAI broker, because both own the same per-user pipe name.
+pub fn stop_core(target: &Path) {
+    // Run graceful shutdown only under an unelevated token so `sweet-core-server`
+    // never touches per-user `%LOCALAPPDATA%` logs as Administrator.
+    stop_core_graceful(target);
     // Other signed-in users keep their own broker and core. The installer is
     // elevated, so taskkill can reach them; without this an old core keeps
     // the DLLs and the dictionary mapped after an update or uninstall.
@@ -380,9 +659,8 @@ pub fn stop_core(target: &Path) {
     std::thread::sleep(Duration::from_millis(300));
 }
 
-/// Starts the core selected by `core-mode.txt` at the caller's integrity
-/// level. The unelevated setup parent calls this after the elevated run, so
-/// the broker stays at medium IL instead of inheriting administrator rights.
+/// Starts the core selected by `core-mode.txt` at the standard user's
+/// integrity level.
 pub fn start_core(target: &Path) {
     let wai = std::fs::read_to_string(target.join("core-mode.txt"))
         .is_ok_and(|text| text.trim().eq_ignore_ascii_case("wai"));
@@ -393,6 +671,10 @@ pub fn start_core(target: &Path) {
     };
     let exe = target.join(name);
     if !exe.is_file() {
+        return;
+    }
+    if is_elevated() {
+        let _ = spawn_unelevated(&exe, &["--serve"], false);
         return;
     }
     // A duplicate exits when it loses the per-user lock, so this is safe even
@@ -409,14 +691,21 @@ pub fn start_core(target: &Path) {
 /// Lets UWP / AppContainer hosts load the TSF DLLs and read the dictionary.
 /// The AppContainer SID only gets read and execute; user data stays private.
 pub fn allow_app_container_read(target: &Path) {
-    let _ = Command::new(system_dir(r"System32\icacls.exe"))
+    match Command::new(system_dir(r"System32\icacls.exe"))
         .arg(target)
-        .args(["/grant", "*S-1-15-2-1:(OI)(CI)RX", "/T", "/C", "/Q"])
+        .args(["/grant", "*S-1-15-2-1:(OI)(CI)RX", "/T", "/C", "/L", "/Q"])
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+        .output()
+    {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => eprintln!(
+            "icacls failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+        Err(e) => eprintln!("icacls failed: {e}"),
+    }
 }
 
 /// Creates `HKLM\<subkey>` if needed and sets `values` in it.
@@ -447,8 +736,16 @@ fn write_values(subkey: &str, values: &[(&str, Value)]) -> Result<()> {
 pub fn unregister_uninstall() -> Result<()> {
     unsafe {
         let _ = RegDeleteTreeW(HKEY_LOCAL_MACHINE, &HSTRING::from(UNINSTALL_KEY));
-        let _ = RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, &HSTRING::from(RUN_KEY), &HSTRING::from(UPDATE_CHECK_VALUE));
-        let _ = RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, &HSTRING::from(RUN_KEY), &HSTRING::from(CORE_RUN_VALUE));
+        let _ = RegDeleteKeyValueW(
+            HKEY_LOCAL_MACHINE,
+            &HSTRING::from(RUN_KEY),
+            &HSTRING::from(UPDATE_CHECK_VALUE),
+        );
+        let _ = RegDeleteKeyValueW(
+            HKEY_LOCAL_MACHINE,
+            &HSTRING::from(RUN_KEY),
+            &HSTRING::from(CORE_RUN_VALUE),
+        );
     }
     if is_installed() {
         Err("アプリの一覧から削除できませんでした".into())
@@ -457,54 +754,117 @@ pub fn unregister_uninstall() -> Result<()> {
     }
 }
 
-/// Runs get-zenz.ps1 from the install directory, reporting output lines.
+/// Runs get-zenz.ps1 from the install directory under an unelevated token,
+/// reporting output lines when running directly as the user.
 pub fn download_model(target: &Path, model: &str, mut line: impl FnMut(String)) -> Result<()> {
     use std::io::BufRead;
     let script = target.join("get-zenz.ps1");
-    let mut child = Command::new(system_dir(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+    let script_arg = script.to_string_lossy().into_owned();
+    let ps = system_dir(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    if is_elevated() {
+        line("ユーザー権限でモデルをダウンロードしています…".into());
+        return spawn_unelevated(
+            &ps,
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                &script_arg,
+                "-Model",
+                model,
+            ],
+            true,
+        )
+        .map_err(|e| format!("AI 変換モデルのダウンロードに失敗しました: {e}"));
+    }
+    let mut child = Command::new(ps)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
         .arg(&script)
         .args(["-Model", model])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| format!("powershell: {e}"))?;
     let err = child.stderr.take().unwrap();
     let err_thread = std::thread::spawn(move || {
-        std::io::BufReader::new(err).lines().map_while(std::result::Result::ok).collect::<Vec<_>>().join("\n")
+        std::io::BufReader::new(err)
+            .lines()
+            .map_while(std::result::Result::ok)
+            .collect::<Vec<_>>()
+            .join("\n")
     });
-    for l in std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(std::result::Result::ok) {
+    for l in std::io::BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map_while(std::result::Result::ok)
+    {
         line(l);
     }
     let status = child.wait().map_err(|e| e.to_string())?;
     let stderr = err_thread.join().unwrap_or_default();
-    if status.success() { Ok(()) } else { Err(if stderr.is_empty() { status.to_string() } else { stderr }) }
+    if status.success() {
+        Ok(())
+    } else {
+        Err(if stderr.is_empty() {
+            status.to_string()
+        } else {
+            stderr
+        })
+    }
 }
 
 /// Removes the install directory; files in use go at the next restart.
 pub fn remove_files(target: &Path) -> bool {
+    let Ok(root_meta) = std::fs::symlink_metadata(target) else {
+        return !target.exists();
+    };
+    if is_link(&root_meta) {
+        if std::fs::remove_dir(target).is_ok() || std::fs::remove_file(target).is_ok() {
+            return true;
+        }
+        delete_later(target);
+        return false;
+    }
+    if !root_meta.file_type().is_dir() {
+        return std::fs::remove_file(target).is_ok();
+    }
     let mut all_gone = true;
     fn walk(dir: &Path, all_gone: &mut bool) {
-        let Ok(rd) = std::fs::read_dir(dir) else { return };
-        for e in rd.flatten() {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            *all_gone = false;
+            return;
+        };
+        for e in rd {
+            let Ok(e) = e else {
+                *all_gone = false;
+                continue;
+            };
             let p = e.path();
             // A junction or symbolic link is removed itself, never what it
-            // points at: uninstall runs elevated and a low-privileged user can
-            // create links under the user data folder.
-            let link = std::fs::symlink_metadata(&p)
-                .map(|m| is_link(&m))
-                .unwrap_or(false);
-            if link {
+            // points at. On metadata failure treat as unsafe and skip.
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                *all_gone = false;
+                continue;
+            };
+            if is_link(&meta) {
                 if std::fs::remove_file(&p).is_err() && std::fs::remove_dir(&p).is_err() {
                     *all_gone = false;
                     delete_later(&p);
                 }
-            } else if p.is_dir() {
+            } else if meta.file_type().is_dir() {
                 walk(&p, all_gone);
             } else if std::fs::remove_file(&p).is_err() {
                 *all_gone = false;
-                delete_later(&move_aside(&p));
+                let moved = move_aside(&p);
+                delete_later(&moved);
             }
         }
         if std::fs::remove_dir(dir).is_err() {
@@ -513,39 +873,180 @@ pub fn remove_files(target: &Path) -> bool {
         }
     }
     walk(target, &mut all_gone);
+    if !all_gone && is_elevated() && !is_user_writable_path(target) {
+        let cleanup = admin_cleanup_dir_path();
+        if std::fs::symlink_metadata(&cleanup).is_ok() {
+            delete_later(&cleanup);
+        }
+    }
     all_gone
 }
 
 /// Whether the directory entry is a symbolic link or a mount point (junction).
-fn is_link(meta: &std::fs::Metadata) -> bool {
+pub(crate) fn is_link(meta: &std::fs::Metadata) -> bool {
     let ft = meta.file_type();
     if ft.is_symlink() {
         return true;
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::FileTypeExt;
-        if ft.is_symlink_dir() || ft.is_symlink_file() {
+        use std::os::windows::fs::{FileTypeExt, MetadataExt};
+        if ft.is_symlink_dir()
+            || ft.is_symlink_file()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0)
+        {
             return true;
         }
     }
     false
 }
 
+pub(crate) fn has_reparse_ancestor(path: &Path) -> bool {
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp.as_os_str());
+        if matches!(
+            comp,
+            std::path::Component::Prefix(_) | std::path::Component::RootDir
+        ) {
+            continue;
+        }
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_link(&meta) {
+                    return true;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+fn normalize_win_path(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('/', "\\");
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    stripped.trim_end_matches('\\').to_ascii_lowercase()
+}
+
+fn is_under_dir(path: &Path, dir: &Path) -> bool {
+    let p = normalize_win_path(path);
+    let d = normalize_win_path(dir);
+    !d.is_empty() && (p == d || p.starts_with(&format!("{d}\\")))
+}
+
+fn is_user_writable_path(p: &Path) -> bool {
+    let mut roots = vec![std::env::temp_dir()];
+    for var in ["TEMP", "TMP", "LOCALAPPDATA", "APPDATA"] {
+        if let Some(v) = std::env::var_os(var) {
+            roots.push(PathBuf::from(v));
+        }
+    }
+    for id in [
+        &windows::Win32::UI::Shell::FOLDERID_LocalAppData,
+        &windows::Win32::UI::Shell::FOLDERID_RoamingAppData,
+        &windows::Win32::UI::Shell::FOLDERID_LocalAppDataLow,
+    ] {
+        if let Some(d) = known_folder(id) {
+            roots.push(d);
+        }
+    }
+    roots.iter().any(|r| is_under_dir(p, r))
+}
+
+fn ensure_admin_cleanup_dir() -> Option<PathBuf> {
+    #[repr(C)]
+    struct AlignedAcl([u32; 128]);
+
+    let dir = admin_cleanup_dir_path();
+    let mut admin_sid = [0u8; 68];
+    let mut admin_len = admin_sid.len() as u32;
+    let mut sys_sid = [0u8; 68];
+    let mut sys_len = sys_sid.len() as u32;
+    let mut acl = AlignedAcl([0; 128]);
+    let mut sd = SECURITY_DESCRIPTOR::default();
+
+    unsafe {
+        CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            None,
+            Some(PSID(admin_sid.as_mut_ptr() as *mut _)),
+            &mut admin_len,
+        )
+        .ok()?;
+        CreateWellKnownSid(
+            WinLocalSystemSid,
+            None,
+            Some(PSID(sys_sid.as_mut_ptr() as *mut _)),
+            &mut sys_len,
+        )
+        .ok()?;
+        let acl_ptr = acl.0.as_mut_ptr() as *mut ACL;
+        InitializeAcl(acl_ptr, std::mem::size_of_val(&acl.0) as u32, ACL_REVISION).ok()?;
+        let inherit = CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE;
+        AddAccessAllowedAceEx(
+            acl_ptr,
+            ACL_REVISION,
+            inherit,
+            FILE_ALL_ACCESS.0,
+            PSID(admin_sid.as_mut_ptr() as *mut _),
+        )
+        .ok()?;
+        AddAccessAllowedAceEx(
+            acl_ptr,
+            ACL_REVISION,
+            inherit,
+            FILE_ALL_ACCESS.0,
+            PSID(sys_sid.as_mut_ptr() as *mut _),
+        )
+        .ok()?;
+        let p_sd = PSECURITY_DESCRIPTOR(&mut sd as *mut _ as *mut _);
+        InitializeSecurityDescriptor(p_sd, 1).ok()?;
+        SetSecurityDescriptorDacl(p_sd, true, Some(acl_ptr as *const _), false).ok()?;
+        SetSecurityDescriptorControl(p_sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED).ok()?;
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: p_sd.0,
+            bInheritHandle: false.into(),
+        };
+        if let Err(e) = CreateDirectoryW(&HSTRING::from(dir.as_os_str()), Some(&sa))
+            && e.code() != windows::Win32::Foundation::ERROR_ALREADY_EXISTS.to_hresult()
+        {
+            return None;
+        }
+    }
+    let meta = std::fs::symlink_metadata(&dir).ok()?;
+    if is_link(&meta) || !meta.file_type().is_dir() {
+        return None;
+    }
+    Some(dir)
+}
+
 /// Moves a file that is in use (`uninstall.exe` itself, a DLL loaded in a
-/// running app) into the temp folder, so the install directory can go now.
-/// Windows allows renaming such a file within its volume. Returns where the
-/// file is, moved or not.
+/// running app) out of the install directory so the install directory can go
+/// now. Elevated installs stage into an Admin/SYSTEM-only cleanup directory,
+/// never `%TEMP%`.
 fn move_aside(p: &Path) -> PathBuf {
     use std::sync::atomic::{AtomicU32, Ordering};
     static COUNT: AtomicU32 = AtomicU32::new(0);
     let Some(name) = p.file_name() else {
         return p.to_path_buf();
     };
+    let stage_dir = if is_elevated() && !is_user_writable_path(p) {
+        let Some(dir) = ensure_admin_cleanup_dir() else {
+            return p.to_path_buf();
+        };
+        dir
+    } else if let Some(grandparent) = p.parent().and_then(|d| d.parent()) {
+        grandparent.to_path_buf()
+    } else {
+        return p.to_path_buf();
+    };
     let n = COUNT.fetch_add(1, Ordering::Relaxed);
     let mut dst = std::ffi::OsString::from(format!("sweet-ime-removed-{}-{n}-", timestamp()));
     dst.push(name);
-    let dst = std::env::temp_dir().join(dst);
+    let dst = stage_dir.join(dst);
     if std::fs::rename(p, &dst).is_ok() {
         dst
     } else {
@@ -553,24 +1054,68 @@ fn move_aside(p: &Path) -> PathBuf {
     }
 }
 
-/// Per-user settings, learning history and the downloaded model.
+fn remove_user_tree(path: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if is_link(&meta) {
+        let _ = std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path));
+        return;
+    }
+    if !meta.file_type().is_dir() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(path) else {
+        return;
+    };
+    for e in rd.flatten() {
+        remove_user_tree(&e.path());
+    }
+    let _ = std::fs::remove_dir(path);
+}
+
+/// Per-user settings, learning history and the downloaded model. Never touches
+/// per-user directories directly under an elevated token.
 pub fn remove_user_data() {
+    if is_elevated() {
+        let ps = system_dir(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let script = "\
+$ErrorActionPreference='Stop';\
+function RmTree([string]$p){\
+if(-not(Test-Path -LiteralPath $p)){return};\
+$i=Get-Item -LiteralPath $p -Force;\
+if($i.Attributes -band [IO.FileAttributes]::ReparsePoint){$i.Delete();return};\
+if(-not $i.PSIsContainer){Remove-Item -LiteralPath $p -Force -EA SilentlyContinue;return};\
+foreach($c in Get-ChildItem -LiteralPath $p -Force){RmTree $c.FullName};\
+$i.Delete()};\
+foreach($k in 'ApplicationData','LocalApplicationData'){\
+$d=[Environment]::GetFolderPath($k);\
+if($d){RmTree (Join-Path $d 'SweetIME')}}";
+        let _ = spawn_unelevated(
+            &ps,
+            &["-NoProfile", "-NonInteractive", "-Command", script],
+            true,
+        );
+        return;
+    }
     for id in [
         &windows::Win32::UI::Shell::FOLDERID_RoamingAppData,
         &windows::Win32::UI::Shell::FOLDERID_LocalAppData,
     ] {
         if let Some(d) = known_folder(id) {
-            let p = d.join("SweetIME");
-            if p.exists() && std::fs::remove_dir_all(&p).is_err() {
-                remove_files(&p);
-            }
+            remove_user_tree(&d.join("SweetIME"));
         }
     }
 }
 
-/// Opens the settings app without elevation (through the shell).
+/// Opens the settings app without elevation.
 pub fn open_settings(target: &Path) {
-    let _ = Command::new(system_dir("explorer.exe")).arg(target.join("sweet-settings.exe")).spawn();
+    let exe = target.join("sweet-settings.exe");
+    if is_elevated() && spawn_unelevated(&exe, &[], false).is_ok() {
+        return;
+    }
+    let _ = Command::new(system_dir("explorer.exe")).arg(exe).spawn();
 }
 
 #[cfg(test)]
@@ -578,7 +1123,8 @@ mod tests {
     use super::*;
 
     fn temp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("sweet-setup-test-{name}-{}", std::process::id()));
+        let d =
+            std::env::temp_dir().join(format!("sweet-setup-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
     }
@@ -587,21 +1133,42 @@ mod tests {
     fn copy_replace_and_remove() {
         let target = temp("copy");
         let files = vec![
-            Entry { name: "system.dict".into(), data: vec![1; 1000] },
-            Entry { name: r"x64\sweet_tsf.dll".into(), data: vec![2; 10] },
+            Entry {
+                name: "system.dict".into(),
+                data: vec![1; 1000],
+            },
+            Entry {
+                name: r"x64\sweet_tsf.dll".into(),
+                data: vec![2; 10],
+            },
         ];
         copy_files(&files, &target).unwrap();
-        assert_eq!(std::fs::read(target.join(r"x64\sweet_tsf.dll")).unwrap(), vec![2; 10]);
+        assert_eq!(
+            std::fs::read(target.join(r"x64\sweet_tsf.dll")).unwrap(),
+            vec![2; 10]
+        );
         // Overwrite while the file is open (as a loaded DLL would be).
         let held = std::fs::File::open(target.join("system.dict")).unwrap();
-        let files2 = vec![Entry { name: "system.dict".into(), data: vec![3; 5] }];
+        let files2 = vec![Entry {
+            name: "system.dict".into(),
+            data: vec![3; 5],
+        }];
         copy_files(&files2, &target).unwrap();
-        assert_eq!(std::fs::read(target.join("system.dict")).unwrap(), vec![3; 5]);
+        assert_eq!(
+            std::fs::read(target.join("system.dict")).unwrap(),
+            vec![3; 5]
+        );
         drop(held);
         write_uninstaller(&target).unwrap();
         // An update names a new core; the previous one is removed.
-        let core = |v: &str| Entry { name: format!(r"x64\sweet_tsf_core-{v}.dll"), data: vec![4; 8] };
-        let txt = |v: &str| Entry { name: r"x64\core.txt".into(), data: format!("sweet_tsf_core-{v}.dll").into_bytes() };
+        let core = |v: &str| Entry {
+            name: format!(r"x64\sweet_tsf_core-{v}.dll"),
+            data: vec![4; 8],
+        };
+        let txt = |v: &str| Entry {
+            name: r"x64\core.txt".into(),
+            data: format!("sweet_tsf_core-{v}.dll").into_bytes(),
+        };
         copy_files(&[core("0.1.0"), txt("0.1.0")], &target).unwrap();
         copy_files(&[core("0.2.0"), txt("0.2.0")], &target).unwrap();
         assert!(!target.join(r"x64\sweet_tsf_core-0.1.0.dll").exists());
@@ -672,5 +1239,47 @@ mod tests {
             let _ = FreeLibrary(module);
         }
         std::fs::remove_file(&moved).unwrap();
+    }
+
+    #[test]
+    fn old_backup_path_preserves_full_filename_without_clobbering_multi_dot() {
+        let a = old_backup_path(Path::new(r"C:\SweetIME\sweet.tsf.dll"));
+        let b = old_backup_path(Path::new(r"C:\SweetIME\sweet.tsf.dll"));
+        let a_str = a.to_string_lossy();
+        let b_str = b.to_string_lossy();
+        assert!(a_str.starts_with(r"C:\SweetIME\sweet.tsf.dll."));
+        assert!(a_str.ends_with(".old"));
+        assert_ne!(a, b);
+        assert!(b_str.starts_with(r"C:\SweetIME\sweet.tsf.dll."));
+
+        let no_ext = old_backup_path(Path::new(r"C:\SweetIME\LICENSE"));
+        assert!(
+            no_ext
+                .to_string_lossy()
+                .starts_with(r"C:\SweetIME\LICENSE.")
+        );
+        assert!(no_ext.to_string_lossy().ends_with(".old"));
+    }
+
+    #[test]
+    fn user_writable_path_check_catches_temp_and_appdata() {
+        assert!(is_user_writable_path(&std::env::temp_dir().join("foo.log")));
+        assert!(!is_user_writable_path(&target_dir().join("uninstall.exe")));
+    }
+
+    #[test]
+    fn remove_files_rejects_root_directory_link() {
+        let dir = temp("root-link");
+        let victim = temp("root-link-victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("keep.txt"), b"keep").unwrap();
+        if std::os::windows::fs::symlink_dir(&victim, &dir).is_err() {
+            let _ = std::fs::remove_dir_all(&victim);
+            return;
+        }
+        assert!(remove_files(&dir));
+        assert!(victim.join("keep.txt").exists());
+        assert!(!dir.exists());
+        let _ = std::fs::remove_dir_all(&victim);
     }
 }

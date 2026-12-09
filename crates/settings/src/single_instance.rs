@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::io;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -126,7 +127,7 @@ struct Request {
 
 pub(super) struct Activation {
     hwnd: HWND,
-    request: Box<Request>,
+    request: Rc<Request>,
 }
 
 impl Activation {
@@ -135,22 +136,28 @@ impl Activation {
             return Err(io::Error::other("settings window has no Win32 handle").into());
         };
         let hwnd = HWND(handle.hwnd.get() as *mut _);
-        let request = Box::new(Request {
+        let request = Rc::new(Request {
             message: activation_message()?,
             page: Cell::new(None),
             activated: Cell::new(false),
             context: cc.egui_ctx.clone(),
         });
         unsafe {
-            let data = (&*request as *const Request) as usize;
+            let data = Rc::into_raw(Rc::clone(&request)) as usize;
             if !SetWindowSubclass(hwnd, Some(window_proc), SUBCLASS_ID, data).as_bool() {
+                drop(Rc::from_raw(data as *const Request));
                 return Err(
                     io::Error::other("could not register settings activation handler").into(),
                 );
             }
-            let activation = Self { hwnd, request };
-            SetPropW(hwnd, WINDOW_MARKER, Some(HANDLE(1 as *mut _)))?;
-            Ok(activation)
+            if let Err(err) = SetPropW(hwnd, WINDOW_MARKER, Some(HANDLE(std::ptr::dangling_mut())))
+            {
+                if RemoveWindowSubclass(hwnd, Some(window_proc), SUBCLASS_ID).as_bool() {
+                    drop(Rc::from_raw(data as *const Request));
+                }
+                return Err(err.into());
+            }
+            Ok(Self { hwnd, request })
         }
     }
 
@@ -168,7 +175,9 @@ impl Drop for Activation {
     fn drop(&mut self) {
         unsafe {
             let _ = RemovePropW(self.hwnd, WINDOW_MARKER);
-            let _ = RemoveWindowSubclass(self.hwnd, Some(window_proc), SUBCLASS_ID);
+            if RemoveWindowSubclass(self.hwnd, Some(window_proc), SUBCLASS_ID).as_bool() {
+                drop(Rc::from_raw(Rc::as_ptr(&self.request)));
+            }
         }
     }
 }
@@ -181,20 +190,22 @@ unsafe extern "system" fn window_proc(
     _id: usize,
     data: usize,
 ) -> LRESULT {
-    unsafe {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         if message == WM_NCDESTROY {
             let _ = RemovePropW(hwnd, WINDOW_MARKER);
-            let _ = RemoveWindowSubclass(hwnd, Some(window_proc), SUBCLASS_ID);
+            if RemoveWindowSubclass(hwnd, Some(window_proc), SUBCLASS_ID).as_bool() {
+                drop(Rc::from_raw(data as *const Request));
+            }
         } else {
             let request = &*(data as *const Request);
             if message == request.message {
                 request.activated.set(true);
                 if let Some(&page) = wparam.0.checked_sub(1).and_then(|i| Page::ALL.get(i)) {
                     request.page.set(Some(page));
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        request.context.request_repaint();
-                    }));
                 }
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    request.context.request_repaint();
+                }));
                 if IsIconic(hwnd).as_bool() {
                     let _ = ShowWindow(hwnd, SW_RESTORE);
                 }
@@ -211,6 +222,6 @@ unsafe extern "system" fn window_proc(
             }
         }
         DefSubclassProc(hwnd, message, wparam, lparam)
-    }
+    }))
+    .unwrap_or_else(|_| unsafe { DefSubclassProc(hwnd, message, wparam, lparam) })
 }
-

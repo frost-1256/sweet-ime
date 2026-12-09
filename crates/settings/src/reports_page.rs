@@ -24,9 +24,16 @@ pub struct ReportsSection {
 impl ReportsSection {
     pub fn new() -> Self {
         let path = paths::reports_file();
-        let reports = path.as_deref().and_then(|p| reports::load(p).ok()).unwrap_or_default();
+        let reports = path
+            .as_deref()
+            .and_then(|p| reports::load(p).ok())
+            .unwrap_or_default();
         Self {
-            path, reports, confirm_clear: false, reading: String::new(), wanted: String::new(),
+            path,
+            reports,
+            confirm_clear: false,
+            reading: String::new(),
+            wanted: String::new(),
             #[cfg(any(windows, target_os = "linux"))]
             feedback_agreed: false,
             #[cfg(any(windows, target_os = "linux"))]
@@ -35,7 +42,11 @@ impl ReportsSection {
     }
 
     fn reload(&mut self) {
-        self.reports = self.path.as_deref().and_then(|p| reports::load(p).ok()).unwrap_or_default();
+        self.reports = self
+            .path
+            .as_deref()
+            .and_then(|p| reports::load(p).ok())
+            .unwrap_or_default();
     }
 
     fn save(&mut self, status: &mut Option<(String, bool)>, done: &str) {
@@ -49,7 +60,10 @@ impl ReportsSection {
 
     fn add(&mut self, status: &mut Option<(String, bool)>) {
         let Some(path) = &self.path else { return };
-        let report = Report { reading: self.reading.trim().to_string(), text: self.wanted.trim().to_string() };
+        let report = Report {
+            reading: self.reading.trim().to_string(),
+            text: self.wanted.trim().to_string(),
+        };
         *status = Some(match reports::add(path, report) {
             Ok(added) => {
                 self.reading.clear();
@@ -162,7 +176,9 @@ impl ReportsSection {
     #[cfg(any(windows, target_os = "linux"))]
     fn alpha_feedback_ui(&mut self, ui: &mut egui::Ui, status: &mut Option<(String, bool)>) {
         use sweet_engine::alpha_feedback as feedback;
-        let Some(endpoint) = feedback::endpoint() else { return };
+        let Some(endpoint) = feedback::endpoint() else {
+            return;
+        };
         card_frame(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.heading("変換データの提供");
@@ -172,22 +188,35 @@ impl ReportsSection {
             ui.hyperlink_to("プライバシーポリシーを読む", feedback::POLICY_URL);
             ui.label(RichText::new(endpoint).weak());
             if feedback::consent().is_some() {
-                ui.label(format!("データの提供に同意済み(プライバシーポリシー 第{}版)", feedback::POLICY_VERSION));
+                ui.label(format!(
+                    "データの提供に同意済み(プライバシーポリシー 第{}版)",
+                    feedback::POLICY_VERSION
+                ));
                 if ui.button("同意を取り消す").clicked() {
                     *status = Some(match feedback::disable() {
                         Ok(()) => ("データの提供を停止しました。".into(), true),
-                        Err(_) => ("データの提供を停止できませんでした。".into(), false),
+                        Err(e) => (format!("データの提供を停止できませんでした: {e}"), false),
                     });
                 }
             } else {
-                sweet_ui::checkbox(ui, &mut self.feedback_agreed, "上の内容とプライバシーポリシーを読み、同意します");
-                if ui.add_enabled(self.feedback_agreed, egui::Button::new("同意して提供を開始")).clicked() {
+                sweet_ui::checkbox(
+                    ui,
+                    &mut self.feedback_agreed,
+                    "上の内容とプライバシーポリシーを読み、同意します",
+                );
+                if ui
+                    .add_enabled(
+                        self.feedback_agreed,
+                        egui::Button::new("同意して提供を開始"),
+                    )
+                    .clicked()
+                {
                     *status = Some(match feedback::enable() {
                         Ok(()) => {
                             self.feedback_agreed = false;
                             ("データの提供を開始しました。".into(), true)
                         }
-                        Err(_) => ("設定を保存できませんでした。".into(), false),
+                        Err(e) => (format!("設定を保存できませんでした: {e}"), false),
                     });
                 }
             }

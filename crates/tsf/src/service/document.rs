@@ -7,10 +7,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::TextServices::{
     GUID_PROP_ATTRIBUTE, GUID_PROP_INPUTSCOPE, IS_ALPHANUMERIC_PIN, IS_ALPHANUMERIC_PIN_SET,
     IS_DEFAULT, IS_HIRAGANA, IS_KATAKANA_FULLWIDTH, IS_NUMERIC_PASSWORD, IS_NUMERIC_PIN,
-    IS_PASSWORD, IS_PRIVATE, ITfComposition,
-    ITfCompositionSink, ITfContext, ITfContextComposition, ITfContextView, ITfInputScope,
-    ITfInsertAtSelection, ITfRange, InputScope, TF_AE_NONE, TF_ANCHOR_END, TF_ANCHOR_START,
-    TF_DEFAULT_SELECTION, TF_IAS_QUERYONLY, TF_SELECTION, TF_SELECTIONSTYLE,
+    IS_PASSWORD, IS_PRIVATE, ITfComposition, ITfCompositionSink, ITfContext, ITfContextComposition,
+    ITfContextView, ITfInputScope, ITfInsertAtSelection, ITfRange, InputScope, TF_AE_NONE,
+    TF_ANCHOR_END, TF_ANCHOR_START, TF_DEFAULT_SELECTION, TF_IAS_QUERYONLY, TF_SELECTION,
+    TF_SELECTIONSTYLE,
 };
 use windows_core::{BOOL, ComObject, IUnknown, Interface, Result};
 
@@ -55,7 +55,8 @@ fn read_left_context(ec: u32, range: &ITfRange) -> Option<String> {
         let mut buf = [0u16; 64];
         let mut n = 0u32;
         r.GetText(ec, 0, &mut buf, &mut n).ok()?;
-        Some(String::from_utf16_lossy(&buf[..n as usize]))
+        let n = (n as usize).min(buf.len());
+        Some(String::from_utf16_lossy(&buf[..n]))
     }
 }
 
@@ -67,7 +68,7 @@ fn set_selection(ctx: &ITfContext, ec: u32, range: &ITfRange) -> Result<()> {
             fInterimChar: BOOL(0),
         },
     };
-    let r = unsafe { ctx.SetSelection(ec, &[sel.clone()]) };
+    let r = unsafe { ctx.SetSelection(ec, std::slice::from_ref(&sel)) };
     drop(std::mem::ManuallyDrop::into_inner(sel.range));
     r
 }
@@ -120,7 +121,8 @@ fn range_before_caret(ctx: &ITfContext, ec: u32, text: &str) -> Result<Option<IT
         let mut buf = vec![0u16; want.len() + 1];
         let mut n = 0u32;
         range.GetText(ec, 0, &mut buf, &mut n)?;
-        Ok((buf[..n as usize] == want[..]).then_some(range))
+        let n = (n as usize).min(buf.len());
+        Ok((buf[..n] == want[..]).then_some(range))
     }
 }
 
@@ -221,10 +223,16 @@ pub(super) fn feedback_field(ctx: &ITfContext, ec: u32) -> bool {
 
 fn feedback_scopes(scopes: &[InputScope]) -> bool {
     !scopes.is_empty()
-        && scopes.iter().all(|s| matches!(*s, IS_DEFAULT | IS_HIRAGANA | IS_KATAKANA_FULLWIDTH))
+        && scopes
+            .iter()
+            .all(|s| matches!(*s, IS_DEFAULT | IS_HIRAGANA | IS_KATAKANA_FULLWIDTH))
 }
 
-fn input_scopes<T>(ctx: &ITfContext, ec: u32, classify: impl FnOnce(&[InputScope]) -> T) -> Result<T> {
+fn input_scopes<T>(
+    ctx: &ITfContext,
+    ec: u32,
+    classify: impl FnOnce(&[InputScope]) -> T,
+) -> Result<T> {
     unsafe {
         let ins: ITfInsertAtSelection = ctx.cast()?;
         let range = ins.InsertTextAtSelection(ec, TF_IAS_QUERYONLY, &[])?;
@@ -299,11 +307,7 @@ fn update_document_inner(
         let scopes = (need_private || need_feedback)
             .then(|| {
                 input_scopes(ctx, ec, |s| {
-                    (
-                        private_scopes(s),
-                        feedback_scopes(s),
-                        classify_scopes(s),
-                    )
+                    (private_scopes(s), feedback_scopes(s), classify_scopes(s))
                 })
                 .ok()
             })
@@ -338,7 +342,9 @@ fn update_document_inner(
     unsafe {
         let attr_prop = ctx.GetProperty(&GUID_PROP_ATTRIBUTE)?;
         if !commit.is_empty() {
-            if st.session.reportable_commit().is_some() && private_field(ctx, ec).ok() != Some(false) {
+            if st.session.reportable_commit().is_some()
+                && private_field(ctx, ec).ok() != Some(false)
+            {
                 st.session.suppress_commit_report();
             }
             let comp = ensure_composition(this, st, ec, ctx)?;
@@ -355,8 +361,12 @@ fn update_document_inner(
             st.composition = None;
             if let Some(consent) = st.feedback_consent.take() {
                 if alpha_feedback::consent().as_ref() != Some(&consent) {
-                    alpha_feedback::note_skip("入力を始めた後に同意が変わったため記録しませんでした");
-                } else if let Some((reading, text, original)) = st.session.conversion_feedback(&commit) {
+                    alpha_feedback::note_skip(
+                        "入力を始めた後に同意が変わったため記録しませんでした",
+                    );
+                } else if let Some((reading, text, original)) =
+                    st.session.conversion_feedback(&commit)
+                {
                     alpha_feedback::enqueue(consent, reading, text, original);
                 } else {
                     alpha_feedback::note_skip(
@@ -438,7 +448,11 @@ fn refresh_candidates_with(
     let input = (st.session.options.show_typed_input && st.typed_input_allowed)
         .then(|| st.session.typed_input());
     let input = input.as_deref().filter(|text| !text.is_empty());
-    let Some(comp) = st.composition.as_ref().filter(|_| list.is_some() || input.is_some()) else {
+    let Some(comp) = st
+        .composition
+        .as_ref()
+        .filter(|_| list.is_some() || input.is_some())
+    else {
         if let Some(w) = &st.window {
             // While typing, predictions may come back on the next key.
             if st.session.is_converting() {
@@ -536,17 +550,19 @@ fn refresh_candidates_with(
         // when it has: keep a showing list where it is and look again
         // shortly, then fall back to where the list was last shown.
         if st.window.is_none() {
-            st.window =
-                make_window(this, Some(unsafe { GetFocus() }).filter(|h| !h.is_invalid()));
+            st.window = make_window(
+                this,
+                Some(unsafe { GetFocus() }).filter(|h| !h.is_invalid()),
+            );
         }
         if let Some(w) = &st.window {
             st.relayout_tries += 1;
             if let Some(rc) = w.visible_anchor() {
                 show(w, rc);
-            } else if st.relayout_tries > RELAYOUT_TRIES {
-                if let Some(rc) = w.last_anchor() {
-                    show(w, rc);
-                }
+            } else if st.relayout_tries > RELAYOUT_TRIES
+                && let Some(rc) = w.last_anchor()
+            {
+                show(w, rc);
             }
             if st.relayout_tries <= RELAYOUT_TRIES {
                 crate::candidate_window::relayout_after(w.raw(), 25 * st.relayout_tries);
@@ -643,7 +659,9 @@ fn view_bounds(w: HWND) -> Option<(HWND, RECT)> {
     };
     usable(w).or_else(|| {
         let root = unsafe { GetAncestor(w, GA_ROOT) };
-        (!root.is_invalid() && root != w).then_some(root).and_then(usable)
+        (!root.is_invalid() && root != w)
+            .then_some(root)
+            .and_then(usable)
     })
 }
 

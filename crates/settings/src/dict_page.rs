@@ -1,6 +1,6 @@
 //! The user dictionary page: add, edit, delete, import and export words.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText};
@@ -12,6 +12,29 @@ use sweet_ui::{card_frame, eframe};
 
 /// The largest dictionary file imported through the settings app.
 const MAX_IMPORT_BYTES: u64 = 64 * 1024 * 1024;
+/// Matches `sweet-engine/src/user_file.rs` limit for user dictionary text imports.
+const MAX_USER_DICT_IMPORT_BYTES: u64 = 8 * 1024 * 1024;
+
+fn read_capped(path: &Path, limit: u64, too_large: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+
+    let file =
+        crate::system::open_regular(path).map_err(|e| format!("読み込めませんでした: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("読み込めませんでした: {e}"))?;
+    if meta.len() > limit {
+        return Err(too_large.to_owned());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("読み込めませんでした: {e}"))?;
+    if bytes.len() as u64 > limit {
+        return Err(too_large.to_owned());
+    }
+    Ok(bytes)
+}
 
 pub struct DictPage {
     dict: Option<UserDictionary>,
@@ -246,7 +269,9 @@ impl DictPage {
                     Ok(()) => (format!("「{surface}」を削除しました。"), true),
                     Err(e) => (format!("削除できませんでした: {e}"), false),
                 });
-                self.editing = None;
+                if self.editing.is_some() {
+                    self.clear_form();
+                }
             }
         });
 
@@ -265,16 +290,24 @@ impl DictPage {
             ui.horizontal(|ui| {
                 let path = self.file.trim().trim_matches('"').to_string();
                 if ui.add_enabled(!path.is_empty(), egui::Button::new("インポート")).clicked() {
-                    *status = Some(match std::fs::read(&path).and_then(|b| decode_text(&b)) {
-                        Ok(text) => match dict.import(&text) {
-                            Ok(n) => (format!("{n} 件の単語を追加しました。"), true),
-                            Err(e) => (format!("保存できませんでした: {e}"), false),
+                    *status = Some(
+                        match read_capped(
+                            Path::new(&path),
+                            MAX_USER_DICT_IMPORT_BYTES,
+                            "ユーザー辞書ファイルが大きすぎます。",
+                        )
+                        .and_then(|b| decode_text(&b).map_err(|e| format!("読み込めませんでした: {e}")))
+                        {
+                            Ok(text) => match dict.import(&text) {
+                                Ok(n) => (format!("{n} 件の単語を追加しました。"), true),
+                                Err(e) => (format!("保存できませんでした: {e}"), false),
+                            },
+                            Err(msg) => (msg, false),
                         },
-                        Err(e) => (format!("読み込めませんでした: {e}"), false),
-                    });
+                    );
                 }
                 if ui.add_enabled(!path.is_empty(), egui::Button::new("エクスポート")).clicked() {
-                    *status = Some(match std::fs::write(&path, dict.export()) {
+                    *status = Some(match sweet_engine::user_file::write(Path::new(&path), &dict.export()) {
                         Ok(()) => (format!("{} 件を書き出しました。", dict.len()), true),
                         Err(e) => (format!("書き出せませんでした: {e}"), false),
                     });
@@ -286,10 +319,16 @@ impl DictPage {
     }
 
     fn external_ui(&mut self, ui: &mut egui::Ui, status: &mut Option<(String, bool)>) {
-        let (Some(dir), Some(settings)) = (paths::external_dict_dir(), paths::external_dict_settings_file()) else {
+        let (Some(dir), Some(settings)) = (
+            paths::external_dict_dir(),
+            paths::external_dict_settings_file(),
+        ) else {
             return;
         };
-        if self.external_read.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+        if self
+            .external_read
+            .is_none_or(|t| t.elapsed() > Duration::from_secs(2))
+        {
             self.read_external(&dir, &settings);
         }
         card_frame(ui).show(ui, |ui| {
@@ -363,9 +402,16 @@ impl DictPage {
         self.external = external_dict::files(dir)
             .into_iter()
             .map(|path| {
-                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let count = sweet_engine::Dictionary::open(&path)
-                    .ok()
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let verified = std::fs::metadata(&path)
+                    .is_ok_and(|m| m.is_file() && m.len() <= MAX_IMPORT_BYTES)
+                    && sweet_engine::trust::verify_sidecar(&path).is_ok();
+                let count = verified
+                    .then(|| sweet_engine::Dictionary::open(&path).ok())
+                    .flatten()
                     .filter(|d| d.is_lexicon())
                     .map(|d| d.entry_count());
                 let on = !off.contains(&name);
@@ -376,19 +422,60 @@ impl DictPage {
     }
 }
 
+fn is_windows_device_name(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || upper
+            .strip_prefix("COM")
+            .or_else(|| upper.strip_prefix("LPT"))
+            .is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"))
+}
+
+fn sanitize_dict_stem(raw: &str) -> String {
+    let mut stem: String = raw
+        .trim()
+        .trim_start_matches(['#', '.'])
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(
+                    c,
+                    '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '#'
+                )
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    while stem.ends_with(['.', ' ']) {
+        stem.pop();
+    }
+    if stem.chars().count() > 64 {
+        stem = stem.chars().take(64).collect();
+        while stem.ends_with(['.', ' ']) {
+            stem.pop();
+        }
+    }
+    if stem.is_empty() || stem.chars().all(|c| c == '_') {
+        return "dictionary".to_owned();
+    }
+    if is_windows_device_name(&stem) {
+        return format!("dict-{stem}");
+    }
+    stem
+}
+
 /// Copies a compiled lexicon, or compiles a word list, into the
 /// dictionaries folder under the file's name.
 fn add_external(dir: &Path, source: &Path) -> (String, bool) {
-    match std::fs::metadata(source) {
-        Ok(meta) if meta.len() > MAX_IMPORT_BYTES => {
-            return ("辞書ファイルが大きすぎます。".to_owned(), false);
-        }
-        Err(e) => return (format!("読み込めませんでした: {e}"), false),
-        _ => {}
-    }
-    let bytes = match std::fs::read(source) {
+    use std::io::Write;
+
+    let bytes = match read_capped(source, MAX_IMPORT_BYTES, "辞書ファイルが大きすぎます。")
+    {
         Ok(bytes) => bytes,
-        Err(e) => return (format!("読み込めませんでした: {e}"), false),
+        Err(msg) => return (msg, false),
     };
     let (lexicon, count) = if external_dict::is_lexicon(&bytes) {
         (bytes, None)
@@ -400,37 +487,79 @@ fn add_external(dir: &Path, source: &Path) -> (String, bool) {
     };
     let stem = source
         .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty())
+        .map(|s| sanitize_dict_stem(&s.to_string_lossy()))
         .unwrap_or_else(|| "dictionary".to_owned());
-    let target = unused_name(dir, &stem);
-    let written = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&target, &lexicon));
-    if let Err(e) = written {
+    if let Err(e) = std::fs::create_dir_all(dir) {
         return (format!("保存できませんでした: {e}"), false);
     }
+    let mut written_target = None;
+    let mut last_err = None;
+    for suffix in 1..=1000 {
+        let candidate = if suffix == 1 {
+            dir.join(format!("{stem}.{}", external_dict::EXTENSION))
+        } else {
+            dir.join(format!("{stem}-{suffix}.{}", external_dict::EXTENSION))
+        };
+        if std::fs::symlink_metadata(&candidate).is_ok() {
+            continue;
+        }
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => match file.write_all(&lexicon) {
+                Ok(()) => {
+                    written_target = Some(candidate);
+                    break;
+                }
+                Err(e) => {
+                    drop(file);
+                    let _ = std::fs::remove_file(&candidate);
+                    return (format!("保存できませんでした: {e}"), false);
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+    let Some(target) = written_target else {
+        return (
+            match last_err {
+                Some(e) => format!("保存できませんでした: {e}"),
+                None => "保存先のファイル名を決められませんでした。".to_owned(),
+            },
+            false,
+        );
+    };
     if let Err(e) = sweet_engine::trust::write_sidecar(&target) {
         let _ = std::fs::remove_file(&target);
-        return (format!("信頼できるハッシュを保存できませんでした: {e}"), false);
+        let _ = std::fs::remove_file(sweet_engine::trust::sidecar_path(&target));
+        return (
+            format!("信頼できるハッシュを保存できませんでした: {e}"),
+            false,
+        );
     }
-    let count = count.or_else(|| sweet_engine::Dictionary::open(&target).ok().map(|d| d.entry_count()));
-    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let count = count.or_else(|| {
+        sweet_engine::Dictionary::open(&target)
+            .ok()
+            .map(|d| d.entry_count())
+    });
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     match count {
         Some(n) => (format!("「{name}」({n} 語)を追加しました。"), true),
         None => {
             let _ = std::fs::remove_file(&target);
+            let _ = std::fs::remove_file(sweet_engine::trust::sidecar_path(&target));
             ("辞書ファイルを読み込めませんでした。".to_owned(), false)
         }
     }
-}
-
-fn unused_name(dir: &Path, stem: &str) -> PathBuf {
-    let mut target = dir.join(format!("{stem}.{}", external_dict::EXTENSION));
-    let mut n = 2;
-    while target.exists() {
-        target = dir.join(format!("{stem}-{n}.{}", external_dict::EXTENSION));
-        n += 1;
-    }
-    target
 }
 
 /// Deletes an external dictionary. Apps that use it keep the file open on
@@ -439,14 +568,33 @@ fn remove_external(dir: &Path, settings: &Path, name: &str) -> (String, bool) {
     if let Err(e) = external_dict::set_enabled(settings, name, false) {
         return (format!("設定を保存できませんでした: {e}"), false);
     }
-    match std::fs::remove_file(dir.join(name)) {
+    let target = dir.join(name);
+    match std::fs::remove_file(&target) {
         Ok(()) => {
+            let _ = std::fs::remove_file(sweet_engine::trust::sidecar_path(&target));
             let _ = external_dict::set_enabled(settings, name, true);
             (format!("「{name}」を削除しました。"), true)
         }
         Err(_) => (
-            format!("「{name}」は使用中のため、オフにしました。アプリを再起動してからもう一度削除してください。"),
+            format!(
+                "「{name}」は使用中のため、オフにしました。アプリを再起動してからもう一度削除してください。"
+            ),
             false,
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitizes_external_dict_stems() {
+        assert_eq!(sanitize_dict_stem("#comment"), "comment");
+        assert_eq!(sanitize_dict_stem("..leading"), "leading");
+        assert_eq!(sanitize_dict_stem("line1\nline2#x"), "line1_line2_x");
+        assert_eq!(sanitize_dict_stem("CON"), "dict-CON");
+        assert_eq!(sanitize_dict_stem("com1"), "dict-com1");
+        assert_eq!(sanitize_dict_stem("###"), "dictionary");
     }
 }

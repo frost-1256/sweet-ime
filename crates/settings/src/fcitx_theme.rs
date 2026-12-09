@@ -5,8 +5,8 @@
 #![cfg_attr(windows, allow(dead_code))]
 
 use std::path::{Path, PathBuf};
-use sweet_engine::{Theme, UserTheme};
 use sweet_engine::theme::{Colors, Rgb};
+use sweet_engine::{Theme, UserTheme};
 
 /// One classicui theme to write.
 pub struct Spec {
@@ -38,10 +38,18 @@ fn themes_for(theme: Theme, user_theme: &UserTheme) -> Vec<Spec> {
             gtk: false,
         }];
     }
-    let variants: &[bool] = if theme.follows_system() { &[true, false] } else { &[true] };
+    let variants: &[bool] = if theme.follows_system() {
+        &[true, false]
+    } else {
+        &[true]
+    };
     variants
         .iter()
-        .map(|&light| Spec { name: theme_name(theme, light), colors: theme.colors(light), gtk: theme == Theme::Adwaita })
+        .map(|&light| Spec {
+            name: theme_name(theme, light),
+            colors: theme.colors(light),
+            gtk: theme == Theme::Adwaita,
+        })
         .collect()
 }
 
@@ -59,7 +67,11 @@ pub fn all_themes() -> Vec<Spec> {
 /// Selection bar color when the theme follows the system accent (as the
 /// settings preview draws it).
 fn accent(c: &Colors) -> Rgb {
-    c.accent.unwrap_or(if c.dark { Rgb(0x60, 0xcd, 0xff) } else { Rgb(0x00, 0x5f, 0xb8) })
+    c.accent.unwrap_or(if c.dark {
+        Rgb(0x60, 0xcd, 0xff)
+    } else {
+        Rgb(0x00, 0x5f, 0xb8)
+    })
 }
 
 fn hex(c: Rgb) -> String {
@@ -68,7 +80,11 @@ fn hex(c: Rgb) -> String {
 
 /// `hex` with an alpha byte, as classicui reads it (#rrggbbaa).
 fn hexa(c: Rgb, alpha: f32) -> String {
-    format!("{}{:02x}", hex(c), (alpha.clamp(0.0, 1.0) * 255.0).round() as u8)
+    format!(
+        "{}{:02x}",
+        hex(c),
+        (alpha.clamp(0.0, 1.0) * 255.0).round() as u8
+    )
 }
 
 /// The files of one classicui theme, as (file name, contents).
@@ -111,7 +127,9 @@ pub fn theme_files(spec: &Spec) -> Vec<(&'static str, String)> {
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><polyline points="{points}" fill="none" stroke="{sub}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
         )
     };
-    let line = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="1"><rect width="8" height="1" fill="{border}"/></svg>"#);
+    let line = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="1"><rect width="8" height="1" fill="{border}"/></svg>"#
+    );
     let check = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><circle cx="8" cy="8" r="3.5" fill="{bar}"/></svg>"#
     );
@@ -128,14 +146,20 @@ pub fn theme_files(spec: &Spec) -> Vec<(&'static str, String)> {
          [InputPanel/Background]\nImage=panel.svg\n\n",
         hexa(accent(c), 0.25)
     );
-    let pad_v = u32::from(
-        c.panel_padding
-            .clamp(sweet_engine::theme::MIN_PANEL_PADDING, sweet_engine::theme::MAX_PANEL_PADDING),
-    );
+    let pad_v = u32::from(c.panel_padding.clamp(
+        sweet_engine::theme::MIN_PANEL_PADDING,
+        sweet_engine::theme::MAX_PANEL_PADDING,
+    ));
     let pad_h = pad_v + 4;
     let (m, content) = (panel_margin, shadow + pad_v.saturating_sub(1).max(2));
     conf += &margin("InputPanel/Background/Margin", m, m, m, m);
-    conf += &margin("InputPanel/ContentMargin", content, content, content, content);
+    conf += &margin(
+        "InputPanel/ContentMargin",
+        content,
+        content,
+        content,
+        content,
+    );
     if shadow > 0 {
         conf += &margin("InputPanel/ShadowMargin", shadow, shadow, shadow, shadow);
     }
@@ -224,18 +248,12 @@ fn is_section(line: &str) -> bool {
     line.starts_with('[') && line.ends_with(']')
 }
 
+fn strip_control(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
 fn font_parts(conf: &str) -> (&str, &str) {
-    let desc = conf
-        .lines()
-        .take_while(|line| !is_section(line))
-        .filter_map(|line| line.split_once('='))
-        .filter_map(|(key, value)| (key.trim() == "Font").then_some(value.trim()))
-        .last()
-        .unwrap_or("Sans 10");
-    let desc = desc
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(desc);
+    let desc = raw_font_desc(conf);
     let core = desc.split_once(" @").map_or(desc, |(core, _)| core);
     let core = core.split_once(" #").map_or(core, |(core, _)| core);
     if let Some((family, size)) = core.rsplit_once(char::is_whitespace)
@@ -265,15 +283,20 @@ pub fn candidate_font() -> String {
 
 fn select_font(conf: &str, family: &str) -> String {
     let (_, size) = font_parts(conf);
-    let family = if family.is_empty() { "Sans" } else { family }
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"");
+    let clean = strip_control(family);
+    let family = if clean.is_empty() {
+        "Sans"
+    } else {
+        clean.as_str()
+    }
+    .replace('\\', "\\\\")
+    .replace('"', "\\\"");
     // A trailing comma separates the family from Pango's style keywords.
     let value = format!("\"{family}, {size}\"");
     set_keys(conf, vec![("Font", &value)])
 }
 
-fn raw_font_desc(conf: &str) -> &str {
+fn raw_font_desc_with_quote(conf: &str) -> (&str, bool) {
     let desc = conf
         .lines()
         .take_while(|line| !is_section(line))
@@ -281,9 +304,14 @@ fn raw_font_desc(conf: &str) -> &str {
         .filter_map(|(key, value)| (key.trim() == "Font").then_some(value.trim()))
         .last()
         .unwrap_or("Sans 10");
-    desc.strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(desc)
+    match desc.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        Some(inner) => (inner, true),
+        None => (desc, false),
+    }
+}
+
+fn raw_font_desc(conf: &str) -> &str {
+    raw_font_desc_with_quote(conf).0
 }
 
 fn font_suffix(desc: &str) -> &str {
@@ -295,7 +323,7 @@ fn font_suffix(desc: &str) -> &str {
 }
 
 fn select_font_size(conf: &str, size: u32) -> String {
-    let desc = raw_font_desc(conf);
+    let (desc, was_quoted) = raw_font_desc_with_quote(conf);
     let suffix = font_suffix(desc);
     let core = &desc[..desc.len() - suffix.len()];
     let size = size.clamp(8, 24);
@@ -314,7 +342,13 @@ fn select_font_size(conf: &str, size: u32) -> String {
     } else {
         format!("{} {size}{suffix}", core.trim_end())
     };
-    let value = format!("\"{replaced}\"");
+    let clean = strip_control(&replaced);
+    let escaped = if was_quoted {
+        clean
+    } else {
+        clean.replace('\\', "\\\\").replace('"', "\\\"")
+    };
+    let value = format!("\"{escaped}\"");
     set_keys(conf, vec![("Font", &value)])
 }
 
@@ -338,13 +372,16 @@ fn parse_vertical(conf: &str) -> bool {
         .filter_map(|line| line.split_once('='))
         .filter_map(|(k, v)| (k.trim() == "Vertical Candidate List").then_some(v.trim()))
         .last()
-        .map_or(true, |v| v.eq_ignore_ascii_case("true"))
+        .is_none_or(|v| v.eq_ignore_ascii_case("true"))
 }
 
 fn select_vertical(conf: &str, vertical: bool) -> String {
     set_keys(
         conf,
-        vec![("Vertical Candidate List", if vertical { "True" } else { "False" })],
+        vec![(
+            "Vertical Candidate List",
+            if vertical { "True" } else { "False" },
+        )],
     )
 }
 
@@ -372,20 +409,8 @@ pub fn vertical_candidate_list() -> bool {
     let Some(config) = xdg("XDG_CONFIG_HOME", ".config") else {
         return true;
     };
-    let conf = std::fs::read_to_string(config.join("fcitx5/conf/classicui.conf")).unwrap_or_default();
-    let has_key = conf
-        .lines()
-        .take_while(|line| !is_section(line))
-        .filter_map(|line| line.split_once('='))
-        .any(|(k, _)| k.trim() == "Vertical Candidate List");
-    if !has_key {
-        let _ = write_classicui(
-            &config,
-            |c| select_vertical(c, true),
-            "Vertical Candidate List=True",
-        );
-        return true;
-    }
+    let conf =
+        std::fs::read_to_string(config.join("fcitx5/conf/classicui.conf")).unwrap_or_default();
     parse_vertical(&conf)
 }
 
@@ -432,7 +457,7 @@ pub fn write_themes(dir: &Path, themes: &[Spec]) -> std::io::Result<()> {
 fn write_theme(dir: &Path, spec: &Spec) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     for (file, contents) in theme_files(spec) {
-        std::fs::write(dir.join(file), contents)?;
+        sweet_engine::user_file::write(&dir.join(file), &contents)?;
     }
     Ok(())
 }
@@ -444,17 +469,34 @@ pub fn apply(theme: Theme, user_theme: &UserTheme) -> Result<(), String> {
     write_themes(&data.join("fcitx5/themes"), &themes_for(theme, user_theme))
         .map_err(|e| format!("テーマを書き込めませんでした: {e}"))?;
     let (light, dark) = (theme_name(theme, true), theme_name(theme, false));
-    let hint = if light == dark { format!("Theme={light}") } else { format!("Theme={light}, DarkTheme={dark}") };
+    let hint = if light == dark {
+        format!("Theme={light}")
+    } else {
+        format!("Theme={light}, DarkTheme={dark}")
+    };
     write_classicui(&config, |old| select_in_classicui(old, theme), &hint)
 }
 
 /// Selects fcitx5's own themes again.
 pub fn restore() -> Result<(), String> {
     let config = xdg("XDG_CONFIG_HOME", ".config").ok_or("ホームフォルダが見つかりません")?;
-    write_classicui(&config, |old| set_keys(old, vec![("Theme", "default"), ("DarkTheme", "default-dark")]), "Theme=default")
+    write_classicui(
+        &config,
+        |old| {
+            set_keys(
+                old,
+                vec![("Theme", "default"), ("DarkTheme", "default-dark")],
+            )
+        },
+        "Theme=default",
+    )
 }
 
-fn write_classicui(config: &Path, edit: impl FnOnce(&str) -> String, hint: &str) -> Result<(), String> {
+fn write_classicui(
+    config: &Path,
+    edit: impl FnOnce(&str) -> String,
+    hint: &str,
+) -> Result<(), String> {
     let path = config.join("fcitx5/conf/classicui.conf");
     let old = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -471,32 +513,36 @@ fn write_classicui(config: &Path, edit: impl FnOnce(&str) -> String, hint: &str)
             ));
         }
         std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))
-            .and_then(|()| std::fs::write(&path, new))
+            .and_then(|()| sweet_engine::user_file::write(&path, &new))
             .map_err(|e| format!("{} に書き込めませんでした: {e}", path.display()))?;
     }
     reload();
     Ok(())
 }
 
-/// Asks the running fcitx5 to reload the active UI addon (classicui / sweetui).
-fn reload() {
-    use std::process::{Command, Stdio};
-    let reload_addon = |addon: &str| {
-        Command::new("dbus-send")
-            .args([
-                "--session",
-                "--print-reply",
-                "--dest=org.fcitx.Fcitx5",
-                "/controller",
-                "org.fcitx.Fcitx.Controller1.ReloadAddonConfig",
-                &format!("string:{addon}"),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    };
-    let active = Command::new("dbus-send")
+#[cfg(not(windows))]
+fn reload_addon(addon: &str) -> bool {
+    use std::process::Stdio;
+    crate::system::command("dbus-send")
+        .args([
+            "--session",
+            "--print-reply",
+            "--dest=org.fcitx.Fcitx5",
+            "/controller",
+            "org.fcitx.Fcitx.Controller1.ReloadAddonConfig",
+            &format!("string:{addon}"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(not(windows))]
+fn reload_sync() {
+    use std::process::Stdio;
+    let active = crate::system::command("dbus-send")
         .args([
             "--session",
             "--print-reply=literal",
@@ -504,6 +550,7 @@ fn reload() {
             "/controller",
             "org.fcitx.Fcitx.Controller1.CurrentUI",
         ])
+        .stdin(Stdio::null())
         .output()
         .ok()
         .filter(|o| o.status.success())
@@ -524,22 +571,66 @@ fn reload() {
     }
 }
 
+#[cfg(not(windows))]
+#[derive(Default)]
+struct ReloadQueue {
+    pending_full: bool,
+    pending_sweetui: bool,
+}
+
+#[cfg(not(windows))]
+fn reload_queue() -> &'static (std::sync::Mutex<ReloadQueue>, std::sync::Condvar) {
+    use std::sync::{Condvar, Mutex, OnceLock};
+    static QUEUE: OnceLock<(Mutex<ReloadQueue>, Condvar)> = OnceLock::new();
+    QUEUE.get_or_init(|| (Mutex::new(ReloadQueue::default()), Condvar::new()))
+}
+
+#[cfg(not(windows))]
+fn schedule_reload(sweetui_only: bool) {
+    use std::sync::OnceLock;
+    static WORKER: OnceLock<()> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        let _ = reload_queue();
+        std::thread::spawn(|| {
+            loop {
+                let (lock, cv) = reload_queue();
+                let full = {
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !guard.pending_full && !guard.pending_sweetui {
+                        guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                    let full = std::mem::take(&mut guard.pending_full);
+                    guard.pending_sweetui = false;
+                    full
+                };
+                if full {
+                    reload_sync();
+                } else {
+                    let _ = reload_addon("sweetui");
+                }
+            }
+        });
+    });
+    let (lock, cv) = reload_queue();
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if sweetui_only {
+        guard.pending_sweetui = true;
+    } else {
+        guard.pending_full = true;
+    }
+    cv.notify_one();
+}
+
+/// Asks the running fcitx5 to reload the active UI addon (classicui / sweetui).
+fn reload() {
+    #[cfg(not(windows))]
+    schedule_reload(false);
+}
+
 /// Reloads SweetUI's configuration without touching `classicui.conf`.
 #[cfg(not(windows))]
 pub fn reload_sweetui() {
-    use std::process::{Command, Stdio};
-    let _ = Command::new("dbus-send")
-        .args([
-            "--session",
-            "--print-reply",
-            "--dest=org.fcitx.Fcitx5",
-            "/controller",
-            "org.fcitx.Fcitx.Controller1.ReloadAddonConfig",
-            "string:sweetui",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    schedule_reload(true);
 }
 
 #[cfg(test)]
@@ -552,8 +643,16 @@ mod tests {
         let files = theme_files(&themes_for(Theme::Sakura, &ut)[0]);
         let conf = &files[0].1;
         assert!(conf.contains("NormalColor=#4a2332"), "{conf}");
-        assert!(files.iter().any(|(f, s)| *f == "panel.svg" && s.contains("#fff4f7") && s.contains("#f5c6d6")));
-        assert!(files.iter().any(|(f, s)| *f == "highlight.svg" && s.contains("#e85a8a")));
+        assert!(
+            files
+                .iter()
+                .any(|(f, s)| *f == "panel.svg" && s.contains("#fff4f7") && s.contains("#f5c6d6"))
+        );
+        assert!(
+            files
+                .iter()
+                .any(|(f, s)| *f == "highlight.svg" && s.contains("#e85a8a"))
+        );
         // Every image the theme names is written.
         for image in conf.lines().filter_map(|l| l.strip_prefix("Image=")) {
             assert!(files.iter().any(|(f, _)| *f == image), "{image}");
@@ -561,7 +660,11 @@ mod tests {
         // Translucent user theme enables blur and writes fill-opacity.
         let custom_files = theme_files(&themes_for(Theme::Custom, &ut)[0]);
         assert!(custom_files[0].1.contains("EnableBlur=True"));
-        assert!(custom_files.iter().any(|(f, s)| *f == "panel.svg" && s.contains("fill-opacity=\"0.88\"")));
+        assert!(
+            custom_files
+                .iter()
+                .any(|(f, s)| *f == "panel.svg" && s.contains("fill-opacity=\"0.88\""))
+        );
     }
 
     #[test]
@@ -569,7 +672,11 @@ mod tests {
         let names: Vec<String> = all_themes().into_iter().map(|s| s.name).collect();
         for t in Theme::BUILTINS {
             for light in [true, false] {
-                assert!(names.contains(&theme_name(t, light)), "{}", theme_name(t, light));
+                assert!(
+                    names.contains(&theme_name(t, light)),
+                    "{}",
+                    theme_name(t, light)
+                );
             }
         }
     }
@@ -578,9 +685,15 @@ mod tests {
     fn classicui_keeps_other_settings() {
         let old = "Vertical Candidate List=True\nTheme=default\nFont=\"Sans 12\"\n";
         let new = select_in_classicui(old, Theme::Matcha);
-        assert_eq!(new, "Vertical Candidate List=True\nTheme=sweet-ime-matcha\nFont=\"Sans 12\"\nDarkTheme=sweet-ime-matcha\n");
+        assert_eq!(
+            new,
+            "Vertical Candidate List=True\nTheme=sweet-ime-matcha\nFont=\"Sans 12\"\nDarkTheme=sweet-ime-matcha\n"
+        );
         let new = select_in_classicui("", Theme::Default);
-        assert_eq!(new, "Theme=sweet-ime-light\nDarkTheme=sweet-ime-dark\nUseDarkTheme=True\n");
+        assert_eq!(
+            new,
+            "Theme=sweet-ime-light\nDarkTheme=sweet-ime-dark\nUseDarkTheme=True\n"
+        );
         // Applying twice changes nothing.
         assert_eq!(select_in_classicui(&new, Theme::Default), new);
     }
@@ -616,5 +729,10 @@ mod tests {
         let vert = select_vertical(&sized, true);
         assert!(parse_vertical(&vert));
         assert!(!parse_vertical(&select_vertical(&vert, false)));
+
+        let injected = select_font(old, "Foo\nMenuFont=Evil");
+        assert!(!injected.contains("\nMenuFont=Evil"));
+        let unquoted_size = select_font_size("Font=Sans \"weird\" 10\n", 14);
+        assert_eq!(unquoted_size, "Font=\"Sans \\\"weird\\\" 14\"\n");
     }
 }

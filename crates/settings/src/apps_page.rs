@@ -22,12 +22,19 @@ pub struct AppsPage {
 
 impl AppsPage {
     pub fn new() -> Self {
-        Self { modes: paths::load_app_modes(), exe: String::new(), mode: AppMode::English }
+        Self {
+            modes: paths::load_app_modes(),
+            exe: String::new(),
+            mode: AppMode::English,
+        }
     }
 
     fn save(&self, status: &mut Option<(String, bool)>) {
         *status = Some(match paths::save_app_modes(&self.modes) {
-            Ok(()) => ("保存しました。次にそのアプリへ切り替えたときから使われます。".into(), true),
+            Ok(()) => (
+                "保存しました。次にそのアプリへ切り替えたときから使われます。".into(),
+                true,
+            ),
             Err(e) => (format!("保存できませんでした: {e}"), false),
         });
     }
@@ -37,11 +44,22 @@ impl AppsPage {
     /// above).
     fn add(&mut self, exe: &str, mode: AppMode) -> bool {
         let exe = exe.trim().trim_matches('"').trim();
-        let name = exe.rsplit(['\\', '/']).next().unwrap_or(exe).trim().to_string();
-        if name.is_empty() || name == "*" {
+        let name = exe
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(exe)
+            .trim()
+            .to_string();
+        if name.is_empty()
+            || name == "*"
+            || name.contains(['=', '#'])
+            || name.chars().any(char::is_control)
+        {
             return false;
         }
-        self.modes.entries.retain(|(e, _)| !e.eq_ignore_ascii_case(&name));
+        self.modes
+            .entries
+            .retain(|(e, _)| !e.eq_ignore_ascii_case(&name));
         self.modes.entries.push((name, mode));
         true
     }
@@ -60,39 +78,50 @@ impl AppsPage {
         card_frame(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let size = egui::vec2(ui.available_width(), 34.0);
-            ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.label(RichText::new("一覧にないアプリ").size(15.5));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let before = self.modes.default;
-                    sweet_ui::dropdown(ui, "default_mode", before.label()).show_ui(ui, |ui| {
-                        for m in [AppMode::Normal, AppMode::English] {
-                            ui.selectable_value(&mut self.modes.default, m, m.label());
-                        }
+            ui.allocate_ui_with_layout(
+                size,
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.label(RichText::new("一覧にないアプリ").size(15.5));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let before = self.modes.default;
+                        sweet_ui::dropdown(ui, "default_mode", before.label()).show_ui(ui, |ui| {
+                            for m in [AppMode::Normal, AppMode::English] {
+                                ui.selectable_value(&mut self.modes.default, m, m.label());
+                            }
+                        });
+                        changed |= self.modes.default != before;
                     });
-                    changed |= self.modes.default != before;
-                });
-            });
+                },
+            );
         });
         ui.add_space(sweet_ui::metrics::S);
 
         card_frame(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(format!("設定したアプリ({} 件)", self.modes.entries.len())).size(15.5));
+            ui.label(
+                RichText::new(format!("設定したアプリ({} 件)", self.modes.entries.len()))
+                    .size(15.5),
+            );
             if self.modes.entries.is_empty() {
                 ui.label(RichText::new("まだありません。下から追加してください。").weak());
             }
             let mut remove = None;
             for (i, (exe, mode)) in self.modes.entries.iter_mut().enumerate() {
                 let size = egui::vec2(ui.available_width(), 34.0);
-                ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(exe.as_str()).monospace());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("削除").clicked() {
-                            remove = Some(i);
-                        }
-                        changed |= mode_combo(ui, ("mode", i), mode);
-                    });
-                });
+                ui.allocate_ui_with_layout(
+                    size,
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(RichText::new(exe.as_str()).monospace());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("削除").clicked() {
+                                remove = Some(i);
+                            }
+                            changed |= mode_combo(ui, ("mode", i), mode);
+                        });
+                    },
+                );
             }
             if let Some(i) = remove {
                 self.modes.entries.remove(i);
@@ -111,7 +140,10 @@ impl AppsPage {
                 );
                 mode_combo(ui, "new_mode", &mut self.mode);
                 if ui
-                    .add_enabled(!self.exe.trim().is_empty(), sweet_ui::accent_button(ui, "追加"))
+                    .add_enabled(
+                        !self.exe.trim().is_empty(),
+                        sweet_ui::accent_button(ui, "追加"),
+                    )
                     .clicked()
                 {
                     let exe = self.exe.clone();
@@ -121,6 +153,8 @@ impl AppsPage {
                     } else {
                         let msg = if exe.contains('*') {
                             "「*」は上の「一覧にないアプリ」で設定してください。"
+                        } else if exe.contains(['=', '#']) || exe.chars().any(char::is_control) {
+                            "プログラム名に「=」「#」や制御文字は使えません。"
                         } else {
                             "プログラム名を入力してください。"
                         };
@@ -129,12 +163,18 @@ impl AppsPage {
                 }
             });
             ui.label(
-                RichText::new("プログラム名はタスク マネージャーの「詳細」タブで確認できます。").weak().small(),
+                RichText::new("プログラム名はタスク マネージャーの「詳細」タブで確認できます。")
+                    .weak()
+                    .small(),
             );
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 for (label, exe, mode) in PRESETS {
-                    let present = self.modes.entries.iter().any(|(e, _)| e.eq_ignore_ascii_case(exe));
+                    let present = self
+                        .modes
+                        .entries
+                        .iter()
+                        .any(|(e, _)| e.eq_ignore_ascii_case(exe));
                     let text = format!("{label}:{}", mode.label());
                     if ui.add_enabled(!present, egui::Button::new(text)).clicked() {
                         changed |= self.add(exe, mode);
@@ -150,7 +190,11 @@ impl AppsPage {
 }
 
 /// A mode picker; returns whether the mode changed.
-fn mode_combo(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, mode: &mut AppMode) -> bool {
+fn mode_combo(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    mode: &mut AppMode,
+) -> bool {
     let before = *mode;
     sweet_ui::dropdown(ui, id, mode.label()).show_ui(ui, |ui| {
         for m in AppMode::ALL {
@@ -158,4 +202,25 @@ fn mode_combo(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, mod
         }
     });
     *mode != before
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_rejects_control_and_delimiter_characters() {
+        let mut page = AppsPage {
+            modes: AppModes::default(),
+            exe: String::new(),
+            mode: AppMode::Off,
+        };
+        assert!(!page.add("app=off.exe", AppMode::Off));
+        assert!(!page.add("app#comment.exe", AppMode::Off));
+        assert!(!page.add("app\nother=off", AppMode::Off));
+        assert!(!page.add("*", AppMode::Off));
+        assert!(page.add("C:\\Program Files\\App\\app.exe", AppMode::English));
+        assert_eq!(page.modes.entries.len(), 1);
+        assert_eq!(page.modes.entries[0].0, "app.exe");
+    }
 }

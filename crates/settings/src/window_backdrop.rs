@@ -41,13 +41,12 @@ use windows::Win32::System::WinRT::{
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW,
-    GetWindowRect, HTTRANSPARENT, IsIconic, IsWindowVisible, IsZoomed, MA_NOACTIVATE,
-    RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_SHOWWINDOW,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ACTIVATE, WM_DWMCOMPOSITIONCHANGED,
-    WM_EXITSIZEMOVE, WM_MOUSEACTIVATE, WM_MOVE, WM_NCDESTROY, WM_NCHITTEST, WM_SHOWWINDOW, WM_SIZE,
-    WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-    WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowRect, HTTRANSPARENT,
+    IsIconic, IsWindowVisible, IsZoomed, MA_NOACTIVATE, RegisterClassExW, SW_HIDE, SWP_NOACTIVATE,
+    SWP_NOOWNERZORDER, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ACTIVATE,
+    WM_DWMCOMPOSITIONCHANGED, WM_EXITSIZEMOVE, WM_MOUSEACTIVATE, WM_MOVE, WM_NCDESTROY,
+    WM_NCHITTEST, WM_SHOWWINDOW, WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 use windows_core::{BOOL, GUID, HSTRING, Interface, PCWSTR, Result, implement};
@@ -202,25 +201,32 @@ fn register_backdrop_class() {
     });
 }
 
+unsafe fn reclaim_backdrop_userdata(hwnd: HWND) {
+    let ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as usize as *const Cell<bool>;
+    if !ptr.is_null() {
+        let alive = unsafe { Rc::from_raw(ptr) };
+        alive.set(false);
+    }
+}
+
 unsafe extern "system" fn backdrop_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    match msg {
-        WM_NCDESTROY => unsafe {
-            let alive = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Cell<bool>;
-            if let Some(alive) = alive.as_ref() {
-                alive.set(false);
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+    std::panic::catch_unwind(|| unsafe {
+        match msg {
+            WM_NCDESTROY => {
+                reclaim_backdrop_userdata(hwnd);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        },
-        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
+            WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    })
+    .unwrap_or(LRESULT(0))
 }
 
 struct BackdropWindow {
@@ -250,7 +256,7 @@ impl BackdropWindow {
                 None,
             )?;
             let alive = Rc::new(Cell::new(true));
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::as_ptr(&alive) as _);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::into_raw(Rc::clone(&alive)) as _);
             let mut win = Self {
                 alive,
                 hwnd,
@@ -296,6 +302,7 @@ impl Drop for BackdropWindow {
             if self.alive.get() {
                 let _ = DestroyWindow(self.hwnd);
             }
+            reclaim_backdrop_userdata(self.hwnd);
         }
     }
 }
@@ -361,11 +368,13 @@ unsafe extern "system" fn subclass_proc(
     _id: usize,
     data: usize,
 ) -> LRESULT {
-    unsafe {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         let state = &*(data as *const BackdropSync);
         if msg == WM_NCDESTROY {
             state.backdrop_hwnd.set(HWND::default());
-            let _ = RemoveWindowSubclass(hwnd, Some(subclass_proc), BACKDROP_SUBCLASS_ID);
+            if RemoveWindowSubclass(hwnd, Some(subclass_proc), BACKDROP_SUBCLASS_ID).as_bool() {
+                drop(Rc::from_raw(data as *const BackdropSync));
+            }
             return DefSubclassProc(hwnd, msg, wparam, lparam);
         }
         let result = DefSubclassProc(hwnd, msg, wparam, lparam);
@@ -382,7 +391,8 @@ unsafe extern "system" fn subclass_proc(
             sync_backdrop_bounds(hwnd, state.backdrop_hwnd.get());
         }
         result
-    }
+    }))
+    .unwrap_or_else(|_| unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) })
 }
 
 /// Manages WinRT Gaussian blur behind the transparent settings window plus DWM borders and caption colors.
@@ -390,7 +400,7 @@ pub(super) struct WindowBackdrop {
     hwnd: Option<HWND>,
     blur_queue: Option<Rc<BlurQueue>>,
     backdrop_win: Option<BackdropWindow>,
-    sync_state: Option<Box<BackdropSync>>,
+    sync_state: Option<Rc<BackdropSync>>,
     last: Option<(BackdropMode, bool, Rgb, Rgb)>,
     active: BackdropMode,
 }
@@ -405,14 +415,17 @@ impl WindowBackdrop {
             Some(HWND(raw.hwnd.get() as *mut _))
         });
         let sync_state = hwnd.and_then(|h| {
-            let state = Box::new(BackdropSync {
+            let state = Rc::new(BackdropSync {
                 backdrop_hwnd: Cell::new(HWND::default()),
             });
-            let data = (&*state as *const BackdropSync) as usize;
+            let data = Rc::into_raw(Rc::clone(&state)) as usize;
             unsafe {
-                SetWindowSubclass(h, Some(subclass_proc), BACKDROP_SUBCLASS_ID, data)
-                    .as_bool()
-                    .then_some(state)
+                if SetWindowSubclass(h, Some(subclass_proc), BACKDROP_SUBCLASS_ID, data).as_bool() {
+                    Some(state)
+                } else {
+                    drop(Rc::from_raw(data as *const BackdropSync));
+                    None
+                }
             }
         });
         Self {
@@ -536,9 +549,12 @@ impl WindowBackdrop {
 impl Drop for WindowBackdrop {
     fn drop(&mut self) {
         self.clear_backdrop_window();
-        if let (Some(hwnd), Some(_)) = (self.hwnd, self.sync_state.take()) {
+        if let (Some(hwnd), Some(state)) = (self.hwnd, self.sync_state.take()) {
+            state.backdrop_hwnd.set(HWND::default());
             unsafe {
-                let _ = RemoveWindowSubclass(hwnd, Some(subclass_proc), BACKDROP_SUBCLASS_ID);
+                if RemoveWindowSubclass(hwnd, Some(subclass_proc), BACKDROP_SUBCLASS_ID).as_bool() {
+                    drop(Rc::from_raw(Rc::as_ptr(&state)));
+                }
             }
         }
     }

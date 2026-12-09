@@ -1,7 +1,7 @@
+use sweet_ui::eframe::egui;
 use sweet_ui::setting_row;
 #[cfg(not(windows))]
 use sweet_ui::{setting_divider, toggle};
-use sweet_ui::eframe::egui;
 
 pub struct FontPicker {
     family: String,
@@ -72,7 +72,7 @@ impl FontPicker {
                 &self.family
             };
             let mut selected = None;
-            let combo_max_width = (ui.available_width() - 140.0).max(0.0).min(200.0);
+            let combo_max_width = (ui.available_width() - 140.0).clamp(0.0, 200.0);
             ui.allocate_ui_with_layout(
                 egui::vec2(combo_max_width, ui.spacing().interact_size.y),
                 egui::Layout::right_to_left(egui::Align::Center),
@@ -132,7 +132,10 @@ impl FontPicker {
                 "fcitx5 の候補ウィンドウの文字サイズを変えます。",
                 |ui| {
                     let unit = if self.font_size_px { "px" } else { "pt" };
-                    let resp = sweet_ui::slider(ui, egui::Slider::new(&mut self.font_size, 8..=24).suffix(unit));
+                    let resp = sweet_ui::slider(
+                        ui,
+                        egui::Slider::new(&mut self.font_size, 8..=24).suffix(unit),
+                    );
                     if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
                         *status = Some(
                             match crate::fcitx_theme::apply_candidate_font_size(self.font_size) {
@@ -221,7 +224,7 @@ fn installed_fonts() -> Vec<String> {
 
 #[cfg(not(windows))]
 fn installed_fonts() -> Vec<String> {
-    let Ok(output) = std::process::Command::new("fc-list")
+    let Ok(output) = crate::system::command("fc-list")
         .args(["-f", "%{family[0]}\n"])
         .output()
     else {

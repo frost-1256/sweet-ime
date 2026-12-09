@@ -18,16 +18,21 @@
 #>
 param(
     [string]$Model = 'Miwa-Keita/zenz-v3.1-xsmall',
-    [string]$Out = "$env:LOCALAPPDATA\SweetIME\zenz.swz",
-    [string]$File = ''
+    [string]$Out = (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'SweetIME\zenz.swz'),
+    [string]$File = '',
+    [switch]$AllowUnverified
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
+if ($Model -notmatch '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$' -or ($Model.Split('/') | Where-Object { $_ -in '.', '..' })) {
+    throw "Invalid model identifier: $Model"
+}
+
 $tool = @(
     "$PSScriptRoot\tools\sweet-zenz-pack.exe",
     "$PSScriptRoot\..\target\release\sweet-zenz-pack.exe"
-) | Where-Object { Test-Path $_ } | Select-Object -First 1
+) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 if (-not $tool) { throw 'sweet-zenz-pack.exe not found' }
 
 # Pinned commit revisions and SHA-256 hashes for built-in models.
@@ -92,11 +97,15 @@ try {
     $pin = $pinned[$Model]
     $rev = if ($pin) { $pin.Rev } else { 'main' }
     foreach ($f in $files) {
+        $hasPinnedHash = $pin -and $pin.Hashes.ContainsKey($f)
+        if (-not $hasPinnedHash -and -not $AllowUnverified) {
+            throw "No pinned SHA-256 hash for $Model/$f; re-run with -AllowUnverified to permit unverified downloads."
+        }
         Write-Host "downloading $f"
         $dest = Join-Path $tmp $f
         Invoke-WebRequest "https://huggingface.co/$Model/resolve/$rev/$f" `
             -OutFile $dest -TimeoutSec 900 -MaximumRedirection 5
-        if ($pin -and $pin.Hashes.ContainsKey($f)) {
+        if ($hasPinnedHash) {
             $got = Get-Sha256Hex $dest
             $want = $pin.Hashes[$f]
             if ($got -ne $want) {
@@ -104,21 +113,37 @@ try {
             }
         }
     }
-    New-Item -ItemType Directory -Force (Split-Path $Out) | Out-Null
+    $outParent = Split-Path -Parent $Out
+    New-Item -ItemType Directory -Force $outParent | Out-Null
+    $parentItem = Get-Item -LiteralPath $outParent -Force
+    if ($parentItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Output directory cannot be a reparse point: $outParent"
+    }
+    if (Test-Path -LiteralPath $Out) {
+        $outItem = Get-Item -LiteralPath $Out -Force
+        if ($outItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Output path cannot be a reparse point: $Out"
+        }
+    }
     $staging = "$Out.new"
     & $tool $source $staging
     if ($LASTEXITCODE) { throw 'conversion failed' }
-    if (Test-Path $Out) {
+    if (Test-Path -LiteralPath $Out) {
         # The IME may have the old file mapped; move it aside.
         $old = "$Out.$([DateTime]::Now.ToString('yyyyMMddHHmmss')).old"
-        Move-Item $Out $old
-        try { Remove-Item $old -ErrorAction Stop } catch { }
+        Move-Item -LiteralPath $Out -Destination $old
+        try { Remove-Item -LiteralPath $old -ErrorAction Stop } catch { }
     }
-    Move-Item $staging $Out
+    Move-Item -LiteralPath $staging -Destination $Out
     # v2.0.0: release builds require a sidecar hash for the model.
     $hash = Get-Sha256Hex $Out
     [IO.File]::WriteAllText("$Out.sha256", "$hash`n")
     Write-Host "installed $Out"
 } finally {
-    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $tmp) {
+        $tmpItem = Get-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        if ($tmpItem -and -not ($tmpItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
 }

@@ -2,20 +2,46 @@
 //! and the check at sign-in (`--check-update`), which opens a small window
 //! on Windows and shows a desktop notification on Linux.
 
-use sweet_ui::eframe::egui;
 use egui::RichText;
+use sweet_ui::eframe::egui;
+use sweet_ui::{card, card_frame, toggle};
 #[cfg(not(target_os = "macos"))]
 use {egui::Vec2, sweet_ui::eframe};
-use sweet_ui::{card, card_frame, toggle};
 
-use crate::update::{Release, current, State, Updater};
 #[cfg(not(target_os = "macos"))]
 use crate::update::{self, Remembered};
+use crate::update::{Release, State, Updater, current};
+
+#[derive(Clone)]
+struct CachedNotes {
+    tag: String,
+    notes: String,
+    blocks: std::sync::Arc<Vec<crate::markdown::Block>>,
+}
 
 fn notes(ui: &mut egui::Ui, r: &Release, height: f32) {
     if r.notes.is_empty() {
         return;
     }
+    let key = egui::Id::unique("sweet_release_notes_cache");
+    let cached = ui.ctx().data(|d| d.get_temp::<CachedNotes>(key));
+    let blocks = match cached {
+        Some(c) if c.tag == r.tag && c.notes == r.notes => c.blocks,
+        _ => {
+            let parsed = std::sync::Arc::new(crate::markdown::parse(&r.notes));
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    key,
+                    CachedNotes {
+                        tag: r.tag.clone(),
+                        notes: r.notes.clone(),
+                        blocks: std::sync::Arc::clone(&parsed),
+                    },
+                );
+            });
+            parsed
+        }
+    };
     // Inside the page's scroll area, the available height is only what is
     // left of the window, so without a minimum the notes shrink to egui's
     // default of 64px when the section sits near the bottom.
@@ -24,14 +50,17 @@ fn notes(ui: &mut egui::Ui, r: &Release, height: f32) {
         .min_scrolled_height(height)
         .max_height(height)
         .show(ui, |ui| {
-            crate::markdown::show(ui, &crate::markdown::parse(&r.notes));
+            crate::markdown::show(ui, &blocks);
         });
 }
 
 /// Why this copy cannot update itself (Nix and other package managers).
 fn manual_update() -> Option<String> {
     #[cfg(not(any(windows, target_os = "macos")))]
-    return update::linux_install().err();
+    {
+        static CACHE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        CACHE.get_or_init(|| update::linux_install().err()).clone()
+    }
     #[cfg(any(windows, target_os = "macos"))]
     None
 }
@@ -70,7 +99,10 @@ const INSTALLED: &str = if cfg!(target_os = "macos") {
 };
 
 fn downloading(ui: &mut egui::Ui, u: &Updater, r: &Release) {
-    ui.label(format!("バージョン {} をダウンロードしています…", r.version));
+    ui.label(format!(
+        "バージョン {} をダウンロードしています…",
+        r.version
+    ));
     match u.progress() {
         Some(p) => {
             let p = p.clamp(0.0, 1.0);
@@ -105,8 +137,16 @@ pub fn banner(ui: &mut egui::Ui, u: &mut Updater) {
         if matches!(u.state, State::Downloading(_)) {
             downloading(ui, u, &r);
         } else {
-            ui.label(RichText::new(format!("新しいバージョン {} があります", r.version)).size(15.5).strong());
-            ui.label(RichText::new(format!("いまのバージョン: {}", current())).small().weak());
+            ui.label(
+                RichText::new(format!("新しいバージョン {} があります", r.version))
+                    .size(15.5)
+                    .strong(),
+            );
+            ui.label(
+                RichText::new(format!("いまのバージョン: {}", current()))
+                    .small()
+                    .weak(),
+            );
             actions(ui, u, &r);
         }
     });
@@ -123,7 +163,9 @@ pub fn section(ui: &mut egui::Ui, u: &mut Updater, auto: &mut bool) -> bool {
     #[cfg(not(any(windows, target_os = "macos")))]
     const DESC: &str = "設定アプリを開いたときと、fcitx5 または Sweet IME の IBus エンジンが起動したとき(1 日 1 回まで)に GitHub で新しいバージョンを確認し、デスクトップに通知します。";
     let mut changed = false;
-    card(ui, "アップデートを自動で確認", DESC, |ui| changed = toggle(ui, auto).changed());
+    card(ui, "アップデートを自動で確認", DESC, |ui| {
+        changed = toggle(ui, auto).changed()
+    });
     card(
         ui,
         "受け取るバージョン",
@@ -143,7 +185,10 @@ pub fn section(ui: &mut egui::Ui, u: &mut Updater, auto: &mut bool) -> bool {
         ui.horizontal(|ui| {
             ui.label(RichText::new("アップデート").size(15.5));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add_enabled(!u.busy(), egui::Button::new("今すぐ確認")).clicked() {
+                if ui
+                    .add_enabled(!u.busy(), egui::Button::new("今すぐ確認"))
+                    .clicked()
+                {
                     u.check(ui.ctx());
                 }
             });
@@ -163,7 +208,11 @@ pub fn section(ui: &mut egui::Ui, u: &mut Updater, auto: &mut bool) -> bool {
             }
             State::Available(r) => {
                 let r = r.clone();
-                ui.label(format!("バージョン {} が公開されています(いまは {})。", r.version, current()));
+                ui.label(format!(
+                    "バージョン {} が公開されています(いまは {})。",
+                    r.version,
+                    current()
+                ));
                 notes(ui, &r, 220.0);
                 actions(ui, u, &r);
             }
@@ -199,7 +248,9 @@ pub fn check_at_sign_in() -> eframe::Result<()> {
     if !m.due() {
         return Ok(());
     }
-    let Ok(r) = update::fetch_latest(m.channel()) else { return Ok(()) };
+    let Ok(r) = update::fetch_latest(m.channel()) else {
+        return Ok(());
+    };
     m.checked();
     if !update::is_newer(&r.version, &current()) || r.version == m.skip {
         return Ok(());
@@ -217,7 +268,11 @@ pub fn check_at_sign_in() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             // The Linux title bar font may lack Japanese glyphs (see WINDOW_TITLE).
-            .with_title(if cfg!(target_os = "linux") { "Sweet IME Update" } else { "Sweet IME のアップデート" })
+            .with_title(if cfg!(target_os = "linux") {
+                "Sweet IME Update"
+            } else {
+                "Sweet IME のアップデート"
+            })
             .with_icon(sweet_ui::app_icon())
             .with_app_id("sweet-settings")
             .with_inner_size([520.0, 360.0])
@@ -230,7 +285,9 @@ pub fn check_at_sign_in() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             sweet_ui::setup(&cc.egui_ctx);
-            Ok(Box::new(Prompt { updater: Updater::with_release(r) }))
+            Ok(Box::new(Prompt {
+                updater: Updater::with_release(r),
+            }))
         }),
     )
 }
@@ -250,71 +307,88 @@ impl eframe::App for Prompt {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         egui::CentralPanel::default().show(ui, |ui| {
-            egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
-                let u = &mut self.updater;
-                match &u.state {
-                    State::Available(r) => {
-                        let r = r.clone();
-                        sweet_ui::title(ui, "新しいバージョンがあります");
-                        ui.label(format!("Sweet IME {} が公開されています(いまは {})。", r.version, current()));
-                        ui.add_space(4.0);
-                        notes(ui, &r, 140.0);
-                        ui.add_space(8.0);
-                        let manual = manual_update();
-                        if let Some(manual) = &manual {
-                            ui.label(RichText::new(manual).small().weak());
-                        }
-                        ui.horizontal(|ui| {
-                            if manual.is_none()
-                                && r.installer.is_some()
-                                && ui.add(sweet_ui::primary_button(ui, "更新する")).clicked()
-                            {
-                                u.install(&ctx);
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(16, 12))
+                .show(ui, |ui| {
+                    let u = &mut self.updater;
+                    match &u.state {
+                        State::Available(r) => {
+                            let r = r.clone();
+                            sweet_ui::title(ui, "新しいバージョンがあります");
+                            ui.label(format!(
+                                "Sweet IME {} が公開されています(いまは {})。",
+                                r.version,
+                                current()
+                            ));
+                            ui.add_space(4.0);
+                            notes(ui, &r, 140.0);
+                            ui.add_space(8.0);
+                            let manual = manual_update();
+                            if let Some(manual) = &manual {
+                                ui.label(RichText::new(manual).small().weak());
                             }
-                            if ui.add(egui::Button::new("あとで").min_size(Vec2::new(90.0, 34.0))).clicked() {
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                            }
-                            if ui.add(egui::Button::new("このバージョンはスキップ").min_size(Vec2::new(90.0, 34.0))).clicked() {
-                                Remembered::load().skip(&r.version);
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                            }
-                        });
-                        if manual.is_none() && r.installer.is_none() {
-                            ui.label(
+                            ui.horizontal(|ui| {
+                                if manual.is_none()
+                                    && r.installer.is_some()
+                                    && ui.add(sweet_ui::primary_button(ui, "更新する")).clicked()
+                                {
+                                    u.install(&ctx);
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new("あとで").min_size(Vec2::new(90.0, 34.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new("このバージョンはスキップ")
+                                            .min_size(Vec2::new(90.0, 34.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    Remembered::load().skip(&r.version);
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                            });
+                            if manual.is_none() && r.installer.is_none() {
+                                ui.label(
                                 RichText::new(
                                     "このリリースには、この環境用のインストーラーがありません。",
                                 )
                                 .small()
                                 .weak(),
                             );
+                            }
+                            if !r.page.is_empty() {
+                                ui.hyperlink_to("リリースノート", &r.page);
+                            }
                         }
-                        if !r.page.is_empty() {
-                            ui.hyperlink_to("リリースノート", &r.page);
+                        State::Downloading(r) => {
+                            let r = r.clone();
+                            sweet_ui::title(ui, "ダウンロード中");
+                            downloading(ui, u, &r);
                         }
-                    }
-                    State::Downloading(r) => {
-                        let r = r.clone();
-                        sweet_ui::title(ui, "ダウンロード中");
-                        downloading(ui, u, &r);
-                    }
-                    #[cfg(not(windows))]
-                    State::Installed => {
-                        sweet_ui::title(ui, "更新しました");
-                        ui.label(INSTALLED);
-                        if ui.button("閉じる").clicked() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        #[cfg(not(windows))]
+                        State::Installed => {
+                            sweet_ui::title(ui, "更新しました");
+                            ui.label(INSTALLED);
+                            if ui.button("閉じる").clicked() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
                         }
-                    }
-                    State::Failed(e) => {
-                        sweet_ui::title(ui, "更新できませんでした");
-                        ui.colored_label(ui.visuals().error_fg_color, e);
-                        if ui.button("閉じる").clicked() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        State::Failed(e) => {
+                            sweet_ui::title(ui, "更新できませんでした");
+                            ui.colored_label(ui.visuals().error_fg_color, e);
+                            if ui.button("閉じる").clicked() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
-                }
-            });
+                });
         });
     }
 }
@@ -330,7 +404,12 @@ pub struct NotifyDebug {
 #[cfg(not(any(windows, target_os = "macos")))]
 impl NotifyDebug {
     /// Runs `job` on another thread and shows what it returns.
-    fn run(&mut self, ctx: &egui::Context, waiting: &str, job: impl FnOnce() -> String + Send + 'static) {
+    fn run(
+        &mut self,
+        ctx: &egui::Context,
+        waiting: &str,
+        job: impl FnOnce() -> String + Send + 'static,
+    ) {
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -354,7 +433,8 @@ pub fn debug_section(ui: &mut egui::Ui, d: &mut NotifyDebug) {
                 d.rx = None;
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(200));
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => d.rx = None,
         }

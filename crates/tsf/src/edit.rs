@@ -1,8 +1,8 @@
 //! Closure-backed `ITfEditSession`.
 
 use windows::Win32::UI::TextServices::{
-    ITfContext, ITfEditSession, ITfEditSession_Impl, TF_ES_ASYNC, TF_ES_ASYNCDONTCARE,
-    TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC,
+    ITfContext, ITfEditSession, ITfEditSession_Impl, TF_ES_ASYNC, TF_ES_ASYNCDONTCARE, TF_ES_READ,
+    TF_ES_READWRITE, TF_ES_SYNC,
 };
 use windows_core::{Result, implement};
 

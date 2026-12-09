@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{E_FAIL, FreeLibrary, HWND};
 use windows::Win32::System::Com::IClassFactory;
 use windows::Win32::System::LibraryLoader::{
-    GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
+    GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows::Win32::UI::TextServices::{
     IEnumTfDisplayAttributeInfo, ITfDisplayAttributeInfo, ITfDisplayAttributeProvider,
@@ -121,7 +121,7 @@ fn load_core(name: &str, allow_fallback: bool) -> Result<Core> {
         let module = LoadLibraryExW(
             &HSTRING::from(path.as_os_str()),
             None,
-            LOAD_WITH_ALTERED_SEARCH_PATH,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
         )?;
         let Some(get) = GetProcAddress(module, s!("DllGetClassObject")) else {
             let _ = FreeLibrary(module);
@@ -130,7 +130,10 @@ fn load_core(name: &str, allow_fallback: bool) -> Result<Core> {
         let busy = GetProcAddress(module, s!("SweetCoreBusy"));
         let core = Core {
             name: name.to_string(),
-            get_class_object: std::mem::transmute::<_, GetClassObject>(get),
+            get_class_object: std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                GetClassObject,
+            >(get),
             busy: busy.map(|b| std::mem::transmute::<_, Busy>(b)),
             activated: false,
         };
@@ -151,6 +154,9 @@ impl Inner {
         unsafe {
             let mut factory: *mut c_void = std::ptr::null_mut();
             (core.get_class_object)(&CLSID_SWEET_IME, &IClassFactory::IID, &mut factory).ok()?;
+            if factory.is_null() {
+                return Err(E_FAIL.into());
+            }
             let factory = IClassFactory::from_raw(factory);
             let unk: IUnknown = factory.CreateInstance(None)?;
             Ok(Self { core, unk })
@@ -168,7 +174,10 @@ impl Inner {
                 .ActivateEx(tm, tid, flags)?;
         }
         let mut cores = CORES.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(core) = cores.iter_mut().find(|c| c.name == self.core.name) {
+        if let Some(core) = cores
+            .iter_mut()
+            .find(|c| c.name.eq_ignore_ascii_case(&self.core.name))
+        {
             core.activated = true;
         }
         Ok(())
@@ -191,6 +200,8 @@ struct State {
     flags: u32,
     focus_cookie: Option<u32>,
     last_check: Option<Instant>,
+    active: bool,
+    generation: u64,
 }
 
 #[implement(
@@ -238,10 +249,13 @@ impl Shim_Impl {
     fn swap_if_updated(&self) {
         let _ = crate::guard(|| {
             let wanted = wanted_core();
-            let (tm, tid, flags, old) = {
+            let (tm, tid, flags, old, generation) = {
                 let Ok(st) = self.st.try_borrow() else {
                     return Ok(());
                 };
+                if !st.active {
+                    return Ok(());
+                }
                 let Some(tm) = st.thread_mgr.clone() else {
                     return Ok(());
                 };
@@ -249,7 +263,7 @@ impl Shim_Impl {
                     Some(i) if !i.core.name.eq_ignore_ascii_case(&wanted) && !i.busy() => {}
                     _ => return Ok(()),
                 }
-                (tm, st.tid, st.flags, st.inner.clone())
+                (tm, st.tid, st.flags, st.inner.clone(), st.generation)
             };
             // Keep the current core on failure; try again on a later focus.
             let Ok(new) = load_core(&wanted, false).and_then(Inner::new) else {
@@ -261,10 +275,25 @@ impl Shim_Impl {
             if let Some(old) = &old {
                 old.deactivate();
             }
-            self.st.borrow_mut().inner = Some(new.clone());
+            {
+                let Ok(mut st) = self.st.try_borrow_mut() else {
+                    return Ok(());
+                };
+                if !st.active || st.generation != generation {
+                    return Ok(());
+                }
+                st.inner = Some(new.clone());
+            }
             if new.activate(&tm, tid, flags | ACTIVATE_HOT_SWAP).is_err() {
                 new.deactivate();
-                self.st.borrow_mut().inner = old.clone();
+                let Ok(mut st) = self.st.try_borrow_mut() else {
+                    return Ok(());
+                };
+                if !st.active || st.generation != generation {
+                    return Ok(());
+                }
+                st.inner = old.clone();
+                drop(st);
                 if let Some(old) = &old {
                     let _ = old.activate(&tm, tid, flags | ACTIVATE_HOT_SWAP);
                 }
@@ -277,6 +306,30 @@ impl Shim_Impl {
 thread_local! {
     /// Shims waiting for their swap timer, by timer id.
     static PENDING: RefCell<Vec<(usize, ComObject<Shim>)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn cancel_pending_timers(target: &Shim_Impl) {
+    let raw = target.to_interface::<IUnknown>().as_raw();
+    let cancelled: Vec<(usize, ComObject<Shim>)> = PENDING.with(|p| {
+        let Ok(mut p) = p.try_borrow_mut() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < p.len() {
+            if p[i].1.to_interface::<IUnknown>().as_raw() == raw {
+                out.push(p.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        out
+    });
+    for (id, _) in &cancelled {
+        unsafe {
+            let _ = KillTimer(None, *id);
+        }
+    }
 }
 
 unsafe extern "system" fn on_swap_timer(_hwnd: HWND, _msg: u32, id: usize, _time: u32) {
@@ -302,19 +355,22 @@ impl ITfTextInputProcessor_Impl for Shim_Impl {
 
     fn Deactivate(&self) -> Result<()> {
         crate::guard(|| {
+            cancel_pending_timers(self);
             let (inner, tm, cookie) = {
                 let mut st = self.st.borrow_mut();
+                st.active = false;
+                st.generation = st.generation.wrapping_add(1);
                 (
                     st.inner.take(),
                     st.thread_mgr.take(),
                     st.focus_cookie.take(),
                 )
             };
-            if let (Some(tm), Some(cookie)) = (tm, cookie) {
-                if let Ok(src) = tm.cast::<ITfSource>() {
-                    unsafe {
-                        let _ = src.UnadviseSink(cookie);
-                    }
+            if let (Some(tm), Some(cookie)) = (tm, cookie)
+                && let Ok(src) = tm.cast::<ITfSource>()
+            {
+                unsafe {
+                    let _ = src.UnadviseSink(cookie);
                 }
             }
             if let Some(inner) = inner {
@@ -329,22 +385,48 @@ impl ITfTextInputProcessorEx_Impl for Shim_Impl {
     fn ActivateEx(&self, ptim: Ref<ITfThreadMgr>, tid: u32, flags: u32) -> Result<()> {
         crate::guard(|| {
             let tm = ptim.ok()?.clone();
+            cancel_pending_timers(self);
+            let (prev_inner, prev_tm, prev_cookie) = {
+                let mut st = self.st.borrow_mut();
+                st.active = false;
+                st.generation = st.generation.wrapping_add(1);
+                (
+                    st.inner.take(),
+                    st.thread_mgr.take(),
+                    st.focus_cookie.take(),
+                )
+            };
+            if let (Some(ptm), Some(cookie)) = (prev_tm, prev_cookie)
+                && let Ok(src) = ptm.cast::<ITfSource>()
+            {
+                unsafe {
+                    let _ = src.UnadviseSink(cookie);
+                }
+            }
             let wanted = wanted_core();
-            let reuse = self
-                .st
-                .borrow_mut()
-                .inner
-                .take()
-                .filter(|i| i.core.name.eq_ignore_ascii_case(&wanted));
+            let reuse = match prev_inner {
+                Some(i) if i.core.name.eq_ignore_ascii_case(&wanted) => Some(i),
+                Some(i) => {
+                    i.deactivate();
+                    None
+                }
+                None => None,
+            };
             let inner = match reuse {
                 Some(i) => i,
                 None => Inner::new(load_core(&wanted, true)?)?,
             };
             // In place before activating: TSF may call back into this shim
             // meanwhile (see `swap_if_updated`).
-            self.st.borrow_mut().inner = Some(inner.clone());
+            {
+                let mut st = self.st.borrow_mut();
+                st.inner = Some(inner.clone());
+                st.active = true;
+            }
             if let Err(e) = inner.activate(&tm, tid, flags) {
-                self.st.borrow_mut().inner = None;
+                let mut st = self.st.borrow_mut();
+                st.inner = None;
+                st.active = false;
                 return Err(e);
             }
             let sink: ITfThreadFocusSink = self.to_interface();
@@ -359,6 +441,7 @@ impl ITfTextInputProcessorEx_Impl for Shim_Impl {
             st.flags = flags;
             st.focus_cookie = cookie;
             st.last_check = Some(Instant::now());
+            st.active = true;
             Ok(())
         })
     }

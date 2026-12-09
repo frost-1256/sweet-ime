@@ -10,7 +10,7 @@ use sweet_ui::eframe::egui;
 
 use crate::{ops, payload};
 
-const ZENZ_MODEL: &str = "Miwa-Keita/zenz-v3.1-xsmall";
+pub(super) const ZENZ_MODEL: &str = "Miwa-Keita/zenz-v3.1-xsmall";
 
 /// Labels of the steps `run_install` reports, by index.
 pub(super) const INSTALL_STEPS: &[&str] = &[
@@ -55,14 +55,116 @@ pub(super) enum Msg {
     Finished(Result<bool, String>),
 }
 
+/// Ensures parent directories exist without traversing reparse points or `..`.
+fn ensure_safe_parent_dirs(parent: &Path) -> std::io::Result<()> {
+    let mut cur = std::path::PathBuf::new();
+    for comp in parent.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "parent directory traversal in elevated log path",
+                ));
+            }
+            std::path::Component::CurDir => continue,
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                cur.push(comp.as_os_str());
+                continue;
+            }
+            std::path::Component::Normal(seg) => {
+                cur.push(seg);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if ops::is_link(&meta) || !meta.file_type().is_dir() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                "unsafe reparse point in elevated log path",
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        std::fs::create_dir(&cur)?;
+                        let meta = std::fs::symlink_metadata(&cur)?;
+                        if ops::is_link(&meta) || !meta.file_type().is_dir() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                "unsafe reparse point created in elevated log path",
+                            ));
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The text log that `--log <path>` asks for.
 pub(super) struct Log(Mutex<File>);
 
 impl Log {
-    pub(super) fn create(path: &Path) -> std::io::Result<Self> {
-        Ok(Self(Mutex::new(
-            File::options().create(true).append(true).open(path)?,
-        )))
+    pub(super) fn create(path: &Path, elevated: bool) -> std::io::Result<Self> {
+        let mut opts = File::options();
+        opts.create(true).append(true);
+        #[cfg(windows)]
+        let file = if elevated {
+            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+            use windows::Win32::Storage::FileSystem::{
+                FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+            };
+            if path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "parent directory traversal in elevated log path",
+                ));
+            }
+            if let Some(dir) = path.parent() {
+                ensure_safe_parent_dirs(dir)?;
+            }
+            if ops::has_reparse_ancestor(path) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "reparse point rejected for elevated log",
+                ));
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(path)
+                && (ops::is_link(&meta) || !meta.file_type().is_file())
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "elevated log target is not a regular file",
+                ));
+            }
+            let file = opts
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+                .open(path)?;
+            let meta = file.metadata()?;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "elevated log handle resolved to a reparse point",
+                ));
+            }
+            file
+        } else {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            opts.open(path)?
+        };
+        #[cfg(not(windows))]
+        let file = {
+            let _ = elevated;
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            opts.open(path)?
+        };
+        Ok(Self(Mutex::new(file)))
     }
 
     pub(super) fn line(&self, text: &str) {

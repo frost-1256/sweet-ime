@@ -43,6 +43,64 @@ use document::{document_caret, gui_caret, refresh_candidates, update_document};
 static LIVE: LiveConversionWorker = LiveConversionWorker::new();
 
 #[derive(Default)]
+struct FieldCache {
+    /// Input scope checked for the focused context.
+    field_ctx: Option<ITfContext>,
+    field_kind: Option<document::FieldKind>,
+    field_checked: Option<Instant>,
+    /// Cached `(keyboard disabled, empty context)` state of `focus_ctx`.
+    compartment_ctx: Option<ITfContext>,
+    compartment_disabled: Option<bool>,
+    compartment_checked: Option<Instant>,
+    /// Focus generation and target for the UI Automation password fallback.
+    uia_generation: u64,
+    uia_eligible: bool,
+    uia_hwnd: isize,
+    /// Focused Win32 control checked for ES_PASSWORD / EM_GETPASSWORDCHAR.
+    password_hwnd: isize,
+    password_value: bool,
+    password_checked: Option<Instant>,
+    /// Foreground window checked for the lock screen / secure desktop.
+    blocked_window: isize,
+    blocked: bool,
+    blocked_checked: Option<Instant>,
+}
+
+impl FieldCache {
+    fn invalidate_layout(&mut self) {
+        self.field_ctx = None;
+        self.field_kind = None;
+        self.field_checked = None;
+        self.compartment_ctx = None;
+        self.compartment_disabled = None;
+        self.compartment_checked = None;
+        self.uia_generation = self.uia_generation.wrapping_add(1);
+    }
+
+    fn clear_focus_refresh(&mut self) {
+        self.invalidate_layout();
+        // Keep `uia_eligible`/`uia_hwnd`: the same focused context is often
+        // adopted again after returning from another application.
+        self.password_hwnd = 0;
+        self.password_checked = None;
+        self.blocked_window = 0;
+        self.blocked_checked = None;
+    }
+
+    fn clear_document(&mut self) {
+        self.invalidate_layout();
+        self.uia_eligible = false;
+        self.uia_hwnd = 0;
+    }
+
+    fn clear_all(&mut self) {
+        self.clear_focus_refresh();
+        self.clear_document();
+        self.blocked = false;
+    }
+}
+
+#[derive(Default)]
 struct State {
     thread_mgr: Option<ITfThreadMgr>,
     tid: u32,
@@ -54,14 +112,13 @@ struct State {
     typed_input_allowed: bool,
     feedback_consent: Option<sweet_engine::alpha_feedback::Consent>,
     window: Option<CandidateWindow>,
-    /// Create the candidate window when it is first shown, owned by the
-    /// host window (immersive hosts and Windows Search).
-    window_on_first_use: bool,
     candidate_font: String,
     /// GUID atoms for [input, converted, focused] display attributes.
     atoms: [i32; 3],
     /// Context of the last key event (target for mouse selections).
     ctx: Option<ITfContext>,
+    /// Context where `layout_sink` is currently advised.
+    layout_ctx: Option<ITfContext>,
     /// Context subscription for positioning candidates after layout.
     layout_sink: Option<(ITfSource, u32)>,
     /// Taskbar input mode indicator.
@@ -88,10 +145,6 @@ struct State {
     /// Key translated during `OnTestKeyDown`, reused by the immediately
     /// following `OnKeyDown` to avoid calling `GetKeyboardState` + `ToUnicode` twice.
     tested_key: Option<(u32, isize, Input)>,
-    /// Input scope checked for the focused context.
-    field_ctx: Option<ITfContext>,
-    field_kind: Option<document::FieldKind>,
-    field_checked: Option<Instant>,
     /// The TSF document context that currently has focus. Chromium creates a
     /// separate document per input type and marks its password document
     /// keyboard-disabled, so a key event's context is not always enough.
@@ -101,22 +154,7 @@ struct State {
     focus_sinks: [Option<(ITfSource, u32)>; 2],
     /// Thread manager event sink cookie (document focus changes).
     thread_mgr_sink: Option<u32>,
-    /// Cached `(keyboard disabled, empty context)` state of `focus_ctx`.
-    compartment_ctx: Option<ITfContext>,
-    compartment_disabled: Option<bool>,
-    compartment_checked: Option<Instant>,
-    /// Focus generation and target for the UI Automation password fallback.
-    uia_generation: u64,
-    uia_eligible: bool,
-    uia_hwnd: isize,
-    /// Focused Win32 control checked for ES_PASSWORD / EM_GETPASSWORDCHAR.
-    password_hwnd: isize,
-    password_value: bool,
-    password_checked: Option<Instant>,
-    /// Foreground window checked for the lock screen / secure desktop.
-    blocked_window: isize,
-    blocked: bool,
-    blocked_checked: Option<Instant>,
+    field_cache: FieldCache,
     /// The last key gate: password/PIN and lock screen pass keys through.
     private_gate: bool,
 }
@@ -151,37 +189,44 @@ pub struct TextService {
     /// The candidate window, reachable while `st` is borrowed (layout
     /// changes can arrive during our own edit sessions).
     window_hwnd: std::cell::Cell<isize>,
+    indicator_hwnd: std::cell::Cell<isize>,
 }
 
 impl TextService {
     pub fn new() -> Self {
         crate::lock_module(true);
-        Self { st: RefCell::new(State::default()), window_hwnd: std::cell::Cell::new(0) }
+        Self {
+            st: RefCell::new(State::default()),
+            window_hwnd: std::cell::Cell::new(0),
+            indicator_hwnd: std::cell::Cell::new(0),
+        }
     }
 
-    /// Whether the foreground window belongs to the lock screen, sign-in UI,
-    /// UAC, or another secure desktop. Cached briefly: the check opens the
-    /// foreground process.
+    /// Whether the current desktop/process or the foreground window belongs to
+    /// the lock screen, sign-in UI, UAC, or another secure desktop.
     fn blocked(&self) -> bool {
+        if crate::lock_screen::current_process_or_desktop_blocked() {
+            return true;
+        }
         let hwnd = unsafe { GetForegroundWindow() };
-        let Ok(st) = self.st.try_borrow() else {
-            return false;
-        };
-        if st.blocked_window == hwnd.0 as isize
+        if !hwnd.0.is_null()
+            && let Ok(st) = self.st.try_borrow()
+            && st.field_cache.blocked_window == hwnd.0 as isize
             && st
+                .field_cache
                 .blocked_checked
                 .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
         {
-            return st.blocked;
+            return st.field_cache.blocked;
         }
-        drop(st);
-        let blocked = crate::lock_screen::window_is_blocked(hwnd);
-        let Ok(mut st) = self.st.try_borrow_mut() else {
-            return blocked;
-        };
-        st.blocked_window = hwnd.0 as isize;
-        st.blocked = blocked;
-        st.blocked_checked = Some(Instant::now());
+        let blocked = crate::lock_screen::blocked_now();
+        if !hwnd.0.is_null()
+            && let Ok(mut st) = self.st.try_borrow_mut()
+        {
+            st.field_cache.blocked_window = hwnd.0 as isize;
+            st.field_cache.blocked = blocked;
+            st.field_cache.blocked_checked = Some(Instant::now());
+        }
         blocked
     }
 
@@ -190,24 +235,21 @@ impl TextService {
         let Some(hwnd) = crate::password::focus_hwnd() else {
             return false;
         };
-        let Ok(st) = self.st.try_borrow() else {
-            return false;
-        };
-        if st.password_hwnd == hwnd.0 as isize
+        if let Ok(st) = self.st.try_borrow()
+            && st.field_cache.password_hwnd == hwnd.0 as isize
             && st
+                .field_cache
                 .password_checked
                 .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
         {
-            return st.password_value;
+            return st.field_cache.password_value;
         }
-        drop(st);
         let value = crate::password::is_password_control(hwnd);
-        let Ok(mut st) = self.st.try_borrow_mut() else {
-            return value;
-        };
-        st.password_hwnd = hwnd.0 as isize;
-        st.password_value = value;
-        st.password_checked = Some(Instant::now());
+        if let Ok(mut st) = self.st.try_borrow_mut() {
+            st.field_cache.password_hwnd = hwnd.0 as isize;
+            st.field_cache.password_value = value;
+            st.field_cache.password_checked = Some(Instant::now());
+        }
         value
     }
 
@@ -218,16 +260,13 @@ impl TextService {
             let Ok(st) = self.st.try_borrow() else {
                 return None;
             };
-            if st.field_ctx.as_ref() == Some(ctx)
-                && (st
+            if st.field_cache.field_ctx.as_ref() == Some(ctx)
+                && st
+                    .field_cache
                     .field_checked
                     .is_some_and(|at| at.elapsed() < Duration::from_millis(250))
-                    // A field cannot change while a composition is active,
-                    // except by switching documents, which key callbacks
-                    // detect from the focused context.
-                    || (st.session.is_active() && st.field_kind.is_some()))
             {
-                return st.field_kind;
+                return st.field_cache.field_kind;
             }
         }
         let tid = self.st.try_borrow().ok()?.tid;
@@ -244,9 +283,9 @@ impl TextService {
         let Ok(mut st) = self.st.try_borrow_mut() else {
             return kind;
         };
-        st.field_ctx = Some(ctx.clone());
-        st.field_kind = kind;
-        st.field_checked = Some(Instant::now());
+        st.field_cache.field_ctx = Some(ctx.clone());
+        st.field_cache.field_kind = kind;
+        st.field_cache.field_checked = Some(Instant::now());
         kind
     }
 
@@ -282,18 +321,19 @@ impl TextService {
             let Ok(st) = self.st.try_borrow() else {
                 return None;
             };
-            if st.compartment_ctx.as_ref() == Some(ctx)
+            if st.field_cache.compartment_ctx.as_ref() == Some(ctx)
                 && st
+                    .field_cache
                     .compartment_checked
                     .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
             {
-                return st.compartment_disabled;
+                return st.field_cache.compartment_disabled;
             }
         }
         let disabled = match Self::compartment_value(ctx, &GUID_COMPARTMENT_KEYBOARD_DISABLED) {
             Some(disabled) => {
-                let empty = Self::compartment_value(ctx, &GUID_COMPARTMENT_EMPTYCONTEXT)
-                    .unwrap_or(0);
+                let empty =
+                    Self::compartment_value(ctx, &GUID_COMPARTMENT_EMPTYCONTEXT).unwrap_or(0);
                 if disabled != 0 || empty != 0 {
                     crate::debug_log!("context compartments: disabled={disabled} empty={empty}");
                 }
@@ -305,9 +345,9 @@ impl TextService {
             }
         };
         if let Ok(mut st) = self.st.try_borrow_mut() {
-            st.compartment_ctx = Some(ctx.clone());
-            st.compartment_disabled = disabled;
-            st.compartment_checked = Some(Instant::now());
+            st.field_cache.compartment_ctx = Some(ctx.clone());
+            st.field_cache.compartment_disabled = disabled;
+            st.field_cache.compartment_checked = Some(Instant::now());
         }
         disabled
     }
@@ -319,16 +359,16 @@ impl TextService {
             let Ok(st) = self.st.try_borrow() else {
                 return false;
             };
-            (st.uia_eligible, st.uia_generation, st.uia_hwnd)
+            (
+                st.field_cache.uia_eligible,
+                st.field_cache.uia_generation,
+                st.field_cache.uia_hwnd,
+            )
         };
         eligible
             && hwnd != 0
-            && crate::uia::is_password(
-                generation,
-                HWND(hwnd as *mut _),
-                Duration::from_millis(20),
-            )
-            .unwrap_or(false)
+            && crate::uia::is_password(generation, HWND(hwnd as *mut _), Duration::from_millis(20))
+                .unwrap_or(false)
     }
 
     fn gate(&self, ctx: Option<&ITfContext>) -> Gate {
@@ -383,14 +423,10 @@ impl TextService {
                 crate::debug_log!("gate: sensitive field, composition stopped");
                 self.leave_private(ctx);
             } else {
-                let Ok(st) = self.st.try_borrow() else {
-                    return;
-                };
-                if let Some(window) = &st.window {
-                    window.hide();
-                }
-                if let Some(indicator) = &st.indicator {
-                    indicator.hide();
+                crate::candidate_window::hide_hwnd(self.window_hwnd.get());
+                let ind = self.indicator_hwnd.get();
+                if ind != 0 {
+                    crate::mode_indicator::hide_hwnd(HWND(ind as *mut _));
                 }
             }
         }
@@ -398,7 +434,9 @@ impl TextService {
 
     fn leave_private(&self, ctx: Option<&ITfContext>) {
         let (composition, comp_ctx, tid) = {
-            let Ok(mut st) = self.st.try_borrow_mut() else { return };
+            let Ok(mut st) = self.st.try_borrow_mut() else {
+                return;
+            };
             st.session.reset();
             st.session.capture_feedback = false;
             st.feedback_consent = None;
@@ -406,14 +444,13 @@ impl TextService {
             st.tested_key = None;
             st.modifier_tap = ModifierTap::default();
             st.modifier_context = None;
-            if let Some(window) = &st.window {
-                window.hide();
-            }
-            if let Some(indicator) = &st.indicator {
-                indicator.hide();
-            }
             (st.composition.take(), st.ctx.clone(), st.tid)
         };
+        crate::candidate_window::hide_hwnd(self.window_hwnd.get());
+        let ind = self.indicator_hwnd.get();
+        if ind != 0 {
+            crate::mode_indicator::hide_hwnd(HWND(ind as *mut _));
+        }
         if let Some(composition) = composition
             // The composition belongs to the context it was started in, which
             // is not necessarily the newly focused password document.
@@ -437,19 +474,7 @@ impl TextService {
         let Ok(mut st) = self.st.try_borrow_mut() else {
             return;
         };
-        st.field_ctx = None;
-        st.field_kind = None;
-        st.field_checked = None;
-        st.compartment_ctx = None;
-        st.compartment_disabled = None;
-        st.compartment_checked = None;
-        // Keep `uia_eligible`/`uia_hwnd`: the same focused context is often
-        // adopted again after returning from another application.
-        st.uia_generation = st.uia_generation.wrapping_add(1);
-        st.password_hwnd = 0;
-        st.password_checked = None;
-        st.blocked_window = 0;
-        st.blocked_checked = None;
+        st.field_cache.clear_focus_refresh();
     }
 }
 
@@ -460,23 +485,15 @@ impl Drop for TextService {
 }
 
 impl TextService_Impl {
-    fn track_context(&self, ctx: &ITfContext) {
+    fn ensure_layout_sink(&self, ctx: &ITfContext) {
         let previous = {
-            let mut st = self.st.borrow_mut();
-            if st.ctx.as_ref() == Some(ctx) {
+            let Ok(mut st) = self.st.try_borrow_mut() else {
+                return;
+            };
+            if st.layout_ctx.as_ref() == Some(ctx) {
                 return;
             }
-            st.ctx = Some(ctx.clone());
-            st.feedback_consent = None;
-            st.session.capture_feedback = false;
-            st.session.cancel_simeji();
-            st.field_ctx = None;
-            st.field_kind = None;
-            st.field_checked = None;
-            st.compartment_ctx = None;
-            st.compartment_disabled = None;
-            st.compartment_checked = None;
-            st.private_gate = false;
+            st.layout_ctx = Some(ctx.clone());
             st.layout_sink.take()
         };
         unsafe {
@@ -486,10 +503,34 @@ impl TextService_Impl {
             if let Ok(source) = ctx.cast::<ITfSource>() {
                 let sink: ITfTextLayoutSink = self.to_interface();
                 if let Ok(cookie) = source.AdviseSink(&ITfTextLayoutSink::IID, &sink) {
-                    self.st.borrow_mut().layout_sink = Some((source, cookie));
+                    if let Ok(mut st) = self.st.try_borrow_mut()
+                        && st.layout_ctx.as_ref() == Some(ctx)
+                    {
+                        st.layout_sink = Some((source, cookie));
+                        return;
+                    }
+                    let _ = source.UnadviseSink(cookie);
                 }
             }
         }
+    }
+
+    fn track_context(&self, ctx: &ITfContext) {
+        {
+            let Ok(mut st) = self.st.try_borrow_mut() else {
+                return;
+            };
+            if st.ctx.as_ref() == Some(ctx) {
+                return;
+            }
+            st.ctx = Some(ctx.clone());
+            st.feedback_consent = None;
+            st.session.capture_feedback = false;
+            st.session.cancel_simeji();
+            st.field_cache.invalidate_layout();
+            st.private_gate = false;
+        }
+        self.ensure_layout_sink(ctx);
     }
 
     /// Advises compartment sinks on the focused context. A change to either
@@ -548,15 +589,7 @@ impl TextService_Impl {
             };
             let old_ctx = std::mem::replace(&mut st.focus_ctx, ctx.clone());
             st.private_gate = false;
-            st.field_ctx = None;
-            st.field_kind = None;
-            st.field_checked = None;
-            st.compartment_ctx = None;
-            st.compartment_disabled = None;
-            st.compartment_checked = None;
-            st.uia_generation = st.uia_generation.wrapping_add(1);
-            st.uia_eligible = false;
-            st.uia_hwnd = 0;
+            st.field_cache.clear_document();
             st.session.set_left_context("");
             (std::mem::take(&mut st.focus_sinks), old_ctx)
         };
@@ -567,21 +600,21 @@ impl TextService_Impl {
         }
         let mut sensitive = None;
         if let Some(ctx) = ctx.as_ref() {
+            self.ensure_layout_sink(ctx);
             let sinks = self.advise_focus_sinks(ctx);
             sensitive = self.context_disabled(ctx);
             let hwnd = crate::password::focus_hwnd();
-            // UI Automation is only a fallback for hosts that expose no
-            // context compartments at all.
-            let eligible =
-                sensitive.is_none() && hwnd.is_some_and(crate::uia::chromium_window);
+            // UI Automation is a fallback for Chromium/Electron when context
+            // compartments did not confirm a password.
+            let eligible = sensitive != Some(true) && hwnd.is_some_and(crate::uia::chromium_window);
             let generation = {
                 let Ok(mut st) = self.st.try_borrow_mut() else {
                     return Some(ctx.clone());
                 };
                 st.focus_sinks = sinks;
-                st.uia_eligible = eligible;
-                st.uia_hwnd = hwnd.map_or(0, |h| h.0 as isize);
-                st.uia_generation
+                st.field_cache.uia_eligible = eligible;
+                st.field_cache.uia_hwnd = hwnd.map_or(0, |h| h.0 as isize);
+                st.field_cache.uia_generation
             };
             if eligible && let Some(hwnd) = hwnd {
                 crate::uia::prefetch(generation, hwnd);
@@ -613,16 +646,19 @@ impl TextService_Impl {
         let _ = crate::guard(|| {
             if let Some(ctx) = ctx.as_ref() {
                 let disabled = self.context_disabled(ctx);
-                if disabled.is_none()
+                if disabled != Some(true)
                     && let Some(hwnd) = crate::password::focus_hwnd()
-                    && self.st.try_borrow().is_ok_and(|st| st.uia_eligible)
+                    && self
+                        .st
+                        .try_borrow()
+                        .is_ok_and(|st| st.field_cache.uia_eligible)
                 {
                     let generation = self
                         .st
                         .try_borrow_mut()
                         .map(|mut st| {
-                            st.uia_hwnd = hwnd.0 as isize;
-                            st.uia_generation
+                            st.field_cache.uia_hwnd = hwnd.0 as isize;
+                            st.field_cache.uia_generation
                         })
                         .unwrap_or(0);
                     if generation != 0 {
@@ -643,12 +679,7 @@ impl TextService_Impl {
                 return;
             };
             st.focus_ctx = None;
-            st.compartment_ctx = None;
-            st.compartment_disabled = None;
-            st.compartment_checked = None;
-            st.uia_generation = st.uia_generation.wrapping_add(1);
-            st.uia_eligible = false;
-            st.uia_hwnd = 0;
+            st.field_cache.clear_document();
             std::mem::take(&mut st.focus_sinks)
         };
         for (source, cookie) in sinks.into_iter().flatten() {
@@ -659,8 +690,14 @@ impl TextService_Impl {
     }
 
     fn query_open(&self) -> bool {
-        let st = self.st.borrow();
-        let Some(tm) = &st.thread_mgr else { return false };
+        let Some(tm) = self
+            .st
+            .try_borrow()
+            .ok()
+            .and_then(|st| st.thread_mgr.clone())
+        else {
+            return false;
+        };
         unsafe {
             tm.cast::<ITfCompartmentMgr>()
                 .and_then(|m| m.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE))
@@ -688,7 +725,7 @@ impl TextService_Impl {
 
     fn set_open(&self, open: bool) {
         let (tm, tid, button) = {
-            let st = self.st.borrow();
+            let Ok(st) = self.st.try_borrow() else { return };
             (st.thread_mgr.clone(), st.tid, st.mode_button.clone())
         };
         let Some(tm) = tm else { return };
@@ -718,18 +755,22 @@ impl TextService_Impl {
     fn reload_settings_if_changed(&self, force: bool) {
         let now = std::time::Instant::now();
         {
-            let Ok(mut st) = self.st.try_borrow_mut() else { return };
+            let Ok(mut st) = self.st.try_borrow_mut() else {
+                return;
+            };
             if !force
-                && st
-                    .settings_checked_at
-                    .is_some_and(|t| now.saturating_duration_since(t) < std::time::Duration::from_millis(500))
+                && st.settings_checked_at.is_some_and(|t| {
+                    now.saturating_duration_since(t) < std::time::Duration::from_millis(500)
+                })
             {
                 return;
             }
             st.settings_checked_at = Some(now);
         }
         let stamp = crate::settings_stamp();
-        let Ok(mut st) = self.st.try_borrow_mut() else { return };
+        let Ok(mut st) = self.st.try_borrow_mut() else {
+            return;
+        };
         if st.settings_stamp != stamp {
             st.settings_stamp = stamp;
             st.session.options = crate::load_options();
@@ -751,10 +792,19 @@ impl TextService_Impl {
     fn update_preserved_keys(&self) {
         use sweet_engine::keymap::{Action, preserved_toggles};
         let (tm, tid, old, wanted) = {
-            let Ok(mut st) = self.st.try_borrow_mut() else { return };
-            (st.thread_mgr.clone(), st.tid, std::mem::take(&mut st.preserved), preserved_toggles(&st.keymap))
+            let Ok(mut st) = self.st.try_borrow_mut() else {
+                return;
+            };
+            (
+                st.thread_mgr.clone(),
+                st.tid,
+                std::mem::take(&mut st.preserved),
+                preserved_toggles(&st.keymap),
+            )
         };
-        let Some(km) = tm.and_then(|tm| tm.cast::<ITfKeystrokeMgr>().ok()) else { return };
+        let Some(km) = tm.and_then(|tm| tm.cast::<ITfKeystrokeMgr>().ok()) else {
+            return;
+        };
         let mut now = Vec::new();
         unsafe {
             for (g, k, _) in &old {
@@ -771,7 +821,10 @@ impl TextService_Impl {
                 if chord.shift {
                     mods |= TF_MOD_SHIFT;
                 }
-                let key = TF_PRESERVEDKEY { uVKey: chord.vk as u32, uModifiers: mods };
+                let key = TF_PRESERVEDKEY {
+                    uVKey: chord.vk as u32,
+                    uModifiers: mods,
+                };
                 let g = preserved_guid(i);
                 let desc: Vec<u16> = "IME オン/オフ".encode_utf16().collect();
                 match km.PreserveKey(tid, &g, &key, &desc) {
@@ -795,7 +848,10 @@ impl TextService_Impl {
 
     /// Shows "あ" / "A" at the caret of the focused document.
     fn show_mode_indicator(&self, open: bool) {
-        let enabled = self.st.try_borrow().is_ok_and(|st| st.session.options.mode_indicator);
+        let enabled = self
+            .st
+            .try_borrow()
+            .is_ok_and(|st| st.session.options.mode_indicator);
         crate::debug_log!("mode badge: open={open} enabled={enabled}");
         if enabled {
             self.show_badge(if open { "あ" } else { "A" });
@@ -833,22 +889,46 @@ impl TextService_Impl {
     }
 
     fn indicator_at(&self, text: &str, caret: RECT, owner: Option<HWND>) {
-        let Ok(mut st) = self.st.try_borrow_mut() else {
-            crate::debug_log!("mode badge: state busy");
-            return;
+        // Take any reusable indicator out of `st` so CreateWindowExW,
+        // DestroyWindow, and ShowWindow never run while `st` is borrowed.
+        let (taken, stale, private) = {
+            let Ok(mut st) = self.st.try_borrow_mut() else {
+                crate::debug_log!("mode badge: state busy");
+                return;
+            };
+            let need_new = st
+                .indicator
+                .as_ref()
+                .is_none_or(|i| i.owner() != owner || !i.is_alive());
+            let taken = st.indicator.take();
+            if need_new {
+                self.indicator_hwnd.set(0);
+            }
+            (taken, need_new, st.session.options.private_mode)
         };
-        // Create the badge for this owner, as immersive hosts only show
-        // windows owned from creation.
-        if st.indicator.as_ref().is_none_or(|i| i.owner() != owner) {
-            st.indicator = None;
-            st.indicator = ModeIndicator::new(owner)
+        let indicator = if stale {
+            drop(taken);
+            ModeIndicator::new(owner)
                 .inspect_err(|e| crate::debug_log!("mode badge: window {e}"))
-                .ok();
-        }
-        if let Some(i) = &st.indicator {
-            let private = st.session.options.private_mode;
+                .ok()
+        } else {
+            taken
+        };
+        if let Some(i) = &indicator {
+            self.indicator_hwnd.set(i.raw().0 as isize);
             i.show(text, caret, private);
         }
+        let mut to_drop = None;
+        if let Ok(mut st) = self.st.try_borrow_mut() {
+            if st.thread_mgr.is_some() && st.indicator.is_none() {
+                st.indicator = indicator;
+            } else {
+                to_drop = indicator;
+            }
+        } else {
+            to_drop = indicator;
+        }
+        drop(to_drop);
     }
 
     /// Stores a reported conversion and says so at the caret.
@@ -857,7 +937,11 @@ impl TextService_Impl {
             .ok_or_else(|| std::io::Error::other("no settings directory"))
             .and_then(|p| sweet_engine::reports::add(&p, report));
         crate::debug_log!("report saved: {saved:?}");
-        self.show_badge(if saved.is_ok() { "報告済み" } else { "報告できません" });
+        self.show_badge(if saved.is_ok() {
+            "報告済み"
+        } else {
+            "報告できません"
+        });
     }
 
     /// The taskbar mode button was clicked or its menu chose a command.
@@ -887,9 +971,20 @@ impl TextService_Impl {
         if on_this_thread(focused) {
             return Some(focused);
         }
-        let tm = self.st.try_borrow().ok().and_then(|st| st.thread_mgr.clone());
+        let tm = self
+            .st
+            .try_borrow()
+            .ok()
+            .and_then(|st| st.thread_mgr.clone());
         if let Some(hwnd) = tm.and_then(|tm| unsafe {
-            tm.GetFocus().ok()?.GetTop().ok()?.GetActiveView().ok()?.GetWnd().ok()
+            tm.GetFocus()
+                .ok()?
+                .GetTop()
+                .ok()?
+                .GetActiveView()
+                .ok()?
+                .GetWnd()
+                .ok()
         }) && on_this_thread(hwnd)
         {
             return Some(hwnd);
@@ -954,14 +1049,20 @@ impl TextService_Impl {
     fn toggle_private_mode(&self) {
         // Flip what this session uses, which can differ from the file when
         // an earlier save failed.
-        let Ok(on) = self.st.try_borrow().map(|st| !st.session.options.private_mode) else {
+        let Ok(on) = self
+            .st
+            .try_borrow()
+            .map(|st| !st.session.options.private_mode)
+        else {
             return;
         };
-        let mut options = sweet_engine::paths::load_options();
-        options.private_mode = on;
-        let saved = sweet_engine::paths::save_options(&options)
-            .inspect_err(|e| crate::debug_log!("private mode: save failed: {e}"))
-            .is_ok();
+        let saved = if sweet_core_client::is_elevated() {
+            false
+        } else {
+            sweet_engine::paths::save_private_mode(on)
+                .inspect_err(|e| crate::debug_log!("private mode: save failed: {e}"))
+                .is_ok()
+        };
         // Force the flipped state in-process even if save_options failed (e.g.
         // inside an AppContainer where config.txt is read-only).
         let mut loaded = crate::load_options();
@@ -973,7 +1074,9 @@ impl TextService_Impl {
         // the others as the periodic reload would.
         let stamp = crate::settings_stamp();
         let button = {
-            let Ok(mut st) = self.st.try_borrow_mut() else { return };
+            let Ok(mut st) = self.st.try_borrow_mut() else {
+                return;
+            };
             st.session.options = loaded;
             st.candidate_font = sweet_engine::paths::load_candidate_font();
             st.keymap = sweet_engine::paths::load_keymap();
@@ -1095,8 +1198,9 @@ impl TextService_Impl {
             return Ok(BOOL(1));
         }
         if consumed {
-            if let Some(i) = &self.st.borrow().indicator {
-                i.hide();
+            let ind = self.indicator_hwnd.get();
+            if ind != 0 {
+                crate::mode_indicator::hide_hwnd(HWND(ind as *mut _));
             }
             self.update(&ctx, cloud_reading)?;
             self.request_live_refinement();
@@ -1155,7 +1259,9 @@ impl TextService_Impl {
 
     /// Starts refining the live conversion in the background (reranker only).
     fn request_live_refinement(&self) {
-        let Some(conv) = crate::converter() else { return };
+        let Some(conv) = crate::converter() else {
+            return;
+        };
         if !conv.has_reranker() {
             return;
         }
@@ -1187,14 +1293,17 @@ impl TextService_Impl {
     /// A background live conversion result arrived (UI thread).
     fn on_live_result(&self, result: BackgroundResult) {
         let _ = crate::guard(|| {
-            let Ok(mut st) = self.st.try_borrow_mut() else { return Ok(()) };
+            let Ok(mut st) = self.st.try_borrow_mut() else {
+                return Ok(());
+            };
             let changed = match result {
                 BackgroundResult::Live(reading, left_context, surface) => {
                     st.session.apply_live_for(&reading, &left_context, &surface)
                 }
                 BackgroundResult::Simeji(response) => {
                     st.thread_focused
-                        && crate::converter().is_some_and(|conv| st.session.apply_simeji(conv, response))
+                        && crate::converter()
+                            .is_some_and(|conv| st.session.apply_simeji(conv, response))
                 }
             };
             if !changed {
@@ -1215,7 +1324,9 @@ impl TextService_Impl {
     /// prompted it (the composition had no position yet).
     fn relayout(&self, retry: bool) {
         let _ = crate::guard(|| {
-            let Ok(st) = self.st.try_borrow() else { return Ok(()) };
+            let Ok(st) = self.st.try_borrow() else {
+                return Ok(());
+            };
             if !st.thread_focused
                 || st.composition.is_none()
                 || ((!st.session.options.show_typed_input || !st.typed_input_allowed)
@@ -1223,16 +1334,22 @@ impl TextService_Impl {
             {
                 return Ok(());
             }
-            let (Some(target), tid) = (st.ctx.clone(), st.tid) else { return Ok(()) };
+            let (Some(target), tid) = (st.ctx.clone(), st.tid) else {
+                return Ok(());
+            };
             drop(st);
             let this: ComObject<TextService> = self.to_object();
             let ctx = target.clone();
             edit::request_layout(&ctx, tid, move |ec| {
                 if let Ok(mut st) = this.st.try_borrow_mut() {
-                    let current = st.thread_mgr.as_ref().and_then(|tm| unsafe {
-                        tm.GetFocus().and_then(|doc| doc.GetTop()).ok()
-                    });
-                    if st.thread_focused && current.as_ref() == Some(&target) && st.ctx.as_ref() == Some(&target) {
+                    let current = st
+                        .thread_mgr
+                        .as_ref()
+                        .and_then(|tm| unsafe { tm.GetFocus().and_then(|doc| doc.GetTop()).ok() });
+                    if st.thread_focused
+                        && current.as_ref() == Some(&target)
+                        && st.ctx.as_ref() == Some(&target)
+                    {
                         refresh_candidates(&this, &mut st, ec, &target, retry)?;
                     }
                 }
@@ -1244,8 +1361,12 @@ impl TextService_Impl {
     /// A candidate row was clicked.
     fn on_candidate_click(&self, index: usize) {
         let _ = crate::guard(|| {
-            let Some(conv) = crate::converter() else { return Ok(()) };
-            let Ok(mut st) = self.st.try_borrow_mut() else { return Ok(()) };
+            let Some(conv) = crate::converter() else {
+                return Ok(());
+            };
+            let Ok(mut st) = self.st.try_borrow_mut() else {
+                return Ok(());
+            };
             let changed = st.session.select_candidate(conv, index);
             let ctx = st.ctx.clone();
             let tid = st.tid;
@@ -1263,17 +1384,22 @@ impl TextService_Impl {
     /// document through an edit session.
     fn update(&self, ctx: &ITfContext, cloud_reading: Option<String>) -> Result<()> {
         let this: ComObject<TextService> = self.to_object();
-        let tid = self.st.borrow().tid;
+        let tid = self.st.try_borrow().map_or(0, |st| st.tid);
         let target = ctx.clone();
         edit::request(ctx, tid, move |ec| {
             update_document(&this, ec, &target)?;
             if let Some(reading) = &cloud_reading
                 && document::feedback_field(&target, ec)
             {
-                let mut st = this.st.borrow_mut();
+                let Ok(mut st) = this.st.try_borrow_mut() else {
+                    return Ok(());
+                };
                 if let Some(hwnd) = st.window.as_ref().map(CandidateWindow::raw) {
                     st.session.request_simeji(reading.clone(), move |response| {
-                        crate::candidate_window::post_result(hwnd, BackgroundResult::Simeji(response));
+                        crate::candidate_window::post_result(
+                            hwnd,
+                            BackgroundResult::Simeji(response),
+                        );
                     });
                 }
             }
@@ -1291,8 +1417,12 @@ impl TextService_Impl {
         };
         if !new {
             let (pending, tid) = {
-                let st = self.st.borrow();
-                let ctx = if st.session.is_active() { st.ctx.clone().or_else(|| ctx.cloned()) } else { None };
+                let Ok(st) = self.st.try_borrow() else { return };
+                let ctx = if st.session.is_active() {
+                    st.ctx.clone().or_else(|| ctx.cloned())
+                } else {
+                    None
+                };
                 (ctx.map(|ctx| (ctx, st.session.preedit())), st.tid)
             };
             if let Some((ctx, preedit)) = pending {
@@ -1300,11 +1430,20 @@ impl TextService_Impl {
                 let destination = ctx.clone();
                 // Some hosts only grant an asynchronous edit lock here.
                 let result = edit::request_any(&ctx, tid, move |ec| {
-                    let mut st = this.st.borrow_mut();
-                    if st.ctx.as_ref().is_some_and(|current| current != &destination) || st.session.preedit() != preedit {
+                    let Ok(mut st) = this.st.try_borrow_mut() else {
+                        return Ok(());
+                    };
+                    if st
+                        .ctx
+                        .as_ref()
+                        .is_some_and(|current| current != &destination)
+                        || st.session.preedit() != preedit
+                    {
                         return Ok(());
                     }
-                    st.session.commit_all(crate::converter().map(|c| c as &dyn sweet_engine::ConverterApi));
+                    st.session.commit_all(
+                        crate::converter().map(|c| c as &dyn sweet_engine::ConverterApi),
+                    );
                     drop(st);
                     update_document(&this, ec, &destination)
                 });
@@ -1322,23 +1461,18 @@ impl TextService_Impl {
 /// Creates the candidate window with its handlers. The closures keep the
 /// service alive; Deactivate drops the window, which breaks the cycle.
 fn make_window(this: &ComObject<TextService>, owner: Option<HWND>) -> Option<CandidateWindow> {
-    // Every list is a bitmap shown with UpdateLayeredWindow, which moves,
-    // resizes and redraws it at once. Drawn to the window itself, a list that
-    // changed size while typing showed a frame of the new size unpainted.
-    let bitmap_popup = true;
-    let w = CandidateWindow::new(owner, bitmap_popup)
+    let w = CandidateWindow::new(owner)
         .inspect_err(|e| {
             crate::debug_log!(
-                "candidate window: create failed (bitmap {bitmap_popup}, owner {}): {e}",
+                "candidate window: create failed (owner {}): {e}",
                 crate::window_text(owner)
             )
         })
         .ok()?;
     crate::debug_log!(
-        "candidate window: created (bitmap {bitmap_popup}, owner {})",
+        "candidate window: created (owner {})",
         crate::window_text(owner)
     );
-    w.warm_up();
     let t = this.clone();
     w.set_on_click(move |i| t.on_candidate_click(i));
     let t = this.clone();
@@ -1368,6 +1502,115 @@ fn windows_search() -> bool {
     })
 }
 
+impl TextService_Impl {
+    fn cleanup_activation(&self) {
+        let (
+            button,
+            tm,
+            tid,
+            preserved,
+            thread_mgr_sink,
+            focus_cookie,
+            focus_sinks,
+            layout_sink,
+            openclose_sink,
+            window,
+            indicator,
+        ) = {
+            let Ok(mut st) = self.st.try_borrow_mut() else {
+                return;
+            };
+            self.window_hwnd.set(0);
+            self.indicator_hwnd.set(0);
+            let button = st.mode_button.take();
+            let tm = st.thread_mgr.take();
+            let tid = st.tid;
+            let preserved = std::mem::take(&mut st.preserved);
+            let thread_mgr_sink = st.thread_mgr_sink.take();
+            let focus_cookie = st.focus_cookie.take();
+            let focus_sinks = std::mem::take(&mut st.focus_sinks);
+            st.focus_ctx = None;
+            st.layout_ctx = None;
+            let layout_sink = st.layout_sink.take();
+            let openclose_sink = st.openclose_sink.take();
+            st.composition = None;
+            crate::set_busy(false);
+            st.session.reset();
+            let window = st.window.take();
+            let indicator = st.indicator.take();
+            st.ctx = None;
+            st.open_cached = None;
+            st.tested_key = None;
+            st.feedback_consent = None;
+            st.private_gate = false;
+            st.thread_focused = false;
+            st.modifier_tap = ModifierTap::default();
+            st.modifier_context = None;
+            st.field_cache.clear_all();
+            (
+                button,
+                tm,
+                tid,
+                preserved,
+                thread_mgr_sink,
+                focus_cookie,
+                focus_sinks,
+                layout_sink,
+                openclose_sink,
+                window,
+                indicator,
+            )
+        };
+        if let Some(button) = button {
+            if let Some(mgr) = tm
+                .as_ref()
+                .and_then(|tm| tm.cast::<ITfLangBarItemMgr>().ok())
+            {
+                let item: ITfLangBarItem = button.to_interface();
+                unsafe {
+                    let _ = mgr.RemoveItem(&item);
+                }
+            }
+            button.detach();
+        }
+        if let Some(tm) = tm {
+            unsafe {
+                if let Ok(km) = tm.cast::<ITfKeystrokeMgr>() {
+                    for (g, k, _) in preserved {
+                        let _ = km.UnpreserveKey(&g, &k);
+                    }
+                    let _ = km.UnadviseKeyEventSink(tid);
+                }
+                if let Ok(src) = tm.cast::<ITfSource>() {
+                    if let Some(cookie) = thread_mgr_sink {
+                        let _ = src.UnadviseSink(cookie);
+                    }
+                    if let Some(cookie) = focus_cookie {
+                        let _ = src.UnadviseSink(cookie);
+                    }
+                }
+            }
+        }
+        for (source, cookie) in focus_sinks.into_iter().flatten() {
+            unsafe {
+                let _ = source.UnadviseSink(cookie);
+            }
+        }
+        if let Some((source, cookie)) = layout_sink {
+            unsafe {
+                let _ = source.UnadviseSink(cookie);
+            }
+        }
+        if let Some((src, cookie)) = openclose_sink {
+            unsafe {
+                let _ = src.UnadviseSink(cookie);
+            }
+        }
+        drop(window);
+        drop(indicator);
+    }
+}
+
 impl ITfTextInputProcessor_Impl for TextService_Impl {
     fn Activate(&self, ptim: Ref<ITfThreadMgr>, tid: u32) -> Result<()> {
         self.ActivateEx(ptim, tid, 0)
@@ -1376,56 +1619,7 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
     fn Deactivate(&self) -> Result<()> {
         crate::guard(|| {
             sweet_engine::alpha_feedback::flush_soon();
-            let mut st = self.st.borrow_mut();
-            if let Some(button) = st.mode_button.take() {
-                if let Some(mgr) = st.thread_mgr.as_ref().and_then(|tm| tm.cast::<ITfLangBarItemMgr>().ok()) {
-                    let item: ITfLangBarItem = button.to_interface();
-                    unsafe {
-                        let _ = mgr.RemoveItem(&item);
-                    }
-                }
-                button.detach();
-            }
-            if let Some(tm) = st.thread_mgr.take() {
-                unsafe {
-                    if let Ok(km) = tm.cast::<ITfKeystrokeMgr>() {
-                        for (g, k, _) in st.preserved.drain(..) {
-                            let _ = km.UnpreserveKey(&g, &k);
-                        }
-                        let _ = km.UnadviseKeyEventSink(st.tid);
-                    }
-                    if let Ok(src) = tm.cast::<ITfSource>() {
-                        if let Some(cookie) = st.thread_mgr_sink.take() {
-                            let _ = src.UnadviseSink(cookie);
-                        }
-                        if let Some(cookie) = st.focus_cookie.take() {
-                            let _ = src.UnadviseSink(cookie);
-                        }
-                    }
-                }
-            }
-            for (source, cookie) in std::mem::take(&mut st.focus_sinks).into_iter().flatten() {
-                unsafe {
-                    let _ = source.UnadviseSink(cookie);
-                }
-            }
-            st.focus_ctx = None;
-            if let Some((source, cookie)) = st.layout_sink.take() {
-                unsafe { let _ = source.UnadviseSink(cookie); }
-            }
-            if let Some((src, cookie)) = st.openclose_sink.take() {
-                unsafe {
-                    let _ = src.UnadviseSink(cookie);
-                }
-            }
-            st.composition = None;
-            crate::set_busy(false);
-            st.session.reset();
-            st.window = None;
-            st.indicator = None;
-            st.ctx = None;
-            st.modifier_tap = ModifierTap::default();
-            st.modifier_context = None;
+            self.cleanup_activation();
             Ok(())
         })
     }
@@ -1444,39 +1638,50 @@ impl ITfTextInputProcessorEx_Impl for TextService_Impl {
                 st.tid = tid;
                 st.thread_focused = true;
             }
-            if crate::lock_screen::blocked_now() {
-                // Lock screen, sign-in, UAC or another secure desktop: do not
-                // take keys and do not load the dictionary or the model.
-                crate::debug_log!("lock screen or secure desktop: inactive");
+            if crate::lock_screen::current_process_or_desktop_blocked() {
+                // Lock screen, sign-in, UAC or non-default desktop host: do not
+                // register sinks and do not load the dictionary or the model.
+                crate::debug_log!("lock screen or secure desktop host: inactive");
                 return Ok(());
             }
-            unsafe {
-                let km: ITfKeystrokeMgr = tm.cast()?;
-                let sink: ITfKeyEventSink = self.to_interface();
-                // Fails for unregistered CLSIDs (test harness); keep going.
-                if let Err(e) = km.AdviseKeyEventSink(tid, &sink, true) {
-                    crate::debug_log!("AdviseKeyEventSink: {e}");
+            let init = (|| -> Result<()> {
+                unsafe {
+                    let km: ITfKeystrokeMgr = tm.cast()?;
+                    let sink: ITfKeyEventSink = self.to_interface();
+                    // Fails for unregistered CLSIDs (test harness); keep going.
+                    if let Err(e) = km.AdviseKeyEventSink(tid, &sink, true) {
+                        crate::debug_log!("AdviseKeyEventSink: {e}");
+                    }
+                    let src: ITfSource = tm.cast()?;
+                    let fs: ITfThreadFocusSink = self.to_interface();
+                    let cookie = src
+                        .AdviseSink(&ITfThreadFocusSink::IID, &fs)
+                        .inspect_err(|e| crate::debug_log!("AdviseSink(ThreadFocus): {e}"))?;
+                    self.st.borrow_mut().focus_cookie = Some(cookie);
+                    let events: ITfThreadMgrEventSink = self.to_interface();
+                    match src.AdviseSink(&ITfThreadMgrEventSink::IID, &events) {
+                        Ok(cookie) => self.st.borrow_mut().thread_mgr_sink = Some(cookie),
+                        Err(e) => crate::debug_log!("AdviseSink(ThreadMgr): {e}"),
+                    }
+                    let cats: ITfCategoryMgr =
+                        CoCreateInstance(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER)?;
+                    let mut atoms = [0i32; 3];
+                    for (i, g) in [GUID_ATTR_INPUT, GUID_ATTR_CONVERTED, GUID_ATTR_FOCUSED]
+                        .iter()
+                        .enumerate()
+                    {
+                        atoms[i] = cats
+                            .RegisterGUID(g)
+                            .inspect_err(|e| crate::debug_log!("RegisterGUID: {e}"))?
+                            as i32;
+                    }
+                    self.st.borrow_mut().atoms = atoms;
                 }
-                let src: ITfSource = tm.cast()?;
-                let fs: ITfThreadFocusSink = self.to_interface();
-                let cookie = src
-                    .AdviseSink(&ITfThreadFocusSink::IID, &fs)
-                    .inspect_err(|e| crate::debug_log!("AdviseSink(ThreadFocus): {e}"))?;
-                self.st.borrow_mut().focus_cookie = Some(cookie);
-                let events: ITfThreadMgrEventSink = self.to_interface();
-                match src.AdviseSink(&ITfThreadMgrEventSink::IID, &events) {
-                    Ok(cookie) => self.st.borrow_mut().thread_mgr_sink = Some(cookie),
-                    Err(e) => crate::debug_log!("AdviseSink(ThreadMgr): {e}"),
-                }
-                let cats: ITfCategoryMgr =
-                    CoCreateInstance(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER)?;
-                let mut atoms = [0i32; 3];
-                for (i, g) in [GUID_ATTR_INPUT, GUID_ATTR_CONVERTED, GUID_ATTR_FOCUSED].iter().enumerate() {
-                    atoms[i] = cats
-                        .RegisterGUID(g)
-                        .inspect_err(|e| crate::debug_log!("RegisterGUID: {e}"))? as i32;
-                }
-                self.st.borrow_mut().atoms = atoms;
+                Ok(())
+            })();
+            if let Err(e) = init {
+                self.cleanup_activation();
+                return Err(e);
             }
             // Start in hiragana mode; also warms up the dictionary mapping.
             let _ = crate::converter();
@@ -1484,8 +1689,8 @@ impl ITfTextInputProcessorEx_Impl for TextService_Impl {
             // shows suggestions does not pay for Direct2D initialization.
             // In immersive hosts it is created on first use instead, owned
             // by the host window from the start.
-            {
-                let this: ComObject<TextService> = self.to_object();
+            let this: ComObject<TextService> = self.to_object();
+            let needs_window = {
                 let mut st = self.st.borrow_mut();
                 st.session.options = crate::load_options();
                 st.candidate_font = sweet_engine::paths::load_candidate_font();
@@ -1495,9 +1700,16 @@ impl ITfTextInputProcessorEx_Impl for TextService_Impl {
                 st.app_off = app_mode == AppMode::Off;
                 let imm = st.thread_mgr.as_ref().is_some_and(immersive);
                 crate::debug_log!("activate: immersive={imm}");
-                st.window_on_first_use = imm || windows_search();
-                if st.window.is_none() && !st.window_on_first_use {
-                    st.window = make_window(&this, None);
+                let window_on_first_use = imm || windows_search();
+                st.window.is_none() && !window_on_first_use
+            };
+            if needs_window {
+                let w = make_window(&this, None);
+                if let Ok(mut st) = self.st.try_borrow_mut()
+                    && st.thread_mgr.is_some()
+                    && st.window.is_none()
+                {
+                    st.window = w;
                 }
             }
             // Taskbar indicator ("あ" / "A"). The menu handler holds the
@@ -1505,8 +1717,9 @@ impl ITfTextInputProcessorEx_Impl for TextService_Impl {
             {
                 let this: ComObject<TextService> = self.to_object();
                 let private = self.st.borrow().session.options.private_mode;
-                let button =
-                    ComObject::new(ModeButton::new(true, private, move |ev| this.on_button_event(ev)));
+                let button = ComObject::new(ModeButton::new(true, private, move |ev| {
+                    this.on_button_event(ev)
+                }));
                 let tm = self.st.borrow().thread_mgr.clone();
                 if let Some(mgr) = tm.and_then(|tm| tm.cast::<ITfLangBarItemMgr>().ok()) {
                     let item: ITfLangBarItem = button.to_interface();
@@ -1572,7 +1785,7 @@ impl ITfCompartmentEventSink_Impl for TextService_Impl {
             // field must disappear at once, not on the next keystroke.
             let _ = crate::guard(|| {
                 if let Ok(mut st) = self.st.try_borrow_mut() {
-                    st.compartment_checked = None;
+                    st.field_cache.compartment_checked = None;
                 }
                 let ctx = self.focused_context();
                 if let Some(ctx) = ctx.as_ref() {
@@ -1739,7 +1952,12 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
             crate::key_log!("preserved key {g:?}");
             let mut st = self.st.borrow_mut();
             st.modifier_tap.press(0, false);
-            let t = st.preserved.iter().find(|(x, _, _)| *x == g).filter(|_| !st.app_off).map(|(_, _, t)| *t);
+            let t = st
+                .preserved
+                .iter()
+                .find(|(x, _, _)| *x == g)
+                .filter(|_| !st.app_off)
+                .map(|(_, _, t)| *t);
             drop(st);
             let Some(t) = t else { return Ok(BOOL(0)) };
             self.handle_toggle(pic.as_ref(), t);
@@ -1794,10 +2012,8 @@ impl ITfCompositionSink_Impl for TextService_Impl {
                 crate::set_busy(false);
                 st.session.reset();
                 st.session.set_left_context("");
-                if let Some(w) = &st.window {
-                    w.hide();
-                }
             }
+            crate::candidate_window::hide_hwnd(self.window_hwnd.get());
             Ok(())
         });
         Ok(())
@@ -1805,48 +2021,38 @@ impl ITfCompositionSink_Impl for TextService_Impl {
 }
 
 impl ITfTextLayoutSink_Impl for TextService_Impl {
-    fn OnLayoutChange(&self, pic: Ref<ITfContext>, code: TfLayoutCode, _view: Ref<ITfContextView>) -> Result<()> {
+    fn OnLayoutChange(
+        &self,
+        pic: Ref<ITfContext>,
+        code: TfLayoutCode,
+        _view: Ref<ITfContextView>,
+    ) -> Result<()> {
         crate::guard(|| {
             if pic.as_ref().is_none() || code != TF_LC_CHANGE {
                 return Ok(());
             }
             // Clicking or tabbing into another field can change the input
-            // scope without a new context. A composition keeps its field, so
-            // only a layout change outside one refreshes the cache.
-            let composing = self
-                .st
-                .try_borrow()
-                .map(|st| st.composition.is_some())
-                .unwrap_or(true);
-            if !composing {
-                let eligible = if let Ok(mut st) = self.st.try_borrow_mut() {
-                    st.field_ctx = None;
-                    st.field_kind = None;
-                    st.field_checked = None;
-                    st.compartment_ctx = None;
-                    st.compartment_disabled = None;
-                    st.compartment_checked = None;
-                    st.uia_generation = st.uia_generation.wrapping_add(1);
-                    st.uia_eligible
-                } else {
-                    false
-                };
-                // The field inside a document may have changed without a
-                // document focus change; primed for the UIA fallback.
-                if eligible
-                    && let Some(hwnd) = crate::password::focus_hwnd()
-                {
-                    let generation = self
-                        .st
-                        .try_borrow_mut()
-                        .map(|mut st| {
-                            st.uia_hwnd = hwnd.0 as isize;
-                            st.uia_generation
-                        })
-                        .unwrap_or(0);
-                    if generation != 0 {
-                        crate::uia::prefetch(generation, hwnd);
-                    }
+            // scope without a new context; always invalidate cached field
+            // classification on layout changes.
+            let eligible = if let Ok(mut st) = self.st.try_borrow_mut() {
+                st.field_cache.invalidate_layout();
+                st.field_cache.uia_eligible
+            } else {
+                false
+            };
+            // The field inside a document may have changed without a
+            // document focus change; prime for the UIA fallback.
+            if eligible && let Some(hwnd) = crate::password::focus_hwnd() {
+                let generation = self
+                    .st
+                    .try_borrow_mut()
+                    .map(|mut st| {
+                        st.field_cache.uia_hwnd = hwnd.0 as isize;
+                        st.field_cache.uia_generation
+                    })
+                    .unwrap_or(0);
+                if generation != 0 {
+                    crate::uia::prefetch(generation, hwnd);
                 }
             }
             let Ok(st) = self.st.try_borrow() else {
@@ -1900,12 +2106,11 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
                 st.modifier_context = None;
                 st.session.cancel_simeji();
                 st.session.set_left_context("");
-                if let Some(w) = &st.window {
-                    w.hide();
-                }
-                if let Some(i) = &st.indicator {
-                    i.hide();
-                }
+            }
+            crate::candidate_window::hide_hwnd(self.window_hwnd.get());
+            let ind = self.indicator_hwnd.get();
+            if ind != 0 {
+                crate::mode_indicator::hide_hwnd(HWND(ind as *mut _));
             }
             if crate::lock_screen::blocked_now() {
                 self.leave_private(None);

@@ -344,13 +344,15 @@ fn screenshot_of(hwnd: Option<HWND>, path: &str) {
         let bmp = CreateCompatibleBitmap(screen, w, hgt);
         let old = SelectObject(mem, bmp.into());
         let _ = BitBlt(mem, 0, 0, w, hgt, Some(screen), rc.left - m, rc.top - m, SRCCOPY);
-        let mut bi = BITMAPINFO::default();
-        bi.bmiHeader = BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            biHeight: hgt,
-            biPlanes: 1,
-            biBitCount: 32,
+        let mut bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: hgt,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mut px = vec![0u8; (w * hgt * 4) as usize];
@@ -1137,7 +1139,7 @@ fn main() -> Result<()> {
         h.clear();
         h.type_str("kinou");
         h.key(0x1C); // 変換 -> convert while composing
-        let converted = h.store.text.borrow().len() > 0 && h.text() != "きのう";
+        let converted = !h.store.text.borrow().is_empty() && h.text() != "きのう";
         check("keymap henkan converts", format!("{converted}"), "true", &mut fails);
         h.key(0x1B);
         h.key(0x1B);

@@ -6,15 +6,88 @@
 //! consent / winlogon the secure desktop.
 
 use std::path::Path;
+use std::sync::OnceLock;
 
-use windows::Win32::Foundation::{CloseHandle, HWND};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND, MAX_PATH};
+use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, GetThreadDesktop,
+    GetUserObjectInformationW, HDESK, OpenInputDesktop, UOI_NAME,
+};
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 use windows_core::PWSTR;
 
+fn desktop_name(hdesk: HDESK) -> Option<String> {
+    let mut buf = [0u16; 128];
+    let mut needed = 0u32;
+    let ok = unsafe {
+        GetUserObjectInformationW(
+            HANDLE(hdesk.0),
+            UOI_NAME,
+            Some(buf.as_mut_ptr() as *mut _),
+            std::mem::size_of_val(&buf) as u32,
+            Some(&mut needed),
+        )
+    };
+    ok.ok()?;
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..end]))
+}
+
+fn is_default_desktop(name: &str) -> bool {
+    name.eq_ignore_ascii_case("Default")
+}
+
+/// Whether the current host process or its thread desktop belongs to the lock
+/// screen, sign-in UI, UAC, or another non-default desktop.
+pub fn current_process_or_desktop_blocked() -> bool {
+    static BLOCKED_PROCESS: OnceLock<bool> = OnceLock::new();
+    let blocked_proc = *BLOCKED_PROCESS.get_or_init(|| {
+        let mut buf = [0u16; MAX_PATH as usize * 4];
+        let n = unsafe { GetModuleFileNameW(None, &mut buf) } as usize;
+        if n == 0 || n >= buf.len() {
+            return false;
+        }
+        blocked_process_name(&String::from_utf16_lossy(&buf[..n]))
+    });
+    if blocked_proc {
+        return true;
+    }
+    if let Ok(hdesk) = unsafe { GetThreadDesktop(GetCurrentThreadId()) }
+        && let Some(name) = desktop_name(hdesk)
+        && !is_default_desktop(&name)
+    {
+        return true;
+    }
+    false
+}
+
 pub fn blocked_now() -> bool {
+    if current_process_or_desktop_blocked() {
+        return true;
+    }
+    // Check whether an unreachable Secure Desktop (Winlogon / UAC) is currently
+    // active. AppContainer processes cannot open the interactive Default desktop
+    // handle, so skip this probe inside an AppContainer to avoid failing closed.
+    if !sweet_core_client::is_app_container() {
+        match unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) } {
+            Ok(hdesk) => {
+                let non_default = desktop_name(hdesk).is_some_and(|n| !is_default_desktop(&n));
+                unsafe {
+                    let _ = CloseDesktop(hdesk);
+                }
+                if non_default {
+                    return true;
+                }
+            }
+            Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => return true,
+            Err(_) => {}
+        }
+    }
     let hwnd = unsafe { GetForegroundWindow() };
     window_is_blocked(hwnd)
 }
@@ -30,9 +103,11 @@ pub fn window_is_blocked(hwnd: HWND) -> bool {
     if pid == 0 {
         return false;
     }
-    let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
-    else {
-        return false;
+    let process = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(p) => p,
+        Err(e) => {
+            return e.code() == ERROR_ACCESS_DENIED.to_hresult();
+        }
     };
     let mut buffer = [0u16; 1024];
     let mut len = buffer.len() as u32;
@@ -80,5 +155,13 @@ mod tests {
         assert!(blocked_process_name(r"C:\Windows\System32\winlogon.exe"));
         assert!(!blocked_process_name(r"C:\Windows\explorer.exe"));
         assert!(!blocked_process_name(r"C:\Program Files\App\app.exe"));
+    }
+
+    #[test]
+    fn non_default_desktop_names_are_blocked() {
+        assert!(is_default_desktop("Default"));
+        assert!(is_default_desktop("default"));
+        assert!(!is_default_desktop("Winlogon"));
+        assert!(!is_default_desktop("Screen-saver"));
     }
 }

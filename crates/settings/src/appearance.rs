@@ -19,6 +19,7 @@ pub(super) enum NavIcon {
     Keys,
     Romaji,
     Apps,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Theme,
     Neural,
     Learning,
@@ -383,12 +384,16 @@ impl Appearance {
             ui.ctx().data_mut(|d| d.insert_temp(init_key, true));
             0.0
         };
-        let anim_y = ui.ctx().animate_value_with_time(
+        let origin_y = ui.min_rect().top();
+        let anim_rel_y = ui.ctx().animate_value_with_time(
             egui::Id::unique("sweet_nav_indicator_y"),
-            target_center_y,
+            target_center_y - origin_y,
             anim_time,
         );
-        let marker = egui::Rect::from_center_size(pos2(left_x + 4.5, anim_y), Vec2::new(3.0, 16.0));
+        let marker = egui::Rect::from_center_size(
+            pos2(left_x + 4.5, origin_y + anim_rel_y),
+            Vec2::new(3.0, 16.0),
+        );
         ui.painter()
             .rect_filled(marker, CornerRadius::same(2), self.accent);
     }
@@ -514,7 +519,7 @@ fn wheel_scroll_lines() -> u32 {
 /// System accent color, using the Windows accent palette when available.
 pub(crate) fn system_accent(dark: bool) -> Color32 {
     #[cfg(windows)]
-    if let Some(accent) = windows_accent(dark) {
+    if let Some(accent) = cached_windows_accent(dark) {
         return accent;
     }
     if dark {
@@ -522,6 +527,28 @@ pub(crate) fn system_accent(dark: bool) -> Color32 {
     } else {
         Color32::from_rgb(0, 95, 184)
     }
+}
+
+#[cfg(windows)]
+fn cached_windows_accent(dark: bool) -> Option<Color32> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    type AccentSlot = Option<(Instant, Option<Color32>)>;
+    static CACHE: OnceLock<Mutex<[AccentSlot; 2]>> = OnceLock::new();
+    let idx = usize::from(dark);
+    let cache = CACHE.get_or_init(|| Mutex::new([None, None]));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, color)) = guard[idx]
+            && at.elapsed() < Duration::from_secs(2)
+        {
+            return color;
+        }
+    }
+    let color = windows_accent(dark);
+    cache.lock().unwrap_or_else(|e| e.into_inner())[idx] = Some((Instant::now(), color));
+    color
 }
 
 #[cfg(windows)]

@@ -75,8 +75,15 @@ impl CoreStatus {
     }
 
     fn refresh(&mut self, path: &Path, ctx: &egui::Context) {
+        struct ProbeGuard(Arc<AtomicBool>);
+        impl Drop for ProbeGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+
         let now = Instant::now();
-        if self.probing.load(Ordering::Relaxed) {
+        if self.probing.load(Ordering::Acquire) {
             ctx.request_repaint_after(Duration::from_millis(250));
             return;
         }
@@ -87,16 +94,23 @@ impl CoreStatus {
                 return;
             }
         }
+        if self
+            .probing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            ctx.request_repaint_after(Duration::from_millis(250));
+            return;
+        }
         self.checked_at = Some(now);
-        self.probing.store(true, Ordering::Relaxed);
         let status = Arc::clone(&self.status);
         let probing = Arc::clone(&self.probing);
         let path = path.to_path_buf();
         let thread_ctx = ctx.clone();
         std::thread::spawn(move || {
+            let _guard = ProbeGuard(probing);
             let found = probe(&path);
             *status.lock().unwrap_or_else(|e| e.into_inner()) = found;
-            probing.store(false, Ordering::Relaxed);
             thread_ctx.request_repaint();
         });
         ctx.request_repaint_after(PROBE_INTERVAL);

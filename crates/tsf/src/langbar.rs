@@ -4,7 +4,7 @@
 
 use std::cell::{Cell, RefCell};
 
-use windows::Win32::Foundation::{E_INVALIDARG, POINT, RECT};
+use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
@@ -165,7 +165,10 @@ impl ModeButton {
     }
 
     fn notify(&self) {
-        let sinks: Vec<_> = self.sinks.borrow().iter().map(|(_, s)| s.clone()).collect();
+        let sinks: Vec<_> = match self.sinks.try_borrow() {
+            Ok(s) => s.iter().map(|(_, s)| s.clone()).collect(),
+            Err(_) => return,
+        };
         for sink in sinks {
             unsafe {
                 let _ = sink.OnUpdate(TF_LBI_ICON | TF_LBI_TEXT | TF_LBI_TOOLTIP);
@@ -176,8 +179,12 @@ impl ModeButton {
     /// Drops the event handler (it references the text service).
     pub fn detach(&self) {
         self.detached.set(true);
-        self.on_event.borrow_mut().take();
-        self.sinks.borrow_mut().clear();
+        if let Ok(mut f) = self.on_event.try_borrow_mut() {
+            f.take();
+        }
+        if let Ok(mut s) = self.sinks.try_borrow_mut() {
+            s.clear();
+        }
     }
 
     fn dispatch(&self, event: ButtonEvent) {
@@ -205,51 +212,55 @@ impl ModeButton {
 
 impl ITfLangBarItem_Impl for ModeButton_Impl {
     fn GetInfo(&self, pinfo: *mut TF_LANGBARITEMINFO) -> Result<()> {
-        if pinfo.is_null() {
-            return Err(E_INVALIDARG.into());
-        }
-        let mut desc = [0u16; 32];
-        for (d, s) in desc.iter_mut().zip("Sweet IME input mode".encode_utf16()) {
-            *d = s;
-        }
-        unsafe {
-            *pinfo = TF_LANGBARITEMINFO {
-                clsidService: CLSID_SWEET_IME,
-                guidItem: GUID_LBI_INPUTMODE,
-                // Windows 8/10/11 Input Indicator requires TF_LBI_STYLE_BTN_BUTTON
-                // on GUID_LBI_INPUTMODE and delivers right-clicks via OnClick.
-                dwStyle: TF_LBI_STYLE_BTN_BUTTON | TF_LBI_STYLE_SHOWNINTRAY,
-                ulSort: 0,
-                szDescription: desc,
-            };
-        }
-        Ok(())
+        crate::guard(|| {
+            if pinfo.is_null() {
+                return Err(E_INVALIDARG.into());
+            }
+            let mut desc = [0u16; 32];
+            for (d, s) in desc.iter_mut().zip("Sweet IME input mode".encode_utf16()) {
+                *d = s;
+            }
+            unsafe {
+                *pinfo = TF_LANGBARITEMINFO {
+                    clsidService: CLSID_SWEET_IME,
+                    guidItem: GUID_LBI_INPUTMODE,
+                    // Windows 8/10/11 Input Indicator requires TF_LBI_STYLE_BTN_BUTTON
+                    // on GUID_LBI_INPUTMODE and delivers right-clicks via OnClick.
+                    dwStyle: TF_LBI_STYLE_BTN_BUTTON | TF_LBI_STYLE_SHOWNINTRAY,
+                    ulSort: 0,
+                    szDescription: desc,
+                };
+            }
+            Ok(())
+        })
     }
 
     fn GetStatus(&self) -> Result<u32> {
-        Ok(0)
+        crate::guard(|| Ok(0))
     }
 
     fn Show(&self, _fshow: windows_core::BOOL) -> Result<()> {
-        Ok(())
+        crate::guard(|| Ok(()))
     }
 
     fn GetTooltipString(&self) -> Result<BSTR> {
-        let mut text = if self.open.get() {
-            "ひらがな (Sweet IME)"
-        } else {
-            "半角英数 (Sweet IME)"
-        }
-        .to_string();
-        if self.private.get() {
-            text.push_str(if self.private_local.get() {
-                "・プライベートモード（設定を保存できず、このアプリだけで有効）"
+        crate::guard(|| {
+            let mut text = if self.open.get() {
+                "ひらがな (Sweet IME)"
             } else {
-                "・プライベートモード"
-            });
-        }
-        text.push_str("・左クリックで切替・右クリックでメニュー");
-        Ok(BSTR::from(text))
+                "半角英数 (Sweet IME)"
+            }
+            .to_string();
+            if self.private.get() {
+                text.push_str(if self.private_local.get() {
+                    "・プライベートモード（設定を保存できず、このアプリだけで有効）"
+                } else {
+                    "・プライベートモード"
+                });
+            }
+            text.push_str("・左クリックで切替・右クリックでメニュー");
+            Ok(BSTR::from(text))
+        })
     }
 }
 
@@ -266,21 +277,23 @@ impl ITfLangBarItemButton_Impl for ModeButton_Impl {
     }
 
     fn InitMenu(&self, pmenu: Ref<ITfMenu>) -> Result<()> {
-        let menu = pmenu.ok()?;
-        for entry in menu_entries(self.open.get(), self.private.get()) {
-            let text: Vec<u16> = entry.label.encode_utf16().collect();
-            unsafe {
-                menu.AddMenuItem(
-                    entry.id,
-                    entry.flags,
-                    HBITMAP::default(),
-                    HBITMAP::default(),
-                    &text,
-                    std::ptr::null_mut(),
-                )?;
+        crate::guard(|| {
+            let menu = pmenu.ok()?;
+            for entry in menu_entries(self.open.get(), self.private.get()) {
+                let text: Vec<u16> = entry.label.encode_utf16().collect();
+                unsafe {
+                    menu.AddMenuItem(
+                        entry.id,
+                        entry.flags,
+                        HBITMAP::default(),
+                        HBITMAP::default(),
+                        &text,
+                        std::ptr::null_mut(),
+                    )?;
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn OnMenuSelect(&self, wid: u32) -> Result<()> {
@@ -292,39 +305,46 @@ impl ITfLangBarItemButton_Impl for ModeButton_Impl {
 
     fn GetIcon(&self) -> Result<HICON> {
         // The caller owns (and destroys) the returned icon.
-        make_icon(self.label(), self.private.get())
+        crate::guard(|| make_icon(self.label(), self.private.get()))
     }
 
     fn GetText(&self) -> Result<BSTR> {
-        Ok(BSTR::from(self.label()))
+        crate::guard(|| Ok(BSTR::from(self.label())))
     }
 }
 
 impl ITfSource_Impl for ModeButton_Impl {
     fn AdviseSink(&self, riid: *const GUID, punk: Ref<IUnknown>) -> Result<u32> {
-        if riid.is_null() || unsafe { *riid } != ITfLangBarItemSink::IID {
-            return Err(CONNECT_E_CANNOTCONNECT.into());
-        }
-        let sink: ITfLangBarItemSink = punk.ok()?.cast()?;
-        let mut cookie = self.next_cookie.get();
-        let mut sinks = self.sinks.borrow_mut();
-        while cookie == 0 || sinks.iter().any(|(c, _)| *c == cookie) {
-            cookie = cookie.wrapping_add(1);
-        }
-        self.next_cookie.set(cookie.wrapping_add(1));
-        sinks.push((cookie, sink));
-        Ok(cookie)
+        crate::guard(|| {
+            if riid.is_null() || unsafe { *riid } != ITfLangBarItemSink::IID {
+                return Err(CONNECT_E_CANNOTCONNECT.into());
+            }
+            let sink: ITfLangBarItemSink = punk.ok()?.cast()?;
+            let mut cookie = self.next_cookie.get();
+            let mut sinks = self
+                .sinks
+                .try_borrow_mut()
+                .map_err(|_| windows_core::Error::from(CONNECT_E_CANNOTCONNECT))?;
+            while cookie == 0 || sinks.iter().any(|(c, _)| *c == cookie) {
+                cookie = cookie.wrapping_add(1);
+            }
+            self.next_cookie.set(cookie.wrapping_add(1));
+            sinks.push((cookie, sink));
+            Ok(cookie)
+        })
     }
 
     fn UnadviseSink(&self, cookie: u32) -> Result<()> {
-        let Ok(mut sinks) = self.sinks.try_borrow_mut() else {
-            return Err(CONNECT_E_NOCONNECTION.into());
-        };
-        let Some(pos) = sinks.iter().position(|(c, _)| *c == cookie) else {
-            return Err(CONNECT_E_NOCONNECTION.into());
-        };
-        sinks.remove(pos);
-        Ok(())
+        crate::guard(|| {
+            let Ok(mut sinks) = self.sinks.try_borrow_mut() else {
+                return Err(CONNECT_E_NOCONNECTION.into());
+            };
+            let Some(pos) = sinks.iter().position(|(c, _)| *c == cookie) else {
+                return Err(CONNECT_E_NOCONNECTION.into());
+            };
+            sinks.remove(pos);
+            Ok(())
+        })
     }
 }
 
@@ -386,6 +406,15 @@ fn render_icon_d2d(dc: HDC, size: i32, text: &str, light: bool, private: bool) -
     unsafe {
         rt.SetDpi(96.0, 96.0);
         rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        let fg_brush = rt.CreateSolidColorBrush(&fg, None)?;
+        let private_brushes = if private {
+            Some((
+                rt.CreateSolidColorBrush(&halo_col, None)?,
+                rt.CreateSolidColorBrush(&red_col, None)?,
+            ))
+        } else {
+            None
+        };
         rt.BeginDraw();
         rt.Clear(Some(&D2D1_COLOR_F {
             r: 0.0,
@@ -393,7 +422,6 @@ fn render_icon_d2d(dc: HDC, size: i32, text: &str, light: bool, private: bool) -
             b: 0.0,
             a: 0.0,
         }));
-        let fg_brush = rt.CreateSolidColorBrush(&fg, None)?;
         rt.DrawTextLayout(
             Vector2 {
                 X: 0.0,
@@ -403,13 +431,12 @@ fn render_icon_d2d(dc: HDC, size: i32, text: &str, light: bool, private: bool) -
             &fg_brush,
             D2D1_DRAW_TEXT_OPTIONS_NONE,
         );
-        if private {
+        if let Some((halo_brush, red_brush)) = private_brushes {
             let radius = (side * 0.165).max(2.2);
             let center = Vector2 {
                 X: side - radius - 0.5,
                 Y: side - radius - 0.5,
             };
-            let halo_brush = rt.CreateSolidColorBrush(&halo_col, None)?;
             rt.FillEllipse(
                 &D2D1_ELLIPSE {
                     point: center,
@@ -418,7 +445,6 @@ fn render_icon_d2d(dc: HDC, size: i32, text: &str, light: bool, private: bool) -
                 },
                 &halo_brush,
             );
-            let red_brush = rt.CreateSolidColorBrush(&red_col, None)?;
             rt.FillEllipse(
                 &D2D1_ELLIPSE {
                     point: center,
@@ -501,6 +527,9 @@ fn make_icon(text: &str, private: bool) -> Result<HICON> {
     let light = light_taskbar();
     unsafe {
         let dc = CreateCompatibleDC(None);
+        if dc.is_invalid() {
+            return Err(E_FAIL.into());
+        }
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -521,6 +550,11 @@ fn make_icon(text: &str, private: bool) -> Result<HICON> {
                 return Err(e);
             }
         };
+        if bits.is_null() {
+            let _ = DeleteObject(HGDIOBJ(color.0));
+            let _ = DeleteDC(dc);
+            return Err(E_FAIL.into());
+        }
         let old_bmp = SelectObject(dc, HGDIOBJ(color.0));
         if render_icon_d2d(dc, size, text, light, private).is_err() {
             draw_icon_gdi(dc, bits, size, text, light, private);
@@ -531,6 +565,10 @@ fn make_icon(text: &str, private: bool) -> Result<HICON> {
         let stride = (size as usize).div_ceil(16) * 2;
         let mask_bits = vec![0u8; stride * size as usize];
         let mask = CreateBitmap(size, size, 1, 1, Some(mask_bits.as_ptr().cast()));
+        if mask.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(color.0));
+            return Err(E_FAIL.into());
+        }
         let info = ICONINFO {
             fIcon: true.into(),
             xHotspot: 0,
