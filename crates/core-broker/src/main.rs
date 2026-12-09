@@ -23,6 +23,7 @@ fn main() {
 
 #[cfg(windows)]
 mod win {
+    use std::ffi::OsStr;
     use std::io;
     use std::path::PathBuf;
     use std::sync::Mutex;
@@ -155,14 +156,18 @@ mod win {
             read_only,
             read_write,
             unix_socket: None,
+            allow_unix_socket: false,
         };
-        let command_line = format!(
-            "--stdio --dict \"{}\" --data-dir \"{}\" --config-dir \"{}\"",
-            dictionary.display(),
-            data.display(),
-            config.display()
-        );
-        let child = spawn_app_container(&core, &command_line, &sandbox_paths)?;
+        let args = [
+            OsStr::new("--stdio"),
+            OsStr::new("--dict"),
+            dictionary.as_os_str(),
+            OsStr::new("--data-dir"),
+            data.as_os_str(),
+            OsStr::new("--config-dir"),
+            config.as_os_str(),
+        ];
+        let child = spawn_app_container(&core, &args, &sandbox_paths)?;
         Ok(Core { child })
     }
 
@@ -265,5 +270,67 @@ mod tests {
             boundaries: Vec::new(),
             n: 1,
         }));
+    }
+
+    #[test]
+    fn spawns_real_core_server_in_hardened_app_container() {
+        use std::ffi::OsStr;
+        use std::path::PathBuf;
+        use sweet_core_ipc::sandbox::{SandboxPaths, windows_app_container::spawn_app_container};
+        use sweet_core_ipc::{Response, read_json, write_json};
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dict = root.join("data/system.dict");
+        let server = root.join("target/debug/sweet-core-server.exe");
+        if !dict.is_file() || !server.is_file() {
+            return;
+        }
+        let temp = std::env::temp_dir().join(format!("sweet-broker-ac-e2e-{}", std::process::id()));
+        let data = temp.join("data");
+        let config = temp.join("config");
+        let sandbox_paths = SandboxPaths {
+            read_only: vec![dict.clone(), server.clone()],
+            read_write: vec![data.clone(), config.clone()],
+            unix_socket: None,
+            allow_unix_socket: false,
+        };
+        let args = [
+            OsStr::new("--stdio"),
+            OsStr::new("--dict"),
+            dict.as_os_str(),
+            OsStr::new("--data-dir"),
+            data.as_os_str(),
+            OsStr::new("--config-dir"),
+            config.as_os_str(),
+        ];
+        let mut child =
+            spawn_app_container(&server, &args, &sandbox_paths).expect("spawn core in AC");
+        assert_eq!(
+            sweet_core_ipc::is_app_container_process(child.pid()),
+            Some(true)
+        );
+        write_json(&mut child.stdin, &Request::Hello).unwrap();
+        let hello: Response = read_json(&mut child.stdout).unwrap();
+        assert!(matches!(hello, Response::Status { .. }), "got {hello:?}");
+
+        write_json(
+            &mut child.stdin,
+            &Request::Convert {
+                text: "かな".into(),
+                boundaries: Vec::new(),
+                n: 3,
+            },
+        )
+        .unwrap();
+        let conv: Response = read_json(&mut child.stdout).unwrap();
+        match conv {
+            Response::Conversions(items) => assert!(!items.is_empty()),
+            other => panic!("expected conversions, got {other:?}"),
+        }
+
+        write_json(&mut child.stdin, &Request::Shutdown).unwrap();
+        let _: Response = read_json(&mut child.stdout).unwrap();
+        drop(child);
+        let _ = std::fs::remove_dir_all(&temp);
     }
 }

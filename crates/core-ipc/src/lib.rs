@@ -46,8 +46,7 @@ pub struct Deadline {
 impl Deadline {
     /// Whether the watchdog cancelled the operation.
     pub fn expired(&self) -> bool {
-        self.expired
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.expired.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -69,9 +68,7 @@ pub fn deadline_after(timeout: Duration) -> Deadline {
     use std::sync::atomic::{AtomicBool, Ordering};
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::IO::CancelSynchronousIo;
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentThreadId, OpenThread, THREAD_TERMINATE,
-    };
+    use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, THREAD_TERMINATE};
 
     let expired = Arc::new(AtomicBool::new(false));
     let thread = unsafe { OpenThread(THREAD_TERMINATE, 0, GetCurrentThreadId()) };
@@ -114,10 +111,7 @@ pub fn deadline_after(timeout: Duration) -> Deadline {
 /// `CancelSynchronousIo` does not reach their reads. `CancelIoEx` does.
 /// The caller must keep the handle open until the guard is dropped.
 #[cfg(windows)]
-pub fn deadline_handle(
-    handle: std::os::windows::io::RawHandle,
-    timeout: Duration,
-) -> Deadline {
+pub fn deadline_handle(handle: std::os::windows::io::RawHandle, timeout: Duration) -> Deadline {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use windows_sys::Win32::Foundation::HANDLE;
@@ -426,9 +420,7 @@ impl Server {
             Err(e) => return Err(e),
         }
 
-        let token = token
-            .or_else(default_token)
-            .unwrap_or(random_token()?);
+        let token = token.or_else(default_token).unwrap_or(random_token()?);
         let name_text = format!("sweet-ime-core-{token}");
         let name = name_text
             .as_str()
@@ -626,8 +618,10 @@ pub fn write_json<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Resu
             "the core request is too large",
         ));
     }
-    writer.write_all(&(body.len() as u32).to_le_bytes())?;
-    writer.write_all(&body)?;
+    let mut frame = Vec::with_capacity(4 + body.len());
+    frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&body);
+    writer.write_all(&frame)?;
     writer.flush()
 }
 
@@ -865,6 +859,161 @@ fn macos_pid_path(pid: libc::c_int) -> io::Result<PathBuf> {
 fn same_file(a: &Path, b: &Path) -> bool {
     let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     canon(a) == canon(b)
+}
+
+/// Private parent-owned bidirectional connection to a child `sweet-core-server
+/// --stdio` over an unnamed `AF_UNIX` `socketpair`.
+///
+/// No filesystem path or abstract name is bound, so no other process (even
+/// under the same UID) can connect to or spoof requests against the core.
+/// Because the connection is persistent, each keystroke pays a single framed
+/// read/write instead of a per-request connect handshake.
+#[cfg(unix)]
+pub struct UnixStdioClient {
+    stream: std::os::unix::net::UnixStream,
+    child: std::process::Child,
+    failed: bool,
+}
+
+#[cfg(unix)]
+impl UnixStdioClient {
+    /// Spawns `server_path --stdio [--dict <dict_path>]` wired to a private
+    /// `socketpair` with `SO_RCVTIMEO`/`SO_SNDTIMEO` set to `timeout`.
+    pub fn spawn(
+        server_path: &Path,
+        dict_path: Option<&Path>,
+        timeout: Duration,
+    ) -> io::Result<Self> {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        use std::process::{Command, Stdio};
+
+        if !server_path.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("missing {}", server_path.display()),
+            ));
+        }
+
+        let (parent, child_end) = UnixStream::pair()?;
+        parent.set_read_timeout(Some(timeout))?;
+        parent.set_write_timeout(Some(timeout))?;
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+            let one: libc::c_int = 1;
+            let _ = unsafe {
+                libc::setsockopt(
+                    parent.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_NOSIGPIPE,
+                    (&one as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+        }
+
+        let child_in = child_end.try_clone()?;
+        let mut command = Command::new(server_path);
+        command.arg("--stdio");
+        if let Some(dict) = dict_path {
+            command.arg("--dict").arg(dict);
+        }
+        command.stdin(Stdio::from(OwnedFd::from(child_in)));
+        command.stdout(Stdio::from(OwnedFd::from(child_end)));
+        command.stderr(Stdio::null());
+
+        let child = command.spawn()?;
+        Ok(Self {
+            stream: parent,
+            child,
+            failed: false,
+        })
+    }
+
+    /// Updates both read and write timeouts on the private socketpair.
+    pub fn set_timeout(&self, timeout: Duration) -> io::Result<()> {
+        self.stream.set_read_timeout(Some(timeout))?;
+        self.stream.set_write_timeout(Some(timeout))
+    }
+
+    /// Sends one framed request and waits for the matching framed response.
+    pub fn call(&mut self, request: &Request) -> io::Result<Response> {
+        let mut transport = NoSigpipeUnixStream(&mut self.stream);
+        let result = write_json(&mut transport, request).and_then(|()| read_json(&mut transport));
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UnixStdioClient {
+    fn drop(&mut self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        if !self.failed {
+            let deadline = Instant::now() + Duration::from_millis(200);
+            loop {
+                match self.child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    _ => break,
+                }
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Wrapper around `UnixStream` that avoids `SIGPIPE` in shared-library hosts
+/// (`fcitx5`, `ibus`, macOS IMK) without mutating process-wide signal handlers.
+#[cfg(unix)]
+struct NoSigpipeUnixStream<'a>(&'a mut std::os::unix::net::UnixStream);
+
+#[cfg(unix)]
+impl Read for NoSigpipeUnixStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+#[cfg(unix)]
+impl Write for NoSigpipeUnixStream<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            loop {
+                let n = unsafe {
+                    libc::send(
+                        self.0.as_raw_fd(),
+                        buf.as_ptr().cast(),
+                        buf.len(),
+                        libc::MSG_NOSIGNAL,
+                    )
+                };
+                if n >= 0 {
+                    return Ok(n as usize);
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted {
+                    return Err(err);
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.0.write(buf)
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(windows)]
@@ -1174,5 +1323,68 @@ mod tests {
             assert!(lock_conflict(&io::Error::from_raw_os_error(32)));
             assert!(lock_conflict(&io::Error::from_raw_os_error(33)));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socketpair_round_trips_times_out_and_avoids_sigpipe() {
+        use std::os::unix::net::UnixStream;
+
+        let (mut parent, mut child) = UnixStream::pair().unwrap();
+        parent
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        parent
+            .set_write_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+            let one: libc::c_int = 1;
+            unsafe {
+                libc::setsockopt(
+                    parent.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_NOSIGPIPE,
+                    (&one as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+
+        // Persistent multi-request round trip over one socketpair.
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let req: Request = read_json(&mut child).unwrap();
+                assert!(matches!(req, Request::Status));
+                write_json(&mut child, &Response::Ok).unwrap();
+            }
+            // Third request: stall past the parent's read timeout, then exit.
+            let _req: Request = read_json(&mut child).unwrap();
+            std::thread::sleep(Duration::from_millis(250));
+        });
+
+        for _ in 0..2 {
+            let mut io = NoSigpipeUnixStream(&mut parent);
+            write_json(&mut io, &Request::Status).unwrap();
+            let resp: Response = read_json(&mut io).unwrap();
+            assert!(matches!(resp, Response::Ok));
+        }
+
+        {
+            let mut io = NoSigpipeUnixStream(&mut parent);
+            write_json(&mut io, &Request::Status).unwrap();
+            let err = read_json::<_, Response>(&mut io).unwrap_err();
+            assert!(matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ));
+        }
+
+        handle.join().unwrap();
+
+        // Peer is closed now; writing must return an error rather than SIGPIPE.
+        let mut io = NoSigpipeUnixStream(&mut parent);
+        assert!(write_json(&mut io, &Request::Status).is_err());
     }
 }

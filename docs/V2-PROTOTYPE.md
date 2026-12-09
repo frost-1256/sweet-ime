@@ -59,38 +59,50 @@ to the core DLL or in the install root.
 ## Linux (fcitx5 / IBus) and macOS sandboxing (#306)
 
 Both Linux frontends (`crates/fcitx5` shared by fcitx5 and IBus) and the macOS
-InputMethodKit bridge (`crates/macos`) connect to the out-of-process
-`sweet-core-server` whenever the binary is installed alongside them (set
-`SWEET_IME_CORE=inproc` to force in-process execution, or
-`SWEET_IME_CORE=remote` to require the sandboxed core without fallback).
+InputMethodKit bridge (`crates/macos`) spawn a private child
+`sweet-core-server --stdio` over an unnamed `AF_UNIX` `socketpair` whenever the
+binary is installed alongside them (set `SWEET_IME_CORE=inproc` to force
+in-process execution, `SWEET_IME_CORE=serve` for the shared per-user listening
+socket, or `SWEET_IME_CORE=remote` to require the sandboxed core without
+fallback).
+
+Using a private `socketpair` means no listening socket is exposed to other
+same-user processes, the persistent connection avoids per-keystroke connect
+handshakes, and the child exits immediately on EOF if the frontend exits.
 
 Before loading the dictionary, neural model, or user files, `sweet-core-server`
-binds its per-user Unix socket, warms any cached user-data key from Secret
-Service / Login Keychain, and locks itself down via the shared
-`crates/core-ipc/src/sandbox.rs` module (which also owns Windows Win32 App
-Isolation / AppContainer launching and token checks):
+warms any cached user-data key from Secret Service / Login Keychain and locks
+itself down via the shared `crates/core-ipc/src/sandbox.rs` module (which also
+owns Windows Win32 App Isolation / AppContainer launching, process mitigation
+policies, and token checks):
 
 - **Linux (`x86_64` / `aarch64`)**:
-  - `PR_SET_DUMPABLE(0)` (blocks core dumps and same-user `ptrace` attachment)
-    and `PR_SET_NO_NEW_PRIVS`.
+  - `RLIMIT_CORE = 0`, `PR_SET_DUMPABLE(0)` (blocks core dumps and same-user
+    `ptrace` attachment), and `PR_SET_NO_NEW_PRIVS`.
   - **Landlock LSM** (kernel 5.13+, ABI v1–v4): read-only access to the
     dictionary, model, and external-dictionary directories plus CPU/mem procfs
     files; read-write access only to Sweet IME's config (for `history.tsv`),
     data, and cache directories; TCP bind/connect blocked on ABI v4+. Older
     kernels log a note and still apply seccomp.
-  - **seccomp-BPF**: validates `AUDIT_ARCH_*`, allows `socket()` only for
-    `AF_UNIX`, and returns `EPERM` for `execve`/`execveat`, `ptrace`, `mount`,
-    `unshare`/`setns`, `bpf`, `io_uring_setup`, `userfaultfd`, module/kexec
-    loading, and `process_vm_*`.
-  - IPC uses Linux abstract namespace sockets with `SO_PEERCRED` UID +
-    `/proc/<pid>/exe` image verification and `SO_RCVTIMEO`/`SO_SNDTIMEO`.
+  - **seccomp-BPF** (installed across all threads with
+    `SECCOMP_FILTER_FLAG_TSYNC`): validates `AUDIT_ARCH_*` and returns `EPERM`
+    for `execve`/`execveat`, `fork`/`vfork`, `ptrace`, `mount`,
+    `unshare`/`setns`, `bpf`, `io_uring_setup`/`enter`/`register`,
+    `userfaultfd`, module/kexec loading, and `process_vm_*`. In default
+    `--stdio` mode it denies `socket`/`socketpair`/`bind`/`listen`/`accept`/
+    `accept4`/`connect` unconditionally (even `AF_UNIX`); in `--serve` mode it
+    allows `socket(AF_UNIX)` only.
+  - In `--serve` mode, IPC uses Linux abstract namespace sockets with
+    `SO_PEERCRED` UID + `/proc/<pid>/exe` image verification and
+    `SO_RCVTIMEO`/`SO_SNDTIMEO`.
 - **macOS (`arm64` / `x86_64`)**:
-  - **Seatbelt** (`sandbox_init`) with a deny-default SBPL profile allowing
-    only Sweet IME's declared dictionary/config/data/cache paths, system
-    runtime libraries, and local Unix domain sockets (`0o600`), while denying
-    IP networking, `process-exec*`, and unrelated filesystem access.
-  - Client verification checks peer UID and executable path via `proc_pidpath`,
-    with `SO_RCVTIMEO`/`SO_SNDTIMEO` deadlines.
+  - `RLIMIT_CORE = 0` and **Seatbelt** (`sandbox_init`) with a deny-default
+    SBPL profile allowing only Sweet IME's declared dictionary/config/data/cache
+    paths and system runtime libraries, while denying `process-exec*`,
+    unrelated filesystem access, and **all** `network-*` operations in default
+    `--stdio` mode (only `--serve` mode permits local Unix domain sockets).
+  - In `--serve` mode, client verification checks peer UID and executable path
+    via `proc_pidpath`, with `SO_RCVTIMEO`/`SO_SNDTIMEO` deadlines.
 
 ## WAI-free lifecycle
 
@@ -182,12 +194,21 @@ without a layout notification.
 
 ## WAI mode
 
-The broker starts `sweet-core-server.exe --stdio` with
-`PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` for the `SweetIME.Core`
-AppContainer profile. It grants that package SID read/write access to
-`%APPDATA%\SweetIME` and `%LOCALAPPDATA%\SweetIME`, passes those real paths to
-the core, and keeps the child in a kill-on-close job object. Dictionary files
-in Program Files stay read-only and are not ACL-modified.
+The broker starts `sweet-core-server.exe --stdio` via
+`crates/core-ipc/src/sandbox.rs` with:
+- `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` for the `SweetIME.Core`
+  AppContainer profile (zero capabilities),
+- `PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY` enabling Win32k system-call
+  disable, ACG (`PROHIBIT_DYNAMIC_CODE`), strict handle checks, extension-point
+  and non-system font disable, and no remote / low-integrity image loads,
+- `PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY` (`CHILD_PROCESS_RESTRICTED`,
+  launched with `DETACHED_PROCESS` so no `conhost.exe` is spawned),
+- safe `CommandLineToArgvW` quoting and a kill-on-close Job object.
+
+It grants the package SID read/write access to `%APPDATA%\SweetIME` (for
+`history.tsv`) and `%LOCALAPPDATA%\SweetIME`, read-only access to external
+dictionaries, and passes those real paths to the core. Dictionary files in
+Program Files stay read-only and are not ACL-modified.
 
 The core sees only:
 - the dictionary (read-only, Program Files),

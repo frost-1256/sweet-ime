@@ -2,8 +2,10 @@
 //! so the TSF client only sends requests and renders the results.
 //!
 //! `sweet-core-server --serve` binds the per-user local socket described in
-//! `sweet-core-ipc`. `--stdio` is the WAI version: the broker launches this
-//! process in an AppContainer and forwards framed requests over stdin/stdout.
+//! `sweet-core-ipc`. `--stdio` is the maximally isolated mode: on Windows the
+//! broker launches this process in an AppContainer, and on Linux/macOS the
+//! frontend spawns it over a private `socketpair` with all network/socket
+//! syscalls denied.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -57,7 +59,7 @@ fn main() {
 
     if stdio {
         sweet_engine::user_file::warm_key_store();
-        let sb = sandbox::apply(&collect_sandbox_paths(dict.as_ref(), None));
+        let sb = sandbox::apply(&collect_sandbox_paths(dict.as_ref(), None, false));
         log_start("stdio");
         log(&format!("sandbox {}", sb.summary()));
         serve_stdio(&load_or_exit(dict));
@@ -78,7 +80,11 @@ fn main() {
         }
     };
     sweet_engine::user_file::warm_key_store();
-    let sb = sandbox::apply(&collect_sandbox_paths(dict.as_ref(), server.socket_path()));
+    let sb = sandbox::apply(&collect_sandbox_paths(
+        dict.as_ref(),
+        server.socket_path(),
+        true,
+    ));
     log_start("pipe");
     log(&format!("sandbox {}", sb.summary()));
     serve_pipe(server, &load_or_exit(dict));
@@ -87,6 +93,7 @@ fn main() {
 fn collect_sandbox_paths(
     dict: Option<&PathBuf>,
     unix_socket: Option<PathBuf>,
+    allow_unix_socket: bool,
 ) -> SandboxPaths {
     let mut read_only = Vec::new();
     let mut read_write = Vec::new();
@@ -133,6 +140,7 @@ fn collect_sandbox_paths(
         read_only,
         read_write,
         unix_socket,
+        allow_unix_socket,
     }
 }
 

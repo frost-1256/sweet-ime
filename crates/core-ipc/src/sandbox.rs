@@ -6,18 +6,24 @@
 //! - **Windows (Win32 App Isolation / AppContainer)**: [`windows_app_container`]
 //!   creates or derives the `SweetIME.Core` AppContainer profile, applies
 //!   least-privilege read-only / read-write ACLs from [`SandboxPaths`], spawns
-//!   `sweet-core-server.exe --stdio` inside the AppContainer attached to a
-//!   kill-on-close Job object, and exposes token-inspection helpers
-//!   ([`is_current_process_app_container`], [`is_process_app_container`],
-//!   [`is_current_process_elevated`]).
-//! - **Linux (`x86_64` / `aarch64`)**: [`apply`] sets `PR_SET_DUMPABLE(0)` and
-//!   `PR_SET_NO_NEW_PRIVS`, restricts filesystem (and ABI v4+ TCP) access with
-//!   Landlock LSM, and installs a seccomp-BPF filter blocking non-`AF_UNIX`
-//!   sockets, `execve`/`execveat`, `ptrace`, mount/namespace, `bpf`, `io_uring`,
-//!   `userfaultfd`, module/kexec loading, and cross-process memory syscalls.
-//! - **macOS (`arm64` / `x86_64`)**: [`apply`] installs a deny-default Seatbelt
-//!   SBPL profile via `sandbox_init`, permitting only the declared Sweet IME
-//!   paths, minimal system runtime libraries, and local Unix domain sockets.
+//!   `sweet-core-server.exe --stdio` inside the AppContainer with Win32
+//!   process mitigation policies (Win32k syscall disable, ACG dynamic-code
+//!   prohibition, child-process restriction, strict handles, no remote/low-IL
+//!   image loads) attached to a kill-on-close Job object, and exposes
+//!   token-inspection helpers ([`is_current_process_app_container`],
+//!   [`is_process_app_container`], [`is_current_process_elevated`]).
+//! - **Linux (`x86_64` / `aarch64`)**: [`apply`] sets `RLIMIT_CORE = 0`,
+//!   `PR_SET_DUMPABLE(0)`, and `PR_SET_NO_NEW_PRIVS`, restricts filesystem
+//!   (and ABI v4+ TCP) access with Landlock LSM, and installs a thread-synced
+//!   (`SECCOMP_FILTER_FLAG_TSYNC`) seccomp-BPF filter blocking `execve`/
+//!   `execveat`, `fork`/`vfork`, `ptrace`, mount/namespace, `bpf`, `io_uring`,
+//!   `userfaultfd`, module/kexec loading, cross-process memory syscalls, and
+//!   all sockets in `--stdio` mode (or all non-`AF_UNIX` sockets in `--serve`
+//!   mode).
+//! - **macOS (`arm64` / `x86_64`)**: [`apply`] sets `RLIMIT_CORE = 0` and
+//!   installs a deny-default Seatbelt SBPL profile via `sandbox_init`,
+//!   permitting only the declared Sweet IME paths, minimal system runtime
+//!   libraries, and (in `--serve` mode only) local Unix domain sockets.
 
 #[cfg(any(target_os = "macos", test))]
 use std::path::Path;
@@ -37,6 +43,11 @@ pub struct SandboxPaths {
     pub read_write: Vec<PathBuf>,
     /// Optional filesystem path of the bound Unix domain socket (macOS `/tmp`).
     pub unix_socket: Option<PathBuf>,
+    /// Whether the core needs to create/accept Unix domain sockets (`--serve`).
+    /// When `false` (`--stdio` mode), Linux seccomp blocks `socket`/`connect`/
+    /// `bind`/`listen`/`accept` unconditionally (including `AF_UNIX`) and
+    /// macOS Seatbelt omits all `network-*` rules.
+    pub allow_unix_socket: bool,
 }
 
 /// Summary of the OS sandbox layers active in the current process.
@@ -184,9 +195,10 @@ pub mod windows_app_container {
     };
     use windows_sys::Win32::System::Pipes::CreatePipe;
     use windows_sys::Win32::System::Threading::{
-        CREATE_NO_WINDOW, CreateProcessW, DeleteProcThreadAttributeList,
+        CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList,
         EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, InitializeProcThreadAttributeList,
-        OpenProcess, OpenProcessToken, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+        OpenProcess, OpenProcessToken, PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
+        PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
         PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTF_USESTDHANDLES,
         STARTUPINFOEXW, UpdateProcThreadAttribute,
     };
@@ -199,13 +211,46 @@ pub mod windows_app_container {
     const GENERIC_EXECUTE: u32 = 0x2000_0000;
     const DELETE: u32 = 0x0001_0000;
 
+    // WinBase.h process creation mitigation policy bitmasks for the headless
+    // AppContainer conversion core.
+    const PROCESS_CREATION_MITIGATION_POLICY_STRICT_HANDLE_CHECKS_ALWAYS_ON: u64 = 1u64 << 24;
+    const PROCESS_CREATION_MITIGATION_POLICY_WIN32K_SYSTEM_CALL_DISABLE_ALWAYS_ON: u64 = 1u64 << 28;
+    const PROCESS_CREATION_MITIGATION_POLICY_EXTENSION_POINT_DISABLE_ALWAYS_ON: u64 = 1u64 << 32;
+    const PROCESS_CREATION_MITIGATION_POLICY_PROHIBIT_DYNAMIC_CODE_ALWAYS_ON: u64 = 1u64 << 36;
+    const PROCESS_CREATION_MITIGATION_POLICY_FONT_DISABLE_ALWAYS_ON: u64 = 1u64 << 48;
+    const PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_REMOTE_ALWAYS_ON: u64 = 1u64 << 52;
+    const PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_LOW_LABEL_ALWAYS_ON: u64 = 1u64 << 56;
+    const PROCESS_CREATION_CHILD_PROCESS_RESTRICTED: u32 = 0x01;
+
+    const APP_CONTAINER_MITIGATION_POLICY: u64 =
+        PROCESS_CREATION_MITIGATION_POLICY_STRICT_HANDLE_CHECKS_ALWAYS_ON
+            | PROCESS_CREATION_MITIGATION_POLICY_WIN32K_SYSTEM_CALL_DISABLE_ALWAYS_ON
+            | PROCESS_CREATION_MITIGATION_POLICY_EXTENSION_POINT_DISABLE_ALWAYS_ON
+            | PROCESS_CREATION_MITIGATION_POLICY_PROHIBIT_DYNAMIC_CODE_ALWAYS_ON
+            | PROCESS_CREATION_MITIGATION_POLICY_FONT_DISABLE_ALWAYS_ON
+            | PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_REMOTE_ALWAYS_ON
+            | PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_LOW_LABEL_ALWAYS_ON;
+
     /// A child process launched inside the `SweetIME.Core` AppContainer with
     /// redirected stdin/stdout pipes and a kill-on-close Job object.
     pub struct AppContainerChild {
         pub stdin: File,
         pub stdout: File,
+        pid: u32,
         process: HANDLE,
         _job: HANDLE,
+    }
+
+    impl AppContainerChild {
+        /// OS process ID of the launched AppContainer child.
+        pub fn pid(&self) -> u32 {
+            self.pid
+        }
+
+        #[cfg(test)]
+        pub(crate) fn process_handle(&self) -> HANDLE {
+            self.process
+        }
     }
 
     impl Drop for AppContainerChild {
@@ -220,10 +265,11 @@ pub mod windows_app_container {
     /// Launches `application` with `arguments` inside the `SweetIME.Core`
     /// AppContainer, granting least-privilege ACLs for `paths.read_only`
     /// (`GENERIC_READ | GENERIC_EXECUTE`) and `paths.read_write`
-    /// (`GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE | DELETE`).
-    pub fn spawn_app_container(
+    /// (`GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE | DELETE`), and
+    /// enabling Win32 process mitigation policies.
+    pub fn spawn_app_container<S: AsRef<OsStr>>(
         application: &Path,
-        arguments: &str,
+        arguments: &[S],
         paths: &SandboxPaths,
     ) -> io::Result<AppContainerChild> {
         let sid = app_container_sid()?;
@@ -241,7 +287,7 @@ pub mod windows_app_container {
                     allow(path, sid, path.is_dir(), false)?;
                 }
             }
-            let (stdin, stdout, process) =
+            let (stdin, stdout, pid, process) =
                 create_app_container_process(application, arguments, sid)?;
             let job = create_job(process).map_err(|error| {
                 unsafe { CloseHandle(process) };
@@ -250,12 +296,72 @@ pub mod windows_app_container {
             Ok(AppContainerChild {
                 stdin,
                 stdout,
+                pid,
                 process,
                 _job: job,
             })
         })();
         unsafe { FreeSid(sid) };
         result
+    }
+
+    /// Builds a NUL-terminated UTF-16 Windows command line for `CreateProcessW`
+    /// using standard Microsoft C runtime (`CommandLineToArgvW`) quoting rules.
+    pub fn build_windows_command_line<S: AsRef<OsStr>>(
+        application: &Path,
+        arguments: &[S],
+    ) -> io::Result<Vec<u16>> {
+        let mut wide = Vec::new();
+        append_windows_arg(&mut wide, application.as_os_str(), true)?;
+        for arg in arguments {
+            wide.push(b' ' as u16);
+            append_windows_arg(&mut wide, arg.as_ref(), false)?;
+        }
+        wide.push(0);
+        Ok(wide)
+    }
+
+    fn append_windows_arg(out: &mut Vec<u16>, arg: &OsStr, force_quote: bool) -> io::Result<()> {
+        let units: Vec<u16> = arg.encode_wide().collect();
+        if units.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Windows command-line argument contains NUL",
+            ));
+        }
+        let needs_quote = force_quote
+            || units.is_empty()
+            || units
+                .iter()
+                .any(|&u| u == b' ' as u16 || u == b'\t' as u16 || u == b'"' as u16);
+        if !needs_quote {
+            out.extend_from_slice(&units);
+            return Ok(());
+        }
+        out.push(b'"' as u16);
+        let mut backslashes = 0usize;
+        for u in units {
+            if u == b'\\' as u16 {
+                backslashes += 1;
+            } else if u == b'"' as u16 {
+                for _ in 0..backslashes * 2 + 1 {
+                    out.push(b'\\' as u16);
+                }
+                out.push(b'"' as u16);
+                backslashes = 0;
+            } else {
+                for _ in 0..backslashes {
+                    out.push(b'\\' as u16);
+                }
+                backslashes = 0;
+                out.push(u);
+            }
+        }
+        for _ in 0..backslashes * 2 {
+            out.push(b'\\' as u16);
+        }
+        out.push(b'"' as u16);
+        Ok(())
     }
 
     pub fn is_current_process_app_container() -> bool {
@@ -448,11 +554,11 @@ pub mod windows_app_container {
         }
     }
 
-    fn create_app_container_process(
+    fn create_app_container_process<S: AsRef<OsStr>>(
         application: &Path,
-        arguments: &str,
+        arguments: &[S],
         sid: PSID,
-    ) -> io::Result<(File, File, HANDLE)> {
+    ) -> io::Result<(File, File, u32, HANDLE)> {
         let attributes = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: null_mut(),
@@ -493,12 +599,12 @@ pub mod windows_app_container {
 
         let mut size = 0usize;
         unsafe {
-            InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size);
+            InitializeProcThreadAttributeList(null_mut(), 3, 0, &mut size);
         }
         let mut list_buffer = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
         let list = list_buffer.as_mut_ptr().cast::<c_void>();
         unsafe {
-            if InitializeProcThreadAttributeList(list, 1, 0, &mut size) == 0 {
+            if InitializeProcThreadAttributeList(list, 3, 0, &mut size) == 0 {
                 close(&[child_stdin, parent_stdin, parent_stdout, child_stdout, nul]);
                 return Err(io::Error::last_os_error());
             }
@@ -509,6 +615,8 @@ pub mod windows_app_container {
             CapabilityCount: 0,
             Reserved: 0,
         };
+        let mitigation_policy = APP_CONTAINER_MITIGATION_POLICY;
+        let child_process_policy = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
         let updated = unsafe {
             UpdateProcThreadAttribute(
                 list,
@@ -518,27 +626,55 @@ pub mod windows_app_container {
                 std::mem::size_of::<SECURITY_CAPABILITIES>(),
                 null_mut(),
                 null(),
-            )
+            ) != 0
+                && UpdateProcThreadAttribute(
+                    list,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY as usize,
+                    (&mitigation_policy as *const u64).cast(),
+                    std::mem::size_of::<u64>(),
+                    null_mut(),
+                    null(),
+                ) != 0
+                && UpdateProcThreadAttribute(
+                    list,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY as usize,
+                    (&child_process_policy as *const u32).cast(),
+                    std::mem::size_of::<u32>(),
+                    null_mut(),
+                    null(),
+                ) != 0
         };
-        if updated == 0 {
+        if !updated {
+            let error = io::Error::last_os_error();
             unsafe { DeleteProcThreadAttributeList(list) };
             close(&[child_stdin, parent_stdin, parent_stdout, child_stdout, nul]);
-            return Err(io::Error::last_os_error());
+            return Err(error);
         }
         startup.lpAttributeList = list;
 
         let mut application_wide: Vec<u16> = application.as_os_str().encode_wide().collect();
         application_wide.push(0);
-        let mut wide: Vec<u16> =
-            OsStr::new(&format!("\"{}\" {}", application.display(), arguments))
-                .encode_wide()
-                .collect();
-        wide.push(0);
+        let mut wide = match build_windows_command_line(application, arguments) {
+            Ok(wide) => wide,
+            Err(error) => {
+                unsafe { DeleteProcThreadAttributeList(list) };
+                close(&[child_stdin, parent_stdin, parent_stdout, child_stdout, nul]);
+                return Err(error);
+            }
+        };
         let system_dir = std::env::var_os("SystemRoot")
             .map(|root| PathBuf::from(root).join("System32"))
             .unwrap_or_else(|| PathBuf::from("C:\\Windows\\System32"));
-        let system_dir = U16CString::from_os_str(system_dir.as_os_str())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let system_dir = match U16CString::from_os_str(system_dir.as_os_str()) {
+            Ok(dir) => dir,
+            Err(error) => {
+                unsafe { DeleteProcThreadAttributeList(list) };
+                close(&[child_stdin, parent_stdin, parent_stdout, child_stdout, nul]);
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, error));
+            }
+        };
         let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
         let created = unsafe {
             CreateProcessW(
@@ -547,7 +683,7 @@ pub mod windows_app_container {
                 null(),
                 null(),
                 1,
-                EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
+                EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS,
                 null(),
                 system_dir.as_ptr(),
                 &startup.StartupInfo,
@@ -566,7 +702,7 @@ pub mod windows_app_container {
         unsafe { CloseHandle(process.hThread) };
         let stdin = unsafe { File::from_raw_handle(parent_stdin as RawHandle) };
         let stdout = unsafe { File::from_raw_handle(parent_stdout as RawHandle) };
-        Ok((stdin, stdout, process.hProcess))
+        Ok((stdin, stdout, process.dwProcessId, process.hProcess))
     }
 
     fn create_job(process: HANDLE) -> io::Result<HANDLE> {
@@ -677,11 +813,15 @@ pub(crate) fn build_macos_profile(paths: &SandboxPaths) -> String {
            (subpath \"/System/Library\")\n\
            (subpath \"/Library/Preferences/Logging\")\n\
            (subpath \"/private/var/db/timezone\"))\n\
-         (allow file-write* (literal \"/dev/null\"))\n\
-         (allow network-inbound (local unix-socket))\n\
-         (allow network-outbound (local unix-socket))\n\
-         (allow network-bind (local unix-socket))\n",
+         (allow file-write* (literal \"/dev/null\"))\n",
     );
+    if paths.allow_unix_socket {
+        profile.push_str(
+            "(allow network-inbound (local unix-socket))\n\
+             (allow network-outbound (local unix-socket))\n\
+             (allow network-bind (local unix-socket))\n",
+        );
+    }
 
     let mut ro = Vec::new();
     for p in &paths.read_only {
@@ -778,10 +918,17 @@ pub(crate) mod seccomp_bpf {
     /// Builds a seccomp-BPF filter that:
     /// 1. Kills the process on architecture mismatch (blocks compat ABI bypass).
     /// 2. Returns `EPERM` for every syscall in `denied_syscalls`.
-    /// 3. For `socket_nr`, allows only `AF_UNIX` and returns `EPERM` for all
-    ///    other address families (`AF_INET`, `AF_INET6`, `AF_NETLINK`, ...).
+    /// 3. When `allow_unix_socket` is `true`, permits `socket(AF_UNIX, ...)`
+    ///    and returns `EPERM` for all other address families. When `false`
+    ///    (`--stdio` mode), `socket_nr` should be in `denied_syscalls` and no
+    ///    `AF_UNIX` exception is emitted.
     /// 4. Allows all other syscalls.
-    pub fn build(audit_arch: u32, socket_nr: u32, denied_syscalls: &[u32]) -> Vec<SockFilter> {
+    pub fn build(
+        audit_arch: u32,
+        socket_nr: u32,
+        allow_unix_socket: bool,
+        denied_syscalls: &[u32],
+    ) -> Vec<SockFilter> {
         let mut prog = Vec::with_capacity(denied_syscalls.len() + 10);
         // 0: load seccomp_data.arch
         prog.push(SockFilter {
@@ -813,6 +960,37 @@ pub(crate) mod seccomp_bpf {
         });
 
         let d = denied_syscalls.len();
+        if !allow_unix_socket {
+            let allow_idx = 4 + d;
+            let deny_idx = 4 + d + 1;
+            for (i, &nr) in denied_syscalls.iter().enumerate() {
+                let cur = 4 + i;
+                let jump_to_deny =
+                    u8::try_from(deny_idx - (cur + 1)).expect("seccomp filter too long");
+                prog.push(SockFilter {
+                    code: BPF_JMP | BPF_JEQ | BPF_K,
+                    jt: jump_to_deny,
+                    jf: 0,
+                    k: nr,
+                });
+            }
+            prog.push(SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ALLOW,
+            });
+            prog.push(SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ERRNO | EPERM,
+            });
+            debug_assert_eq!(prog.len(), deny_idx + 1);
+            debug_assert_eq!(prog[allow_idx].k, SECCOMP_RET_ALLOW);
+            return prog;
+        }
+
         let deny_idx = 4 + d + 3;
         let allow_idx = 4 + d + 4;
 
@@ -933,7 +1111,19 @@ mod linux {
     }
 
     pub fn apply(paths: &SandboxPaths) -> SandboxStatus {
+        let zero_core = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let _ = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &zero_core) };
+
         let mut status = SandboxStatus::default();
+
+        let zero_core = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let _ = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &zero_core) };
 
         if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } == 0 {
             status.dumpable_cleared = true;
@@ -959,7 +1149,7 @@ mod linux {
             Err(note) => status.notes.push(note),
         }
 
-        match apply_seccomp() {
+        match apply_seccomp(paths.allow_unix_socket) {
             Ok(()) => status.seccomp = true,
             Err(note) => status.notes.push(note),
         }
@@ -1093,12 +1283,24 @@ mod linux {
         unsafe { libc::close(fd) };
     }
 
-    fn apply_seccomp() -> Result<(), String> {
+    fn apply_seccomp(allow_unix_socket: bool) -> Result<(), String> {
+        const SECCOMP_SET_MODE_FILTER: libc::c_ulong = 1;
+        const SECCOMP_FILTER_FLAG_TSYNC: libc::c_ulong = 1;
+
         #[cfg(target_arch = "x86_64")]
-        let (arch, socket_nr, denied): (u32, u32, &[u32]) = (
+        let (arch, sys_seccomp, socket_nr, base_denied, socket_denied): (
+            u32,
+            libc::c_long,
+            u32,
+            &[u32],
+            &[u32],
+        ) = (
             seccomp_bpf::AUDIT_ARCH_X86_64,
-            41, // socket
+            317, // seccomp
+            41,  // socket
             &[
+                57,  // fork
+                58,  // vfork
                 59,  // execve
                 322, // execveat
                 101, // ptrace
@@ -1107,6 +1309,8 @@ mod linux {
                 308, // setns
                 321, // bpf
                 425, // io_uring_setup
+                426, // io_uring_enter
+                427, // io_uring_register
                 323, // userfaultfd
                 246, // kexec_load
                 320, // kexec_file_load
@@ -1115,10 +1319,26 @@ mod linux {
                 310, // process_vm_readv
                 311, // process_vm_writev
             ],
+            &[
+                41,  // socket
+                42,  // connect
+                43,  // accept
+                49,  // bind
+                50,  // listen
+                53,  // socketpair
+                288, // accept4
+            ],
         );
         #[cfg(target_arch = "aarch64")]
-        let (arch, socket_nr, denied): (u32, u32, &[u32]) = (
+        let (arch, sys_seccomp, socket_nr, base_denied, socket_denied): (
+            u32,
+            libc::c_long,
+            u32,
+            &[u32],
+            &[u32],
+        ) = (
             seccomp_bpf::AUDIT_ARCH_AARCH64,
+            277, // seccomp
             198, // socket
             &[
                 221, // execve
@@ -1129,6 +1349,8 @@ mod linux {
                 268, // setns
                 280, // bpf
                 425, // io_uring_setup
+                426, // io_uring_enter
+                427, // io_uring_register
                 282, // userfaultfd
                 104, // kexec_load
                 294, // kexec_file_load
@@ -1137,33 +1359,67 @@ mod linux {
                 270, // process_vm_readv
                 271, // process_vm_writev
             ],
+            &[
+                198, // socket
+                199, // socketpair
+                200, // bind
+                201, // listen
+                202, // accept
+                203, // connect
+                242, // accept4
+            ],
         );
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
+            let _ = allow_unix_socket;
             return Err("seccomp unsupported on this Linux architecture".into());
         }
 
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
-            let filter = seccomp_bpf::build(arch, socket_nr, denied);
+            let mut denied = base_denied.to_vec();
+            if !allow_unix_socket {
+                denied.extend_from_slice(socket_denied);
+            }
+            let filter = seccomp_bpf::build(arch, socket_nr, allow_unix_socket, &denied);
             let prog = SockFprog {
                 len: u16::try_from(filter.len()).map_err(|_| "seccomp filter overflow")?,
                 filter: filter.as_ptr(),
             };
+            // Sync the filter across every thread (including any background
+            // thread left behind by keyring warmup before sandboxing).
             let res = unsafe {
-                libc::prctl(
-                    libc::PR_SET_SECCOMP,
-                    libc::SECCOMP_MODE_FILTER,
+                libc::syscall(
+                    sys_seccomp,
+                    SECCOMP_SET_MODE_FILTER,
+                    SECCOMP_FILTER_FLAG_TSYNC,
                     &prog as *const SockFprog,
                 )
             };
-            if res < 0 {
+            if res == 0 {
+                return Ok(());
+            }
+            if res > 0 {
+                return Err(format!("seccomp TSYNC conflict on thread {res}"));
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOSYS) {
+                let res = unsafe {
+                    libc::prctl(
+                        libc::PR_SET_SECCOMP,
+                        libc::SECCOMP_MODE_FILTER,
+                        &prog as *const SockFprog,
+                    )
+                };
+                if res == 0 {
+                    return Ok(());
+                }
                 return Err(format!(
                     "PR_SET_SECCOMP failed: {}",
                     std::io::Error::last_os_error()
                 ));
             }
-            Ok(())
+            Err(format!("seccomp(TSYNC) failed: {err}"))
         }
     }
 }
@@ -1184,6 +1440,12 @@ mod macos {
     }
 
     pub fn apply(paths: &SandboxPaths) -> SandboxStatus {
+        let zero_core = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let _ = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &zero_core) };
+
         let mut status = SandboxStatus::default();
         let profile = build_macos_profile(paths);
         let Ok(cprofile) = CString::new(profile) else {
@@ -1234,6 +1496,7 @@ mod tests {
                 "/Users/test/Library/Application Support/SweetIME",
             )],
             unix_socket: Some(PathBuf::from("/tmp/sweet-ime-core-abc")),
+            allow_unix_socket: true,
         };
         let profile = build_macos_profile(&paths);
         assert!(profile.starts_with("(version 1)\n(deny default)\n"));
@@ -1241,8 +1504,25 @@ mod tests {
         assert!(profile.contains("(subpath \"/Users/test/Library/Application Support/SweetIME\")"));
         assert!(profile.contains("(literal \"/tmp/sweet-ime-core-abc\")"));
         assert!(profile.contains("(literal \"/private/tmp/sweet-ime-core-abc\")"));
+        assert!(profile.contains("(allow network-inbound (local unix-socket))"));
         assert!(!profile.contains("process-exec"));
         assert!(!profile.contains("network-outbound (remote"));
+    }
+
+    #[test]
+    fn macos_stdio_profile_omits_all_network_rules() {
+        let paths = SandboxPaths {
+            read_only: vec![PathBuf::from("/opt/sweet/share")],
+            read_write: vec![PathBuf::from(
+                "/Users/test/Library/Application Support/SweetIME",
+            )],
+            unix_socket: None,
+            allow_unix_socket: false,
+        };
+        let profile = build_macos_profile(&paths);
+        assert!(profile.starts_with("(version 1)\n(deny default)\n"));
+        assert!(!profile.contains("network-"));
+        assert!(!profile.contains("process-exec"));
     }
 
     #[test]
@@ -1251,7 +1531,7 @@ mod tests {
             (seccomp_bpf::AUDIT_ARCH_X86_64, 41),
             (seccomp_bpf::AUDIT_ARCH_AARCH64, 198),
         ] {
-            let prog = seccomp_bpf::build(arch, sock_nr, &[59, 101, 322]);
+            let prog = seccomp_bpf::build(arch, sock_nr, true, &[59, 101, 322]);
             let deny_idx = prog.len() - 2;
             let allow_idx = prog.len() - 1;
             assert_eq!(prog[1].k, arch);
@@ -1263,7 +1543,135 @@ mod tests {
             for i in 4..7 {
                 assert_eq!(i + 1 + prog[i].jt as usize, deny_idx);
             }
+
+            let strict = seccomp_bpf::build(arch, sock_nr, false, &[59, 101, sock_nr]);
+            let strict_allow = strict.len() - 2;
+            let strict_deny = strict.len() - 1;
+            assert_eq!(strict[1].k, arch);
+            assert_eq!(strict[strict_allow].k, seccomp_bpf::SECCOMP_RET_ALLOW);
+            assert_eq!(
+                strict[strict_deny].k,
+                seccomp_bpf::SECCOMP_RET_ERRNO | seccomp_bpf::EPERM
+            );
+            for i in 4..7 {
+                assert_eq!(i + 1 + strict[i].jt as usize, strict_deny);
+            }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_command_line_quoting_handles_spaces_quotes_and_backslashes() {
+        use std::ffi::OsStr;
+
+        let wide = windows_app_container::build_windows_command_line(
+            Path::new(r"C:\Program Files\Sweet IME\sweet-core-server.exe"),
+            &[
+                OsStr::new("--stdio"),
+                OsStr::new("--dict"),
+                OsStr::new(r#"C:\dir with space\a"b\"#),
+            ],
+        )
+        .unwrap();
+        assert_eq!(wide.last(), Some(&0));
+        let rendered = String::from_utf16_lossy(&wide[..wide.len() - 1]);
+        assert_eq!(
+            rendered,
+            r#""C:\Program Files\Sweet IME\sweet-core-server.exe" --stdio --dict "C:\dir with space\a\"b\\""#
+        );
+    }
+
+    /// Child entrypoint invoked inside an AppContainer by
+    /// `windows_app_container_enforces_mitigation_policies`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn app_container_child_probe() {
+        use std::io::{Read, Write};
+
+        assert!(is_current_process_app_container());
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(b"ready\n").unwrap();
+        stdout.flush().unwrap();
+        let mut byte = [0u8; 1];
+        let _ = std::io::stdin().read(&mut byte);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_app_container_enforces_mitigation_policies() {
+        use std::ffi::OsStr;
+        use std::io::{BufRead, BufReader, Write};
+        use windows_sys::Win32::System::Threading::{
+            GetProcessMitigationPolicy, ProcessChildProcessPolicy, ProcessDynamicCodePolicy,
+            ProcessImageLoadPolicy, ProcessStrictHandleCheckPolicy, ProcessSystemCallDisablePolicy,
+        };
+
+        let exe = std::env::current_exe().unwrap();
+        let paths = SandboxPaths {
+            read_only: vec![exe.clone()],
+            read_write: Vec::new(),
+            unix_socket: None,
+            allow_unix_socket: false,
+        };
+        let mut child = windows_app_container::spawn_app_container(
+            &exe,
+            &[
+                OsStr::new("--exact"),
+                OsStr::new("sandbox::tests::app_container_child_probe"),
+                OsStr::new("--ignored"),
+                OsStr::new("--nocapture"),
+            ],
+            &paths,
+        )
+        .expect("spawn_app_container failed");
+
+        assert_eq!(is_process_app_container(child.pid()), Some(true));
+
+        let mut reader = BufReader::new(&child.stdout);
+        let mut line = String::new();
+        let mut output = String::new();
+        let mut ready = false;
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            output.push_str(&line);
+            if line.trim() == "ready" {
+                ready = true;
+                break;
+            }
+            line.clear();
+        }
+        if !ready {
+            use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+            unsafe { WaitForSingleObject(child.process_handle(), 2000) };
+            let mut exit_code = 0u32;
+            unsafe { GetExitCodeProcess(child.process_handle(), &mut exit_code) };
+            panic!(
+                "AppContainer child did not report ready (exit=0x{exit_code:08x}, stdout={output:?})"
+            );
+        }
+
+        let query = |policy: i32| -> u32 {
+            let mut flags = 0u32;
+            let ok = unsafe {
+                GetProcessMitigationPolicy(
+                    child.process_handle(),
+                    policy,
+                    (&mut flags as *mut u32).cast(),
+                    std::mem::size_of::<u32>(),
+                )
+            };
+            assert_ne!(ok, 0, "GetProcessMitigationPolicy({policy}) failed");
+            flags
+        };
+
+        assert_ne!(query(ProcessStrictHandleCheckPolicy) & 1, 0);
+        assert_ne!(query(ProcessSystemCallDisablePolicy) & 1, 0);
+        assert_ne!(query(ProcessDynamicCodePolicy) & 1, 0);
+        assert_eq!(query(ProcessImageLoadPolicy) & 0b11, 0b11);
+        assert_ne!(query(ProcessChildProcessPolicy) & 1, 0);
+
+        let _ = child.stdin.write_all(b"x");
+        let _ = child.stdin.flush();
     }
 
     #[test]
@@ -1297,6 +1705,7 @@ mod tests {
                 read_only: vec![],
                 read_write: vec![allowed.clone()],
                 unix_socket: None,
+                allow_unix_socket: false,
             });
             let ok_file = allowed.join("probe.txt");
             if std::fs::write(&ok_file, "hello").is_err()
@@ -1318,6 +1727,11 @@ mod tests {
                 && std::fs::read_to_string(&secret_file).is_ok()
             {
                 unsafe { libc::_exit(13) };
+            }
+            if (status.seccomp || status.seatbelt)
+                && std::os::unix::net::UnixListener::bind(allowed.join("blocked.sock")).is_ok()
+            {
+                unsafe { libc::_exit(14) };
             }
             unsafe { libc::_exit(0) };
         }

@@ -2,8 +2,8 @@
 //! main thread. Only the shared engine's live conversion runs in the worker.
 
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::json;
@@ -359,11 +359,17 @@ pub unsafe extern "C" fn sweet_macos_load(dictionary: *const c_char) -> bool {
             .ok()
             .map(|v| v.trim().to_ascii_lowercase());
         let force_inproc = matches!(mode.as_deref(), Some("inproc" | "local"));
-        let force_remote = matches!(mode.as_deref(), Some("remote" | "sandbox" | "wai"));
-        if !force_inproc
-            && let Some(server) = remote_core_server_path()
-        {
-            let remote = RemoteConverter::with_server_and_dict(server, Some(dict_path.clone()));
+        let use_shared_socket = matches!(mode.as_deref(), Some("serve" | "socket"));
+        let force_remote = matches!(
+            mode.as_deref(),
+            Some("remote" | "sandbox" | "wai" | "stdio" | "serve" | "socket")
+        );
+        if !force_inproc && let Some(server) = remote_core_server_path() {
+            let remote = if use_shared_socket {
+                RemoteConverter::with_server_and_dict(server, Some(dict_path.clone()))
+            } else {
+                RemoteConverter::with_stdio_server(server, Some(dict_path.clone()))
+            };
             if remote.is_available() {
                 let _ = CONVERTER.set(Box::new(remote));
                 return true;

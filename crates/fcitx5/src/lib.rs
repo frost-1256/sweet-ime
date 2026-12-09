@@ -175,18 +175,26 @@ fn remote_core_server_path() -> Option<PathBuf> {
 
 /// The converter shared by every input context in the process.
 ///
-/// Uses the out-of-process sandboxed `sweet-core-server` (Landlock + seccomp on
-/// Linux) when available, unless `SWEET_IME_CORE=inproc` is set.
+/// Uses a private out-of-process sandboxed `sweet-core-server --stdio` child
+/// (Landlock + seccomp with all sockets denied on Linux) when available,
+/// unless `SWEET_IME_CORE=inproc` (in-process) or `SWEET_IME_CORE=serve`
+/// (shared per-user Unix socket) is set.
 pub fn converter() -> Option<&'static (dyn ConverterApi + Send + Sync)> {
     CONV.get_or_init(|| {
         let mode = core_mode();
         let force_inproc = matches!(mode.as_deref(), Some("inproc" | "local"));
-        let force_remote = matches!(mode.as_deref(), Some("remote" | "sandbox" | "wai"));
-        if !force_inproc
-            && let Some(server) = remote_core_server_path()
-        {
+        let use_shared_socket = matches!(mode.as_deref(), Some("serve" | "socket"));
+        let force_remote = matches!(
+            mode.as_deref(),
+            Some("remote" | "sandbox" | "wai" | "stdio" | "serve" | "socket")
+        );
+        if !force_inproc && let Some(server) = remote_core_server_path() {
             let dict = dictionary_paths().into_iter().find(|p| p.is_file());
-            let remote = RemoteConverter::with_server_and_dict(server, dict);
+            let remote = if use_shared_socket {
+                RemoteConverter::with_server_and_dict(server, dict)
+            } else {
+                RemoteConverter::with_stdio_server(server, dict)
+            };
             if remote.is_available() {
                 return Some(Box::new(remote) as Box<dyn ConverterApi + Send + Sync>);
             }

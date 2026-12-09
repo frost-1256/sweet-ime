@@ -13,10 +13,22 @@ use std::time::{Duration, Instant};
 use sweet_core_ipc::{Client, CoreOptions, Endpoint, Request, Response};
 use sweet_engine::{Conversion, ConverterApi, Options, Segment};
 
+enum Transport {
+    Socket(Mutex<Option<Endpoint>>),
+    #[cfg(unix)]
+    Stdio(Mutex<Option<sweet_core_ipc::UnixStdioClient>>),
+}
+
+#[cfg(unix)]
+const STDIO_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(unix)]
+const STDIO_CALL_TIMEOUT: Duration = Duration::from_secs(6);
+
 /// The remote core used by the TSF when `SWEET_IME_CORE=remote` (medium-IL
-/// core) or `wai` (medium-IL broker + AppContainer core).
+/// core) or `wai` (medium-IL broker + AppContainer core), and by Linux/macOS
+/// frontends over a private `--stdio` `socketpair`.
 pub struct RemoteConverter {
-    endpoint: Mutex<Option<Endpoint>>,
+    transport: Transport,
     server_path: PathBuf,
     dict_path: Option<PathBuf>,
     reranker: AtomicBool,
@@ -39,11 +51,10 @@ impl RemoteConverter {
     }
 
     /// Like [`Self::with_server_path`], also forwarding `--dict <path>` when
-    /// spawning the server (used by macOS and Linux frontends that know the
-    /// exact dictionary path).
+    /// spawning the server in shared listening-socket (`--serve`) mode.
     pub fn with_server_and_dict(server_path: PathBuf, dict_path: Option<PathBuf>) -> Self {
         let converter = Self {
-            endpoint: Mutex::new(None),
+            transport: Transport::Socket(Mutex::new(None)),
             server_path,
             dict_path,
             reranker: AtomicBool::new(false),
@@ -51,6 +62,29 @@ impl RemoteConverter {
         };
         converter.initialize();
         converter
+    }
+
+    /// Spawns a private sandboxed `sweet-core-server --stdio` child over an
+    /// unnamed `AF_UNIX` `socketpair` on Unix (zero listening socket, full
+    /// network denial in seccomp/Seatbelt, persistent low-latency transport).
+    /// On Windows, falls back to [`Self::with_server_and_dict`].
+    pub fn with_stdio_server(server_path: PathBuf, dict_path: Option<PathBuf>) -> Self {
+        #[cfg(unix)]
+        {
+            let converter = Self {
+                transport: Transport::Stdio(Mutex::new(None)),
+                server_path,
+                dict_path,
+                reranker: AtomicBool::new(false),
+                available: AtomicBool::new(false),
+            };
+            converter.initialize();
+            converter
+        }
+        #[cfg(not(unix))]
+        {
+            Self::with_server_and_dict(server_path, dict_path)
+        }
     }
 
     fn initialize(&self) {
@@ -74,18 +108,26 @@ impl RemoteConverter {
 
     fn restart_stale_core(&self) {
         let _ = self.request(&Request::Shutdown);
-        if let Some(endpoint) = self.current_endpoint() {
-            // The installer waits for the same pipe; wait here too so the
-            // replacement can take the lock and pipe name.
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while Instant::now() < deadline {
-                if Client::connect(&endpoint).is_err() {
-                    break;
+        match &self.transport {
+            Transport::Socket(endpoint_lock) => {
+                if let Some(endpoint) = self.current_endpoint() {
+                    // The installer waits for the same pipe; wait here too so the
+                    // replacement can take the lock and pipe name.
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while Instant::now() < deadline {
+                        if Client::connect(&endpoint).is_err() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                *endpoint_lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            #[cfg(unix)]
+            Transport::Stdio(client_lock) => {
+                *client_lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
         }
-        *self.endpoint.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub fn is_available(&self) -> bool {
@@ -142,7 +184,56 @@ impl RemoteConverter {
     }
 
     fn request(&self, request: &Request) -> Option<Response> {
-        let mut endpoint = self.endpoint.lock().unwrap_or_else(|e| e.into_inner());
+        match &self.transport {
+            Transport::Socket(endpoint_lock) => self.request_socket(endpoint_lock, request),
+            #[cfg(unix)]
+            Transport::Stdio(client_lock) => self.request_stdio(client_lock, request),
+        }
+    }
+
+    #[cfg(unix)]
+    fn request_stdio(
+        &self,
+        client_lock: &Mutex<Option<sweet_core_ipc::UnixStdioClient>>,
+        request: &Request,
+    ) -> Option<Response> {
+        let mut guard = client_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let shutdown = matches!(request, Request::Shutdown);
+        if let Some(client) = guard.as_mut() {
+            if let Ok(response) = client.call(request) {
+                if shutdown {
+                    *guard = None;
+                    self.available.store(false, Ordering::Relaxed);
+                } else {
+                    self.available.store(true, Ordering::Relaxed);
+                }
+                return Some(response);
+            }
+            *guard = None;
+        }
+        self.available.store(false, Ordering::Relaxed);
+        if shutdown {
+            return None;
+        }
+        let mut child = sweet_core_ipc::UnixStdioClient::spawn(
+            &self.server_path,
+            self.dict_path.as_deref(),
+            STDIO_STARTUP_TIMEOUT,
+        )
+        .ok()?;
+        let response = child.call(request).ok()?;
+        let _ = child.set_timeout(STDIO_CALL_TIMEOUT);
+        *guard = Some(child);
+        self.available.store(true, Ordering::Relaxed);
+        Some(response)
+    }
+
+    fn request_socket(
+        &self,
+        endpoint_lock: &Mutex<Option<Endpoint>>,
+        request: &Request,
+    ) -> Option<Response> {
+        let mut endpoint = endpoint_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(current) = endpoint.as_ref()
             && let Ok(mut client) = Self::connect(current)
             && let Ok(response) = Self::call(&mut client, request)
