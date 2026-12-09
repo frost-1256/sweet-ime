@@ -9,9 +9,11 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sweet_core_ipc::sandbox::{self, SandboxPaths};
@@ -241,7 +243,99 @@ fn pipe_deadline(_: &sweet_core_ipc::Connection, timeout: Duration) -> sweet_cor
     deadline_after(timeout)
 }
 
+/// Tracks cooperative cancellation flags for in-flight `ConvertBest` requests.
+///
+/// A `Cancel` may race ahead of its matching `ConvertBest` when queued on a
+/// channel or over a second connection, so unmatched IDs are kept in a small
+/// bounded ring buffer (`early`) and immediately cancel the matching request
+/// when it registers.
+#[derive(Default)]
+struct CancelRegistry {
+    active: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+    early: Mutex<VecDeque<u64>>,
+}
+
+impl CancelRegistry {
+    const MAX_EARLY: usize = 64;
+
+    fn register(&self, id: u64) -> Arc<AtomicBool> {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let mut early = self.early.lock().unwrap_or_else(|e| e.into_inner());
+        let pre_cancelled = if let Some(pos) = early.iter().position(|&item| item == id) {
+            early.remove(pos);
+            true
+        } else {
+            false
+        };
+        let flag = Arc::new(AtomicBool::new(pre_cancelled));
+        active.insert(id, Arc::clone(&flag));
+        flag
+    }
+
+    fn cancel(&self, id: u64) {
+        if id == 0 {
+            return;
+        }
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(flag) = active.get(&id) {
+            flag.store(true, Ordering::Relaxed);
+            return;
+        }
+        let mut early = self.early.lock().unwrap_or_else(|e| e.into_inner());
+        if !early.contains(&id) {
+            if early.len() >= Self::MAX_EARLY {
+                early.pop_front();
+            }
+            early.push_back(id);
+        }
+    }
+
+    fn cancel_all(&self) {
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        for flag in active.values() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn unregister(&self, id: u64) {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        active.remove(&id);
+    }
+}
+
+struct CancelGuard<'a> {
+    cancels: &'a CancelRegistry,
+    id: u64,
+}
+
+impl Drop for CancelGuard<'_> {
+    fn drop(&mut self) {
+        self.cancels.unregister(self.id);
+    }
+}
+
 fn serve_pipe(server: Server, converter: &Arc<Converter>) {
+    let cancels = Arc::new(CancelRegistry::default());
+    let (tx, rx) = mpsc::sync_channel::<(sweet_core_ipc::Connection, Request)>(16);
+    let worker_converter = Arc::clone(converter);
+    let worker_cancels = Arc::clone(&cancels);
+    let worker = std::thread::Builder::new()
+        .name("sweet-core-pipe-worker".into())
+        .spawn(move || {
+            for (mut connection, request) in rx {
+                let shutdown = matches!(request, Request::Shutdown);
+                let response = handle_guarded(&worker_converter, &worker_cancels, request);
+                let write_deadline = pipe_deadline(&connection, CALL_TIMEOUT);
+                let _ = connection.respond(&response);
+                drop(write_deadline);
+                if shutdown {
+                    log("shutdown by client");
+                    return;
+                }
+            }
+        })
+        .expect("spawn pipe worker");
+
     loop {
         let mut connection = match server.accept() {
             Ok(connection) => connection,
@@ -253,48 +347,95 @@ fn serve_pipe(server: Server, converter: &Arc<Converter>) {
             Err(_) => continue,
         };
         drop(read_deadline);
+        if let Request::Cancel { id } = request {
+            cancels.cancel(id);
+            let write_deadline = pipe_deadline(&connection, CALL_TIMEOUT);
+            let _ = connection.respond(&Response::Ok);
+            drop(write_deadline);
+            continue;
+        }
         let shutdown = matches!(request, Request::Shutdown);
-        let response = handle_guarded(converter, request);
-        let write_deadline = pipe_deadline(&connection, CALL_TIMEOUT);
-        let _ = connection.respond(&response);
-        drop(write_deadline);
         if shutdown {
-            log("shutdown by client");
+            cancels.cancel_all();
+            let _ = tx.send((connection, request));
             break;
         }
+        if let Err(mpsc::TrySendError::Full((mut connection, _))) =
+            tx.try_send((connection, request))
+        {
+            let write_deadline = pipe_deadline(&connection, CALL_TIMEOUT);
+            let _ = connection.respond(&Response::Error("the core queue is full".into()));
+            drop(write_deadline);
+        }
     }
+    drop(tx);
+    let _ = worker.join();
 }
 
 fn serve_stdio(converter: &Arc<Converter>) {
+    let cancels = Arc::new(CancelRegistry::default());
+    let (tx, rx) = mpsc::sync_channel::<Request>(8);
+    let worker_converter = Arc::clone(converter);
+    let worker_cancels = Arc::clone(&cancels);
+    let worker = std::thread::Builder::new()
+        .name("sweet-core-stdio-worker".into())
+        .spawn(move || {
+            let stdout = std::io::stdout();
+            let mut output = stdout.lock();
+            for request in rx {
+                let shutdown = matches!(request, Request::Shutdown);
+                let response = handle_guarded(&worker_converter, &worker_cancels, request);
+                let write_deadline = deadline_after(CALL_TIMEOUT);
+                let written = write_json(&mut output, &response);
+                drop(write_deadline);
+                if written.is_err() || shutdown {
+                    log("stdio shutdown");
+                    return;
+                }
+            }
+        })
+        .expect("spawn stdio worker");
+
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
-    let stdout = std::io::stdout();
-    let mut output = stdout.lock();
     loop {
-        // The broker owns the other end and may be idle between keystrokes;
+        // The parent owns the other end and may be idle between keystrokes;
         // a read deadline here would shut down an idle core.
         let request: Request = match read_json(&mut input) {
             Ok(request) => request,
             Err(_) => {
                 log("stdio closed");
-                return;
+                cancels.cancel_all();
+                break;
             }
         };
+        // `Cancel` over stdio is a one-way notification so stdout responses
+        // stay strictly 1:1 with requests while cancellation runs out-of-band.
+        if let Request::Cancel { id } = request {
+            cancels.cancel(id);
+            continue;
+        }
         let shutdown = matches!(request, Request::Shutdown);
-        let response = handle_guarded(converter, request);
-        let write_deadline = deadline_after(CALL_TIMEOUT);
-        let written = write_json(&mut output, &response);
-        drop(write_deadline);
-        if written.is_err() || shutdown {
-            log("stdio shutdown");
-            return;
+        if shutdown {
+            cancels.cancel_all();
+        }
+        if tx.send(request).is_err() || shutdown {
+            break;
         }
     }
+    drop(tx);
+    let _ = worker.join();
 }
 
-fn handle_guarded(converter: &Arc<Converter>, request: Request) -> Response {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(converter, request)))
-        .unwrap_or_else(|_| Response::Error("the core failed while handling the request".into()))
+fn handle_guarded(
+    converter: &Arc<Converter>,
+    cancels: &CancelRegistry,
+    request: Request,
+) -> Response {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        handle(converter, cancels, request)
+    }))
+    .unwrap_or_else(|_| Response::Error("the core failed while handling the request".into()))
 }
 
 fn load_converter(dict: Option<PathBuf>) -> Result<Converter, String> {
@@ -384,7 +525,7 @@ fn load_zenz() -> Option<sweet_zenz::ZenzReranker> {
     })
 }
 
-fn handle(converter: &Arc<Converter>, request: Request) -> Response {
+fn handle(converter: &Arc<Converter>, cancels: &CancelRegistry, request: Request) -> Response {
     match request {
         Request::Hello | Request::Status => Response::Status {
             reranker: converter.has_reranker(),
@@ -399,7 +540,27 @@ fn handle(converter: &Arc<Converter>, request: Request) -> Response {
             text,
             boundaries,
             left_context,
-        } => Response::Conversions(converter.convert_best(&text, &boundaries, &left_context)),
+            cancel_id,
+        } => {
+            if let Some(id) = cancel_id {
+                let flag = cancels.register(id);
+                let _guard = CancelGuard { cancels, id };
+                if flag.load(Ordering::Relaxed) {
+                    return Response::Conversions(Vec::new());
+                }
+                let still_needed = || !flag.load(Ordering::Relaxed);
+                let conversions = sweet_engine::cancel::with_flag(&flag, || {
+                    converter.convert_best_while(&text, &boundaries, &left_context, &still_needed)
+                });
+                Response::Conversions(conversions)
+            } else {
+                Response::Conversions(converter.convert_best(&text, &boundaries, &left_context))
+            }
+        }
+        Request::Cancel { id } => {
+            cancels.cancel(id);
+            Response::Ok
+        }
         Request::Bunsetsu { conversion } => Response::Segments(converter.bunsetsu(&conversion)),
         Request::SegmentCandidates { reading, n } => {
             Response::Strings(converter.segment_candidates(&reading, n))
@@ -456,5 +617,35 @@ fn handle(converter: &Arc<Converter>, request: Request) -> Response {
             Response::Ok
         }
         Request::Shutdown => Response::Ok,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_registry_handles_active_early_and_cancel_all() {
+        let reg = CancelRegistry::default();
+        let active = reg.register(101);
+        assert!(!active.load(Ordering::Relaxed));
+        reg.cancel(101);
+        assert!(active.load(Ordering::Relaxed));
+        reg.unregister(101);
+
+        // Early cancel arriving before registration pre-cancels the request.
+        reg.cancel(202);
+        let early = reg.register(202);
+        assert!(early.load(Ordering::Relaxed));
+        reg.unregister(202);
+
+        // Second registration of the same ID is fresh once consumed.
+        let fresh = reg.register(202);
+        assert!(!fresh.load(Ordering::Relaxed));
+
+        let other = reg.register(303);
+        reg.cancel_all();
+        assert!(fresh.load(Ordering::Relaxed));
+        assert!(other.load(Ordering::Relaxed));
     }
 }

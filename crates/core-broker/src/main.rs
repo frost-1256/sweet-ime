@@ -24,17 +24,18 @@ fn main() {
 #[cfg(windows)]
 mod win {
     use std::ffi::OsStr;
+    use std::fs::File;
     use std::io;
     use std::path::PathBuf;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex, mpsc};
 
     use sweet_core_ipc::sandbox::{
         SandboxPaths,
-        windows_app_container::{AppContainerChild, spawn_app_container},
+        windows_app_container::{AppContainerProcess, spawn_app_container},
     };
     use sweet_core_ipc::{
-        CALL_TIMEOUT, READ_TIMEOUT, Request, Response, Server, deadline_after, deadline_handle,
-        is_app_container_process, read_json, write_json,
+        CALL_TIMEOUT, Connection, READ_TIMEOUT, Request, Response, Server, deadline_after,
+        deadline_handle, is_app_container_process, read_json, write_json,
     };
 
     pub fn run() -> io::Result<()> {
@@ -43,7 +44,77 @@ mod win {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
             Err(error) => return Err(error),
         };
-        let core = Mutex::new(spawn_core()?);
+
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<io::Result<Arc<Mutex<File>>>>(1);
+        let (tx, rx) = mpsc::sync_channel::<(Connection, Request)>(16);
+        let cancel_sink: Arc<Mutex<Option<Arc<Mutex<File>>>>> = Arc::new(Mutex::new(None));
+        let worker_sink = Arc::clone(&cancel_sink);
+
+        // Spawn and own the AppContainer child on the worker thread while
+        // sharing only its `stdin` pipe so the accept loop can forward
+        // `Request::Cancel` out-of-band without waiting on an in-flight read.
+        let worker = std::thread::Builder::new()
+            .name("sweet-broker-worker".into())
+            .spawn(move || -> io::Result<()> {
+                let mut core = match spawn_core() {
+                    Ok(core) => {
+                        let stdin = Arc::clone(&core.stdin);
+                        *worker_sink.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(Arc::clone(&stdin));
+                        let _ = ready_tx.send(Ok(stdin));
+                        core
+                    }
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                        return Ok(());
+                    }
+                };
+                for (mut connection, request) in rx {
+                    let shutdown = matches!(request, Request::Shutdown);
+                    let core_deadline = deadline_after(CALL_TIMEOUT);
+                    let mut replace_core = false;
+                    let response = match core.request(&request) {
+                        Ok(response) => response,
+                        Err(error) if core_deadline.expired() => {
+                            replace_core = true;
+                            Response::Error(format!("WAI core timed out: {error}"))
+                        }
+                        Err(error) => Response::Error(format!("WAI core: {error}")),
+                    };
+                    drop(core_deadline);
+                    let write_deadline = deadline_handle(connection.raw_handle(), CALL_TIMEOUT);
+                    let _ = connection.respond(&response);
+                    drop(write_deadline);
+                    if replace_core {
+                        crate::log("WAI core timed out; restarting it");
+                        let replacement = spawn_core()?;
+                        *worker_sink.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(Arc::clone(&replacement.stdin));
+                        core = replacement;
+                    }
+                    if shutdown {
+                        *worker_sink.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        return Ok(());
+                    }
+                }
+                *worker_sink.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                Ok(())
+            })?;
+
+        match ready_rx.recv() {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                drop(tx);
+                let _ = worker.join();
+                return Err(error);
+            }
+            Err(_) => {
+                drop(tx);
+                let _ = worker.join();
+                return Err(io::Error::other("broker worker exited during startup"));
+            }
+        }
+
         loop {
             let mut connection = match server.accept() {
                 Ok(connection) => connection,
@@ -78,51 +149,66 @@ mod win {
                 continue;
             }
 
-            let shutdown = matches!(request, Request::Shutdown);
-            let core_deadline = deadline_after(CALL_TIMEOUT);
-            let mut replace_core = false;
-            let response = {
-                let mut core = core.lock().unwrap_or_else(|e| e.into_inner());
-                match core.request(&request) {
-                    Ok(response) => response,
-                    Err(error) if core_deadline.expired() => {
-                        replace_core = true;
-                        Response::Error(format!("WAI core timed out: {error}"))
-                    }
-                    Err(error) => Response::Error(format!("WAI core: {error}")),
+            if let Request::Cancel { id } = request {
+                if let Some(stdin) = cancel_sink
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                {
+                    let cancel_deadline = deadline_after(Duration::from_secs(1));
+                    let mut guard = stdin.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = write_json(&mut *guard, &Request::Cancel { id });
+                    drop(cancel_deadline);
                 }
-            };
-            drop(core_deadline);
-            let write_deadline = deadline_handle(connection.raw_handle(), CALL_TIMEOUT);
-            let _ = connection.respond(&response);
-            drop(write_deadline);
-            if replace_core {
-                crate::log("WAI core timed out; restarting it");
-                let mut core = core.lock().unwrap_or_else(|e| e.into_inner());
-                *core = spawn_core()?;
+                let write_deadline = deadline_handle(connection.raw_handle(), CALL_TIMEOUT);
+                let _ = connection.respond(&Response::Ok);
+                drop(write_deadline);
+                continue;
             }
+
+            let shutdown = matches!(request, Request::Shutdown);
             if shutdown {
-                return Ok(());
+                let _ = tx.send((connection, request));
+                break;
             }
+            if let Err(mpsc::TrySendError::Full((mut connection, _))) =
+                tx.try_send((connection, request))
+            {
+                let write_deadline = deadline_handle(connection.raw_handle(), CALL_TIMEOUT);
+                let _ = connection.respond(&Response::Error("WAI broker queue is full".into()));
+                drop(write_deadline);
+            }
+        }
+        drop(tx);
+        match worker.join() {
+            Ok(result) => result,
+            Err(_) => Err(io::Error::other("broker worker panicked")),
         }
     }
 
+    use std::time::Duration;
+
     /// Requests that an AppContainer must not send. The TSF also sends
-    /// `Learn`; UWP learning is disabled by this policy. `ApplyOptions` stays
-    /// allowed so UWP settings still reach the core; it can only change
-    /// conversion options, not stop the core or write learning data.
+    /// `Learn`; UWP learning is disabled by this policy. `ApplyOptions` and
+    /// `Cancel` stay allowed so UWP settings and live-conversion cancellation
+    /// still work (cancellation IDs are random 64-bit nonces).
     pub(crate) fn sensitive_for_app_container(request: &Request) -> bool {
         matches!(request, Request::Shutdown | Request::Learn { .. })
     }
 
     struct Core {
-        child: AppContainerChild,
+        stdin: Arc<Mutex<File>>,
+        stdout: File,
+        _process: AppContainerProcess,
     }
 
     impl Core {
         fn request(&mut self, request: &Request) -> io::Result<Response> {
-            write_json(&mut self.child.stdin, request)?;
-            read_json(&mut self.child.stdout)
+            {
+                let mut stdin = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
+                write_json(&mut *stdin, request)?;
+            }
+            read_json(&mut self.stdout)
         }
     }
 
@@ -167,8 +253,13 @@ mod win {
             OsStr::new("--config-dir"),
             config.as_os_str(),
         ];
-        let child = spawn_app_container(&core, &args, &sandbox_paths)?;
-        Ok(Core { child })
+        let (stdin, stdout, process) =
+            spawn_app_container(&core, &args, &sandbox_paths)?.into_parts();
+        Ok(Core {
+            stdin: Arc::new(Mutex::new(stdin)),
+            stdout,
+            _process: process,
+        })
     }
 
     fn core_path() -> io::Result<PathBuf> {
@@ -270,6 +361,7 @@ mod tests {
             boundaries: Vec::new(),
             n: 1,
         }));
+        assert!(!sensitive_for_app_container(&Request::Cancel { id: 42 }));
     }
 
     #[test]
@@ -326,6 +418,25 @@ mod tests {
         match conv {
             Response::Conversions(items) => assert!(!items.is_empty()),
             other => panic!("expected conversions, got {other:?}"),
+        }
+
+        // One-way Cancel before ConvertBest must cancel the conversion and
+        // preserve 1:1 request/response framing on stdout.
+        write_json(&mut child.stdin, &Request::Cancel { id: 99 }).unwrap();
+        write_json(
+            &mut child.stdin,
+            &Request::ConvertBest {
+                text: "かな".into(),
+                boundaries: Vec::new(),
+                left_context: String::new(),
+                cancel_id: Some(99),
+            },
+        )
+        .unwrap();
+        let cancelled: Response = read_json(&mut child.stdout).unwrap();
+        match cancelled {
+            Response::Conversions(items) => assert!(items.is_empty()),
+            other => panic!("expected empty cancelled conversions, got {other:?}"),
         }
 
         write_json(&mut child.stdin, &Request::Shutdown).unwrap();

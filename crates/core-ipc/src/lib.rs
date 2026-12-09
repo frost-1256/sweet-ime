@@ -240,6 +240,17 @@ pub enum Request {
         text: String,
         boundaries: Vec<usize>,
         left_context: String,
+        /// Optional random non-zero ID that lets the client cancel an
+        /// in-flight live conversion via [`Request::Cancel`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cancel_id: Option<u64>,
+    },
+    /// Requests cooperative cancellation of an in-flight `ConvertBest` with
+    /// matching `cancel_id`. On `--serve` pipes/sockets this returns
+    /// [`Response::Ok`]; on `--stdio` streams it is a one-way notification
+    /// with no response frame so stdout remains strictly 1:1 with requests.
+    Cancel {
+        id: u64,
     },
     Bunsetsu {
         conversion: Conversion,
@@ -391,8 +402,9 @@ impl Server {
         Self::bind_in_mode_with_token(dir, false, None)
     }
 
-    #[cfg(test)]
-    fn bind_in_with_token(dir: &Path, token: &str) -> io::Result<Self> {
+    /// Binds an isolated listener using an explicit token (for tests that must
+    /// not collide with an installed per-user core).
+    pub fn bind_in_with_token(dir: &Path, token: &str) -> io::Result<Self> {
         Self::bind_in_mode_with_token(dir, false, Some(token.to_string()))
     }
 
@@ -596,6 +608,22 @@ fn open_stream(endpoint: &Endpoint) -> io::Result<Stream> {
         .to_ns_name::<GenericNamespaced>()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     Stream::connect(name)
+}
+
+/// Generates a random non-zero 64-bit cancellation token so an AppContainer
+/// client cannot guess another process's in-flight conversion ID.
+pub fn random_cancel_id() -> u64 {
+    let mut bytes = [0u8; 8];
+    for _ in 0..8 {
+        if getrandom::fill(&mut bytes).is_ok() {
+            let id = u64::from_ne_bytes(bytes);
+            if id != 0 {
+                return id;
+            }
+        }
+    }
+    static FALLBACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    FALLBACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 fn random_token() -> io::Result<String> {
@@ -870,9 +898,27 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// read/write instead of a per-request connect handshake.
 #[cfg(unix)]
 pub struct UnixStdioClient {
-    stream: std::os::unix::net::UnixStream,
+    reader: std::os::unix::net::UnixStream,
+    writer: std::sync::Arc<std::sync::Mutex<std::os::unix::net::UnixStream>>,
     child: std::process::Child,
     failed: bool,
+}
+
+/// Cloneable sender that can write a one-way [`Request::Cancel`] to a running
+/// `sweet-core-server --stdio` child while another thread waits on a response.
+#[cfg(unix)]
+#[derive(Clone)]
+pub struct UnixStdioCanceller {
+    writer: std::sync::Arc<std::sync::Mutex<std::os::unix::net::UnixStream>>,
+}
+
+#[cfg(unix)]
+impl UnixStdioCanceller {
+    pub fn cancel(&self, id: u64) -> io::Result<()> {
+        let mut stream = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let mut transport = NoSigpipeUnixStream(&mut stream);
+        write_json(&mut transport, &Request::Cancel { id })
+    }
 }
 
 #[cfg(unix)]
@@ -913,6 +959,7 @@ impl UnixStdioClient {
             };
         }
 
+        let parent_writer = parent.try_clone()?;
         let child_in = child_end.try_clone()?;
         let mut command = Command::new(server_path);
         command.arg("--stdio");
@@ -925,22 +972,42 @@ impl UnixStdioClient {
 
         let child = command.spawn()?;
         Ok(Self {
-            stream: parent,
+            reader: parent,
+            writer: std::sync::Arc::new(std::sync::Mutex::new(parent_writer)),
             child,
             failed: false,
         })
     }
 
+    /// Returns a handle that can send one-way `Request::Cancel` frames without
+    /// blocking on an in-flight response read.
+    pub fn canceller(&self) -> UnixStdioCanceller {
+        UnixStdioCanceller {
+            writer: std::sync::Arc::clone(&self.writer),
+        }
+    }
+
     /// Updates both read and write timeouts on the private socketpair.
     pub fn set_timeout(&self, timeout: Duration) -> io::Result<()> {
-        self.stream.set_read_timeout(Some(timeout))?;
-        self.stream.set_write_timeout(Some(timeout))
+        self.reader.set_read_timeout(Some(timeout))?;
+        self.reader.set_write_timeout(Some(timeout))?;
+        let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        writer.set_read_timeout(Some(timeout))?;
+        writer.set_write_timeout(Some(timeout))
     }
 
     /// Sends one framed request and waits for the matching framed response.
     pub fn call(&mut self, request: &Request) -> io::Result<Response> {
-        let mut transport = NoSigpipeUnixStream(&mut self.stream);
-        let result = write_json(&mut transport, request).and_then(|()| read_json(&mut transport));
+        {
+            let mut stream = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            let mut transport = NoSigpipeUnixStream(&mut stream);
+            if let Err(err) = write_json(&mut transport, request) {
+                self.failed = true;
+                return Err(err);
+            }
+        }
+        let mut transport = NoSigpipeUnixStream(&mut self.reader);
+        let result = read_json(&mut transport);
         if result.is_err() {
             self.failed = true;
         }
@@ -951,7 +1018,7 @@ impl UnixStdioClient {
 #[cfg(unix)]
 impl Drop for UnixStdioClient {
     fn drop(&mut self) {
-        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        let _ = self.reader.shutdown(std::net::Shutdown::Both);
         if !self.failed {
             let deadline = Instant::now() + Duration::from_millis(200);
             loop {

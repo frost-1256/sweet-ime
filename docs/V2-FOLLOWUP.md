@@ -18,7 +18,7 @@ pre-release. See the release milestone section below.
 | P0 | IPC hard timeout and broker liveness | core-ipc / broker | Done (VM validated) |
 | P0 | AppContainer trust boundary | core-client / broker | Done (UWP re-test pending) |
 | P0 | Multi-user uninstall and file replacement | installer | Done (multi-user test pending) |
-| P1 | Cancellation for live conversion | core-ipc / core | Open |
+| P1 | Cancellation for live conversion | core-ipc / core | Done (cooperative `Cancel { id }` over `--serve`, WAI broker, and Unix `--stdio`) |
 | P1 | Persistent connection / multiplexing | core-ipc / client | Done on Linux/macOS (`--stdio` socketpair); Windows measure first |
 | P2 | Remote core on fcitx5 / IBus and macOS (#306) | platform frontends | Implemented (private `--stdio` socketpair, Linux Landlock+seccomp TSYNC, macOS Seatbelt) |
 | P2 | MSIX appSilo for the settings app | packaging | Optional |
@@ -179,19 +179,32 @@ mapped, until that user signs out.
 ### 5. Cancellation for live conversion
 
 **Symptom.** `ConverterApi::convert_best_while` can stop early in-process, but
-`RemoteConverter` ignores the `still_needed` callback. A stale live conversion
-runs to completion on the core, and the broker serializes it behind newer work.
+`RemoteConverter` previously ignored the `still_needed` callback and the
+thread-local cancellation flag. A stale live conversion ran to completion on
+the core.
 
-**Fix direction.**
+**Implemented.**
 
-- Add request IDs and a `Cancel` request, and have the core check an atomic flag
-  between conversion steps.
-- Or coalesce requests in the TSF and keep only the newest generation.
-- Or run conversion on a worker and discard stale results, accepting the wasted
-  core work.
-
-**Acceptance.** A stale live conversion does not delay the latest result beyond
-the agreed latency budget, and core CPU use stays bounded while typing fast.
+- Added optional `cancel_id: Option<u64>` (random 64-bit nonce from
+  `getrandom`) to `Request::ConvertBest` and a new `Request::Cancel { id }`.
+- `sweet-core-server` separates reading/accepting from the conversion worker
+  thread in both `--serve` and `--stdio` modes, holding a `CancelRegistry`
+  (including a bounded early-cancel buffer) that drives
+  `sweet_engine::cancel::with_flag` inside `convert_best_while`.
+- On `--stdio` (Windows WAI AppContainer and Linux/macOS private `socketpair`),
+  `Request::Cancel { id }` is a one-way notification so `stdout` responses stay
+  strictly 1:1 with non-cancel requests while cancellation runs out-of-band.
+- `sweet-core-broker` accepts `Request::Cancel { id }` on its accept thread and
+  forwards it directly to the AppContainer's `stdin` without waiting behind an
+  in-flight `stdout` read. Random 64-bit IDs keep `Cancel` safe to permit for
+  AppContainer (UWP) clients.
+- `RemoteConverter::convert_best_while` arms a reusable `CancelWatcher` on the
+  thread-local `sweet_engine::cancel::current()` flag (woken via `Condvar` in
+  `sweet_engine::cancel::signal`) and sends `Request::Cancel { id }` as soon as
+  a newer keystroke supersedes the live job.
+- `crates/fcitx5` (fcitx5 / IBus) and `crates/macos` now pass per-context IDs
+  to `LiveConversionWorker::submit_for_window` so Linux and macOS also cancel
+  obsolete live conversions.
 
 ### 6. Persistent connection / multiplexing
 

@@ -14,6 +14,7 @@
 
 use std::ffi::{CString, c_void};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -276,7 +277,10 @@ struct Snapshot {
     kind: u32,
 }
 
+static NEXT_WINDOW_ID: AtomicIsize = AtomicIsize::new(1);
+
 pub struct SweetContext {
+    window_id: isize,
     session: Session,
     keymap: Keymap,
     modifier_tap: ModifierTap,
@@ -309,6 +313,7 @@ impl SweetContext {
     /// Built-in settings, no files read.
     fn bare() -> Self {
         Self {
+            window_id: NEXT_WINDOW_ID.fetch_add(1, Ordering::Relaxed),
             session: Session::new(),
             keymap: Keymap::default(),
             modifier_tap: ModifierTap::default(),
@@ -492,14 +497,21 @@ impl SweetContext {
         // earlier composition with the same reading is not applied after the
         // cursor moved.
         let requested_context = left_context.clone();
-        LIVE.submit_with_debounce(conv, reading, left_context, debounce, move |reading, surface| {
-            let Some(shared) = shared.upgrade() else {
-                return;
-            };
-            *shared.result.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some((reading, requested_context, surface));
-            shared.notify_ready();
-        });
+        LIVE.submit_for_window(
+            self.window_id,
+            conv,
+            reading,
+            left_context,
+            debounce,
+            move |reading, surface| {
+                let Some(shared) = shared.upgrade() else {
+                    return;
+                };
+                *shared.result.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((reading, requested_context, surface));
+                shared.notify_ready();
+            },
+        );
     }
 
     fn apply_live(&mut self, allow_cloud: bool) -> bool {

@@ -231,34 +231,54 @@ pub mod windows_app_container {
             | PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_REMOTE_ALWAYS_ON
             | PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_LOW_LABEL_ALWAYS_ON;
 
-    /// A child process launched inside the `SweetIME.Core` AppContainer with
-    /// redirected stdin/stdout pipes and a kill-on-close Job object.
-    pub struct AppContainerChild {
-        pub stdin: File,
-        pub stdout: File,
+    /// Owns the Windows process and kill-on-close Job handles for a spawned
+    /// AppContainer child after its stdio pipes have been split out.
+    pub struct AppContainerProcess {
         pid: u32,
         process: HANDLE,
         _job: HANDLE,
     }
 
-    impl AppContainerChild {
+    impl AppContainerProcess {
         /// OS process ID of the launched AppContainer child.
         pub fn pid(&self) -> u32 {
             self.pid
         }
-
-        #[cfg(test)]
-        pub(crate) fn process_handle(&self) -> HANDLE {
-            self.process
-        }
     }
 
-    impl Drop for AppContainerChild {
+    impl Drop for AppContainerProcess {
         fn drop(&mut self) {
             unsafe {
                 let _ = CloseHandle(self.process);
                 let _ = CloseHandle(self._job);
             }
+        }
+    }
+
+    /// A child process launched inside the `SweetIME.Core` AppContainer with
+    /// redirected stdin/stdout pipes and a kill-on-close Job object.
+    pub struct AppContainerChild {
+        pub stdin: File,
+        pub stdout: File,
+        process: AppContainerProcess,
+    }
+
+    impl AppContainerChild {
+        /// OS process ID of the launched AppContainer child.
+        pub fn pid(&self) -> u32 {
+            self.process.pid()
+        }
+
+        /// Splits the child into its `stdin`, `stdout`, and process/job guard
+        /// so `stdin` can be shared (for out-of-band `Request::Cancel`) while
+        /// `stdout` is read on a dedicated worker thread.
+        pub fn into_parts(self) -> (File, File, AppContainerProcess) {
+            (self.stdin, self.stdout, self.process)
+        }
+
+        #[cfg(test)]
+        pub(crate) fn process_handle(&self) -> HANDLE {
+            self.process.process
         }
     }
 
@@ -296,9 +316,11 @@ pub mod windows_app_container {
             Ok(AppContainerChild {
                 stdin,
                 stdout,
-                pid,
-                process,
-                _job: job,
+                process: AppContainerProcess {
+                    pid,
+                    process,
+                    _job: job,
+                },
             })
         })();
         unsafe { FreeSid(sid) };

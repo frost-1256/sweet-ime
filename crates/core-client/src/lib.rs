@@ -6,8 +6,8 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use sweet_core_ipc::{Client, CoreOptions, Endpoint, Request, Response};
@@ -24,11 +24,161 @@ const STDIO_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(unix)]
 const STDIO_CALL_TIMEOUT: Duration = Duration::from_secs(6);
 
+enum CancelTarget {
+    Socket(Endpoint),
+    #[cfg(unix)]
+    Stdio(sweet_core_ipc::UnixStdioCanceller),
+}
+
+impl CancelTarget {
+    fn send_cancel(&self, id: u64) {
+        match self {
+            Self::Socket(endpoint) => {
+                if let Ok(mut client) = RemoteConverter::connect(endpoint) {
+                    let _ = RemoteConverter::call_with_timeout(
+                        &mut client,
+                        &Request::Cancel { id },
+                        Duration::from_secs(1),
+                    );
+                }
+            }
+            #[cfg(unix)]
+            Self::Stdio(canceller) => {
+                let _ = canceller.cancel(id);
+            }
+        }
+    }
+}
+
+struct CancelTask {
+    id: u64,
+    cancel: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+    target: CancelTarget,
+}
+
+fn run_cancel_task(task: CancelTask) {
+    if sweet_engine::cancel::wait_until(&task.cancel, &task.done) {
+        task.target.send_cancel(task.id);
+    }
+}
+
+#[derive(Default)]
+struct WatcherState {
+    task: Option<CancelTask>,
+    busy: bool,
+    stop: bool,
+}
+
+struct CancelWatcher {
+    state: Arc<(Mutex<WatcherState>, Condvar)>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl CancelWatcher {
+    fn new() -> Self {
+        Self {
+            state: Arc::new((Mutex::new(WatcherState::default()), Condvar::new())),
+            worker: Mutex::new(None),
+        }
+    }
+
+    fn ensure_started(&self) {
+        let mut worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        if worker.is_some() {
+            return;
+        }
+        let shared = Arc::clone(&self.state);
+        *worker = std::thread::Builder::new()
+            .name("sweet-core-cancel".into())
+            .spawn(move || {
+                let (lock, cv) = &*shared;
+                loop {
+                    let task = {
+                        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(task) = state.task.take() {
+                                state.busy = true;
+                                break task;
+                            }
+                            if state.stop {
+                                return;
+                            }
+                            state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    run_cancel_task(task);
+                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    state.busy = false;
+                }
+            })
+            .ok();
+    }
+
+    fn arm(&self, id: u64, cancel: Arc<AtomicBool>, target: CancelTarget) -> CancelGuard {
+        let done = Arc::new(AtomicBool::new(false));
+        let task = CancelTask {
+            id,
+            cancel,
+            done: Arc::clone(&done),
+            target,
+        };
+        self.ensure_started();
+        let (lock, cv) = &*self.state;
+        let fallback = {
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.stop && !state.busy && state.task.is_none() {
+                state.task = Some(task);
+                cv.notify_one();
+                None
+            } else {
+                Some(task)
+            }
+        };
+        if let Some(task) = fallback {
+            let _ = std::thread::Builder::new()
+                .name("sweet-core-cancel-once".into())
+                .spawn(move || run_cancel_task(task));
+        }
+        CancelGuard { done }
+    }
+}
+
+impl Drop for CancelWatcher {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.state;
+        {
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.stop = true;
+            if let Some(task) = state.task.take() {
+                task.done.store(true, Ordering::Release);
+            }
+            cv.notify_all();
+        }
+        sweet_engine::cancel::wake();
+        if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct CancelGuard {
+    done: Arc<AtomicBool>,
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        sweet_engine::cancel::wake();
+    }
+}
+
 /// The remote core used by the TSF when `SWEET_IME_CORE=remote` (medium-IL
 /// core) or `wai` (medium-IL broker + AppContainer core), and by Linux/macOS
 /// frontends over a private `--stdio` `socketpair`.
 pub struct RemoteConverter {
     transport: Transport,
+    cancel_watcher: CancelWatcher,
     server_path: PathBuf,
     dict_path: Option<PathBuf>,
     reranker: AtomicBool,
@@ -55,6 +205,7 @@ impl RemoteConverter {
     pub fn with_server_and_dict(server_path: PathBuf, dict_path: Option<PathBuf>) -> Self {
         let converter = Self {
             transport: Transport::Socket(Mutex::new(None)),
+            cancel_watcher: CancelWatcher::new(),
             server_path,
             dict_path,
             reranker: AtomicBool::new(false),
@@ -73,6 +224,7 @@ impl RemoteConverter {
         {
             let converter = Self {
                 transport: Transport::Stdio(Mutex::new(None)),
+                cancel_watcher: CancelWatcher::new(),
                 server_path,
                 dict_path,
                 reranker: AtomicBool::new(false),
@@ -150,9 +302,18 @@ impl RemoteConverter {
     /// `CALL_TIMEOUT`; this is slightly longer so the broker's error arrives
     /// before the client cancels the pipe.
     fn call(client: &mut Client, request: &Request) -> io::Result<Response> {
+        Self::call_with_timeout(client, request, Duration::from_secs(6))
+    }
+
+    fn call_with_timeout(
+        client: &mut Client,
+        request: &Request,
+        timeout: Duration,
+    ) -> io::Result<Response> {
         #[cfg(windows)]
-        let _deadline =
-            sweet_core_ipc::deadline_handle(client.raw_handle(), Duration::from_secs(6));
+        let _deadline = sweet_core_ipc::deadline_handle(client.raw_handle(), timeout);
+        #[cfg(not(windows))]
+        let _ = timeout;
         client.call(request)
     }
 
@@ -184,10 +345,18 @@ impl RemoteConverter {
     }
 
     fn request(&self, request: &Request) -> Option<Response> {
+        self.request_cancellable(request, None)
+    }
+
+    fn request_cancellable(
+        &self,
+        request: &Request,
+        cancel: Option<(u64, Arc<AtomicBool>)>,
+    ) -> Option<Response> {
         match &self.transport {
-            Transport::Socket(endpoint_lock) => self.request_socket(endpoint_lock, request),
+            Transport::Socket(endpoint_lock) => self.request_socket(endpoint_lock, request, cancel),
             #[cfg(unix)]
-            Transport::Stdio(client_lock) => self.request_stdio(client_lock, request),
+            Transport::Stdio(client_lock) => self.request_stdio(client_lock, request, cancel),
         }
     }
 
@@ -196,10 +365,18 @@ impl RemoteConverter {
         &self,
         client_lock: &Mutex<Option<sweet_core_ipc::UnixStdioClient>>,
         request: &Request,
+        cancel: Option<(u64, Arc<AtomicBool>)>,
     ) -> Option<Response> {
         let mut guard = client_lock.lock().unwrap_or_else(|e| e.into_inner());
         let shutdown = matches!(request, Request::Shutdown);
         if let Some(client) = guard.as_mut() {
+            let _cancel_guard = cancel.as_ref().map(|(id, flag)| {
+                self.cancel_watcher.arm(
+                    *id,
+                    Arc::clone(flag),
+                    CancelTarget::Stdio(client.canceller()),
+                )
+            });
             if let Ok(response) = client.call(request) {
                 if shutdown {
                     *guard = None;
@@ -212,7 +389,11 @@ impl RemoteConverter {
             *guard = None;
         }
         self.available.store(false, Ordering::Relaxed);
-        if shutdown {
+        if shutdown
+            || cancel
+                .as_ref()
+                .is_some_and(|(_, flag)| flag.load(Ordering::Acquire))
+        {
             return None;
         }
         let mut child = sweet_core_ipc::UnixStdioClient::spawn(
@@ -221,6 +402,13 @@ impl RemoteConverter {
             STDIO_STARTUP_TIMEOUT,
         )
         .ok()?;
+        let _cancel_guard = cancel.as_ref().map(|(id, flag)| {
+            self.cancel_watcher.arm(
+                *id,
+                Arc::clone(flag),
+                CancelTarget::Stdio(child.canceller()),
+            )
+        });
         let response = child.call(request).ok()?;
         let _ = child.set_timeout(STDIO_CALL_TIMEOUT);
         *guard = Some(child);
@@ -228,28 +416,60 @@ impl RemoteConverter {
         Some(response)
     }
 
+    fn call_endpoint(
+        &self,
+        endpoint: &Endpoint,
+        request: &Request,
+        cancel: Option<&(u64, Arc<AtomicBool>)>,
+    ) -> io::Result<Response> {
+        let mut client = Self::connect(endpoint)?;
+        let _cancel_guard = cancel.map(|(id, flag)| {
+            self.cancel_watcher.arm(
+                *id,
+                Arc::clone(flag),
+                CancelTarget::Socket(endpoint.clone()),
+            )
+        });
+        Self::call(&mut client, request)
+    }
+
     fn request_socket(
         &self,
         endpoint_lock: &Mutex<Option<Endpoint>>,
         request: &Request,
+        cancel: Option<(u64, Arc<AtomicBool>)>,
     ) -> Option<Response> {
-        let mut endpoint = endpoint_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(current) = endpoint.as_ref()
-            && let Ok(mut client) = Self::connect(current)
-            && let Ok(response) = Self::call(&mut client, request)
+        let cached = endpoint_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(current) = cached.as_ref()
+            && let Ok(response) = self.call_endpoint(current, request, cancel.as_ref())
         {
             self.available.store(true, Ordering::Relaxed);
             return Some(response);
         }
-        *endpoint = self.current_endpoint();
-        if let Some(current) = endpoint.as_ref()
-            && let Ok(mut client) = Self::connect(current)
-            && let Ok(response) = Self::call(&mut client, request)
+        if cancel
+            .as_ref()
+            .is_some_and(|(_, flag)| flag.load(Ordering::Acquire))
+        {
+            return None;
+        }
+        let refreshed = self.current_endpoint();
+        *endpoint_lock.lock().unwrap_or_else(|e| e.into_inner()) = refreshed.clone();
+        if let Some(current) = refreshed.as_ref()
+            && let Ok(response) = self.call_endpoint(current, request, cancel.as_ref())
         {
             self.available.store(true, Ordering::Relaxed);
             return Some(response);
         }
         self.available.store(false, Ordering::Relaxed);
+        if cancel
+            .as_ref()
+            .is_some_and(|(_, flag)| flag.load(Ordering::Acquire))
+        {
+            return None;
+        }
         // Starting the core from an elevated host would give the dictionary
         // parser administrator rights. The login task starts it at medium IL;
         // an elevated app waits for that core instead of spawning its own.
@@ -261,11 +481,16 @@ impl RemoteConverter {
         }
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if let Ok(found) = sweet_core_ipc::read_endpoint()
-                && let Ok(mut client) = Self::connect(&found)
-                && let Ok(response) = Self::call(&mut client, request)
+            if cancel
+                .as_ref()
+                .is_some_and(|(_, flag)| flag.load(Ordering::Acquire))
             {
-                *endpoint = Some(found);
+                return None;
+            }
+            if let Ok(found) = sweet_core_ipc::read_endpoint()
+                && let Ok(response) = self.call_endpoint(&found, request, cancel.as_ref())
+            {
+                *endpoint_lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(found);
                 self.available.store(true, Ordering::Relaxed);
                 return Some(response);
             }
@@ -303,6 +528,7 @@ impl ConverterApi for RemoteConverter {
             text: text.to_string(),
             boundaries: boundaries.to_vec(),
             left_context: left_context.to_string(),
+            cancel_id: None,
         }) {
             Some(Response::Conversions(items)) => items,
             _ => Vec::new(),
@@ -314,11 +540,42 @@ impl ConverterApi for RemoteConverter {
         text: &str,
         boundaries: &[usize],
         left_context: &str,
-        _still_needed: &dyn Fn() -> bool,
+        still_needed: &dyn Fn() -> bool,
     ) -> Vec<Conversion> {
-        // The wire protocol has no cancellation token yet; the call still
-        // returns the same result, just without an early exit.
-        self.convert_best(text, boundaries, left_context)
+        if !still_needed() {
+            return Vec::new();
+        }
+        let cancel = sweet_engine::cancel::current();
+        if cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Vec::new();
+        }
+        let cancel_id = cancel.as_ref().map(|_| sweet_core_ipc::random_cancel_id());
+        let request = Request::ConvertBest {
+            text: text.to_string(),
+            boundaries: boundaries.to_vec(),
+            left_context: left_context.to_string(),
+            cancel_id,
+        };
+        let response = match (cancel_id, cancel.as_ref()) {
+            (Some(id), Some(flag)) => {
+                self.request_cancellable(&request, Some((id, Arc::clone(flag))))
+            }
+            _ => self.request(&request),
+        };
+        if !still_needed()
+            || cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Vec::new();
+        }
+        match response {
+            Some(Response::Conversions(items)) => items,
+            _ => Vec::new(),
+        }
     }
 
     fn bunsetsu(&self, c: &Conversion) -> Vec<Segment> {
@@ -553,3 +810,96 @@ pub use sweet_core_ipc::sandbox::is_current_process_app_container as is_app_cont
 /// elevated host must not start the core itself; it waits for the medium-IL
 /// core started at sign-in.
 pub use sweet_core_ipc::sandbox::is_current_process_elevated as is_elevated;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn convert_best_while_sends_cancel_over_ipc() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sweet-core-client-cancel-{}-{nanos}",
+            std::process::id()
+        ));
+        let server = sweet_core_ipc::Server::bind_in_with_token(&dir, "test-cancel").unwrap();
+        let endpoint = server.endpoint().clone();
+        let (started_tx, started_rx) = mpsc::channel::<u64>();
+        let (cancelled_tx, cancelled_rx) = mpsc::channel::<u64>();
+
+        let server_thread = std::thread::spawn(move || {
+            // 1. Accept ConvertBest and pause until Cancel arrives.
+            let mut conv_conn = server.accept().unwrap();
+            let req = conv_conn.receive().unwrap();
+            let expected_id = match req {
+                Request::ConvertBest {
+                    cancel_id: Some(id),
+                    ..
+                } => id,
+                other => panic!("expected cancellable ConvertBest, got {other:?}"),
+            };
+            started_tx.send(expected_id).unwrap();
+
+            // 2. Accept the out-of-band Cancel request on a second connection.
+            let mut cancel_conn = server.accept().unwrap();
+            match cancel_conn.receive().unwrap() {
+                Request::Cancel { id } => {
+                    assert_eq!(id, expected_id);
+                    cancel_conn.respond(&Response::Ok).unwrap();
+                    cancelled_tx.send(id).unwrap();
+                }
+                other => panic!("expected Cancel, got {other:?}"),
+            }
+
+            // 3. Respond to the cancelled ConvertBest with empty conversions.
+            conv_conn
+                .respond(&Response::Conversions(Vec::new()))
+                .unwrap();
+        });
+
+        let converter = RemoteConverter {
+            transport: Transport::Socket(Mutex::new(Some(endpoint))),
+            cancel_watcher: CancelWatcher::new(),
+            server_path: std::env::current_exe().unwrap(),
+            dict_path: None,
+            reranker: AtomicBool::new(true),
+            available: AtomicBool::new(true),
+        };
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let trigger_flag = Arc::clone(&flag);
+        let trigger = std::thread::spawn(move || {
+            let id = started_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("ConvertBest did not reach server");
+            assert_ne!(id, 0);
+            sweet_engine::cancel::signal(&trigger_flag);
+            id
+        });
+
+        let start = Instant::now();
+        let result = sweet_engine::cancel::with_flag(&flag, || {
+            converter.convert_best_while("かな", &[], "", &|| !flag.load(Ordering::Acquire))
+        });
+        assert!(result.is_empty());
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "cancellation took too long: {:?}",
+            start.elapsed()
+        );
+
+        let sent_id = trigger.join().unwrap();
+        let recv_id = cancelled_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("server did not receive Cancel");
+        assert_eq!(sent_id, recv_id);
+
+        server_thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

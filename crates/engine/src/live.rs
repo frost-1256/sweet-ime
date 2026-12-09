@@ -144,7 +144,7 @@ impl LiveConversionWorker {
                 && job.window == *window
                 && (job.reading != *reading || job.left_context != *left_context)
             {
-                cancel.store(true, Ordering::Relaxed);
+                crate::cancel::signal(cancel);
             }
             state.generation = state.generation.wrapping_add(1);
             state.job.replace(job)

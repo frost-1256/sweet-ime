@@ -2,6 +2,7 @@
 //! main thread. Only the shared engine's live conversion runs in the worker.
 
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -106,7 +107,10 @@ fn fire_notify(notify: &Mutex<Option<Notify>>) {
     }
 }
 
+static NEXT_WINDOW_ID: AtomicIsize = AtomicIsize::new(1);
+
 pub struct Context {
+    window_id: isize,
     converter: &'static (dyn ConverterApi + Send + Sync),
     session: Session,
     keymap: Keymap,
@@ -223,7 +227,8 @@ impl Context {
             let notify = Arc::clone(&self.notify);
             let debounce =
                 std::time::Duration::from_millis(self.session.options.live_debounce_ms.into());
-            LIVE.submit_with_debounce(
+            LIVE.submit_for_window(
+                self.window_id,
                 self.converter,
                 reading,
                 left_context,
@@ -409,6 +414,7 @@ pub extern "C" fn sweet_macos_new() -> *mut Context {
             return std::ptr::null_mut();
         };
         let mut context = Context {
+            window_id: NEXT_WINDOW_ID.fetch_add(1, Ordering::Relaxed),
             converter,
             session: Session::new(),
             keymap: Keymap::default(),
@@ -598,6 +604,7 @@ mod tests {
             Dictionary::open(dictionary).unwrap(),
         )));
         let mut context = Context {
+            window_id: NEXT_WINDOW_ID.fetch_add(1, Ordering::Relaxed),
             converter,
             session: Session::new(),
             keymap: Keymap::default(),
