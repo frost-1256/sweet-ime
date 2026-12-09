@@ -79,3 +79,36 @@ jobs:
           cargo run --release --locked -p sweet-sign -- p384-sign "$key" manifest.p384-input manifest.p384-sig
           cargo run --release --locked -p sweet-sign -- p384-verify pub.p384 manifest.p384-input manifest.p384-sig
           echo "P-384 signing key and public key match"
+
+      - name: Sign and verify a test payload with the Linux repo GPG key
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.SWEET_IME_GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.SWEET_IME_GPG_PASSPHRASE }}
+          GPG_FINGERPRINT: ${{ vars.SWEET_IME_GPG_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          test -n "$GPG_PRIVATE_KEY" || { echo "::error::SWEET_IME_GPG_PRIVATE_KEY is not set"; exit 1; }
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          export GNUPGHOME="$work/gnupg"
+          mkdir -p "$GNUPGHOME"
+          chmod 700 "$GNUPGHOME"
+          umask 077
+          key="$work/key.asc"
+          printf '%s\n' "$GPG_PRIVATE_KEY" > "$key"
+          gpg_opts=(--batch --yes --pinentry-mode loopback)
+          if [ -n "$GPG_PASSPHRASE" ]; then
+            printf '%s' "$GPG_PASSPHRASE" > "$work/pass"
+            gpg_opts+=(--passphrase-file "$work/pass")
+          fi
+          gpg "${gpg_opts[@]}" --import "$key"
+          fpr=$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "sec" { w = 1; next } w && $1 == "fpr" { print $10; exit }')
+          test -n "$fpr" || { echo "::error::no secret GPG key found"; exit 1; }
+          if [ -n "$GPG_FINGERPRINT" ]; then
+            want=$(printf '%s' "$GPG_FINGERPRINT" | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')
+            test "${fpr^^}" = "$want" || { echo "::error::GPG fingerprint mismatch: got $fpr, expected $want"; exit 1; }
+          fi
+          printf 'test\n' > "$work/msg"
+          gpg "${gpg_opts[@]}" --local-user "$fpr" --digest-algo SHA256 --detach-sign --armor -o "$work/msg.asc" "$work/msg"
+          gpg --batch --verify "$work/msg.asc" "$work/msg"
+          echo "Linux repo GPG signing key verified ($fpr)"
