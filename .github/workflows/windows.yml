@@ -112,7 +112,7 @@ jobs:
               crates/ibus/*)
                 lnx=true
                 ;;
-              nix/*|flake.nix|flake.lock|scripts/package-linux*.sh|scripts/lib-package-linux.sh)
+              nix/*|flake.nix|flake.lock|scripts/package-linux*.sh|scripts/lib-package-linux.sh|scripts/build-linux-repos.sh)
                 lnx=true
                 ;;
               crates/macos/*)
@@ -536,7 +536,7 @@ jobs:
           command -v cmake >/dev/null || tools+=(cmake)
           sudo apt-get "${apt_options[@]}" update
           sudo apt-get "${apt_options[@]}" install -y --no-install-recommends \
-            "${tools[@]}" pkg-config unzip curl dpkg-dev rpm libfcitx5core-dev fcitx5-modules-dev \
+            "${tools[@]}" pkg-config unzip curl dpkg-dev apt-utils rpm createrepo-c gnupg libfcitx5core-dev fcitx5-modules-dev \
             libcairo2-dev libpango1.0-dev libwayland-bin libxcb-ewmh-dev \
             libfontconfig1-dev libwayland-dev libxkbcommon-dev \
             libgl1-mesa-dev libegl1-mesa-dev libx11-dev \
@@ -654,6 +654,76 @@ jobs:
             dnf remove -y sweet-ime
             test ! -e /usr/bin/sweet-settings
             test ! -e /usr/share/ibus/component/sweetime.xml
+          '
+
+      - name: Test APT and DNF repositories (GPG-signed)
+        run: |
+          set -euo pipefail
+          site_dir="$RUNNER_TEMP/pages-site"
+          gpg_dir="$RUNNER_TEMP/ci-gnupg"
+          gpg_key="$RUNNER_TEMP/ci-gpg.key"
+          http_pid=""
+          cleanup() {
+            if [ -n "$http_pid" ]; then
+              kill "$http_pid" 2>/dev/null || true
+            fi
+            sudo rm -f /usr/share/keyrings/sweet-ime.gpg /etc/apt/sources.list.d/sweet-ime.sources
+            rm -rf "$gpg_dir" "$gpg_key" "$site_dir"
+          }
+          trap cleanup EXIT
+
+          mkdir -p "$gpg_dir"
+          chmod 700 "$gpg_dir"
+          GNUPGHOME="$gpg_dir" gpg --batch --passphrase '' --quick-generate-key \
+            "Sweet IME CI <ci@example.invalid>" ed25519 sign 1d
+          GNUPGHOME="$gpg_dir" gpg --batch --armor --export-secret-keys "ci@example.invalid" > "$gpg_key"
+          chmod 600 "$gpg_key"
+
+          port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+          base_url="http://127.0.0.1:${port}"
+
+          bash scripts/build-linux-repos.sh \
+            --out "$site_dir" \
+            --base-url "$base_url" \
+            --gpg-key-file "$gpg_key" \
+            --deb "out/SweetIME-Linux-${{ matrix.arch }}.deb" \
+            --rpm "out/SweetIME-Linux-${{ matrix.arch }}.rpm"
+
+          test -f "$site_dir/.nojekyll"
+          test -f "$site_dir/index.html"
+          test -s "$site_dir/sweet-ime.asc"
+          test -s "$site_dir/sweet-ime.gpg"
+          test -f "$site_dir/apt/dists/stable/InRelease"
+          test -f "$site_dir/apt/dists/stable/Release.gpg"
+          test -f "$site_dir/rpm/sweet-ime.repo"
+          test -f "$site_dir/rpm/${{ matrix.arch }}/repodata/repomd.xml.asc"
+
+          python3 -m http.server "$port" --bind 127.0.0.1 --directory "$site_dir" >"$RUNNER_TEMP/repo-http.log" 2>&1 &
+          http_pid=$!
+          for _ in $(seq 1 30); do
+            if curl -fsS "${base_url}/index.html" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.1
+          done
+          curl -fsS "${base_url}/index.html" >/dev/null
+
+          # Verify real APT repository install with GPG verification on Ubuntu 24.04.
+          sudo curl -fsSL "${base_url}/sweet-ime.gpg" -o /usr/share/keyrings/sweet-ime.gpg
+          sudo curl -fsSL "${base_url}/apt/sweet-ime.sources" -o /etc/apt/sources.list.d/sweet-ime.sources
+          sudo apt-get update
+          sudo apt-get install -y sweet-ime
+          test -x /usr/bin/sweet-settings
+          sudo apt-get purge -y sweet-ime
+          sudo rm -f /usr/share/keyrings/sweet-ime.gpg /etc/apt/sources.list.d/sweet-ime.sources
+
+          # Verify real DNF repository install with repo_gpgcheck=1 and gpgcheck=1 on Fedora 41.
+          docker run --rm --network host fedora:41 bash -euo pipefail -c '
+            curl -fsSL "'"${base_url}"'/rpm/sweet-ime.repo" -o /etc/yum.repos.d/sweet-ime.repo
+            dnf install -y --setopt=install_weak_deps=False sweet-ime
+            rpm -q sweet-ime
+            test -x /usr/bin/sweet-settings
+            dnf remove -y sweet-ime
           '
 
       - name: Store the Linux package
@@ -777,6 +847,39 @@ jobs:
           cargo run --release --locked -p sweet-sign -- p384-sign "$key" manifest.p384-input manifest.p384-sig
           cargo run --release --locked -p sweet-sign -- p384-verify pub.p384 manifest.p384-input manifest.p384-sig
           echo "P-384 signing key and public key match"
+
+      - name: Sign and verify a test payload with the Linux repo GPG key
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.SWEET_IME_GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.SWEET_IME_GPG_PASSPHRASE }}
+          GPG_FINGERPRINT: ${{ vars.SWEET_IME_GPG_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          test -n "$GPG_PRIVATE_KEY" || { echo "::error::SWEET_IME_GPG_PRIVATE_KEY is not set"; exit 1; }
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          export GNUPGHOME="$work/gnupg"
+          mkdir -p "$GNUPGHOME"
+          chmod 700 "$GNUPGHOME"
+          umask 077
+          key="$work/key.asc"
+          printf '%s\n' "$GPG_PRIVATE_KEY" > "$key"
+          gpg_opts=(--batch --yes --pinentry-mode loopback)
+          if [ -n "$GPG_PASSPHRASE" ]; then
+            printf '%s' "$GPG_PASSPHRASE" > "$work/pass"
+            gpg_opts+=(--passphrase-file "$work/pass")
+          fi
+          gpg "${gpg_opts[@]}" --import "$key"
+          fpr=$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "sec" { w = 1; next } w && $1 == "fpr" { print $10; exit }')
+          test -n "$fpr" || { echo "::error::no secret GPG key found"; exit 1; }
+          if [ -n "$GPG_FINGERPRINT" ]; then
+            want=$(printf '%s' "$GPG_FINGERPRINT" | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')
+            test "${fpr^^}" = "$want" || { echo "::error::GPG fingerprint mismatch: got $fpr, expected $want"; exit 1; }
+          fi
+          printf 'test\n' > "$work/msg"
+          gpg "${gpg_opts[@]}" --local-user "$fpr" --digest-algo SHA256 --detach-sign --armor -o "$work/msg.asc" "$work/msg"
+          gpg --batch --verify "$work/msg.asc" "$work/msg"
+          echo "Linux repo GPG signing key verified ($fpr)"
 
   release:
     name: Publish GitHub Release
@@ -970,3 +1073,88 @@ jobs:
             fi
             gh release create "$RELEASE_TAG" "${files[@]}" "${args[@]}"
           fi
+
+  build-linux-repos:
+    name: Build Linux APT and DNF repositories
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    needs: [release]
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install repository packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            dpkg-dev apt-utils rpm createrepo-c gnupg
+
+      - name: Download Linux release packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: 'SweetIME-Linux-{x86_64,aarch64}'
+          merge-multiple: true
+          path: out
+
+      - name: Build and sign APT and DNF repositories
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.SWEET_IME_GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.SWEET_IME_GPG_PASSPHRASE }}
+          GPG_FINGERPRINT: ${{ vars.SWEET_IME_GPG_FINGERPRINT }}
+          PAGES_BASE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
+        run: |
+          set -euo pipefail
+          test -n "$GPG_PRIVATE_KEY" || { echo "::error::SWEET_IME_GPG_PRIVATE_KEY is not set"; exit 1; }
+          key_dir=$(mktemp -d)
+          trap 'rm -rf "$key_dir"' EXIT
+          chmod 700 "$key_dir"
+          umask 077
+          printf '%s\n' "$GPG_PRIVATE_KEY" > "$key_dir/gpg.key"
+          args=(
+            --out site
+            --base-url "$PAGES_BASE_URL"
+            --gpg-key-file "$key_dir/gpg.key"
+            --deb out/SweetIME-Linux-x86_64.deb
+            --deb out/SweetIME-Linux-aarch64.deb
+            --rpm out/SweetIME-Linux-x86_64.rpm
+            --rpm out/SweetIME-Linux-aarch64.rpm
+          )
+          if [ -n "$GPG_PASSPHRASE" ]; then
+            printf '%s' "$GPG_PASSPHRASE" > "$key_dir/pass"
+            args+=(--gpg-passphrase-file "$key_dir/pass")
+          fi
+          if [ -n "$GPG_FINGERPRINT" ]; then
+            args+=(--expected-fingerprint "$GPG_FINGERPRINT")
+          fi
+          umask 022
+          bash scripts/build-linux-repos.sh "${args[@]}"
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: site
+
+  deploy-linux-repos:
+    name: Publish Linux APT and DNF repositories
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    needs: [build-linux-repos]
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    permissions:
+      pages: write
+      id-token: write
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

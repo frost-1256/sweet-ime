@@ -54,17 +54,21 @@
 
 使う入力フレームワーク（fcitx5 または IBus）をディストリビューションのパッケージマネージャーからインストールしたうえで、お使いの環境に合った形式で導入します（いずれも fcitx5 アドオン・IBus エンジン・設定アプリ・辞書を同梱しています）。
 
-**ビルド済みパッケージ（`.deb` / `.rpm`・`x86_64` / `aarch64`）:**
+**APT / DNF リポジトリ（安定版・`x86_64` / `aarch64`・`apt` / `dnf` で更新可能）:**
 
-- **Ubuntu 24.04 以降 / Debian 13 以降（`.deb`・glibc 2.39 以降）**:
+- **Ubuntu 24.04 以降 / Debian 13 以降（APT・glibc 2.39 以降）**:
   ```sh
-  sudo apt install ./SweetIME-Linux-x86_64.deb
+  sudo curl -fsSL https://frost-1256.github.io/sweet-ime/sweet-ime.gpg -o /usr/share/keyrings/sweet-ime.gpg
+  sudo curl -fsSL https://frost-1256.github.io/sweet-ime/apt/sweet-ime.sources -o /etc/apt/sources.list.d/sweet-ime.sources
+  sudo apt update
+  sudo apt install sweet-ime
   ```
-- **Fedora 41 以降（`.rpm`・glibc 2.39 以降）**:
+- **Fedora 41 以降（DNF・glibc 2.39 以降）**:
   ```sh
-  sudo dnf install ./SweetIME-Linux-x86_64.rpm
+  sudo curl -fsSL https://frost-1256.github.io/sweet-ime/rpm/sweet-ime.repo -o /etc/yum.repos.d/sweet-ime.repo
+  sudo dnf install sweet-ime
   ```
-  （ARM64 環境では `aarch64` 版を使用してください。アンインストールは `sudo apt remove sweet-ime` / `sudo dnf remove sweet-ime` です。）
+  （リリースページから `.deb` / `.rpm` を単体で導入する場合は `sudo apt install ./SweetIME-Linux-x86_64.deb` / `sudo dnf install ./SweetIME-Linux-x86_64.rpm` を使用します。ARM64 環境では `aarch64` 版を選んでください。アンインストールは `sudo apt remove sweet-ime` / `sudo dnf remove sweet-ime` です。）
 
 **汎用ビルド済みアーカイブ（`.tar.gz`・glibc 2.39 以降 / Arch など）:**<br>
 `x86_64` または `aarch64` 向けの `.tar.gz` を展開して `sudo ./install.sh` を実行します。より古いディストリビューションでは下記の Nix Flake またはソースからのビルドを利用してください。
