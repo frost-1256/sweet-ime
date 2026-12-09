@@ -585,27 +585,18 @@ fn spawn_unelevated(
     args: &[&str],
     wait: bool,
 ) -> std::result::Result<(), SpawnUnelevatedError> {
-    let cur_token = current_process_token();
-    let no_split_self = cur_token
-        .as_ref()
-        .is_some_and(|t| token_has_default_elevation(t.0));
-
     let shell_hwnd = unsafe { GetShellWindow() };
     if shell_hwnd.is_invalid() {
-        return Err(if no_split_self {
-            SpawnUnelevatedError::NoSplitToken
-        } else {
-            SpawnUnelevatedError::Other("対話的なデスクトップシェルが見つかりません".into())
-        });
+        return Err(SpawnUnelevatedError::Other(
+            "対話的なデスクトップシェルが見つかりません".into(),
+        ));
     }
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(shell_hwnd, Some(&mut pid)) };
     if pid == 0 {
-        return Err(if no_split_self {
-            SpawnUnelevatedError::NoSplitToken
-        } else {
-            SpawnUnelevatedError::Other("デスクトップシェルのプロセス ID を取得できません".into())
-        });
+        return Err(SpawnUnelevatedError::Other(
+            "デスクトップシェルのプロセス ID を取得できません".into(),
+        ));
     }
     let proc_handle = OwnedHandle(
         unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
@@ -649,10 +640,11 @@ fn spawn_unelevated(
         )
     };
     if ok.is_err() || elevation.TokenIsElevated != 0 {
-        if no_split_self
-            && cur_token
-                .as_ref()
-                .is_some_and(|cur| same_token_user(primary.0, cur.0))
+        if ok.is_ok()
+            && elevation.TokenIsElevated != 0
+            && let Some(cur_token) = current_process_token()
+            && token_has_default_elevation(cur_token.0)
+            && same_token_user(primary.0, cur_token.0)
         {
             return Err(SpawnUnelevatedError::NoSplitToken);
         }
