@@ -166,7 +166,19 @@ pub fn write_protected(path: &Path, text: &str) -> io::Result<()> {
     write_bytes(path, &bytes)
 }
 
+/// Writes raw `bytes` to `path` atomically via a temporary file without
+/// forcing a disk flush on every write (safe for hot paths such as learning).
 pub fn write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_bytes_impl(path, bytes, false)
+}
+
+/// Writes raw `bytes` to `path` atomically via a temporary file and flushes it
+/// to storage with `sync_all` before replacing the destination.
+pub fn write_bytes_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_bytes_impl(path, bytes, true)
+}
+
+fn write_bytes_impl(path: &Path, bytes: &[u8], sync: bool) -> io::Result<()> {
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
     // A file this large could not be read back, so refuse to replace the
@@ -198,7 +210,9 @@ pub fn write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
             Err(e) => return Err(e),
         }
     };
-    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    let written = file
+        .write_all(bytes)
+        .and_then(|()| if sync { file.sync_all() } else { Ok(()) });
     // Close the temporary file before replacing the destination on Windows.
     drop(file);
     if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, path)) {

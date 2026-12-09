@@ -235,7 +235,7 @@ pub fn sync_app_container_settings() -> std::io::Result<()> {
                 if read_limited(&dest, limit).is_ok_and(|existing| existing == bytes) {
                     continue;
                 }
-                crate::user_file::write_bytes(&dest, &bytes)?;
+                crate::user_file::write_bytes_synced(&dest, &bytes)?;
             }
             Err(e) if e.kind() == ErrorKind::NotFound => match std::fs::remove_file(dest) {
                 Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
@@ -479,7 +479,7 @@ pub fn save_options(o: &crate::Options) -> std::io::Result<()> {
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d)?;
     }
-    crate::user_file::write(&p, &o.to_text())?;
+    crate::user_file::write_bytes_synced(&p, o.to_text().as_bytes())?;
     settings_saved()
 }
 

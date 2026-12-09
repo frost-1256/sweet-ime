@@ -1480,6 +1480,8 @@ mod tests {
             ..crate::Options::default()
         });
         assert!(conv.typed.lock().unwrap().is_empty());
+        conv.note_typed_word("ないしょ", "secret");
+        assert!(conv.typed.lock().unwrap().is_empty());
         let _ = conv.convert_best("あずみの", &[], "");
         let _ = conv.convert_best("あずみの", &[], "");
         assert_eq!(calls.load(Ordering::SeqCst), after_warm + 2);

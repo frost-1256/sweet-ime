@@ -412,7 +412,7 @@ impl Converter {
     /// reads sysてmctl), so conversions place the word there. Only a few
     /// recent words are kept; committing one learns it for good.
     pub fn note_typed_word(&self, reading: &str, word: &str) {
-        if reading.is_empty() || word.is_empty() {
+        if self.private_mode() || reading.is_empty() || word.is_empty() {
             return;
         }
         let mut typed = self.typed.lock().unwrap_or_else(|e| e.into_inner());
