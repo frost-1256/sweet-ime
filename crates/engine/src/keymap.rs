@@ -1,8 +1,8 @@
 //! User-configurable key bindings.
 //!
 //! A binding maps a key chord (a Windows virtual-key code plus modifiers)
-//! to an action, optionally only while composing or only while not
-//! composing. Keys without a binding fall back to typing their character.
+//! to an action, optionally only while composing, only while converting, or
+//! only while idle. Keys without a binding fall back to typing their character.
 //!
 //! File format (`keymap.txt`), one binding per line, `#` comments:
 //!
@@ -526,7 +526,7 @@ impl Keymap {
 
     pub fn to_text(&self) -> String {
         let mut s = format!(
-            "#! version {KEYMAP_VERSION}\n# Sweet IME key bindings: <key> <action> [always|composing|idle]\n"
+            "#! version {KEYMAP_VERSION}\n# Sweet IME key bindings: <key> <action> [always|composing|converting|idle]\n"
         );
         for b in &self.bindings {
             let action = ACTIONS.iter().find(|a| a.2 == b.action).map_or("?", |a| a.0);
