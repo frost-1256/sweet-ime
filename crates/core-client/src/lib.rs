@@ -288,6 +288,9 @@ impl RemoteConverter {
 
     /// On Windows the name is derived from the user SID, so an AppContainer
     /// client can connect without reading the medium-IL endpoint file.
+    ///
+    /// Always pins `server` to our trusted `self.server_path` so a tampered
+    /// `core-endpoint.json` cannot redirect the server image check.
     fn current_endpoint(&self) -> Option<Endpoint> {
         if let Some(token) = sweet_core_ipc::default_token() {
             return Some(Endpoint {
@@ -295,7 +298,9 @@ impl RemoteConverter {
                 server: self.server_path.clone(),
             });
         }
-        sweet_core_ipc::read_endpoint().ok()
+        let mut endpoint = sweet_core_ipc::read_endpoint().ok()?;
+        endpoint.server = self.server_path.clone();
+        Some(endpoint)
     }
 
     /// One request with a hard timeout. The broker gives up after
@@ -487,7 +492,7 @@ impl RemoteConverter {
             {
                 return None;
             }
-            if let Ok(found) = sweet_core_ipc::read_endpoint()
+            if let Some(found) = self.current_endpoint()
                 && let Ok(response) = self.call_endpoint(&found, request, cancel.as_ref())
             {
                 *endpoint_lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(found);

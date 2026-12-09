@@ -130,12 +130,23 @@ error, including an image mismatch.
 
 - `check_server_image` returns a typed `ConnectError`: `ImageUnreadable` or
   `ImageMismatch`. The AppContainer fallback is used only for
-  `ImageUnreadable`; a readable but mismatched image is rejected.
+  `ImageUnreadable`; a readable but mismatched image is rejected. Clients also
+  always pin the expected `server` path to their installed binary instead of
+  trusting `core-endpoint.json`, and connect with `SECURITY_SQOS_PRESENT |
+  SECURITY_IDENTIFICATION` to prevent token impersonation.
+- The WAI pipe DACL grants `ALL APPLICATION PACKAGES` only `0x0012019b` (client
+  read/write without `FILE_CREATE_PIPE_INSTANCE`, `WRITE_DAC`, or `WRITE_OWNER`),
+  blocking AppContainer pipe-instance hijacking (MITM).
 - The broker finds the client PID with `Connection::peer_pid` and checks
-  `TokenIsAppContainer`. It rejects `Shutdown` and `Learn` from AppContainer
-  clients. `ApplyOptions` is allowed so UWP settings still reach the core.
+  `TokenIsAppContainer`. It rejects `Shutdown`, `Learn`, `NoteTypedWord`,
+  `ApplyOptions`, and `ReleaseMemory` from AppContainer clients, keeping UWP
+  clients strictly read-only plus own-nonce `Cancel`, and caps AppContainer
+  concurrent reader slots separately from desktop clients.
+- `sweet-core-server` validates and clamps request text/context/array lengths
+  and UTF-8 boundaries before running lattice search or neural reranking.
 - The installer starts the broker after an update, not only at sign-in.
-- Tests cover the image-mismatch error and the AppContainer request policy.
+- Tests cover the image-mismatch error, live AppContainer pipe-hijack denial,
+  the AppContainer request policy, and server input-limit validation.
   The UWP conversion re-test is pending because the test VM's input-method
   selection is currently stuck on Microsoft IME.
 

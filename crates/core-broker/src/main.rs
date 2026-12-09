@@ -27,16 +27,47 @@ mod win {
     use std::fs::File;
     use std::io;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
 
     use sweet_core_ipc::sandbox::{
         SandboxPaths,
         windows_app_container::{AppContainerProcess, spawn_app_container},
     };
     use sweet_core_ipc::{
-        CALL_TIMEOUT, Connection, READ_TIMEOUT, Request, Response, Server, deadline_after,
+        CALL_TIMEOUT, Client, Connection, READ_TIMEOUT, Request, Response, Server, deadline_after,
         deadline_handle, is_app_container_process, read_json, write_json,
     };
+
+    const MAX_DESKTOP_READERS: usize = 16;
+    const MAX_APP_CONTAINER_READERS: usize = 4;
+
+    struct ReaderSlot(Arc<AtomicUsize>);
+
+    impl ReaderSlot {
+        fn try_acquire(counter: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+            let mut current = counter.load(Ordering::Relaxed);
+            while current < limit {
+                match counter.compare_exchange_weak(
+                    current,
+                    current + 1,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return Some(Self(Arc::clone(counter))),
+                    Err(actual) => current = actual,
+                }
+            }
+            None
+        }
+    }
+
+    impl Drop for ReaderSlot {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 
     pub fn run() -> io::Result<()> {
         let server = match Server::bind_for_app_container() {
@@ -44,6 +75,7 @@ mod win {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
             Err(error) => return Err(error),
         };
+        let self_endpoint = server.endpoint().clone();
 
         let (ready_tx, ready_rx) = mpsc::sync_channel::<io::Result<Arc<Mutex<File>>>>(1);
         let (tx, rx) = mpsc::sync_channel::<(Connection, Request)>(16);
@@ -51,7 +83,7 @@ mod win {
         let worker_sink = Arc::clone(&cancel_sink);
 
         // Spawn and own the AppContainer child on the worker thread while
-        // sharing only its `stdin` pipe so the accept loop can forward
+        // sharing only its `stdin` pipe so reader threads can forward
         // `Request::Cancel` out-of-band without waiting on an in-flight read.
         let worker = std::thread::Builder::new()
             .name("sweet-broker-worker".into())
@@ -115,69 +147,101 @@ mod win {
             }
         }
 
+        let desktop_readers = Arc::new(AtomicUsize::new(0));
+        let ac_readers = Arc::new(AtomicUsize::new(0));
+        let shutting_down = Arc::new(AtomicBool::new(false));
+
         loop {
+            if shutting_down.load(Ordering::Acquire) {
+                break;
+            }
             let mut connection = match server.accept() {
                 Ok(connection) => connection,
                 Err(_) => continue,
             };
-            // A client that connects and sends nothing must not hold the
-            // broker. The guard cancels this thread's blocking read.
-            let read_deadline = deadline_handle(connection.raw_handle(), READ_TIMEOUT);
-            let request = match connection.receive() {
-                Ok(request) => request,
-                Err(error) => {
-                    crate::log(&format!("WAI client read: {error}"));
-                    continue;
-                }
-            };
-            drop(read_deadline);
+            if shutting_down.load(Ordering::Acquire) {
+                break;
+            }
 
-            // The pipe DACL grants every AppContainer. The TSF runs inside
-            // the host app, so an AppContainer cannot prove that it is the
-            // TSF; keep the dangerous requests away from that boundary.
+            // Classify the client immediately on accept so an AppContainer
+            // connection flood can never consume desktop reader slots.
             let app_container = connection
                 .peer_pid()
                 .and_then(is_app_container_process)
                 .unwrap_or(false);
-            if app_container && sensitive_for_app_container(&request) {
-                let write_deadline = deadline_handle(connection.raw_handle(), CALL_TIMEOUT);
-                let _ = connection.respond(&Response::Error(
-                    "this request is not permitted for an AppContainer client".into(),
-                ));
-                drop(write_deadline);
-                crate::log("WAI client: rejected a sensitive request from an AppContainer");
+            let slot = if app_container {
+                ReaderSlot::try_acquire(&ac_readers, MAX_APP_CONTAINER_READERS)
+            } else {
+                ReaderSlot::try_acquire(&desktop_readers, MAX_DESKTOP_READERS)
+            };
+            let Some(slot) = slot else {
+                crate::log("WAI client: dropped connection because reader slots are full");
                 continue;
-            }
+            };
 
-            if let Request::Cancel { id } = request {
-                if let Some(stdin) = cancel_sink
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone()
-                {
-                    let cancel_deadline = deadline_after(Duration::from_secs(1));
-                    let mut guard = stdin.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = write_json(&mut *guard, &Request::Cancel { id });
-                    drop(cancel_deadline);
-                }
-                let write_deadline = deadline_handle(connection.raw_handle(), CALL_TIMEOUT);
-                let _ = connection.respond(&Response::Ok);
-                drop(write_deadline);
-                continue;
-            }
+            let tx_clone = tx.clone();
+            let cancel_sink = Arc::clone(&cancel_sink);
+            let shutting_down = Arc::clone(&shutting_down);
+            let wake_endpoint = self_endpoint.clone();
+            let _ = std::thread::Builder::new()
+                .name("sweet-broker-read".into())
+                .spawn(move || {
+                    let _slot = slot;
+                    let read_deadline = deadline_handle(connection.raw_handle(), READ_TIMEOUT);
+                    let request = match connection.receive() {
+                        Ok(request) => request,
+                        Err(error) => {
+                            crate::log(&format!("WAI client read: {error}"));
+                            return;
+                        }
+                    };
+                    drop(read_deadline);
 
-            let shutdown = matches!(request, Request::Shutdown);
-            if shutdown {
-                let _ = tx.send((connection, request));
-                break;
-            }
-            if let Err(mpsc::TrySendError::Full((mut connection, _))) =
-                tx.try_send((connection, request))
-            {
-                let write_deadline = deadline_handle(connection.raw_handle(), CALL_TIMEOUT);
-                let _ = connection.respond(&Response::Error("WAI broker queue is full".into()));
-                drop(write_deadline);
-            }
+                    if app_container && sensitive_for_app_container(&request) {
+                        let write_deadline = deadline_handle(connection.raw_handle(), CALL_TIMEOUT);
+                        let _ = connection.respond(&Response::Error(
+                            "this request is not permitted for an AppContainer client".into(),
+                        ));
+                        drop(write_deadline);
+                        crate::log("WAI client: rejected a sensitive request from an AppContainer");
+                        return;
+                    }
+
+                    if let Request::Cancel { id } = request {
+                        if id != 0
+                            && let Some(stdin) = cancel_sink
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone()
+                        {
+                            let cancel_deadline = deadline_after(Duration::from_secs(1));
+                            let mut guard = stdin.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = write_json(&mut *guard, &Request::Cancel { id });
+                            drop(cancel_deadline);
+                        }
+                        let write_deadline = deadline_handle(connection.raw_handle(), CALL_TIMEOUT);
+                        let _ = connection.respond(&Response::Ok);
+                        drop(write_deadline);
+                        return;
+                    }
+
+                    if matches!(request, Request::Shutdown) {
+                        shutting_down.store(true, Ordering::Release);
+                        let _ = tx_clone.send((connection, request));
+                        // Wake the main thread out of `server.accept()`.
+                        let _ = Client::connect_app_container(&wake_endpoint);
+                        return;
+                    }
+
+                    if let Err(mpsc::TrySendError::Full((mut connection, _))) =
+                        tx_clone.try_send((connection, request))
+                    {
+                        let write_deadline = deadline_handle(connection.raw_handle(), CALL_TIMEOUT);
+                        let _ =
+                            connection.respond(&Response::Error("WAI broker queue is full".into()));
+                        drop(write_deadline);
+                    }
+                });
         }
         drop(tx);
         match worker.join() {
@@ -186,14 +250,19 @@ mod win {
         }
     }
 
-    use std::time::Duration;
-
-    /// Requests that an AppContainer must not send. The TSF also sends
-    /// `Learn`; UWP learning is disabled by this policy. `ApplyOptions` and
-    /// `Cancel` stay allowed so UWP settings and live-conversion cancellation
-    /// still work (cancellation IDs are random 64-bit nonces).
+    /// Requests that an AppContainer must not send. Because the pipe DACL
+    /// grants every AppContainer (`ALL APPLICATION PACKAGES`), any UWP app can
+    /// reach the broker; keep AppContainer clients strictly read-only
+    /// (conversions, metadata queries, and own-nonce `Cancel`).
     pub(crate) fn sensitive_for_app_container(request: &Request) -> bool {
-        matches!(request, Request::Shutdown | Request::Learn { .. })
+        matches!(
+            request,
+            Request::Shutdown
+                | Request::Learn { .. }
+                | Request::NoteTypedWord { .. }
+                | Request::ApplyOptions(_)
+                | Request::ReleaseMemory
+        )
     }
 
     struct Core {
@@ -351,9 +420,14 @@ mod tests {
             reading: "かな".into(),
             surface: "仮名".into(),
         }));
-        assert!(!sensitive_for_app_container(&Request::ApplyOptions(
+        assert!(sensitive_for_app_container(&Request::NoteTypedWord {
+            reading: "かな".into(),
+            word: "仮名".into(),
+        }));
+        assert!(sensitive_for_app_container(&Request::ApplyOptions(
             options()
         )));
+        assert!(sensitive_for_app_container(&Request::ReleaseMemory));
         assert!(!sensitive_for_app_container(&Request::Hello));
         assert!(!sensitive_for_app_container(&Request::Status));
         assert!(!sensitive_for_app_container(&Request::Convert {

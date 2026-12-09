@@ -144,9 +144,22 @@ cannot use it. Use the WAI build:
   image is unreadable; a readable but mismatched image is rejected. This is
   still a weaker identity check than on the desktop and is a prototype
   trade-off.
-- The broker rejects `Shutdown` and `Learn` from AppContainer clients.
-  Conversion works, but UWP learning is disabled. `ApplyOptions` is still
-  allowed so UWP settings reach the core.
+- The broker rejects `Shutdown`, `Learn`, `NoteTypedWord`, `ApplyOptions`, and
+  `ReleaseMemory` from AppContainer clients. AppContainer clients are strictly
+  read-only (conversion, metadata queries, and own-nonce `Cancel`).
+- The WAI named-pipe DACL grants `ALL APPLICATION PACKAGES` only client
+  read/write rights (`0x0012019b`, excluding `FILE_CREATE_PIPE_INSTANCE`,
+  `WRITE_DAC`, and `WRITE_OWNER`) so a rogue AppContainer cannot register a
+  competing pipe instance (MITM) or modify the DACL. Clients connect with
+  `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` so a rogue pipe server
+  cannot impersonate an elevated client's token.
+- The client always verifies the server image against its own installed
+  `server_path`, never trusting the `server` field from `core-endpoint.json`.
+- Both `sweet-core-broker` and `sweet-core-server --serve` offload per-client
+  `receive()` reads off the accept loop into bounded reader slots (with a
+  separate cap for AppContainer clients in the broker so a UWP connection flood
+  cannot starve desktop apps), and `sweet-core-server` validates and clamps
+  request sizes/boundaries before touching the dictionary or neural reranker.
 - `GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT` is already registered, and the candidate
   window is owned by the host window (`ITfContextView::GetWnd`).
 

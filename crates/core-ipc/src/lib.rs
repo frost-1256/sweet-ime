@@ -12,6 +12,8 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
+use interprocess::local_socket::GenericFilePath;
 use interprocess::local_socket::{GenericNamespaced, ListenerOptions, Stream, prelude::*};
 use serde::{Deserialize, Serialize};
 
@@ -408,6 +410,11 @@ impl Server {
         Self::bind_in_mode_with_token(dir, false, Some(token.to_string()))
     }
 
+    #[cfg(all(test, windows))]
+    pub(crate) fn bind_for_app_container_with_token(dir: &Path, token: &str) -> io::Result<Self> {
+        Self::bind_in_mode_with_token(dir, true, Some(token.to_string()))
+    }
+
     fn bind_in_mode_with_token(
         dir: &Path,
         app_container: bool,
@@ -433,7 +440,16 @@ impl Server {
         }
 
         let token = token.or_else(default_token).unwrap_or(random_token()?);
+        #[cfg(target_os = "macos")]
+        let sock_path = macos_socket_path(&token, true)?;
+        #[cfg(target_os = "macos")]
+        let name = sock_path
+            .as_path()
+            .to_fs_name::<GenericFilePath>()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        #[cfg(not(target_os = "macos"))]
         let name_text = format!("sweet-ime-core-{token}");
+        #[cfg(not(target_os = "macos"))]
         let name = name_text
             .as_str()
             .to_ns_name::<GenericNamespaced>()
@@ -450,8 +466,9 @@ impl Server {
         #[cfg(target_os = "macos")]
         {
             use std::os::unix::fs::PermissionsExt;
-            let sock = PathBuf::from(format!("/tmp/{name_text}"));
-            let _ = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600));
+            if let Ok(sock) = macos_socket_path(&token, false) {
+                let _ = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600));
+            }
         }
 
         let server = std::env::current_exe()?;
@@ -470,14 +487,12 @@ impl Server {
     }
 
     /// The filesystem socket path on platforms that bind Unix domain sockets
-    /// in `/tmp` (macOS). Linux uses abstract namespace sockets (`None`).
+    /// in a per-user `0700` directory (macOS). Linux uses abstract namespace
+    /// sockets (`None`).
     pub fn socket_path(&self) -> Option<PathBuf> {
         #[cfg(target_os = "macos")]
         {
-            Some(PathBuf::from(format!(
-                "/tmp/sweet-ime-core-{}",
-                self.endpoint.token
-            )))
+            macos_socket_path(&self.endpoint.token, false).ok()
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -601,13 +616,120 @@ fn raw_handle(stream: &Stream) -> std::os::windows::io::RawHandle {
     }
 }
 
+#[cfg(windows)]
 fn open_stream(endpoint: &Endpoint) -> io::Result<Stream> {
-    let name_text = format!("sweet-ime-core-{}", endpoint.token);
-    let name = name_text
-        .as_str()
-        .to_ns_name::<GenericNamespaced>()
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{ERROR_PIPE_BUSY, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, OPEN_EXISTING,
+        SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, SYNCHRONIZE,
+    };
+    use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+
+    // Request client read/write rights explicitly without `GENERIC_WRITE`
+    // (which includes `FILE_CREATE_PIPE_INSTANCE`), so AppContainer clients
+    // work under a least-privilege pipe DACL that forbids creating rogue pipe
+    // instances. `SECURITY_IDENTIFICATION` prevents a rogue server from
+    // impersonating an elevated client's token.
+    const CLIENT_ACCESS: u32 = FILE_READ_DATA
+        | FILE_WRITE_DATA
+        | FILE_READ_ATTRIBUTES
+        | FILE_WRITE_ATTRIBUTES
+        | SYNCHRONIZE;
+    const CLIENT_FLAGS: u32 =
+        FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
+
+    let path_text = format!(r"\\.\pipe\sweet-ime-core-{}", endpoint.token);
+    let wide = widestring::U16CString::from_str(&path_text)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    Stream::connect(name)
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                CLIENT_ACCESS,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                CLIENT_FLAGS,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle != INVALID_HANDLE_VALUE {
+            let owned = unsafe { OwnedHandle::from_raw_handle(handle as _) };
+            let pipe =
+                interprocess::os::windows::named_pipe::local_socket::Stream::try_from(owned)?;
+            return Ok(Stream::NamedPipe(pipe));
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) && Instant::now() < deadline {
+            let remaining_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .clamp(1, 1000) as u32;
+            unsafe {
+                let _ = WaitNamedPipeW(wide.as_ptr(), remaining_ms);
+            }
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_socket_path(token: &str, create_dir: bool) -> io::Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    if token.is_empty()
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid core socket token",
+        ));
+    }
+    let euid = unsafe { libc::geteuid() };
+    let dir = PathBuf::from(format!("/tmp/sweet-ime-{euid}"));
+    if create_dir && !dir.exists() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        let _ = builder.create(&dir);
+    }
+    let meta = std::fs::symlink_metadata(&dir)?;
+    if !meta.file_type().is_dir() || meta.uid() != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "core socket directory has unexpected owner or type",
+        ));
+    }
+    if meta.mode() & 0o077 != 0 {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(dir.join(format!("core-{token}")))
+}
+
+#[cfg(not(windows))]
+fn open_stream(endpoint: &Endpoint) -> io::Result<Stream> {
+    #[cfg(target_os = "macos")]
+    {
+        let sock = macos_socket_path(&endpoint.token, false)?;
+        let name = sock
+            .to_fs_name::<GenericFilePath>()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        Stream::connect(name)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let name_text = format!("sweet-ime-core-{}", endpoint.token);
+        let name = name_text
+            .as_str()
+            .to_ns_name::<GenericNamespaced>()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        Stream::connect(name)
+    }
 }
 
 /// Generates a random non-zero 64-bit cancellation token so an AppContainer
@@ -1170,9 +1292,13 @@ fn pipe_sddl(sid: &str, app_container: bool) -> String {
     let mut sddl = format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{sid})");
     if app_container {
         // WAI / UWP hosts run in an AppContainer; the WAI-free core does not
-        // grant this, so a sandboxed process cannot reach it. The low label
-        // lets sandboxed hosts write to the pipe.
-        sddl.push_str("(A;;GA;;;AC)S:(ML;;NW;;;LW)");
+        // grant this, so a sandboxed process cannot reach it. Grant ONLY
+        // client read/write rights (`0x0012019b`: excludes
+        // `FILE_CREATE_PIPE_INSTANCE` `0x0004`, `WRITE_DAC`, and `WRITE_OWNER`)
+        // so a malicious AppContainer cannot register a competing pipe
+        // instance (MITM) or modify the DACL. The low label lets sandboxed
+        // hosts write to the pipe.
+        sddl.push_str("(A;;0x0012019b;;;AC)S:(ML;;NW;;;LW)");
     }
     sddl
 }
@@ -1218,7 +1344,8 @@ mod tests {
         assert!(!desktop.contains(";;;AC)"));
         assert!(!desktop.contains("ML;;NW"));
         let wai = pipe_sddl(sid, true);
-        assert!(wai.contains("(A;;GA;;;AC)"));
+        assert!(wai.contains("(A;;0x0012019b;;;AC)"));
+        assert!(!wai.contains("(A;;GA;;;AC)"));
         assert!(wai.contains("S:(ML;;NW;;;LW)"));
     }
 
@@ -1390,6 +1517,116 @@ mod tests {
             assert!(lock_conflict(&io::Error::from_raw_os_error(32)));
             assert!(lock_conflict(&io::Error::from_raw_os_error(33)));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn app_container_pipe_dacl_probe() {
+        use std::io::Write;
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+        use windows_sys::Win32::System::Pipes::{
+            CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+            PIPE_WAIT,
+        };
+
+        assert!(sandbox::is_current_process_app_container());
+        let token = std::env::var("SWEET_TEST_PIPE_TOKEN").expect("missing SWEET_TEST_PIPE_TOKEN");
+        let pipe_path = format!(r"\\.\pipe\sweet-ime-core-{token}");
+        let wide = widestring::U16CString::from_str(&pipe_path).unwrap();
+
+        // 1. Creating a competing pipe instance from an AppContainer must fail
+        //    with ERROR_ACCESS_DENIED (`0x0012019b` omits FILE_CREATE_PIPE_INSTANCE).
+        let rogue = unsafe {
+            CreateNamedPipeW(
+                wide.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                PIPE_UNLIMITED_INSTANCES,
+                4096,
+                4096,
+                0,
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(
+            rogue, INVALID_HANDLE_VALUE,
+            "AppContainer created rogue pipe"
+        );
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(ERROR_ACCESS_DENIED as i32)
+        );
+
+        // 2. Normal client connection from the same AppContainer must succeed.
+        let endpoint = Endpoint {
+            token,
+            server: PathBuf::from(r"C:\nonexistent\broker.exe"),
+        };
+        let mut client =
+            Client::connect_app_container(&endpoint).expect("AppContainer client connect failed");
+        assert!(matches!(client.call(&Request::Status), Ok(Response::Ok)));
+
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(b"dacl-ok\n").unwrap();
+        stdout.flush().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn app_container_can_connect_but_cannot_hijack_wai_pipe() {
+        use std::ffi::OsStr;
+        use std::io::Read;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let token = format!("test-ac-dacl-{}-{nanos}", std::process::id());
+        let dir = std::env::temp_dir().join(format!("sweet-core-ipc-ac-dacl-{token}"));
+        let server = Server::bind_for_app_container_with_token(&dir, &token).unwrap();
+
+        let accept_thread = std::thread::spawn(move || {
+            let mut conn = server.accept().unwrap();
+            assert_eq!(
+                conn.peer_pid().and_then(is_app_container_process),
+                Some(true)
+            );
+            assert!(matches!(conn.receive(), Ok(Request::Status)));
+            conn.respond(&Response::Ok).unwrap();
+        });
+
+        let exe = std::env::current_exe().unwrap();
+        let paths = sandbox::SandboxPaths {
+            read_only: vec![exe.clone()],
+            read_write: Vec::new(),
+            unix_socket: None,
+            allow_unix_socket: false,
+        };
+        // Pass the test pipe token via the process environment inherited by the child.
+        unsafe { std::env::set_var("SWEET_TEST_PIPE_TOKEN", &token) };
+        let mut child = sandbox::windows_app_container::spawn_app_container(
+            &exe,
+            &[
+                OsStr::new("--exact"),
+                OsStr::new("tests::app_container_pipe_dacl_probe"),
+                OsStr::new("--ignored"),
+                OsStr::new("--nocapture"),
+            ],
+            &paths,
+        )
+        .expect("spawn AppContainer DACL probe");
+        unsafe { std::env::remove_var("SWEET_TEST_PIPE_TOKEN") };
+
+        let mut output = String::new();
+        child.stdout.read_to_string(&mut output).unwrap();
+        assert!(
+            output.contains("dacl-ok"),
+            "AppContainer DACL probe failed: {output:?}"
+        );
+        accept_thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

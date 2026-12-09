@@ -12,7 +12,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -314,7 +314,36 @@ impl Drop for CancelGuard<'_> {
     }
 }
 
+const MAX_PIPE_READERS: usize = 16;
+
+struct ReaderSlot(Arc<AtomicUsize>);
+
+impl ReaderSlot {
+    fn try_acquire(counter: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        let mut current = counter.load(Ordering::Relaxed);
+        while current < limit {
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self(Arc::clone(counter))),
+                Err(actual) => current = actual,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for ReaderSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn serve_pipe(server: Server, converter: &Arc<Converter>) {
+    let self_endpoint = server.endpoint().clone();
     let cancels = Arc::new(CancelRegistry::default());
     let (tx, rx) = mpsc::sync_channel::<(sweet_core_ipc::Connection, Request)>(16);
     let worker_converter = Arc::clone(converter);
@@ -336,37 +365,59 @@ fn serve_pipe(server: Server, converter: &Arc<Converter>) {
         })
         .expect("spawn pipe worker");
 
+    let active_readers = Arc::new(AtomicUsize::new(0));
+    let shutting_down = Arc::new(AtomicBool::new(false));
+
     loop {
+        if shutting_down.load(Ordering::Acquire) {
+            break;
+        }
         let mut connection = match server.accept() {
             Ok(connection) => connection,
             Err(_) => continue,
         };
-        let read_deadline = pipe_deadline(&connection, READ_TIMEOUT);
-        let request = match connection.receive() {
-            Ok(request) => request,
-            Err(_) => continue,
-        };
-        drop(read_deadline);
-        if let Request::Cancel { id } = request {
-            cancels.cancel(id);
-            let write_deadline = pipe_deadline(&connection, CALL_TIMEOUT);
-            let _ = connection.respond(&Response::Ok);
-            drop(write_deadline);
-            continue;
-        }
-        let shutdown = matches!(request, Request::Shutdown);
-        if shutdown {
-            cancels.cancel_all();
-            let _ = tx.send((connection, request));
+        if shutting_down.load(Ordering::Acquire) {
             break;
         }
-        if let Err(mpsc::TrySendError::Full((mut connection, _))) =
-            tx.try_send((connection, request))
-        {
-            let write_deadline = pipe_deadline(&connection, CALL_TIMEOUT);
-            let _ = connection.respond(&Response::Error("the core queue is full".into()));
-            drop(write_deadline);
-        }
+        let Some(slot) = ReaderSlot::try_acquire(&active_readers, MAX_PIPE_READERS) else {
+            continue;
+        };
+        let tx_clone = tx.clone();
+        let cancels = Arc::clone(&cancels);
+        let shutting_down = Arc::clone(&shutting_down);
+        let wake_endpoint = self_endpoint.clone();
+        let _ = std::thread::Builder::new()
+            .name("sweet-core-pipe-read".into())
+            .spawn(move || {
+                let _slot = slot;
+                let read_deadline = pipe_deadline(&connection, READ_TIMEOUT);
+                let request = match connection.receive() {
+                    Ok(request) => request,
+                    Err(_) => return,
+                };
+                drop(read_deadline);
+                if let Request::Cancel { id } = request {
+                    cancels.cancel(id);
+                    let write_deadline = pipe_deadline(&connection, CALL_TIMEOUT);
+                    let _ = connection.respond(&Response::Ok);
+                    drop(write_deadline);
+                    return;
+                }
+                if matches!(request, Request::Shutdown) {
+                    shutting_down.store(true, Ordering::Release);
+                    cancels.cancel_all();
+                    let _ = tx_clone.send((connection, request));
+                    let _ = Client::connect_app_container(&wake_endpoint);
+                    return;
+                }
+                if let Err(mpsc::TrySendError::Full((mut connection, _))) =
+                    tx_clone.try_send((connection, request))
+                {
+                    let write_deadline = pipe_deadline(&connection, CALL_TIMEOUT);
+                    let _ = connection.respond(&Response::Error("the core queue is full".into()));
+                    drop(write_deadline);
+                }
+            });
     }
     drop(tx);
     let _ = worker.join();
@@ -525,7 +576,174 @@ fn load_zenz() -> Option<sweet_zenz::ZenzReranker> {
     })
 }
 
+/// Input size limits enforced before touching the lattice or neural reranker
+/// so a hostile or buggy client cannot trigger OOM or multi-second CPU DoS.
+const MAX_TEXT_CHARS: usize = 512;
+const MAX_CONTEXT_CHARS: usize = 512;
+const MAX_CANDIDATES: usize = 200;
+const MAX_BOUNDARIES: usize = 128;
+const MAX_READINGS: usize = 128;
+const MAX_CONVERSION_SEGMENTS: usize = 128;
+
+fn check_text(text: &str, max_chars: usize) -> Result<(), &'static str> {
+    if text.chars().count() > max_chars {
+        Err("input text exceeds safety limit")
+    } else {
+        Ok(())
+    }
+}
+
+fn check_boundaries(text: &str, boundaries: &[usize]) -> Result<(), &'static str> {
+    if boundaries.len() > MAX_BOUNDARIES {
+        return Err("boundaries exceed safety limit");
+    }
+    if boundaries
+        .iter()
+        .any(|&b| b > text.len() || !text.is_char_boundary(b))
+    {
+        return Err("boundary is not a valid UTF-8 offset");
+    }
+    Ok(())
+}
+
+fn sanitize_request(request: Request) -> Result<Request, &'static str> {
+    match request {
+        Request::Convert {
+            text,
+            boundaries,
+            n,
+        } => {
+            check_text(&text, MAX_TEXT_CHARS)?;
+            check_boundaries(&text, &boundaries)?;
+            Ok(Request::Convert {
+                text,
+                boundaries,
+                n: n.min(MAX_CANDIDATES),
+            })
+        }
+        Request::ConvertBest {
+            text,
+            boundaries,
+            left_context,
+            cancel_id,
+        } => {
+            check_text(&text, MAX_TEXT_CHARS)?;
+            check_text(&left_context, MAX_CONTEXT_CHARS)?;
+            check_boundaries(&text, &boundaries)?;
+            Ok(Request::ConvertBest {
+                text,
+                boundaries,
+                left_context,
+                cancel_id,
+            })
+        }
+        Request::Bunsetsu { conversion } => {
+            if conversion.segments.len() > MAX_CONVERSION_SEGMENTS {
+                return Err("conversion exceeds segment limit");
+            }
+            Ok(Request::Bunsetsu { conversion })
+        }
+        Request::SegmentCandidates { reading, n } => {
+            check_text(&reading, MAX_TEXT_CHARS)?;
+            Ok(Request::SegmentCandidates {
+                reading,
+                n: n.min(MAX_CANDIDATES),
+            })
+        }
+        Request::AppendExactCandidates {
+            reading,
+            candidates,
+        } => {
+            check_text(&reading, MAX_TEXT_CHARS)?;
+            if candidates.len() > MAX_CANDIDATES
+                || candidates
+                    .iter()
+                    .any(|c| check_text(c, MAX_TEXT_CHARS).is_err())
+            {
+                return Err("candidate list exceeds safety limit");
+            }
+            Ok(Request::AppendExactCandidates {
+                reading,
+                candidates,
+            })
+        }
+        Request::ConvertWithSpans {
+            text,
+            min_step_cost,
+        } => {
+            check_text(&text, MAX_TEXT_CHARS)?;
+            Ok(Request::ConvertWithSpans {
+                text,
+                min_step_cost,
+            })
+        }
+        Request::PredictWithConversion {
+            text,
+            n,
+            best,
+            min_tail_chars,
+        } => {
+            check_text(&text, MAX_TEXT_CHARS)?;
+            if best
+                .as_ref()
+                .is_some_and(|c| c.segments.len() > MAX_CONVERSION_SEGMENTS)
+            {
+                return Err("conversion exceeds segment limit");
+            }
+            Ok(Request::PredictWithConversion {
+                text,
+                n: n.min(MAX_CANDIDATES),
+                best,
+                min_tail_chars,
+            })
+        }
+        Request::Abbreviations { reading } => {
+            check_text(&reading, MAX_TEXT_CHARS)?;
+            Ok(Request::Abbreviations { reading })
+        }
+        Request::LoanwordFor { word } => {
+            check_text(&word, MAX_TEXT_CHARS)?;
+            Ok(Request::LoanwordFor { word })
+        }
+        Request::NoteTypedWord { reading, word } => {
+            check_text(&reading, MAX_TEXT_CHARS)?;
+            check_text(&word, MAX_TEXT_CHARS)?;
+            Ok(Request::NoteTypedWord { reading, word })
+        }
+        Request::TypoCosts { readings } => {
+            if readings.len() > MAX_READINGS
+                || readings
+                    .iter()
+                    .any(|r| check_text(r, MAX_TEXT_CHARS).is_err())
+            {
+                return Err("readings list exceeds safety limit");
+            }
+            Ok(Request::TypoCosts { readings })
+        }
+        Request::SuspiciousKanaSpans {
+            text,
+            min_step_cost,
+        } => {
+            check_text(&text, MAX_TEXT_CHARS)?;
+            Ok(Request::SuspiciousKanaSpans {
+                text,
+                min_step_cost,
+            })
+        }
+        Request::Learn { reading, surface } => {
+            check_text(&reading, MAX_TEXT_CHARS)?;
+            check_text(&surface, MAX_TEXT_CHARS)?;
+            Ok(Request::Learn { reading, surface })
+        }
+        other => Ok(other),
+    }
+}
+
 fn handle(converter: &Arc<Converter>, cancels: &CancelRegistry, request: Request) -> Response {
+    let request = match sanitize_request(request) {
+        Ok(request) => request,
+        Err(reason) => return Response::Error(reason.into()),
+    };
     match request {
         Request::Hello | Request::Status => Response::Status {
             reranker: converter.has_reranker(),
@@ -647,5 +865,42 @@ mod tests {
         reg.cancel_all();
         assert!(fresh.load(Ordering::Relaxed));
         assert!(other.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn sanitize_request_rejects_oversized_and_invalid_inputs_and_clamps_n() {
+        assert!(
+            sanitize_request(Request::Convert {
+                text: "あ".repeat(MAX_TEXT_CHARS + 1),
+                boundaries: Vec::new(),
+                n: 5,
+            })
+            .is_err()
+        );
+        // Byte offset 1 splits the 3-byte UTF-8 character 'あ'.
+        assert!(
+            sanitize_request(Request::Convert {
+                text: "あ".into(),
+                boundaries: vec![1],
+                n: 5,
+            })
+            .is_err()
+        );
+        assert!(
+            sanitize_request(Request::TypoCosts {
+                readings: vec!["かな".into(); MAX_READINGS + 1],
+            })
+            .is_err()
+        );
+        match sanitize_request(Request::Convert {
+            text: "かな".into(),
+            boundaries: vec![3],
+            n: usize::MAX,
+        })
+        .unwrap()
+        {
+            Request::Convert { n, .. } => assert_eq!(n, MAX_CANDIDATES),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }
