@@ -908,12 +908,14 @@ jobs:
 
       - name: Require the release signing keys
         env:
+          RELEASE_TAG: ${{ github.ref_name }}
           MANIFEST_PUBKEY: ${{ vars.SWEET_IME_MANIFEST_PUBKEY }}
           P384_PUBKEY: ${{ vars.SWEET_IME_P384_PUBKEY }}
           MLDSA_PUBKEY: ${{ vars.SWEET_IME_MLDSA_PUBKEY }}
           SIGNING_KEY: ${{ secrets.SWEET_IME_SIGNING_KEY }}
           P384_SIGNING_KEY: ${{ secrets.SWEET_IME_P384_SIGNING_KEY }}
           MLDSA_SIGNING_KEY: ${{ secrets.SWEET_IME_MLDSA_SIGNING_KEY }}
+          GPG_PRIVATE_KEY: ${{ secrets.SWEET_IME_GPG_PRIVATE_KEY }}
         run: |
           test -n "$MANIFEST_PUBKEY" || { echo "::error::SWEET_IME_MANIFEST_PUBKEY is not set"; exit 1; }
           test -n "$P384_PUBKEY" || { echo "::error::SWEET_IME_P384_PUBKEY is not set"; exit 1; }
@@ -921,6 +923,9 @@ jobs:
           test -n "$SIGNING_KEY" || { echo "::error::SWEET_IME_SIGNING_KEY is not set"; exit 1; }
           test -n "$P384_SIGNING_KEY" || { echo "::error::SWEET_IME_P384_SIGNING_KEY is not set"; exit 1; }
           test -n "$MLDSA_SIGNING_KEY" || { echo "::error::SWEET_IME_MLDSA_SIGNING_KEY is not set"; exit 1; }
+          if [[ "$RELEASE_TAG" != *-* ]]; then
+            test -n "$GPG_PRIVATE_KEY" || { echo "::error::SWEET_IME_GPG_PRIVATE_KEY is not set"; exit 1; }
+          fi
 
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal
