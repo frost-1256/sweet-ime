@@ -213,7 +213,9 @@ if [ "${#RPMS[@]}" -gt 0 ]; then
     mkdir -p "$RPM_DIR"
     declare -A RPM_ARCH_SET=()
 
-    RPM_GPG_SIGN_CMD="/usr/bin/gpg --homedir %{_gpg_path} --batch --yes --no-verbose --no-armor --pinentry-mode loopback --digest-algo sha256"
+    # rpmsign invokes execve(argv[0], argv + 1, ...), so the binary path must be
+    # followed by argv[0] ("gpg") before any gpg options.
+    RPM_GPG_SIGN_CMD="/usr/bin/gpg gpg --homedir %{_gpg_path} --batch --yes --no-verbose --no-armor --pinentry-mode loopback --digest-algo sha256"
     if [ -n "${PASS_COPY:-}" ]; then
         RPM_GPG_SIGN_CMD+=" --passphrase-file ${PASS_COPY}"
     fi
