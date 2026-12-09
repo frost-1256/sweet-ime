@@ -129,9 +129,7 @@ fn environment() -> Option<(Mode, PathBuf)> {
             .find_map(|path| std::fs::read_to_string(path).ok())
     })?;
     let trimmed = text.trim();
-    let mode = if trimmed.eq_ignore_ascii_case("wai")
-        || trimmed.eq_ignore_ascii_case("appcontainer")
-    {
+    let mode = if trimmed.eq_ignore_ascii_case("wai") {
         Mode::AppContainer
     } else if trimmed.eq_ignore_ascii_case("remote") {
         Mode::Remote

@@ -2,8 +2,8 @@
 //!
 //! One request per connection, length-prefixed JSON, a 5 second budget and a
 //! 1 MiB frame limit. On Windows the pipe DACL grants the current user,
-//! SYSTEM, administrators and `ALL APPLICATION PACKAGES` (for WAI / UWP
-//! hosts), and the client checks the server's image path. On Unix the server
+//! SYSTEM, administrators and `ALL APPLICATION PACKAGES` (for UWP /
+//! AppContainer hosts), and the client checks the server's image path. On Unix the server
 //! checks the peer's effective UID and, on Linux, the server image path.
 
 pub mod sandbox;
