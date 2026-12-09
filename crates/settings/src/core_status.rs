@@ -19,7 +19,7 @@ const PROBE_INTERVAL: Duration = Duration::from_secs(2);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Remote,
-    Wai,
+    AppContainer,
 }
 
 #[derive(Clone)]
@@ -55,8 +55,8 @@ impl CoreStatus {
             }
             None => {
                 ui.label("停止しています。入力時に自動で起動します。");
-                if mode == Mode::Wai {
-                    ui.label("WAI 版はログイン時に broker が起動します。");
+                if mode == Mode::AppContainer {
+                    ui.label("AppContainer 隔離モードでは、ログイン時にブローカーが起動します。");
                 }
             }
         });
@@ -108,7 +108,9 @@ fn description(mode: Mode) -> &'static str {
         Mode::Remote => {
             "IME の辞書と AI モデルを別のプロセスで動かします。ログイン時に起動し、更新後は自動で入れ替わります。"
         }
-        Mode::Wai => "WAI 版: broker が AppContainer のコアを起動します。",
+        Mode::AppContainer => {
+            "AppContainer サンドボックス内で変換コアを隔離して動かします（ブローカー経由）。"
+        }
     }
 }
 
@@ -126,14 +128,17 @@ fn environment() -> Option<(Mode, PathBuf)> {
             .into_iter()
             .find_map(|path| std::fs::read_to_string(path).ok())
     })?;
-    let mode = if text.trim().eq_ignore_ascii_case("wai") {
-        Mode::Wai
-    } else if text.trim().eq_ignore_ascii_case("remote") {
+    let trimmed = text.trim();
+    let mode = if trimmed.eq_ignore_ascii_case("wai")
+        || trimmed.eq_ignore_ascii_case("appcontainer")
+    {
+        Mode::AppContainer
+    } else if trimmed.eq_ignore_ascii_case("remote") {
         Mode::Remote
     } else {
         return None;
     };
-    let name = if mode == Mode::Wai {
+    let name = if mode == Mode::AppContainer {
         "sweet-core-broker.exe"
     } else {
         "sweet-core-server.exe"
