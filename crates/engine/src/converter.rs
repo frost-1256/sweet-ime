@@ -140,6 +140,17 @@ pub trait ConverterApi: Send + Sync {
         text: &str,
         min_step_cost: i32,
     ) -> (Option<Conversion>, Vec<(usize, usize)>);
+    /// Like [`convert_with_suspicious_spans`], applying `left_context` to the
+    /// lattice when supported. Returns `(conversion, spans, applied_context)`.
+    fn convert_with_suspicious_spans_in_context(
+        &self,
+        text: &str,
+        left_context: &str,
+        min_step_cost: i32,
+    ) -> (Option<Conversion>, Vec<(usize, usize)>, bool) {
+        let (conversion, spans) = self.convert_with_suspicious_spans(text, min_step_cost);
+        (conversion, spans, left_context.is_empty())
+    }
     fn predict_with_conversion(
         &self,
         text: &str,
@@ -251,6 +262,17 @@ impl ConverterApi for Converter {
         min_step_cost: i32,
     ) -> (Option<Conversion>, Vec<(usize, usize)>) {
         Converter::convert_with_suspicious_spans(self, text, min_step_cost)
+    }
+
+    fn convert_with_suspicious_spans_in_context(
+        &self,
+        text: &str,
+        left_context: &str,
+        min_step_cost: i32,
+    ) -> (Option<Conversion>, Vec<(usize, usize)>, bool) {
+        let (conversion, spans) =
+            Converter::convert_with_suspicious_spans_in_context(self, text, left_context, min_step_cost);
+        (conversion, spans, true)
     }
 
     fn predict_with_conversion(

@@ -1979,7 +1979,18 @@ impl Converter {
         text: &str,
         min_step_cost: i32,
     ) -> (Option<Conversion>, Vec<(usize, usize)>) {
-        self.with_suspicious_path(text, min_step_cost, |lat, path, spans| {
+        self.convert_with_suspicious_spans_in_context(text, "", min_step_cost)
+    }
+
+    /// Like [`convert_with_suspicious_spans`], applying `left_context` to the
+    /// lattice in the same single pass.
+    pub(crate) fn convert_with_suspicious_spans_in_context(
+        &self,
+        text: &str,
+        left_context: &str,
+        min_step_cost: i32,
+    ) -> (Option<Conversion>, Vec<(usize, usize)>) {
+        self.with_suspicious_path_in_context(text, left_context, min_step_cost, |lat, path, spans| {
             let segments = self.segment(self.to_words(lat, text, path), &[]);
             let conversion = Conversion {
                 segments,
@@ -1998,11 +2009,21 @@ impl Converter {
         min_step_cost: i32,
         f: impl FnOnce(&Lattice<'_>, &[u32], Vec<(usize, usize)>) -> R,
     ) -> Option<R> {
+        self.with_suspicious_path_in_context(text, "", min_step_cost, f)
+    }
+
+    fn with_suspicious_path_in_context<R>(
+        &self,
+        text: &str,
+        left_context: &str,
+        min_step_cost: i32,
+        f: impl FnOnce(&Lattice<'_>, &[u32], Vec<(usize, usize)>) -> R,
+    ) -> Option<R> {
         if text.is_empty() {
             return None;
         }
         let extras = self.extras(text);
-        let mut lat = self.build_lattice(text, &[], &extras);
+        let mut lat = self.build_lattice_in_context(text, &[], &extras, left_context);
         self.viterbi(&mut lat);
         let path = self.best_path(&lat)?;
         let mut spans = Vec::new();

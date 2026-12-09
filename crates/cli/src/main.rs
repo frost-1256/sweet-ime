@@ -353,15 +353,15 @@ fn dump_lattice(conv: &Converter, path: Option<&str>) -> Result<()> {
             })
             .collect();
         let chars = reading.chars().count();
-        let has_context = !context.trim().is_empty();
-        let mid_sentence = !context.trim_end().is_empty()
-            && !context
-                .trim_end()
-                .ends_with(['。', '．', '！', '？', '.', '!', '?']);
-        let n = if mid_sentence {
-            8
-        } else if chars >= 24 {
+        let active_line = context.rsplit(['\n', '\r']).next().unwrap_or("");
+        let has_context = !active_line.trim().is_empty();
+        let trimmed_line = active_line.trim_end();
+        let mid_sentence = !trimmed_line.is_empty()
+            && !trimmed_line.ends_with(['。', '．', '！', '？', '.', '!', '?']);
+        let n = if chars >= 24 {
             20
+        } else if mid_sentence {
+            8
         } else if chars >= 16 {
             10
         } else {

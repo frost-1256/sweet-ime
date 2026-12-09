@@ -144,6 +144,7 @@ impl Session {
         let mut correction = None;
         let mut confident = false;
         let mut preconverted_settled: Option<Conversion> = None;
+        let mut preconverted_has_context = false;
         let listed = self.options.english_words && conv.english_words_enabled();
         let words = english::covers_letters(&settled, listed);
         if !c.live_off
@@ -155,9 +156,15 @@ impl Session {
         {
             let outcome = if live && !unresolved && !typo::has_unnatural_kana(&settled) {
                 let min_step_cost = if raw.len() <= 16 { 3800 } else { 4800 };
-                let (converted, spans) =
-                    conv.convert_with_suspicious_spans(&settled, min_step_cost);
+                let live_ctx = if conv.has_reranker() {
+                    ""
+                } else {
+                    self.left_context.as_str()
+                };
+                let (converted, spans, applied_ctx) =
+                    conv.convert_with_suspicious_spans_in_context(&settled, live_ctx, min_step_cost);
                 preconverted_settled = converted;
+                preconverted_has_context = applied_ctx;
                 if spans.is_empty() {
                     None
                 } else {
@@ -299,7 +306,9 @@ impl Session {
             } else {
                 let used_preconverted = c.live_typo.is_none()
                     && !c.live_pending
-                    && (self.left_context.is_empty() || conv.has_reranker());
+                    && (preconverted_has_context
+                        || self.left_context.is_empty()
+                        || conv.has_reranker());
                 live_best = with_pending.or_else(|| {
                     if used_preconverted && let Some(conv_settled) = preconverted_settled.take() {
                         Some(conv_settled)
