@@ -68,7 +68,8 @@
   sudo curl -fsSL https://frost-1256.github.io/sweet-ime/rpm/sweet-ime.repo -o /etc/yum.repos.d/sweet-ime.repo
   sudo dnf install sweet-ime
   ```
-  （リリースページから `.deb` / `.rpm` を単体で導入する場合は `sudo apt install ./SweetIME-Linux-x86_64.deb` / `sudo dnf install ./SweetIME-Linux-x86_64.rpm` を使用します。ARM64 環境では `aarch64` 版を選んでください。アンインストールは `sudo apt remove sweet-ime` / `sudo dnf remove sweet-ime` です。）
+  - 署名鍵フィンガープリント（P-384）: `E4E9 BE65 DC73 CF95 70D1 3602 0993 7537 57C2 7E54`（`gpg --show-keys --with-fingerprint /usr/share/keyrings/sweet-ime.gpg` で確認可能）
+  - リリースページから `.deb` / `.rpm` を単体で導入する場合は `sudo apt install ./SweetIME-Linux-x86_64.deb` / `sudo dnf install ./SweetIME-Linux-x86_64.rpm` を使用します（ARM64 環境では `aarch64` 版）。アンインストールは `sudo apt remove sweet-ime` / `sudo dnf remove sweet-ime` です。
 
 **汎用ビルド済みアーカイブ（`.tar.gz`・glibc 2.39 以降 / Arch など）:**<br>
 `x86_64` または `aarch64` 向けの `.tar.gz` を展開して `sudo ./install.sh` を実行します。より古いディストリビューションでは下記の Nix Flake またはソースからのビルドを利用してください。
