@@ -2845,8 +2845,8 @@ unsafe fn micro_q8_dotprod<const R: usize>(
             let base = g * (GROUP / 4);
             for half in 0..2 {
                 let mut xv = [vdupq_n_s8(0); R];
-                for r in 0..R {
-                    xv[r] = vld1q_s8(xq.add(r * a.k_pad + g * GROUP + half * 16));
+                for (r, slot) in xv.iter_mut().enumerate() {
+                    *slot = vld1q_s8(xq.add(r * a.k_pad + g * GROUP + half * 16));
                 }
                 macro_rules! step_lane {
                     ($lane:expr) => {{
@@ -2893,11 +2893,11 @@ unsafe fn micro_q8_dotprod<const R: usize>(
                     vld1q_f32(bp.add(j + 12)),
                 ]
             };
-            for r in 0..R {
+            for (r, facc_row) in facc.iter().enumerate() {
                 let yp = y.add((i + r) * n + j);
                 for c in 0..4 {
                     let p = yp.add(c * 4);
-                    let mut v = vfmaq_f32(bv[c], facc[r][c], sc[c]);
+                    let mut v = vfmaq_f32(bv[c], facc_row[c], sc[c]);
                     if accumulate {
                         v = vaddq_f32(vld1q_f32(p), v);
                     }
@@ -2907,8 +2907,8 @@ unsafe fn micro_q8_dotprod<const R: usize>(
         } else {
             let mut tile = [[0f32; 16]; R];
             for r in 0..R {
-                for c in 0..4 {
-                    vst1q_f32(tile[r].as_mut_ptr().add(c * 4), facc[r][c]);
+                for (c, &fval) in facc[r].iter().enumerate() {
+                    vst1q_f32(tile[r].as_mut_ptr().add(c * 4), fval);
                 }
             }
             store_tile(&tile, scales, bp, y, i, j, n, accumulate);
@@ -2982,14 +2982,14 @@ unsafe fn micro_q8_neon<const R: usize>(
                     vld1q_s8(wp.add(32)),
                     vld1q_s8(wp.add(48)),
                 ];
-                for r in 0..R {
+                for (r, acc_row) in iacc.iter_mut().enumerate() {
                     let x4 = (xq.add(r * a.k_pad + kk4 * 4) as *const i32).read_unaligned();
                     let xv = vreinterpretq_s8_s32(vdupq_n_s32(x4));
                     for c in 0..4 {
                         let lo = vmull_s8(vget_low_s8(wv[c]), vget_low_s8(xv));
                         let hi = vmull_high_s8(wv[c], xv);
-                        iacc[r][2 * c] = vpadalq_s16(iacc[r][2 * c], lo);
-                        iacc[r][2 * c + 1] = vpadalq_s16(iacc[r][2 * c + 1], hi);
+                        acc_row[2 * c] = vpadalq_s16(acc_row[2 * c], lo);
+                        acc_row[2 * c + 1] = vpadalq_s16(acc_row[2 * c + 1], hi);
                     }
                 }
             }
@@ -3018,11 +3018,11 @@ unsafe fn micro_q8_neon<const R: usize>(
                     vld1q_f32(bp.add(j + 12)),
                 ]
             };
-            for r in 0..R {
+            for (r, facc_row) in facc.iter().enumerate() {
                 let yp = y.add((i + r) * n + j);
                 for c in 0..4 {
                     let p = yp.add(c * 4);
-                    let mut v = vfmaq_f32(bv[c], facc[r][c], sc[c]);
+                    let mut v = vfmaq_f32(bv[c], facc_row[c], sc[c]);
                     if accumulate {
                         v = vaddq_f32(vld1q_f32(p), v);
                     }
@@ -3032,8 +3032,8 @@ unsafe fn micro_q8_neon<const R: usize>(
         } else {
             let mut tile = [[0f32; 16]; R];
             for r in 0..R {
-                for c in 0..4 {
-                    vst1q_f32(tile[r].as_mut_ptr().add(c * 4), facc[r][c]);
+                for (c, &fval) in facc[r].iter().enumerate() {
+                    vst1q_f32(tile[r].as_mut_ptr().add(c * 4), fval);
                 }
             }
             store_tile(&tile, scales, bp, y, i, j, n, accumulate);
@@ -3552,7 +3552,7 @@ unsafe fn quantize_gelu_row_neon(src: &[f32], k_pad: usize, q: &mut [i8], scales
     let zero_i8 = vdupq_n_s8(0);
     let sp = src.as_ptr();
     let qp = q.as_mut_ptr();
-    for g in 0..groups {
+    for (g, scale_slot) in scales.iter_mut().enumerate().take(groups) {
         let lo = g * GROUP;
         if lo >= k {
             break;
@@ -3587,12 +3587,12 @@ unsafe fn quantize_gelu_row_neon(src: &[f32], k_pad: usize, q: &mut [i8], scales
                 let max_abs = vmaxvq_f32(mv);
                 let dp = qp.add(lo);
                 if !(max_abs > 0.0 && max_abs.is_finite()) {
-                    scales[g] = 0.0;
+                    *scale_slot = 0.0;
                     vst1q_s8(dp, zero_i8);
                     vst1q_s8(dp.add(16), zero_i8);
                     continue;
                 }
-                scales[g] = max_abs / 127.0;
+                *scale_slot = max_abs / 127.0;
                 let vinv = vdupq_n_f32(127.0 / max_abs);
                 let cvt = |v: float32x4_t| {
                     let s = vminq_f32(vmaxq_f32(vmulq_f32(v, vinv), neg_127), pos_127);
@@ -3609,23 +3609,23 @@ unsafe fn quantize_gelu_row_neon(src: &[f32], k_pad: usize, q: &mut [i8], scales
         }
         let mut tmp = [0f32; GROUP];
         let mut max_abs = 0f32;
-        for idx in 0..(hi - lo) {
+        for (idx, slot) in tmp[..hi - lo].iter_mut().enumerate() {
             let x = src[lo + idx];
             let exponent = C * (x + 0.044715 * x * x * x);
             let y = x / (1.0 + exponent.exp());
-            tmp[idx] = y;
+            *slot = y;
             max_abs = max_abs.max(y.abs());
         }
         let dst_full = &mut q[lo..lo + GROUP];
         if !(max_abs > 0.0 && max_abs.is_finite()) {
-            scales[g] = 0.0;
+            *scale_slot = 0.0;
             dst_full.fill(0);
             continue;
         }
-        scales[g] = max_abs / 127.0;
+        *scale_slot = max_abs / 127.0;
         let inv = 127.0 / max_abs;
-        for idx in 0..(hi - lo) {
-            dst_full[idx] = (tmp[idx] * inv).round_ties_even().clamp(-127.0, 127.0) as i8;
+        for (dst, &val) in dst_full[..hi - lo].iter_mut().zip(&tmp[..hi - lo]) {
+            *dst = (val * inv).round_ties_even().clamp(-127.0, 127.0) as i8;
         }
         dst_full[hi - lo..].fill(0);
     }
@@ -3844,7 +3844,7 @@ unsafe fn quantize_layer_norm_row_neon(
         let neg_127 = vdupq_n_f32(-127.0);
         let zero_i8 = vdupq_n_s8(0);
         let groups = k_pad / GROUP;
-        for g in 0..groups {
+        for (g, scale_slot) in scales.iter_mut().enumerate().take(groups) {
             let lo = g * GROUP;
             if lo >= e {
                 break;
@@ -3871,12 +3871,12 @@ unsafe fn quantize_layer_norm_row_neon(
                 let max_abs = vmaxvq_f32(mv);
                 let dp = qp.add(lo);
                 if !(max_abs > 0.0 && max_abs.is_finite()) {
-                    scales[g] = 0.0;
+                    *scale_slot = 0.0;
                     vst1q_s8(dp, zero_i8);
                     vst1q_s8(dp.add(16), zero_i8);
                     continue;
                 }
-                scales[g] = max_abs / 127.0;
+                *scale_slot = max_abs / 127.0;
                 let qinv = vdupq_n_f32(127.0 / max_abs);
                 let cvt = |v: float32x4_t| {
                     let s = vminq_f32(vmaxq_f32(vmulq_f32(v, qinv), neg_127), pos_127);
@@ -3892,21 +3892,21 @@ unsafe fn quantize_layer_norm_row_neon(
             }
             let mut tmp = [0f32; GROUP];
             let mut max_abs = 0f32;
-            for idx in 0..(hi - lo) {
+            for (idx, slot) in tmp[..hi - lo].iter_mut().enumerate() {
                 let y = (*xp.add(lo + idx) - mean) * inv * *wp.add(lo + idx) + *bp.add(lo + idx);
-                tmp[idx] = y;
+                *slot = y;
                 max_abs = max_abs.max(y.abs());
             }
             let dst_full = &mut q[lo..lo + GROUP];
             if !(max_abs > 0.0 && max_abs.is_finite()) {
-                scales[g] = 0.0;
+                *scale_slot = 0.0;
                 dst_full.fill(0);
                 continue;
             }
-            scales[g] = max_abs / 127.0;
+            *scale_slot = max_abs / 127.0;
             let qinv = 127.0 / max_abs;
-            for idx in 0..(hi - lo) {
-                dst_full[idx] = (tmp[idx] * qinv).round_ties_even().clamp(-127.0, 127.0) as i8;
+            for (dst, &val) in dst_full[..hi - lo].iter_mut().zip(&tmp[..hi - lo]) {
+                *dst = (val * qinv).round_ties_even().clamp(-127.0, 127.0) as i8;
             }
             dst_full[hi - lo..].fill(0);
         }
@@ -5016,8 +5016,8 @@ unsafe fn attention_row_neon(
                 let qp = qkv_p.add(q_base + off);
                 let vscale = vdupq_n_f32(scale);
                 let mut q = [vdupq_n_f32(0.0); 16];
-                for c in 0..16 {
-                    q[c] = vmulq_f32(vld1q_f32(qp.add(c * 4)), vscale);
+                for (c, q_slot) in q.iter_mut().enumerate() {
+                    *q_slot = vmulq_f32(vld1q_f32(qp.add(c * 4)), vscale);
                 }
                 let mut mx = f32::NEG_INFINITY;
                 let dot64 = |kp: *const f32| -> f32 {
@@ -5065,20 +5065,20 @@ unsafe fn attention_row_neon(
                 for j in 0..past {
                     let wv = vdupq_n_f32(*sp.add(j));
                     let vp = vc_p.add(j * e + off);
-                    for c in 0..16 {
-                        o[c] = vfmaq_f32(o[c], wv, vld1q_f32(vp.add(c * 4)));
+                    for (c, o_slot) in o.iter_mut().enumerate() {
+                        *o_slot = vfmaq_f32(*o_slot, wv, vld1q_f32(vp.add(c * 4)));
                     }
                 }
                 for (t, &anc) in anc_i.iter().enumerate() {
                     let wv = vdupq_n_f32(*sp.add(past + t));
                     let vp = qkv_p.add(anc * 3 * e + 2 * e + off);
-                    for c in 0..16 {
-                        o[c] = vfmaq_f32(o[c], wv, vld1q_f32(vp.add(c * 4)));
+                    for (c, o_slot) in o.iter_mut().enumerate() {
+                        *o_slot = vfmaq_f32(*o_slot, wv, vld1q_f32(vp.add(c * 4)));
                     }
                 }
                 let op = att_p.add(off);
-                for c in 0..16 {
-                    vst1q_f32(op.add(c * 4), vmulq_f32(o[c], vinv_sum));
+                for (c, &o_val) in o.iter().enumerate() {
+                    vst1q_f32(op.add(c * 4), vmulq_f32(o_val, vinv_sum));
                 }
             }
         }

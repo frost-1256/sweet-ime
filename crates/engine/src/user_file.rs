@@ -47,7 +47,7 @@ pub fn warm_key_store() -> bool {
     enable_key_store();
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        return key_store::key(true).is_some();
+        key_store::key(true).is_some()
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {

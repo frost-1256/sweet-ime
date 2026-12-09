@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 #[cfg(target_arch = "x86_64")]
 use super::has_avx512vnni;
-use super::{
-    GROUP, Q8Matrix, QuantizedRows, SendPtr, has_avx2_fma, has_avxvnni, parallel_run, pool,
-};
+use super::{GROUP, Q8Matrix, QuantizedRows, SendPtr, parallel_run, pool};
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+use super::{has_avx2_fma, has_avxvnni};
 use crate::model::f16_to_f32;
 
 /// Number of weights per GGML `IQ4_XS` super-block.
