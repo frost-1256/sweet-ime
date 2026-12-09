@@ -190,8 +190,14 @@ fn run(args: &[String]) -> i32 {
                 // server must not inherit administrator rights. This also makes
                 // UWP work immediately after an update, not only after sign-in.
                 ops::start_core(&target);
-            } else if cli.ui != Ui::Interactive && cli.remove_data {
-                ops::remove_user_data();
+            } else if cli.ui != Ui::Interactive
+                && cli.remove_data
+                && let Err(e) = ops::remove_user_data()
+            {
+                if let Some(log) = &log {
+                    log.line(&format!("[result] error: {e}"));
+                }
+                return EXIT_FAILED;
             }
         }
         return code;

@@ -324,10 +324,7 @@ pub(super) fn run_uninstall(target: &Path, remove_data: bool, r: &Reporter) {
         clean = ops::remove_files(target);
         Ok(())
     }));
-    check(r.step(5, remove_data, || {
-        ops::remove_user_data();
-        Ok(())
-    }));
+    check(r.step(5, remove_data, ops::remove_user_data));
     let result = if errors.is_empty() {
         Ok(clean)
     } else {

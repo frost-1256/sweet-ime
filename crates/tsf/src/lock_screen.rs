@@ -11,9 +11,12 @@ use std::sync::OnceLock;
 use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND, MAX_PATH};
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::StationsAndDesktops::{
-    CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, GetThreadDesktop,
-    GetUserObjectInformationW, HDESK, OpenInputDesktop, UOI_NAME,
+    CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, GetProcessWindowStation,
+    GetThreadDesktop, GetUserObjectInformationW, HDESK, OpenInputDesktop, UOI_FLAGS, UOI_NAME,
+    USEROBJECTFLAGS,
 };
+
+const WSF_VISIBLE: u32 = 0x0001;
 use windows::Win32::System::Threading::{
     GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
@@ -66,14 +69,33 @@ pub fn current_process_or_desktop_blocked() -> bool {
     false
 }
 
+fn process_has_visible_window_station() -> bool {
+    let Ok(winsta) = (unsafe { GetProcessWindowStation() }) else {
+        return false;
+    };
+    let mut flags = USEROBJECTFLAGS::default();
+    let mut needed = 0u32;
+    let ok = unsafe {
+        GetUserObjectInformationW(
+            HANDLE(winsta.0),
+            UOI_FLAGS,
+            Some(&mut flags as *mut _ as *mut _),
+            std::mem::size_of::<USEROBJECTFLAGS>() as u32,
+            Some(&mut needed),
+        )
+    };
+    ok.is_ok() && (flags.dwFlags & WSF_VISIBLE) != 0
+}
+
 pub fn blocked_now() -> bool {
     if current_process_or_desktop_blocked() {
         return true;
     }
     // Check whether an unreachable Secure Desktop (Winlogon / UAC) is currently
-    // active. AppContainer processes cannot open the interactive Default desktop
-    // handle, so skip this probe inside an AppContainer to avoid failing closed.
-    if !sweet_core_client::is_app_container() {
+    // active. AppContainer processes and non-interactive window stations cannot
+    // open the interactive Default desktop handle, so skip this probe there to
+    // avoid failing closed.
+    if !sweet_core_client::is_app_container() && process_has_visible_window_station() {
         match unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) } {
             Ok(hdesk) => {
                 let non_default = desktop_name(hdesk).is_some_and(|n| !is_default_desktop(&n));
@@ -100,13 +122,18 @@ pub fn window_is_blocked(hwnd: HWND) -> bool {
     unsafe {
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
     }
-    if pid == 0 {
+    if pid == 0 || pid == std::process::id() {
         return false;
     }
     let process = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
         Ok(p) => p,
-        Err(e) => {
-            return e.code() == ERROR_ACCESS_DENIED.to_hresult();
+        Err(_) => {
+            // AppContainer hosts under ApplicationFrameHost.exe and Medium-IL
+            // hosts when an elevated or PPL window is active legitimately see
+            // ERROR_ACCESS_DENIED here. Secure desktops and lock/sign-in hosts
+            // are already gated by current_process_or_desktop_blocked() and the
+            // OpenInputDesktop probe above.
+            return false;
         }
     };
     let mut buffer = [0u16; 1024];

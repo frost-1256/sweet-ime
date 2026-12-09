@@ -765,10 +765,20 @@ fn launch(installer: &Path, lock: std::fs::File, expected: &str) -> Result<(), S
                 return Err(format!("インストーラーが準備前に終了しました ({status})"));
             }
             Ok(None) if Instant::now() >= deadline => {
+                if unsafe { WaitForSingleObject(event.0, 0) } == WAIT_OBJECT_0 {
+                    drop(lock);
+                    return Ok(());
+                }
+                let _ = child.kill();
+                let _ = child.wait();
                 return Err("インストーラーの起動がタイムアウトしました".into());
             }
             Ok(None) => {}
-            Err(e) => return Err(format!("インストーラーの状態を確認できません: {e}")),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("インストーラーの状態を確認できません: {e}"));
+            }
         }
     }
 }

@@ -7,11 +7,12 @@ use std::time::Duration;
 
 use windows::Win32::Security::{
     ACL, ACL_REVISION, AddAccessAllowedAceEx, CONTAINER_INHERIT_ACE, CreateWellKnownSid,
-    DuplicateTokenEx, GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor,
+    DuplicateTokenEx, EqualSid, GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor,
     OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
     SECURITY_DESCRIPTOR, SecurityImpersonation, SetSecurityDescriptorControl,
     SetSecurityDescriptorDacl, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY,
-    TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation, TokenPrimary,
+    TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_QUERY, TOKEN_USER,
+    TokenElevation, TokenElevationType, TokenElevationTypeDefault, TokenPrimary, TokenUser,
     WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows::Win32::Storage::FileSystem::{
@@ -28,9 +29,9 @@ use windows::Win32::System::Registry::{
     RegSetValueExW,
 };
 use windows::Win32::System::Threading::{
-    CREATE_UNICODE_ENVIRONMENT, CreateProcessWithTokenW, GetExitCodeProcess, INFINITE,
-    LOGON_WITH_PROFILE, OpenProcess, OpenProcessToken, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW, WaitForSingleObject,
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessWithTokenW, GetCurrentProcess, GetExitCodeProcess,
+    INFINITE, LOGON_WITH_PROFILE, OpenProcess, OpenProcessToken, PROCESS_CREATION_FLAGS,
+    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW, WaitForSingleObject,
 };
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
@@ -519,24 +520,100 @@ impl Drop for OwnedHandle {
     }
 }
 
+enum SpawnUnelevatedError {
+    NoSplitToken,
+    Other(String),
+}
+
+fn current_process_token() -> Option<OwnedHandle> {
+    let mut raw = windows::Win32::Foundation::HANDLE::default();
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) }.ok()?;
+    Some(OwnedHandle(raw))
+}
+
+fn token_has_default_elevation(token: windows::Win32::Foundation::HANDLE) -> bool {
+    let mut et = TOKEN_ELEVATION_TYPE::default();
+    let mut needed = 0u32;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevationType,
+            Some(&mut et as *mut _ as *mut core::ffi::c_void),
+            std::mem::size_of::<TOKEN_ELEVATION_TYPE>() as u32,
+            &mut needed,
+        )
+    };
+    ok.is_ok() && et == TokenElevationTypeDefault
+}
+
+fn token_user_buf(token: windows::Win32::Foundation::HANDLE) -> Option<Vec<usize>> {
+    let mut needed = 0u32;
+    let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
+    if needed < std::mem::size_of::<TOKEN_USER>() as u32 {
+        return None;
+    }
+    let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+    let mut buf = vec![0usize; words];
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+            (words * std::mem::size_of::<usize>()) as u32,
+            &mut needed,
+        )
+    }
+    .ok()?;
+    Some(buf)
+}
+
+fn same_token_user(
+    a: windows::Win32::Foundation::HANDLE,
+    b: windows::Win32::Foundation::HANDLE,
+) -> bool {
+    let (Some(buf_a), Some(buf_b)) = (token_user_buf(a), token_user_buf(b)) else {
+        return false;
+    };
+    let sid_a = unsafe { (*(buf_a.as_ptr() as *const TOKEN_USER)).User.Sid };
+    let sid_b = unsafe { (*(buf_b.as_ptr() as *const TOKEN_USER)).User.Sid };
+    unsafe { EqualSid(sid_a, sid_b) }.is_ok()
+}
+
 /// Runs `exe` with the interactive desktop shell user's non-elevated token.
-fn spawn_unelevated(exe: &Path, args: &[&str], wait: bool) -> Result<()> {
+fn spawn_unelevated(
+    exe: &Path,
+    args: &[&str],
+    wait: bool,
+) -> std::result::Result<(), SpawnUnelevatedError> {
+    let cur_token = current_process_token();
+    let no_split_self = cur_token
+        .as_ref()
+        .is_some_and(|t| token_has_default_elevation(t.0));
+
     let shell_hwnd = unsafe { GetShellWindow() };
     if shell_hwnd.is_invalid() {
-        return Err("対話的なデスクトップシェルが見つかりません".into());
+        return Err(if no_split_self {
+            SpawnUnelevatedError::NoSplitToken
+        } else {
+            SpawnUnelevatedError::Other("対話的なデスクトップシェルが見つかりません".into())
+        });
     }
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(shell_hwnd, Some(&mut pid)) };
     if pid == 0 {
-        return Err("デスクトップシェルのプロセス ID を取得できません".into());
+        return Err(if no_split_self {
+            SpawnUnelevatedError::NoSplitToken
+        } else {
+            SpawnUnelevatedError::Other("デスクトップシェルのプロセス ID を取得できません".into())
+        });
     }
     let proc_handle = OwnedHandle(
         unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
-            .map_err(|e| format!("shell process: {e}"))?,
+            .map_err(|e| SpawnUnelevatedError::Other(format!("shell process: {e}")))?,
     );
     let mut raw_token = windows::Win32::Foundation::HANDLE::default();
-    unsafe { OpenProcessToken(proc_handle.0, TOKEN_DUPLICATE, &mut raw_token) }
-        .map_err(|e| format!("shell token: {e}"))?;
+    unsafe { OpenProcessToken(proc_handle.0, TOKEN_DUPLICATE | TOKEN_QUERY, &mut raw_token) }
+        .map_err(|e| SpawnUnelevatedError::Other(format!("shell token: {e}")))?;
     let shell_token = OwnedHandle(raw_token);
 
     let mut raw_primary = windows::Win32::Foundation::HANDLE::default();
@@ -554,10 +631,12 @@ fn spawn_unelevated(exe: &Path, args: &[&str], wait: bool) -> Result<()> {
             &mut raw_primary,
         )
     }
-    .map_err(|e| format!("duplicate token: {e}"))?;
+    .map_err(|e| SpawnUnelevatedError::Other(format!("duplicate token: {e}")))?;
     let primary = OwnedHandle(raw_primary);
 
     // Never run user-context helpers through an elevated shell token.
+    // On systems without UAC split tokens (EnableLUA=0 or built-in Admin)
+    // running as the same user, allow callers to fall back in-process.
     let mut elevation = TOKEN_ELEVATION::default();
     let mut needed = 0u32;
     let ok = unsafe {
@@ -570,7 +649,16 @@ fn spawn_unelevated(exe: &Path, args: &[&str], wait: bool) -> Result<()> {
         )
     };
     if ok.is_err() || elevation.TokenIsElevated != 0 {
-        return Err("非管理者トークンを取得できませんでした".into());
+        if no_split_self
+            && cur_token
+                .as_ref()
+                .is_some_and(|cur| same_token_user(primary.0, cur.0))
+        {
+            return Err(SpawnUnelevatedError::NoSplitToken);
+        }
+        return Err(SpawnUnelevatedError::Other(
+            "非管理者トークンを取得できませんでした".into(),
+        ));
     }
 
     let mut full_args = Vec::with_capacity(1 + args.len());
@@ -599,7 +687,7 @@ fn spawn_unelevated(exe: &Path, args: &[&str], wait: bool) -> Result<()> {
             &mut pi,
         )
     }
-    .map_err(|e| format!("create unelevated process: {e}"))?;
+    .map_err(|e| SpawnUnelevatedError::Other(format!("create unelevated process: {e}")))?;
 
     let _thread = OwnedHandle(pi.hThread);
     let process = OwnedHandle(pi.hProcess);
@@ -607,10 +695,14 @@ fn spawn_unelevated(exe: &Path, args: &[&str], wait: bool) -> Result<()> {
         unsafe { WaitForSingleObject(process.0, INFINITE) };
         let mut code = 1u32;
         if unsafe { GetExitCodeProcess(process.0, &mut code) }.is_err() {
-            return Err("子プロセスの終了コードを取得できませんでした".into());
+            return Err(SpawnUnelevatedError::Other(
+                "子プロセスの終了コードを取得できませんでした".into(),
+            ));
         }
         if code != 0 {
-            return Err(format!("終了コード {code} で失敗しました"));
+            return Err(SpawnUnelevatedError::Other(format!(
+                "終了コード {code} で失敗しました"
+            )));
         }
     }
     Ok(())
@@ -623,17 +715,19 @@ pub fn stop_core_graceful(target: &Path) {
     if !exe.is_file() {
         return;
     }
-    if !is_elevated() {
-        let _ = Command::new(&exe)
-            .arg("--shutdown")
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    } else {
-        let _ = spawn_unelevated(&exe, &["--shutdown"], true);
+    if is_elevated() {
+        match spawn_unelevated(&exe, &["--shutdown"], true) {
+            Err(SpawnUnelevatedError::NoSplitToken) => {}
+            _ => return,
+        }
     }
+    let _ = Command::new(&exe)
+        .arg("--shutdown")
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 /// Stops the running core before files are replaced or removed. The helper
@@ -674,8 +768,10 @@ pub fn start_core(target: &Path) {
         return;
     }
     if is_elevated() {
-        let _ = spawn_unelevated(&exe, &["--serve"], false);
-        return;
+        match spawn_unelevated(&exe, &["--serve"], false) {
+            Err(SpawnUnelevatedError::NoSplitToken) => {}
+            _ => return,
+        }
     }
     // A duplicate exits when it loses the per-user lock, so this is safe even
     // if the sign-in task or a TSF already started it.
@@ -763,7 +859,7 @@ pub fn download_model(target: &Path, model: &str, mut line: impl FnMut(String)) 
     let ps = system_dir(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     if is_elevated() {
         line("ユーザー権限でモデルをダウンロードしています…".into());
-        return spawn_unelevated(
+        match spawn_unelevated(
             &ps,
             &[
                 "-NoProfile",
@@ -776,8 +872,13 @@ pub fn download_model(target: &Path, model: &str, mut line: impl FnMut(String)) 
                 model,
             ],
             true,
-        )
-        .map_err(|e| format!("AI 変換モデルのダウンロードに失敗しました: {e}"));
+        ) {
+            Ok(()) => return Ok(()),
+            Err(SpawnUnelevatedError::NoSplitToken) => {}
+            Err(SpawnUnelevatedError::Other(e)) => {
+                return Err(format!("AI 変換モデルのダウンロードに失敗しました: {e}"));
+            }
+        }
     }
     let mut child = Command::new(ps)
         .args([
@@ -1076,8 +1177,9 @@ fn remove_user_tree(path: &Path) {
 }
 
 /// Per-user settings, learning history and the downloaded model. Never touches
-/// per-user directories directly under an elevated token.
-pub fn remove_user_data() {
+/// per-user directories directly under an elevated token when UAC split tokens
+/// are in use.
+pub fn remove_user_data() -> Result<()> {
     if is_elevated() {
         let ps = system_dir(r"System32\WindowsPowerShell\v1.0\powershell.exe");
         let script = "\
@@ -1092,12 +1194,17 @@ $i.Delete()};\
 foreach($k in 'ApplicationData','LocalApplicationData'){\
 $d=[Environment]::GetFolderPath($k);\
 if($d){RmTree (Join-Path $d 'SweetIME')}}";
-        let _ = spawn_unelevated(
+        match spawn_unelevated(
             &ps,
             &["-NoProfile", "-NonInteractive", "-Command", script],
             true,
-        );
-        return;
+        ) {
+            Ok(()) => return Ok(()),
+            Err(SpawnUnelevatedError::NoSplitToken) => {}
+            Err(SpawnUnelevatedError::Other(e)) => {
+                return Err(format!("設定と学習データの削除に失敗しました: {e}"));
+            }
+        }
     }
     for id in [
         &windows::Win32::UI::Shell::FOLDERID_RoamingAppData,
@@ -1107,6 +1214,7 @@ if($d){RmTree (Join-Path $d 'SweetIME')}}";
             remove_user_tree(&d.join("SweetIME"));
         }
     }
+    Ok(())
 }
 
 /// Opens the settings app without elevation.

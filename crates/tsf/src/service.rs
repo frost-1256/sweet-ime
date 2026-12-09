@@ -67,18 +67,20 @@ struct FieldCache {
 }
 
 impl FieldCache {
-    fn invalidate_layout(&mut self) {
+    fn invalidate_layout(&mut self, bump_uia: bool) {
         self.field_ctx = None;
         self.field_kind = None;
         self.field_checked = None;
         self.compartment_ctx = None;
         self.compartment_disabled = None;
         self.compartment_checked = None;
-        self.uia_generation = self.uia_generation.wrapping_add(1);
+        if bump_uia {
+            self.uia_generation = self.uia_generation.wrapping_add(1);
+        }
     }
 
     fn clear_focus_refresh(&mut self) {
-        self.invalidate_layout();
+        self.invalidate_layout(true);
         // Keep `uia_eligible`/`uia_hwnd`: the same focused context is often
         // adopted again after returning from another application.
         self.password_hwnd = 0;
@@ -88,7 +90,7 @@ impl FieldCache {
     }
 
     fn clear_document(&mut self) {
-        self.invalidate_layout();
+        self.invalidate_layout(true);
         self.uia_eligible = false;
         self.uia_hwnd = 0;
     }
@@ -527,7 +529,7 @@ impl TextService_Impl {
             st.feedback_consent = None;
             st.session.capture_feedback = false;
             st.session.cancel_simeji();
-            st.field_cache.invalidate_layout();
+            st.field_cache.invalidate_layout(true);
             st.private_gate = false;
         }
         self.ensure_layout_sink(ctx);
@@ -2033,27 +2035,31 @@ impl ITfTextLayoutSink_Impl for TextService_Impl {
             }
             // Clicking or tabbing into another field can change the input
             // scope without a new context; always invalidate cached field
-            // classification on layout changes.
-            let eligible = if let Ok(mut st) = self.st.try_borrow_mut() {
-                st.field_cache.invalidate_layout();
-                st.field_cache.uia_eligible
+            // classification on layout changes, but only re-arm the UIA
+            // probe outside a composition or when the focused HWND changes.
+            let focused_hwnd = crate::password::focus_hwnd();
+            let generation = if let Ok(mut st) = self.st.try_borrow_mut() {
+                let composing = st.composition.is_some();
+                let hwnd_raw = focused_hwnd.map_or(0, |h| h.0 as isize);
+                let hwnd_changed = hwnd_raw != 0 && hwnd_raw != st.field_cache.uia_hwnd;
+                let refresh_uia = !composing || hwnd_changed;
+                st.field_cache.invalidate_layout(refresh_uia);
+                if refresh_uia && st.field_cache.uia_eligible && hwnd_raw != 0 {
+                    st.field_cache.uia_hwnd = hwnd_raw;
+                    Some(st.field_cache.uia_generation)
+                } else {
+                    None
+                }
             } else {
-                false
+                None
             };
             // The field inside a document may have changed without a
             // document focus change; prime for the UIA fallback.
-            if eligible && let Some(hwnd) = crate::password::focus_hwnd() {
-                let generation = self
-                    .st
-                    .try_borrow_mut()
-                    .map(|mut st| {
-                        st.field_cache.uia_hwnd = hwnd.0 as isize;
-                        st.field_cache.uia_generation
-                    })
-                    .unwrap_or(0);
-                if generation != 0 {
-                    crate::uia::prefetch(generation, hwnd);
-                }
+            if let Some(hwnd) = focused_hwnd
+                && let Some(generation) = generation
+                && generation != 0
+            {
+                crate::uia::prefetch(generation, hwnd);
             }
             let Ok(st) = self.st.try_borrow() else {
                 // Laid out during our own edit session: look once it is over,

@@ -110,11 +110,11 @@ pub(crate) fn converter() -> Option<&'static (dyn ConverterApi + Send + Sync)> {
         let conv = if elevated {
             conv
         } else {
-            let conv = sweet_engine::paths::with_user_data(conv);
-            match load_zenz() {
-                Some(r) => conv.with_reranker(Box::new(r)),
-                None => conv,
-            }
+            sweet_engine::paths::with_user_data(conv)
+        };
+        let conv = match load_zenz() {
+            Some(r) => conv.with_reranker(Box::new(r)),
+            None => conv,
         };
         Some(Box::new(conv) as Box<dyn ConverterApi + Send + Sync>)
     })
@@ -317,9 +317,12 @@ fn load_zenz() -> Option<sweet_zenz::ZenzReranker> {
             paths.push(dir.join("data").join("zenz.swz"));
         }
     }
-    // Every application with the IME loads the model, so share its quantized
-    // weights through the cache.
-    let cache = sweet_engine::paths::zenz_cache_dir();
+    // Every non-elevated application shares its quantized weights through the cache.
+    // Elevated hosts never read or write per-user cache state and only load a
+    // verified DLL-adjacent zenz.swz directly into memory.
+    let cache = (!elevated)
+        .then(sweet_engine::paths::zenz_cache_dir)
+        .flatten();
     paths
         .into_iter()
         .find_map(|p| {
