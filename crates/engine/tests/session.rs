@@ -3166,3 +3166,19 @@ fn abbreviations_convert_only_their_whole_reading_on_space() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn live_conversion_uses_left_context_for_collocations_and_newlines() {
+    let Some(c) = converter() else { return };
+    for (ctx, input, expected) in [
+        ("写真を", "toru", "撮る"),
+        ("体重を", "hakaru", "量る"),
+        ("食べて", "miru", "みる"),
+        ("写真を\n", "toru", "取る"),
+    ] {
+        let mut s = Session::new();
+        s.set_left_context(ctx);
+        type_str(&mut s, &c, input);
+        assert_eq!(s.preedit().text, expected, "ctx={ctx:?} input={input:?}");
+    }
+}

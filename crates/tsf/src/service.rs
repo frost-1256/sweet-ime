@@ -557,6 +557,7 @@ impl TextService_Impl {
             st.uia_generation = st.uia_generation.wrapping_add(1);
             st.uia_eligible = false;
             st.uia_hwnd = 0;
+            st.session.set_left_context("");
             (std::mem::take(&mut st.focus_sinks), old_ctx)
         };
         for (source, cookie) in old_sinks.into_iter().flatten() {
@@ -1782,6 +1783,7 @@ impl ITfCompositionSink_Impl for TextService_Impl {
                 st.composition = None;
                 crate::set_busy(false);
                 st.session.reset();
+                st.session.set_left_context("");
                 if let Some(w) = &st.window {
                     w.hide();
                 }
@@ -1887,6 +1889,7 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
                 st.modifier_tap = ModifierTap::default();
                 st.modifier_context = None;
                 st.session.cancel_simeji();
+                st.session.set_left_context("");
                 if let Some(w) = &st.window {
                     w.hide();
                 }

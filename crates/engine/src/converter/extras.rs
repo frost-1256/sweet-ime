@@ -266,21 +266,32 @@ impl Converter {
                         origin: Origin::Number,
                     });
                 };
-                push(kanji_id, cost, crate::number::to_kanji(n.value));
-                push(arabic_id, cost + NUMBER_ARABIC_EXTRA, digits(n.value));
+                // Multi-digit numbers (10, 50, 300, 2009) are overwhelmingly
+                // written in Arabic digits in modern Japanese, while single
+                // digits (一..九) frequently appear in kanji idioms (一人, 一度).
+                // Keep multi-digit Arabic costs above ordinary dictionary words
+                // (e.g. 後10 vs 50 in 戦後10年) while still beating kanji forms.
+                let arabic_extra = if n.value >= 10 {
+                    700
+                } else {
+                    NUMBER_ARABIC_EXTRA
+                };
+                let kanji_extra = if n.value >= 10 { 800 } else { 0 };
+                push(kanji_id, cost + kanji_extra, crate::number::to_kanji(n.value));
+                push(arabic_id, cost + arabic_extra, digits(n.value));
                 if let Some(s) = crate::number::to_arabic_big(n.value) {
                     let s = widen(&s);
-                    push(arabic_id, cost + NUMBER_ARABIC_EXTRA - 100, s);
+                    push(arabic_id, cost + arabic_extra - 100, s);
                 } else if (200..=900).contains(&n.value) && n.value % 100 == 0 {
                     push(
                         arabic_id,
-                        cost + NUMBER_ARABIC_EXTRA + 200,
+                        cost + arabic_extra + 200,
                         format!("{}百", digits(n.value / 100)),
                     );
                 } else if (2000..=9000).contains(&n.value) && n.value % 1000 == 0 {
                     push(
                         arabic_id,
-                        cost + NUMBER_ARABIC_EXTRA + 200,
+                        cost + arabic_extra + 200,
                         format!("{}千", digits(n.value / 1000)),
                     );
                 }
@@ -313,12 +324,13 @@ impl Converter {
             _ => return None,
         };
         let rest = chars.as_str();
-        const COUNTERS: [&str; 59] = [
+        const COUNTERS: [&str; 75] = [
             "人", "個", "本", "枚", "冊", "台", "回", "階", "年", "月", "日", "時", "分", "秒",
             "円", "歳", "才", "票", "位", "番", "件", "名", "つ", "度", "軒", "匹", "頭", "羽",
             "杯", "脚", "組", "点", "社", "校", "駅", "曲", "話", "章", "行", "列", "面", "勝",
             "敗", "倍", "割", "歩", "泊", "巻", "着", "足", "丁", "粒", "袋", "箱", "缶", "瓶",
-            "皿", "玉", "つ目",
+            "皿", "玉", "つ目", "基", "隻", "機", "両", "種", "期", "版", "型", "層", "条", "項",
+            "節", "段", "級", "号", "区",
         ];
         let counter_idx = match rest {
             "人" => 0, "個" => 1, "本" => 2, "枚" => 3, "冊" => 4, "台" => 5, "回" => 6,
@@ -329,7 +341,9 @@ impl Converter {
             "曲" => 35, "話" => 36, "章" => 37, "行" => 38, "列" => 39, "面" => 40, "勝" => 41,
             "敗" => 42, "倍" => 43, "割" => 44, "歩" => 45, "泊" => 46, "巻" => 47, "着" => 48,
             "足" => 49, "丁" => 50, "粒" => 51, "袋" => 52, "箱" => 53, "缶" => 54, "瓶" => 55,
-            "皿" => 56, "玉" => 57, "つ目" => 58,
+            "皿" => 56, "玉" => 57, "つ目" => 58, "基" => 59, "隻" => 60, "機" => 61, "両" => 62,
+            "種" => 63, "期" => 64, "版" => 65, "型" => 66, "層" => 67, "条" => 68, "項" => 69,
+            "節" => 70, "段" => 71, "級" => 72, "号" => 73, "区" => 74,
             _ => return None,
         };
         struct CounterTable {

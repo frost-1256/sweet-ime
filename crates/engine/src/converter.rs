@@ -140,6 +140,17 @@ pub trait ConverterApi: Send + Sync {
         text: &str,
         min_step_cost: i32,
     ) -> (Option<Conversion>, Vec<(usize, usize)>);
+    /// Like [`convert_with_suspicious_spans`], applying `left_context` to the
+    /// lattice when supported. Returns `(conversion, spans, applied_context)`.
+    fn convert_with_suspicious_spans_in_context(
+        &self,
+        text: &str,
+        left_context: &str,
+        min_step_cost: i32,
+    ) -> (Option<Conversion>, Vec<(usize, usize)>, bool) {
+        let (conversion, spans) = self.convert_with_suspicious_spans(text, min_step_cost);
+        (conversion, spans, left_context.is_empty())
+    }
     fn predict_with_conversion(
         &self,
         text: &str,
@@ -184,6 +195,8 @@ pub struct Converter {
     number_pos: Option<(u16, u16)>,
     /// Cached POS id for `名詞,一般,*,*,*,*,*` (falls back to `unknown_id`).
     noun_pos: u16,
+    /// Cached POS id for `助詞,接続助詞,*,*,*,*,て` (`0` if absent).
+    te_pos: u16,
     /// Cached POS ids for the release-announcement phrase (`でたね`).
     release_phrase_pos: Option<(u16, u16)>,
     /// Cached POS ids for `(family_name, given_name)` to filter full-name predictions.
@@ -249,6 +262,17 @@ impl ConverterApi for Converter {
         min_step_cost: i32,
     ) -> (Option<Conversion>, Vec<(usize, usize)>) {
         Converter::convert_with_suspicious_spans(self, text, min_step_cost)
+    }
+
+    fn convert_with_suspicious_spans_in_context(
+        &self,
+        text: &str,
+        left_context: &str,
+        min_step_cost: i32,
+    ) -> (Option<Conversion>, Vec<(usize, usize)>, bool) {
+        let (conversion, spans) =
+            Converter::convert_with_suspicious_spans_in_context(self, text, left_context, min_step_cost);
+        (conversion, spans, true)
     }
 
     fn predict_with_conversion(
@@ -343,6 +367,7 @@ impl Converter {
         let noun_pos = dict
             .pos_id("名詞,一般,*,*,*,*,*")
             .unwrap_or_else(|| dict.unknown_id());
+        let te_pos = dict.pos_id("助詞,接続助詞,*,*,*,*,て").unwrap_or(0);
         let release_phrase_pos = dict
             .pos_id("動詞,自立,*,*,一段,連用形,出る")
             .zip(dict.pos_id("助詞,終助詞,*,*,*,*,ね"));
@@ -365,6 +390,7 @@ impl Converter {
             external: Mutex::default(),
             number_pos,
             noun_pos,
+            te_pos,
             release_phrase_pos,
             full_name_pos,
             user_pos_ids,

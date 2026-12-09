@@ -490,7 +490,11 @@ impl Session {
         if end < kana.len() {
             bounds.push(end);
         }
-        let result = conv.convert(&kana, &bounds, 1);
+        let result = if !self.left_context.is_empty() && !conv.has_reranker() {
+            conv.convert_best(&kana, &bounds, &self.left_context)
+        } else {
+            conv.convert(&kana, &bounds, 1)
+        };
         let mut segs = segs_from(result.first(), &kana);
         // Keep the user's choices for the untouched leading segments.
         let old = self.conv.take().unwrap();

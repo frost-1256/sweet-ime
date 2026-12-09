@@ -636,11 +636,9 @@ impl Model {
                         total_blocks,
                         false,
                     );
-                    if is_llama {
-                        act.quantize_rms_norm(&x[start * e..], l.ln1_w, eps, active, e);
-                    } else {
-                        act.quantize_layer_norm(&x[start * e..], l.ln1_w, l.ln1_b, eps, active, e);
-                    }
+                    // Reuse the already-quantized rows `[start..t)` instead of
+                    // re-running LayerNorm/RMSNorm and quantization for Q.
+                    act.drop_prefix_rows(start);
                     // Compute Q only for the active rows whose logits are requested.
                     matmul_weight_prequantized_blocks(
                         act,
