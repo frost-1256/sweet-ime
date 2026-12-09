@@ -34,8 +34,10 @@
 #include <wayland-client.h>
 #include <wayland_public.h>
 #include "ext-background-effect-v1-client-protocol.h"
+#include "fractional-scale-v1-client-protocol.h"
 #include "input-method-unstable-v1-client-protocol.h"
 #include "input-method-unstable-v2-client-protocol.h"
+#include "viewporter-client-protocol.h"
 #define namespace wl_namespace
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 #undef namespace
@@ -69,6 +71,7 @@ FCITX_ADDON_DECLARE_FUNCTION(
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -477,7 +480,7 @@ public:
         return easeOutCubic(fadeRaw);
     }
 
-    void paint(cairo_t *cr) {
+    void paint(cairo_t *cr, double logicalW = 0.0, double logicalH = 0.0) {
         if (!visible() || width_ <= 0 || height_ <= 0) return;
         const auto now = Clock::now();
         const double fade = currentFade(now);
@@ -494,8 +497,12 @@ public:
         const int surfH =
             targetSurf ? cairo_image_surface_get_height(targetSurf) : 0;
         const auto curSz = currentSize(now);
-        const double drawW = surfW > 0 ? static_cast<double>(surfW) : curSz.first;
-        const double drawH = surfH > 0 ? static_cast<double>(surfH) : curSz.second;
+        const double drawW = logicalW > 0.0
+                                 ? logicalW
+                                 : (surfW > 0 ? static_cast<double>(surfW) : curSz.first);
+        const double drawH = logicalH > 0.0
+                                 ? logicalH
+                                 : (surfH > 0 ? static_cast<double>(surfH) : curSz.second);
         lastPresentedW_ = static_cast<int>(std::lround(drawW));
         lastPresentedH_ = static_cast<int>(std::lround(drawH));
 
@@ -1206,6 +1213,10 @@ public:
         }
         outputs_.clear();
         if (bgEffectManager_) ext_background_effect_manager_v1_destroy(bgEffectManager_);
+        if (fractionalScaleManager_) {
+            wp_fractional_scale_manager_v1_destroy(fractionalScaleManager_);
+        }
+        if (viewporter_) wp_viewporter_destroy(viewporter_);
         if (layerShell_) {
             if (layerShellVersion_ >= 3) {
                 zwlr_layer_shell_v1_destroy(layerShell_);
@@ -1230,6 +1241,16 @@ public:
             ext_background_effect_surface_v1_destroy(bgEffectSurface_);
             bgEffectSurface_ = nullptr;
         }
+        if (fractionalScale_) {
+            wp_fractional_scale_v1_destroy(fractionalScale_);
+            fractionalScale_ = nullptr;
+        }
+        if (viewport_) {
+            wp_viewport_destroy(viewport_);
+            viewport_ = nullptr;
+        }
+        preferredScale120_ = 0;
+        lastPresentedScale120_ = 0;
         lastBlurActive_ = false;
         lastBlurW_ = 0;
         lastBlurH_ = 0;
@@ -1281,6 +1302,7 @@ public:
                 surface_ = wl_compositor_create_surface(compositor_);
                 if (!surface_) return PresentResult::Failed;
                 wl_surface_add_listener(surface_, &kSurfaceListener, &surfaceTag_);
+                attachSurfaceExtensions();
                 imPopupSurface_ = zwp_input_method_v2_get_input_popup_surface(rawIm, surface_);
                 if (!imPopupSurface_) {
                     hide();
@@ -1300,6 +1322,7 @@ public:
                 surface_ = wl_compositor_create_surface(compositor_);
                 if (!surface_) return PresentResult::Failed;
                 wl_surface_add_listener(surface_, &kSurfaceListener, &surfaceTag_);
+                attachSurfaceExtensions();
                 panelSurface_ = zwp_input_panel_v1_get_input_panel_surface(inputPanel_, surface_);
                 if (!panelSurface_) {
                     hide();
@@ -1316,6 +1339,7 @@ public:
                 surface_ = wl_compositor_create_surface(compositor_);
                 if (!surface_) return PresentResult::Failed;
                 wl_surface_add_listener(surface_, &kSurfaceListener, &surfaceTag_);
+                attachSurfaceExtensions();
                 layerSurface_ = zwlr_layer_shell_v1_get_layer_surface(
                     layerShell_, surface_, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "sweet-ime");
                 if (!layerSurface_) {
@@ -1373,23 +1397,59 @@ public:
             }
         }
 
+        attachSurfaceExtensions();
+
+        const uint32_t scale120 = effectiveScale120();
+        const bool useViewport = (viewport_ != nullptr);
+        const int intScale =
+            (!useViewport && compositorVersion_ >= 3) ? std::max(1, currentOutputScale()) : 1;
+        // Per wp_fractional_scale_v1: round halfway away from zero when using
+        // fractional scaling + wp_viewport; otherwise use exact integer multiples.
+        const int bufW = useViewport
+                             ? std::max(1, static_cast<int>(
+                                               (static_cast<int64_t>(w) * scale120 + 60) / 120))
+                             : w * intScale;
+        const int bufH = useViewport
+                             ? std::max(1, static_cast<int>(
+                                               (static_cast<int64_t>(h) * scale120 + 60) / 120))
+                             : h * intScale;
+
         bool allocFailed = false;
-        ShmSlot *slot = acquireSlot(w, h, allocFailed);
+        ShmSlot *slot = acquireSlot(bufW, bufH, allocFailed);
         if (!slot) {
             return allocFailed ? PresentResult::Failed : PresentResult::Busy;
         }
 
         cairo_surface_t *surf = cairo_image_surface_create_for_data(
-            static_cast<unsigned char *>(slot->data), CAIRO_FORMAT_ARGB32, w, h, w * 4);
+            static_cast<unsigned char *>(slot->data), CAIRO_FORMAT_ARGB32, bufW, bufH, bufW * 4);
         cairo_t *cr = cairo_create(surf);
-        renderer.paint(cr);
+        if (bufW != w || bufH != h) {
+            cairo_scale(cr, static_cast<double>(bufW) / static_cast<double>(w),
+                        static_cast<double>(bufH) / static_cast<double>(h));
+        }
+        renderer.paint(cr, static_cast<double>(w), static_cast<double>(h));
         cairo_surface_flush(surf);
         cairo_destroy(cr);
         cairo_surface_destroy(surf);
 
         slot->busy = true;
+        lastPresentedScale120_ = useViewport ? scale120 : static_cast<uint32_t>(intScale * 120);
         wl_surface_attach(surface_, slot->buffer, 0, 0);
-        wl_surface_damage_buffer(surface_, 0, 0, w, h);
+        if (useViewport) {
+            // wp_fractional_scale_v1 requires wl_surface buffer_scale == 1 when
+            // wp_viewport.set_destination maps the scaled buffer to logical size.
+            if (compositorVersion_ >= 3) {
+                wl_surface_set_buffer_scale(surface_, 1);
+            }
+            wp_viewport_set_destination(viewport_, w, h);
+        } else if (compositorVersion_ >= 3) {
+            wl_surface_set_buffer_scale(surface_, intScale);
+        }
+        if (compositorVersion_ >= 4) {
+            wl_surface_damage_buffer(surface_, 0, 0, bufW, bufH);
+        } else {
+            wl_surface_damage(surface_, 0, 0, w, h);
+        }
         wl_surface_commit(surface_);
         wl_display_flush(display_);
         return PresentResult::Ok;
@@ -1596,6 +1656,55 @@ private:
         }
     }
 
+    void attachSurfaceExtensions() {
+        if (!surface_ || !viewporter_ || !fractionalScaleManager_ || viewport_ ||
+            fractionalScale_) {
+            return;
+        }
+        preferredScale120_ = 0;
+        viewport_ = wp_viewporter_get_viewport(viewporter_, surface_);
+        if (!viewport_) return;
+        fractionalScale_ =
+            wp_fractional_scale_manager_v1_get_fractional_scale(fractionalScaleManager_, surface_);
+        if (fractionalScale_) {
+            wp_fractional_scale_v1_add_listener(fractionalScale_, &kFractionalScaleListener, this);
+        } else {
+            wp_viewport_destroy(viewport_);
+            viewport_ = nullptr;
+        }
+    }
+
+    int currentOutputScale() const {
+        if (hostingOutput_) {
+            for (const auto &out : outputs_) {
+                if (out->output == hostingOutput_) {
+                    return std::clamp(out->scale, 1, 8);
+                }
+            }
+        }
+        if (outputs_.size() == 1) {
+            return std::clamp(outputs_[0]->scale, 1, 8);
+        }
+        return 1;
+    }
+
+    uint32_t effectiveScale120() const {
+        if (preferredScale120_ > 0) return preferredScale120_;
+        if (lastPreferredScale120_ > 0) return lastPreferredScale120_;
+        return static_cast<uint32_t>(currentOutputScale() * 120);
+    }
+
+    void notifyScaleIfChanged() {
+        if (!surface_ || !configured_ || !onConfigured_) return;
+        const uint32_t target =
+            viewport_ ? effectiveScale120()
+                      : static_cast<uint32_t>((compositorVersion_ >= 3 ? currentOutputScale() : 1) *
+                                              120);
+        if (lastPresentedScale120_ != 0 && target != lastPresentedScale120_) {
+            onConfigured_();
+        }
+    }
+
     static void onSurfaceEnter(void *data, wl_surface *, wl_output *output) {
         auto *self = static_cast<SurfaceTag *>(data)->owner;
         if (self->hostingOutput_ != output) {
@@ -1605,6 +1714,7 @@ private:
                 wl_surface_commit(self->surface_);
                 wl_display_flush(self->display_);
             }
+            self->notifyScaleIfChanged();
         }
     }
 
@@ -1625,11 +1735,27 @@ private:
         auto *self = static_cast<WaylandPopup *>(data);
         const bool wasReady = self->ready();
         if (std::strcmp(iface, wl_compositor_interface.name) == 0) {
+            self->compositorVersion_ = std::min(version, 4u);
             self->compositor_ = static_cast<wl_compositor *>(
-                wl_registry_bind(reg, name, &wl_compositor_interface, std::min(version, 4u)));
+                wl_registry_bind(reg, name, &wl_compositor_interface, self->compositorVersion_));
         } else if (std::strcmp(iface, wl_shm_interface.name) == 0) {
             self->shm_ = static_cast<wl_shm *>(
                 wl_registry_bind(reg, name, &wl_shm_interface, 1));
+        } else if (std::strcmp(iface, wp_viewporter_interface.name) == 0 && !self->viewporter_) {
+            self->viewporter_ = static_cast<wp_viewporter *>(
+                wl_registry_bind(reg, name, &wp_viewporter_interface, 1));
+            if (self->surface_ && !self->viewport_ && self->fractionalScaleManager_) {
+                self->attachSurfaceExtensions();
+                if (self->display_) wl_display_flush(self->display_);
+            }
+        } else if (std::strcmp(iface, wp_fractional_scale_manager_v1_interface.name) == 0 &&
+                   !self->fractionalScaleManager_) {
+            self->fractionalScaleManager_ = static_cast<wp_fractional_scale_manager_v1 *>(
+                wl_registry_bind(reg, name, &wp_fractional_scale_manager_v1_interface, 1));
+            if (self->surface_ && !self->viewport_ && self->viewporter_) {
+                self->attachSurfaceExtensions();
+                if (self->display_) wl_display_flush(self->display_);
+            }
         } else if (std::strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
             self->layerShellVersion_ = std::min(version, 3u);
             self->layerShell_ = static_cast<zwlr_layer_shell_v1 *>(wl_registry_bind(
@@ -1697,13 +1823,16 @@ private:
     static void onOutputDone(void *data, wl_output *) {
         auto *info = static_cast<OutputInfo *>(data);
         auto *self = info->owner;
-        if (!self || !self->surface_ || !self->layerSurface_ || !self->configured_) {
+        if (!self || !self->surface_ || !self->configured_) {
             return;
         }
         if (self->hostingOutput_ == info->output || self->hostingOutput_ == nullptr) {
-            self->applyPlacement();
-            wl_surface_commit(self->surface_);
-            wl_display_flush(self->display_);
+            if (self->layerSurface_) {
+                self->applyPlacement();
+                wl_surface_commit(self->surface_);
+                wl_display_flush(self->display_);
+            }
+            self->notifyScaleIfChanged();
         }
     }
     static void onOutputScale(void *data, wl_output *, int32_t factor) {
@@ -1812,6 +1941,19 @@ private:
         }
     }
 
+    static void onPreferredScale(void *data, wp_fractional_scale_v1 *, uint32_t scale) {
+        if (scale == 0) return;
+        const uint32_t clamped = std::clamp(scale, 60u, 960u);
+        auto *self = static_cast<WaylandPopup *>(data);
+        self->preferredScale120_ = clamped;
+        self->lastPreferredScale120_ = clamped;
+        self->notifyScaleIfChanged();
+    }
+
+    static constexpr wp_fractional_scale_v1_listener kFractionalScaleListener = {
+        .preferred_scale = onPreferredScale,
+    };
+
     static void onBgEffectCapabilities(void *data, ext_background_effect_manager_v1 *,
                                        uint32_t flags) {
         auto *self = static_cast<WaylandPopup *>(data);
@@ -1830,7 +1972,15 @@ private:
     wl_display *display_ = nullptr;
     wl_registry *registry_ = nullptr;
     wl_compositor *compositor_ = nullptr;
+    uint32_t compositorVersion_ = 1;
     wl_shm *shm_ = nullptr;
+    wp_viewporter *viewporter_ = nullptr;
+    wp_viewport *viewport_ = nullptr;
+    wp_fractional_scale_manager_v1 *fractionalScaleManager_ = nullptr;
+    wp_fractional_scale_v1 *fractionalScale_ = nullptr;
+    uint32_t preferredScale120_ = 0;
+    uint32_t lastPreferredScale120_ = 0;
+    uint32_t lastPresentedScale120_ = 0;
     std::vector<std::unique_ptr<OutputInfo>> outputs_;
     wl_output *hostingOutput_ = nullptr;
     wl_seat *seat_ = nullptr;

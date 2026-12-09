@@ -84,6 +84,8 @@ if(CAIRO_FOUND AND PANGOCAIRO_FOUND)
         set(BGFX_XML "${CMAKE_CURRENT_SOURCE_DIR}/protocols/ext-background-effect-v1.xml")
         set(IMV1_XML "${CMAKE_CURRENT_SOURCE_DIR}/protocols/input-method-unstable-v1.xml")
         set(IMV2_XML "${CMAKE_CURRENT_SOURCE_DIR}/protocols/input-method-unstable-v2.xml")
+        set(FRAC_XML "${CMAKE_CURRENT_SOURCE_DIR}/protocols/fractional-scale-v1.xml")
+        set(VIEW_XML "${CMAKE_CURRENT_SOURCE_DIR}/protocols/viewporter.xml")
         set(XDG_H "${CMAKE_CURRENT_BINARY_DIR}/xdg-shell-client-protocol.h")
         set(XDG_C "${CMAKE_CURRENT_BINARY_DIR}/xdg-shell-client-protocol.c")
         set(LAYER_H "${CMAKE_CURRENT_BINARY_DIR}/wlr-layer-shell-unstable-v1-client-protocol.h")
@@ -94,6 +96,10 @@ if(CAIRO_FOUND AND PANGOCAIRO_FOUND)
         set(IMV1_C "${CMAKE_CURRENT_BINARY_DIR}/input-method-unstable-v1-client-protocol.c")
         set(IMV2_H "${CMAKE_CURRENT_BINARY_DIR}/input-method-unstable-v2-client-protocol.h")
         set(IMV2_C "${CMAKE_CURRENT_BINARY_DIR}/input-method-unstable-v2-client-protocol.c")
+        set(FRAC_H "${CMAKE_CURRENT_BINARY_DIR}/fractional-scale-v1-client-protocol.h")
+        set(FRAC_C "${CMAKE_CURRENT_BINARY_DIR}/fractional-scale-v1-client-protocol.c")
+        set(VIEW_H "${CMAKE_CURRENT_BINARY_DIR}/viewporter-client-protocol.h")
+        set(VIEW_C "${CMAKE_CURRENT_BINARY_DIR}/viewporter-client-protocol.c")
         add_custom_command(OUTPUT "${XDG_H}"
             COMMAND "${WAYLAND_SCANNER}" client-header "${XDG_XML}" "${XDG_H}"
             DEPENDS "${XDG_XML}")
@@ -124,7 +130,19 @@ if(CAIRO_FOUND AND PANGOCAIRO_FOUND)
         add_custom_command(OUTPUT "${IMV2_C}"
             COMMAND "${WAYLAND_SCANNER}" private-code "${IMV2_XML}" "${IMV2_C}"
             DEPENDS "${IMV2_XML}")
-        list(APPEND SWEETUI_SRCS "${XDG_H}" "${XDG_C}" "${LAYER_H}" "${LAYER_C}" "${BGFX_H}" "${BGFX_C}" "${IMV1_H}" "${IMV1_C}" "${IMV2_H}" "${IMV2_C}")
+        add_custom_command(OUTPUT "${FRAC_H}"
+            COMMAND "${WAYLAND_SCANNER}" client-header "${FRAC_XML}" "${FRAC_H}"
+            DEPENDS "${FRAC_XML}")
+        add_custom_command(OUTPUT "${FRAC_C}"
+            COMMAND "${WAYLAND_SCANNER}" private-code "${FRAC_XML}" "${FRAC_C}"
+            DEPENDS "${FRAC_XML}")
+        add_custom_command(OUTPUT "${VIEW_H}"
+            COMMAND "${WAYLAND_SCANNER}" client-header "${VIEW_XML}" "${VIEW_H}"
+            DEPENDS "${VIEW_XML}")
+        add_custom_command(OUTPUT "${VIEW_C}"
+            COMMAND "${WAYLAND_SCANNER}" private-code "${VIEW_XML}" "${VIEW_C}"
+            DEPENDS "${VIEW_XML}")
+        list(APPEND SWEETUI_SRCS "${XDG_H}" "${XDG_C}" "${LAYER_H}" "${LAYER_C}" "${BGFX_H}" "${BGFX_C}" "${IMV1_H}" "${IMV1_C}" "${IMV2_H}" "${IMV2_C}" "${FRAC_H}" "${FRAC_C}" "${VIEW_H}" "${VIEW_C}")
         list(APPEND SWEETUI_LIBS Fcitx5::Module::Wayland PkgConfig::WAYLAND_CLIENT)
         list(APPEND SWEETUI_DEFS SWEET_HAVE_WAYLAND=1)
     endif()
