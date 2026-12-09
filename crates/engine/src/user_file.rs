@@ -40,14 +40,19 @@ pub fn enable_key_store() {
     key_store::enable();
 }
 
-/// Enables the key store and fetches any existing user-data key into memory
-/// once. Sandboxed core servers call this before dropping D-Bus / Keychain
-/// access so protected history reads and writes keep working inside the sandbox.
-pub fn warm_key_store() {
+/// Enables the key store and fetches (creating on first run if absent) the
+/// user-data key into memory once. Sandboxed core servers call this before
+/// dropping D-Bus / Keychain access so protected history reads and writes keep
+/// working inside the sandbox. Returns whether protected writes are ready.
+pub fn warm_key_store() -> bool {
     enable_key_store();
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        let _ = key_store::key();
+        return key_store::key(true).is_some();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        true
     }
 }
 
@@ -70,11 +75,7 @@ pub(crate) fn open_regular(path: &Path) -> io::Result<std::fs::File> {
         const O_NONBLOCK: i32 = 0o4000;
         #[cfg(target_os = "macos")]
         const O_NONBLOCK: i32 = 0x0004;
-        #[cfg(not(any(
-            target_os = "linux",
-            target_os = "android",
-            target_os = "macos"
-        )))]
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
         const O_NONBLOCK: i32 = 0;
         std::fs::OpenOptions::new()
             .read(true)
@@ -153,7 +154,7 @@ pub fn write_protected(path: &Path, text: &str) -> io::Result<()> {
             "the user file would be larger than 8 MiB",
         ));
     }
-    let Some(key) = key_store::key() else {
+    let Some(key) = key_store::key(true) else {
         // Debug builds and tests run without a keychain. Release builds fail
         // closed instead of silently writing plain text.
         if cfg!(debug_assertions) {
@@ -252,7 +253,7 @@ fn decrypt(bytes: &[u8]) -> io::Result<Vec<u8>> {
         SCHEME_DPAPI => dpapi::unprotect(body),
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         SCHEME_KEY_STORE => {
-            let key = key_store::key().ok_or_else(key_unavailable)?;
+            let key = key_store::key(false).ok_or_else(key_unavailable)?;
             match open(&key, head, body) {
                 Ok(plain) => Ok(plain),
                 // The key may have changed since it was cached.
@@ -401,8 +402,9 @@ mod dpapi {
     }
 }
 
-/// The key v1.0.0-beta.8 kept in the system key store, cached for the
-/// process. It is only read, never created.
+/// The per-user key kept in the system key store (macOS login keychain or
+/// Linux Secret Service), cached for the process. Created on first protected
+/// write when the key store is unlocked and reachable.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod key_store {
     use std::sync::Mutex;
@@ -427,8 +429,9 @@ mod key_store {
         STATE.lock().unwrap_or_else(|e| e.into_inner()).enabled = true;
     }
 
-    /// The key, if the key store has one and can give it.
-    pub fn key() -> Option<[u8; 32]> {
+    /// Returns the cached key, looking it up (and creating it when `create` is
+    /// true and no entry exists yet) from the system key store.
+    pub fn key(create: bool) -> Option<[u8; 32]> {
         let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
         if !state.enabled {
             return None;
@@ -439,11 +442,11 @@ mod key_store {
         if state.failed_at.is_some_and(|at| at.elapsed() < RETRY) {
             return None;
         }
-        match fetch() {
-            Ok(Some(key)) => state.key = Some(key),
-            // An absent key is as expensive to look up as a failed one;
-            // throttle both so a legacy file cannot cause a keyring call on
-            // every learning operation.
+        match fetch(create) {
+            Ok(Some(key)) => {
+                state.key = Some(key);
+                state.failed_at = None;
+            }
             Ok(None) | Err(()) => state.failed_at = Some(Instant::now()),
         }
         state.key
@@ -456,25 +459,45 @@ mod key_store {
             state.key = None;
             state.failed_at = None;
         }
-        key()
+        key(false)
+    }
+
+    fn new_key() -> Result<[u8; 32], ()> {
+        let mut key = [0; 32];
+        getrandom::fill(&mut key).map_err(|_| ())?;
+        Ok(key)
     }
 
     fn to_key(bytes: &[u8]) -> Result<[u8; 32], ()> {
         bytes.try_into().map_err(|_| ())
     }
 
-    #[cfg(target_os = "macos")]
     const SERVICE: &str = "Sweet IME";
     const ACCOUNT: &str = "user-data-key";
 
-    /// The login keychain entry.
+    /// The login keychain entry. Adding fails when another process added
+    /// the key first, and then that key is used, so every process agrees.
     #[cfg(target_os = "macos")]
-    fn fetch() -> Result<Option<[u8; 32]>, ()> {
+    fn fetch(create: bool) -> Result<Option<[u8; 32]>, ()> {
+        use security_framework::os::macos::keychain::SecKeychain;
         use security_framework::os::macos::passwords::find_generic_password;
         const NOT_FOUND: i32 = -25300;
+        const DUPLICATE: i32 = -25299;
         match find_generic_password(None, SERVICE, ACCOUNT) {
-            Ok((password, _)) => to_key(password.as_ref()).map(Some),
-            Err(e) if e.code() == NOT_FOUND => Ok(None),
+            Ok((password, _)) => return to_key(password.as_ref()).map(Some),
+            Err(e) if e.code() == NOT_FOUND && create => {}
+            Err(e) if e.code() == NOT_FOUND => return Ok(None),
+            Err(_) => return Err(()),
+        }
+        let key = new_key()?;
+        let keychain = SecKeychain::default().map_err(|_| ())?;
+        match keychain.add_generic_password(SERVICE, ACCOUNT, &key) {
+            Ok(()) => Ok(Some(key)),
+            Err(e) if e.code() == DUPLICATE => {
+                let (password, _) =
+                    find_generic_password(None, SERVICE, ACCOUNT).map_err(|_| ())?;
+                to_key(password.as_ref()).map(Some)
+            }
             Err(_) => Err(()),
         }
     }
@@ -483,30 +506,49 @@ mod key_store {
     /// processes created a key at once. A locked collection counts as
     /// unavailable, so the IME never raises an unlock prompt.
     #[cfg(target_os = "linux")]
-    fn fetch() -> Result<Option<[u8; 32]>, ()> {
+    fn fetch(create: bool) -> Result<Option<[u8; 32]>, ()> {
         use secret_service::EncryptionType;
         use secret_service::blocking::SecretService;
         use std::collections::HashMap;
-        let attributes = HashMap::from([("application", "sweet-ime"), ("purpose", ACCOUNT)]);
+        let attributes = || HashMap::from([("application", "sweet-ime"), ("purpose", ACCOUNT)]);
         let service = SecretService::connect(EncryptionType::Dh).map_err(|_| ())?;
         let collection = service.get_default_collection().map_err(|_| ())?;
         if collection.is_locked().map_err(|_| ())? {
             return Err(());
         }
-        let mut found: Option<(u64, [u8; 32])> = None;
-        for item in collection.search_items(attributes).map_err(|_| ())? {
-            if item.is_locked().unwrap_or(true) {
-                continue;
+        let oldest = |items: Vec<secret_service::blocking::Item>| -> Result<Option<[u8; 32]>, ()> {
+            let mut found: Option<(u64, [u8; 32])> = None;
+            for item in items {
+                if item.is_locked().unwrap_or(true) {
+                    continue;
+                }
+                let (Ok(created), Ok(secret)) = (item.get_created(), item.get_secret()) else {
+                    continue;
+                };
+                let Ok(key) = to_key(&secret) else { continue };
+                if found.is_none_or(|f| (created, key) < f) {
+                    found = Some((created, key));
+                }
             }
-            let (Ok(created), Ok(secret)) = (item.get_created(), item.get_secret()) else {
-                continue;
-            };
-            let Ok(key) = to_key(&secret) else { continue };
-            if found.is_none_or(|f| (created, key) < f) {
-                found = Some((created, key));
-            }
+            Ok(found.map(|(_, key)| key))
+        };
+        if let Some(key) = oldest(collection.search_items(attributes()).map_err(|_| ())?)? {
+            return Ok(Some(key));
         }
-        Ok(found.map(|(_, key)| key))
+        if !create {
+            return Ok(None);
+        }
+        let key = new_key()?;
+        collection
+            .create_item(
+                SERVICE,
+                attributes(),
+                &key,
+                false,
+                "application/octet-stream",
+            )
+            .map_err(|_| ())?;
+        oldest(collection.search_items(attributes()).map_err(|_| ())?)
     }
 }
 

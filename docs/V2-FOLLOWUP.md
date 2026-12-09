@@ -1,7 +1,9 @@
 # Sweet IME v2.0.0 prototype: follow-up priorities
 
-This memo records the known limitations of the WAI / remote core prototype and
-the order in which to address them. It complements `docs/V2-PROTOTYPE.md`.
+This memo tracks follow-up items and accepted trade-offs for the
+out-of-process sandboxed core (default WAI AppContainer build on Windows via
+`scripts/build.ps1`, and private `--stdio` `socketpair` on Linux and macOS).
+It complements `docs/V2-PROTOTYPE.md`.
 
 P0 items are release blockers for a WAI build that is distributed beyond the
 test VM. P1 items are quality work. P2 items are roadmap work and are out of
@@ -270,8 +272,14 @@ improve the IME's password or dictionary isolation.
 - Full desktop-parity server verification for AppContainer clients needs a
   privileged or attested component. The prototype accepts a weaker boundary and
   documents it.
-- WAI / remote mode is Windows-only for v2.
-- The settings UI does not manage trusted-input sidecars yet.
+- Android stays in-process inside the Android app sandbox; Windows, Linux
+  (fcitx5 / IBus), and macOS use the out-of-process sandboxed core.
+- `config_dir` remains read-write for atomic `history.tsv` renames (moving
+  `history.tsv` to a dedicated subdirectory is future work); `data_dir` itself
+  is read-only in `--stdio` mode with RW narrowed to `zenz_cache_dir` and
+  `core-server.log`.
+- Integrity sidecars (`.sha256`) verify present hashes and keep legacy
+  pre-upgrade files readable unless `SWEET_IME_REQUIRE_SIDECAR=1` is set.
 - Authenticode signing (M-1) is still required for distribution and Windows app
   testing on other machines.
 

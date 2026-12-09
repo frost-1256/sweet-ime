@@ -60,10 +60,14 @@ fn main() {
     }
 
     if stdio {
-        sweet_engine::user_file::warm_key_store();
+        let protected_ready = sweet_engine::user_file::warm_key_store();
         let sb = sandbox::apply(&collect_sandbox_paths(dict.as_ref(), None, false));
         log_start("stdio");
-        log(&format!("sandbox {}", sb.summary()));
+        log(&format!(
+            "sandbox {} key_store={}",
+            sb.summary(),
+            if protected_ready { "ok" } else { "unavailable" }
+        ));
         serve_stdio(&load_or_exit(dict));
         return;
     }
@@ -81,14 +85,18 @@ fn main() {
             std::process::exit(1);
         }
     };
-    sweet_engine::user_file::warm_key_store();
+    let protected_ready = sweet_engine::user_file::warm_key_store();
     let sb = sandbox::apply(&collect_sandbox_paths(
         dict.as_ref(),
         server.socket_path(),
         true,
     ));
     log_start("pipe");
-    log(&format!("sandbox {}", sb.summary()));
+    log(&format!(
+        "sandbox {} key_store={}",
+        sb.summary(),
+        if protected_ready { "ok" } else { "unavailable" }
+    ));
     serve_pipe(server, &load_or_exit(dict));
 }
 
@@ -107,10 +115,24 @@ fn collect_sandbox_paths(
 
     if let Some(dir) = paths::data_dir() {
         let _ = std::fs::create_dir_all(&dir);
-        push_unique(&mut read_write, dir);
+        if allow_unix_socket {
+            // `--serve` manages `core.lock` and `core-endpoint.json` in `data_dir`.
+            push_unique(&mut read_write, dir);
+        } else {
+            // `--stdio` never touches `core.lock` or `core-endpoint.json`: keep
+            // `data_dir` read-only and grant RW only to `zenz_cache_dir` and
+            // the pre-created `core-server.log` file.
+            push_unique(&mut read_only, dir.clone());
+            let log_file = dir.join("core-server.log");
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_file);
+            push_unique(&mut read_write, log_file);
+        }
     }
     if let Some(dir) = paths::config_dir() {
-        // Learning history (`history.tsv`) is saved inside `config_dir`.
+        // Learning history (`history.tsv`) is atomically renamed inside `config_dir`.
         let _ = std::fs::create_dir_all(&dir);
         push_unique(&mut read_write, dir);
     }
@@ -207,9 +229,6 @@ fn log(message: &str) {
     };
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("core-server.log");
-    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 512 * 1024) {
-        let _ = std::fs::remove_file(&path);
-    }
     let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -217,6 +236,9 @@ fn log(message: &str) {
     else {
         return;
     };
+    if file.metadata().is_ok_and(|m| m.len() > 512 * 1024) {
+        let _ = file.set_len(0);
+    }
     // Windows PowerShell 5.1 reads BOM-less UTF-8 as ANSI, which turns the
     // localized Windows error text into mojibake.
     if file.metadata().is_ok_and(|m| m.len() == 0) {
@@ -565,7 +587,8 @@ fn zenz_paths() -> Vec<PathBuf> {
 fn load_zenz() -> Option<sweet_zenz::ZenzReranker> {
     let cache = paths::zenz_cache_dir();
     zenz_paths().into_iter().find_map(|path| {
-        if sweet_engine::trust::verify_sidecar(&path).is_err() {
+        if let Err(err) = sweet_engine::trust::verify_sidecar(&path) {
+            log(&format!("skipping {}: {err}", path.display()));
             return None;
         }
         match &cache {
@@ -710,7 +733,10 @@ fn sanitize_request(request: Request) -> Result<Request, &'static str> {
             check_text(&word, MAX_TEXT_CHARS)?;
             Ok(Request::NoteTypedWord { reading, word })
         }
-        Request::TypoCosts { readings } => {
+        Request::TypoCosts {
+            readings,
+            budget_ms,
+        } => {
             if readings.len() > MAX_READINGS
                 || readings
                     .iter()
@@ -718,7 +744,10 @@ fn sanitize_request(request: Request) -> Result<Request, &'static str> {
             {
                 return Err("readings list exceeds safety limit");
             }
-            Ok(Request::TypoCosts { readings })
+            Ok(Request::TypoCosts {
+                readings,
+                budget_ms: budget_ms.map(|ms| ms.min(500)),
+            })
         }
         Request::SuspiciousKanaSpans {
             text,
@@ -815,7 +844,15 @@ fn handle(converter: &Arc<Converter>, cancels: &CancelRegistry, request: Request
             converter.note_typed_word(&reading, &word);
             Response::Ok
         }
-        Request::TypoCosts { readings } => Response::Costs(converter.typo_costs(&readings)),
+        Request::TypoCosts {
+            readings,
+            budget_ms,
+        } => {
+            let budget = budget_ms
+                .map(|ms| Duration::from_millis(u64::from(ms)))
+                .unwrap_or(Duration::ZERO);
+            Response::Costs(converter.typo_costs_within(&readings, budget))
+        }
         Request::SuspiciousKanaSpans {
             text,
             min_step_cost,
@@ -889,6 +926,7 @@ mod tests {
         assert!(
             sanitize_request(Request::TypoCosts {
                 readings: vec!["かな".into(); MAX_READINGS + 1],
+                budget_ms: None,
             })
             .is_err()
         );

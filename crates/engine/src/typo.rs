@@ -347,7 +347,12 @@ pub(crate) fn has_unresolved_romaji(reading: &str) -> bool {
 
 /// The best correction of `raw` if it beats the typed text by more than
 /// the edit's penalty (plus `margin`). Stops after `budget`.
-pub fn correct(conv: &dyn ConverterApi, raw: &str, margin: i32, budget: Duration) -> Option<Correction> {
+pub fn correct(
+    conv: &dyn ConverterApi,
+    raw: &str,
+    margin: i32,
+    budget: Duration,
+) -> Option<Correction> {
     correct_with_gain(conv, raw, margin, budget).map(|(fix, _)| fix)
 }
 
@@ -403,9 +408,11 @@ fn correct_with_typed(
     if typed.is_empty() {
         return None;
     }
-    // v2.0.0: the remote API scores all variants in one call, so the old
-    // per-variant time budget is no longer the limiting factor.
-    let _ = budget;
+    let budget = if !budget.is_zero() && crate::system_load::state().is_low_load() {
+        (budget / 2).max(Duration::from_millis(1))
+    } else {
+        budget
+    };
     const RECENT_KEYS: usize = 16;
     let unresolved = has_unresolved_romaji(typed);
     let typed_unnatural = !unresolved && has_unnatural_kana(typed);
@@ -462,8 +469,7 @@ fn correct_with_typed(
             }
         })
         .collect();
-    let (index, gain) =
-        conv.typo_choose(typed, &readings, &penalties, &min_gains)?;
+    let (index, gain) = conv.typo_choose(typed, &readings, &penalties, &min_gains, budget)?;
     let (spec, reading, _) = variants.into_iter().nth(index)?;
     let raw = spec.materialize(&raw_chars);
     let surface = conv.convert(&reading, &[], 1).into_iter().next()?.surface();

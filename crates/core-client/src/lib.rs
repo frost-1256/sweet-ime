@@ -685,6 +685,7 @@ impl ConverterApi for RemoteConverter {
     fn typo_costs(&self, readings: &[String]) -> Vec<i32> {
         match self.request(&Request::TypoCosts {
             readings: readings.to_vec(),
+            budget_ms: None,
         }) {
             Some(Response::Costs(costs)) => costs,
             _ => Vec::new(),
@@ -697,18 +698,29 @@ impl ConverterApi for RemoteConverter {
         readings: &[String],
         penalties: &[i32],
         min_gains: &[i64],
+        budget: Duration,
     ) -> Option<(usize, i64)> {
         let mut all = Vec::with_capacity(readings.len() + 1);
         all.push(typed.to_string());
         all.extend(readings.iter().cloned());
-        let costs = self.typo_costs(&all);
-        if costs.len() != all.len() {
+        let budget_ms = (!budget.is_zero())
+            .then(|| u32::try_from(budget.as_millis().clamp(1, u32::MAX as u128)).unwrap_or(1));
+        let request = Request::TypoCosts {
+            readings: all,
+            budget_ms,
+        };
+        let costs = match self.request(&request) {
+            Some(Response::Costs(costs)) => costs,
+            _ => return None,
+        };
+        if costs.is_empty() {
             return None;
         }
         let base = costs[0];
+        let scored = readings.len().min(costs.len().saturating_sub(1));
         let mut best = None;
         let mut best_gain = i64::MIN;
-        for index in 0..readings.len() {
+        for index in 0..scored {
             let gain = i64::from(base)
                 - i64::from(costs[index + 1])
                 - i64::from(penalties.get(index).copied().unwrap_or(0));

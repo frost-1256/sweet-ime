@@ -288,6 +288,8 @@ pub enum Request {
     },
     TypoCosts {
         readings: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        budget_ms: Option<u32>,
     },
     SuspiciousKanaSpans {
         text: String,

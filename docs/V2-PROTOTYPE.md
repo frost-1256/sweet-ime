@@ -1,9 +1,14 @@
-# Sweet IME v2.0.0 prototype: out-of-process core
+# Sweet IME out-of-process sandboxed core (v2 architecture)
 
-This branch is a prototype of the v2.0.0 security architecture. It is not a
-release and is not wired into the default install.
+This document describes the out-of-process sandboxed conversion core across
+Windows, Linux, and macOS.
 
-There are two builds:
+On Windows, `scripts\build.ps1` defaults to the **WAI (AppContainer)** build
+(`out\SweetIME-Setup.exe`, `core-mode.txt = wai`). Pass `-NoWai` to build the
+WAI-free medium-IL installer (`out\SweetIME-Setup-NoWai.exe`,
+`core-mode.txt = remote`). On Linux (fcitx5 / IBus) and macOS (IMK), the
+frontends default to spawning a private sandboxed `sweet-core-server --stdio`
+child over an unnamed `AF_UNIX` `socketpair`.
 
 | Build | Core | Command |
 |---|---|---|
@@ -218,10 +223,13 @@ The broker starts `sweet-core-server.exe --stdio` via
   launched with `DETACHED_PROCESS` so no `conhost.exe` is spawned),
 - safe `CommandLineToArgvW` quoting and a kill-on-close Job object.
 
-It grants the package SID read/write access to `%APPDATA%\SweetIME` (for
-`history.tsv`) and `%LOCALAPPDATA%\SweetIME`, read-only access to external
-dictionaries, and passes those real paths to the core. Dictionary files in
-Program Files stay read-only and are not ACL-modified.
+It grants the package SID read/write access to `%APPDATA%\SweetIME` (for atomic
+writes of `history.tsv`), `%LOCALAPPDATA%\SweetIME\cache`, and the pre-created
+`%LOCALAPPDATA%\SweetIME\core-server.log` file, while keeping
+`%LOCALAPPDATA%\SweetIME` itself and external dictionaries read-only so the
+sandboxed parser cannot modify `core-endpoint.json`, `core.lock`, `zenz.swz`,
+or `core-broker.log`. Dictionary files in Program Files stay read-only and are
+not ACL-modified.
 
 The core sees only:
 - the dictionary (read-only, Program Files),
@@ -276,16 +284,23 @@ the boundary.
 - Android: the app-private plain file (Android Keystore is future work).
 
 The file header is still `SWEETIME\0ENC`, format 1. `user_file::read` already
-decrypts it. Debug builds fall back to plain text when no keychain is available
-so tests run headless; release builds fail closed. As Mozc's design doc says,
-this protects backups and casual copies, not a process running as the same user.
+decrypts it. On macOS and Linux, `warm_key_store()` fetches or creates the
+random 32-byte key in the login keychain / unlocked Secret Service before the
+core enters its OS sandbox. Debug builds fall back to plain text when no
+keychain is available so tests run headless; release builds fail closed and log
+`key_store=unavailable` in `core-server.log`. As Mozc's design doc says, this
+protects backups and casual copies, not a process running as the same user.
 
-## Trusted external inputs
+## Integrity sidecars for external inputs
 
-`crates/engine/src/trust.rs` requires a `<file>.sha256` sidecar for external
-dictionaries and zenz models in release builds. The settings app writes the
-sidecar when it imports a dictionary; `swap_in` writes it for an activated
-model. Debug builds and `SWEET_IME_ALLOW_UNTRUSTED=1` skip the check.
+`crates/engine/src/trust.rs` checks `<file>.sha256` sidecars for user-imported
+external dictionaries and zenz models whenever a sidecar is present, rejecting
+corrupted or mismatched files. The settings app writes the sidecar when it
+imports a dictionary; `swap_in` and `get-zenz.ps1` write it for activated
+models. Pre-upgrade files without a sidecar remain readable unless
+`SWEET_IME_REQUIRE_SIDECAR=1` is set. Note that a sidecar in a user-writable
+directory protects against accidental corruption/truncation rather than a
+same-user attacker.
 
 The existing system dictionary in Program Files keeps its current handling; the
 sidecar requirement is for user-writable external inputs.
@@ -323,21 +338,25 @@ the TSF unit tests cover the scope classification and lock-screen process list.
 
 ## Known limitations
 
-- Remote/WAI mode is wired into the Windows TSF only. fcitx5, macOS and Android
-  still use the in-process converter.
+- Android still uses the in-process converter inside the Android app sandbox;
+  Windows, Linux (fcitx5 / IBus), and macOS use the out-of-process sandboxed
+  core.
 - A non-elevated desktop app still falls back to the in-process converter if
   the core cannot be started (for example, a broken installation). The
   settings app shows that the core is stopped.
-- The uninstaller force-stops other users' cores with `taskkill`; their pending
-  history is not flushed.
-- A same-user medium-IL process can still squat the broker pipe for an
-  AppContainer client. The fallback is only used when the image is unreadable;
-  a readable mismatch is rejected.
-- The wire protocol has no cancellation token; live conversion over IPC runs to
-  completion.
-- One connection per request; no persistent multiplexed pipe.
-- The settings UI still does not manage trusted-input sidecars.
-- WAI-host testing still needs an Authenticode signature (M-1); the broker
-  sign-in entry is now registered by the WAI installer.
-- Existing external dictionaries and models without sidecars must be re-imported
-  for a release build.
+- The uninstaller force-stops other users' cores with `taskkill /F`; their
+  pending history is not flushed.
+- A same-user medium-IL process can still squat the broker pipe before the
+  broker starts for an AppContainer client. The fallback is only used when the
+  image is unreadable; a readable mismatch is rejected, and the pipe DACL
+  (`0x0012019b`) prevents AppContainer clients from creating competing pipe
+  instances.
+- Windows named-pipe clients use one connection per request; Linux and macOS
+  frontends use a persistent private `socketpair`.
+- Because `history.tsv` is atomically renamed inside `config_dir`, the core
+  still has read-write access to `config_dir` (while `data_dir` itself is
+  read-only in `--stdio` mode, with RW narrowed to `zenz_cache_dir` and
+  `core-server.log`).
+- WAI-host UWP distribution still requires an Authenticode signature (M-1); the
+  broker sign-in entry is registered by the default WAI installer, and UWP
+  clients are restricted to read-only conversion + own-nonce `Cancel`.

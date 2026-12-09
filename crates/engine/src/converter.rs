@@ -1,7 +1,7 @@
 //! Kana-to-kanji conversion, predictions, and user vocabulary.
 
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use serde::{Deserialize, Serialize};
 
@@ -51,12 +51,20 @@ impl Conversion {
 
     /// Number of words taken from the user's learning history.
     pub fn learned_words(&self) -> usize {
-        self.segments.iter().flat_map(|s| &s.words).filter(|w| w.learned).count()
+        self.segments
+            .iter()
+            .flat_map(|s| &s.words)
+            .filter(|w| w.learned)
+            .count()
     }
 
     /// Number of words taken from the user dictionary.
     pub fn user_words(&self) -> usize {
-        self.segments.iter().flat_map(|s| &s.words).filter(|w| w.user).count()
+        self.segments
+            .iter()
+            .flat_map(|s| &s.words)
+            .filter(|w| w.user)
+            .count()
     }
 
     /// A reading used by more than one kanji word in this conversion.
@@ -115,12 +123,8 @@ fn kanji_homophone(word: &Word) -> bool {
 /// remote core client. Keep this small: everything here is a wire method.
 pub trait ConverterApi: Send + Sync {
     fn convert(&self, text: &str, boundaries: &[usize], n: usize) -> Vec<Conversion>;
-    fn convert_best(
-        &self,
-        text: &str,
-        boundaries: &[usize],
-        left_context: &str,
-    ) -> Vec<Conversion>;
+    fn convert_best(&self, text: &str, boundaries: &[usize], left_context: &str)
+    -> Vec<Conversion>;
     fn convert_best_while(
         &self,
         text: &str,
@@ -155,6 +159,7 @@ pub trait ConverterApi: Send + Sync {
         readings: &[String],
         penalties: &[i32],
         min_gains: &[i64],
+        budget: std::time::Duration,
     ) -> Option<(usize, i64)>;
     fn suspicious_kana_spans(&self, text: &str, min_step_cost: i32) -> Vec<(usize, usize)>;
     fn learn(&self, reading: &str, surface: &str);
@@ -277,7 +282,7 @@ impl ConverterApi for Converter {
     }
 
     fn typo_costs(&self, readings: &[String]) -> Vec<i32> {
-        self.score_typos(|cost| readings.iter().map(|reading| cost(reading)).collect())
+        self.typo_costs_within(readings, std::time::Duration::ZERO)
     }
 
     fn typo_choose(
@@ -286,18 +291,21 @@ impl ConverterApi for Converter {
         readings: &[String],
         penalties: &[i32],
         min_gains: &[i64],
+        budget: std::time::Duration,
     ) -> Option<(usize, i64)> {
+        let deadline = (!budget.is_zero()).then(|| std::time::Instant::now() + budget);
         self.score_typos(|cost| {
             let base = cost(typed);
             let mut best = None;
             let mut best_gain = i64::MIN;
             for index in 0..readings.len() {
+                if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                    break;
+                }
                 let gain = i64::from(base)
                     - i64::from(cost(&readings[index]))
                     - i64::from(penalties.get(index).copied().unwrap_or(0));
-                if gain > min_gains.get(index).copied().unwrap_or(i64::MAX)
-                    && gain > best_gain
-                {
+                if gain > min_gains.get(index).copied().unwrap_or(i64::MAX) && gain > best_gain {
                     best_gain = gain;
                     best = Some((index, gain));
                 }
@@ -403,7 +411,9 @@ impl Converter {
 
     /// The external dictionaries, opened on first use and re-opened when
     /// their folder or settings changed.
-    pub(crate) fn external(&self) -> std::sync::MutexGuard<'_, crate::external_dict::ExternalDictionaries> {
+    pub(crate) fn external(
+        &self,
+    ) -> std::sync::MutexGuard<'_, crate::external_dict::ExternalDictionaries> {
         let mut d = self.external.lock().unwrap_or_else(|e| e.into_inner());
         d.refresh(&self.dict);
         d
@@ -540,47 +550,48 @@ impl Converter {
         let conn_row = previous.and_then(|rid| self.dict.connection_row_le(rid));
         let mut top: Vec<(i32, usize, &str)> = Vec::with_capacity(need + 1);
         let mut order = 0usize;
-        self.dict.for_each_completion_lazy(prefix, 3000, |extra_chars, e| {
-            let extra_penalty = 700 * extra_chars as i32;
-            if extra_penalty == 0 {
-                return false;
-            }
-            let base_score = i32::from(e.cost) + extra_penalty;
-            if full_name_pos == Some((e.lid, e.rid)) {
-                return true;
-            }
-            let connection = match (conn_row, previous) {
-                (Some(row), _) => i32::from(row[e.lid as usize]),
-                (None, Some(rid)) => self.dict.connection(rid, e.lid),
-                (None, None) => 0,
-            };
-            let score = base_score + connection;
-            if top.len() == need && score >= top[need - 1].0 {
-                // Entries per reading are sorted by cost ascending; with no
-                // connection cost, no later homophone can beat `top[need - 1]`.
-                return previous.is_some();
-            }
-            let Some(surface) = e.surface() else {
-                return true;
-            };
-            if out.iter().any(|existing| existing == surface) {
-                return true;
-            }
-            let cur_order = order;
-            order += 1;
-            if let Some(existing) = top.iter_mut().find(|x| x.2 == surface) {
-                if (score, cur_order) < (existing.0, existing.1) {
-                    existing.0 = score;
-                    existing.1 = cur_order;
-                    top.sort_unstable_by_key(|&(s, o, _)| (s, o));
+        self.dict
+            .for_each_completion_lazy(prefix, 3000, |extra_chars, e| {
+                let extra_penalty = 700 * extra_chars as i32;
+                if extra_penalty == 0 {
+                    return false;
                 }
-            } else {
-                top.push((score, cur_order, surface));
-                top.sort_unstable_by_key(|&(s, o, _)| (s, o));
-                top.truncate(need);
-            }
-            true
-        });
+                let base_score = i32::from(e.cost) + extra_penalty;
+                if full_name_pos == Some((e.lid, e.rid)) {
+                    return true;
+                }
+                let connection = match (conn_row, previous) {
+                    (Some(row), _) => i32::from(row[e.lid as usize]),
+                    (None, Some(rid)) => self.dict.connection(rid, e.lid),
+                    (None, None) => 0,
+                };
+                let score = base_score + connection;
+                if top.len() == need && score >= top[need - 1].0 {
+                    // Entries per reading are sorted by cost ascending; with no
+                    // connection cost, no later homophone can beat `top[need - 1]`.
+                    return previous.is_some();
+                }
+                let Some(surface) = e.surface() else {
+                    return true;
+                };
+                if out.iter().any(|existing| existing == surface) {
+                    return true;
+                }
+                let cur_order = order;
+                order += 1;
+                if let Some(existing) = top.iter_mut().find(|x| x.2 == surface) {
+                    if (score, cur_order) < (existing.0, existing.1) {
+                        existing.0 = score;
+                        existing.1 = cur_order;
+                        top.sort_unstable_by_key(|&(s, o, _)| (s, o));
+                    }
+                } else {
+                    top.push((score, cur_order, surface));
+                    top.sort_unstable_by_key(|&(s, o, _)| (s, o));
+                    top.truncate(need);
+                }
+                true
+            });
         for (_, _, surface) in top {
             out.push(surface.to_owned());
         }
@@ -679,6 +690,22 @@ impl Converter {
             }
         }
         out
+    }
+
+    /// Scores `readings` until `budget` elapses (or all readings when
+    /// `budget` is zero), returning the prefix of costs computed in time.
+    pub fn typo_costs_within(&self, readings: &[String], budget: std::time::Duration) -> Vec<i32> {
+        let deadline = (!budget.is_zero()).then(|| std::time::Instant::now() + budget);
+        self.score_typos(|cost| {
+            let mut out = Vec::with_capacity(readings.len());
+            for (index, reading) in readings.iter().enumerate() {
+                if index > 0 && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                    break;
+                }
+                out.push(cost(reading));
+            }
+            out
+        })
     }
 
     fn append_predictions(out: &mut Vec<String>, predictions: Vec<String>, head: &str, n: usize) {

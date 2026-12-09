@@ -292,7 +292,7 @@ mod win {
             .ok_or_else(|| io::Error::other("no system.dict found"))?;
         let core = core_path()?;
 
-        let mut read_only = vec![dictionary.clone()];
+        let mut read_only = vec![dictionary.clone(), data.clone()];
         if let Some(dir) = core.parent() {
             read_only.push(dir.to_path_buf());
         }
@@ -301,7 +301,13 @@ mod win {
         {
             read_only.push(dir);
         }
-        let mut read_write = vec![config.clone(), data.clone()];
+        let _ = std::fs::create_dir_all(&data);
+        let log_file = data.join("core-server.log");
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_file);
+        let mut read_write = vec![config.clone(), log_file];
         if let Some(cache) = sweet_engine::paths::zenz_cache_dir()
             && !read_write.contains(&cache)
         {
@@ -454,9 +460,16 @@ mod tests {
         let temp = std::env::temp_dir().join(format!("sweet-broker-ac-e2e-{}", std::process::id()));
         let data = temp.join("data");
         let config = temp.join("config");
+        let cache = data.join("cache");
+        let _ = std::fs::create_dir_all(&data);
+        let log_file = data.join("core-server.log");
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_file);
         let sandbox_paths = SandboxPaths {
-            read_only: vec![dict.clone(), server.clone()],
-            read_write: vec![data.clone(), config.clone()],
+            read_only: vec![dict.clone(), server.clone(), data.clone()],
+            read_write: vec![config.clone(), cache, log_file],
             unix_socket: None,
             allow_unix_socket: false,
         };
@@ -512,6 +525,25 @@ mod tests {
             Response::Conversions(items) => assert!(items.is_empty()),
             other => panic!("expected empty cancelled conversions, got {other:?}"),
         }
+
+        // Verify DPAPI-protected learning history persists from inside the
+        // hardened AppContainer.
+        write_json(
+            &mut child.stdin,
+            &Request::Learn {
+                reading: "かな".into(),
+                surface: "仮名".into(),
+            },
+        )
+        .unwrap();
+        let learned: Response = read_json(&mut child.stdout).unwrap();
+        assert!(matches!(learned, Response::Ok), "got {learned:?}");
+        let history_bytes =
+            std::fs::read(config.join("history.tsv")).expect("history.tsv not written in AC");
+        assert!(
+            sweet_engine::user_file::is_encrypted_bytes(&history_bytes),
+            "AppContainer history.tsv must be DPAPI-encrypted"
+        );
 
         write_json(&mut child.stdin, &Request::Shutdown).unwrap();
         let _: Response = read_json(&mut child.stdout).unwrap();
