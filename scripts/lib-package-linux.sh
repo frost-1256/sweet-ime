@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared helpers for Linux package scripts (deb / rpm).
+# Shared helpers for Linux package scripts (tar.gz / deb / rpm).
 
 sweet_workspace_version() {
     awk '
@@ -128,4 +128,5 @@ sweet_stage_usr_tree() {
         "$stage_root/usr/bin/sweet-server" \
         "$stage_root/usr/bin/sweet-core-server" \
         "$stage_root/usr/bin/sweet-zenz-pack"
+    chmod 0755 "$addon_dir"/*.so
 }

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Packages Sweet IME for Fedora / RHEL / openSUSE (.rpm) with fcitx5 addon,
-# IBus engine, settings app, system dictionary, themes, icons, and licenses
-# under /usr (with /usr/lib64/fcitx5 for 64-bit RPM distributions).
+# Packages Sweet IME for RPM-based Linux distributions such as Fedora 41+ (.rpm)
+# with fcitx5 addon, IBus engine, settings app, system dictionary, themes, icons,
+# and licenses under /usr (with /usr/lib64/fcitx5 for 64-bit RPM distributions).
 #
 # Usage: scripts/package-linux-rpm.sh <arch> [output-rpm]
 # Example: scripts/package-linux-rpm.sh x86_64 out/SweetIME-Linux-x86_64.rpm
@@ -63,8 +63,7 @@ URL:            https://github.com/frost-1256/sweet-ime
 Recommends:     curl
 Recommends:     libnotify
 Recommends:     xdg-utils
-Suggests:       fcitx5
-Suggests:       ibus
+Suggests:       (fcitx5 or ibus)
 
 %description
 Sweet IME is a Japanese input method for Linux supporting both fcitx5

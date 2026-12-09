@@ -7,6 +7,10 @@ set -euo pipefail
 # Usage: scripts/package-linux.sh <arch> [output-tarball]
 # Example: scripts/package-linux.sh x86_64 out/SweetIME-Linux-x86_64.tar.gz
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=scripts/lib-package-linux.sh
+source "$SCRIPT_DIR/lib-package-linux.sh"
+
 ARCH="${1:-$(uname -m)}"
 OUT="${2:-out/SweetIME-Linux-${ARCH}.tar.gz}"
 PREFIX="/usr/local"
@@ -21,40 +25,7 @@ mkdir -p "$PKG_ROOT" "$(dirname "$OUT")"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 
 # Build system.dict if not already present (e.g. restored from CI cache).
-if [ ! -f data/system.dict ]; then
-    echo "Building data/system.dict..."
-    cargo build --release --locked --bin sweet-dictc
-    SUDACHI_VER="20261015"
-    SUDACHI_DIR="$STAGE_DIR/sudachidict"
-    mkdir -p "$SUDACHI_DIR"
-    lexicons=(small_lex core_lex notcore_lex)
-    downloads=()
-    for name in "${lexicons[@]}"; do
-        downloads+=(--output "$STAGE_DIR/$name.zip" --url
-            "https://sudachi.s3.ap-northeast-1.amazonaws.com/sudachidict-raw/v1/$SUDACHI_VER/$name.zip")
-    done
-    curl -q -fsSL --parallel --parallel-max 3 --fail-early --retry 2 \
-        --proto '=https' --proto-redir '=https' "${downloads[@]}"
-    for name in "${lexicons[@]}"; do
-        case "$name" in
-            small_lex) want=981b78cdc532ce058b34c76cd9acd3c9a6c771cc0ce528d7de92424b21172125 ;;
-            core_lex) want=e9ac06222f0ce401a0fef9b129e61e93d59e3ff395a1b037f498962ee5b8ad8b ;;
-            notcore_lex) want=16072d75abe6a048947aacbcecfe1ab65a200965a9f1ddb7ceab366348fa21f2 ;;
-        esac
-        got=$(/usr/bin/sha256sum "$STAGE_DIR/${name}.zip" | /usr/bin/cut -d' ' -f1)
-        if [ "$got" != "$want" ]; then
-            echo "ERROR: ${name}.zip has SHA-256 $got, expected $want" >&2
-            exit 1
-        fi
-        /usr/bin/unzip -q "$STAGE_DIR/${name}.zip" -d "$SUDACHI_DIR"
-    done
-    mkdir -p data
-    "$CARGO_TARGET_DIR/release/sweet-dictc" \
-        third_party/mozc-data/src/data/dictionary_oss \
-        "$STAGE_DIR/system.dict.tmp" \
-        "$SUDACHI_DIR"
-    mv "$STAGE_DIR/system.dict.tmp" data/system.dict
-fi
+sweet_ensure_system_dict "$STAGE_DIR"
 
 # Build the fcitx5 addon via CMake.
 # Use bare "sweet-settings" so execvp resolves it via PATH regardless of --prefix.

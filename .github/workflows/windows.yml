@@ -541,7 +541,7 @@ jobs:
             libfontconfig1-dev libwayland-dev libxkbcommon-dev \
             libgl1-mesa-dev libegl1-mesa-dev libx11-dev \
             libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libibus-1.0-dev ibus dbus python3-gi gir1.2-ibus-1.0
+            libibus-1.0-dev ibus fcitx5 dbus python3-gi python3-dbus gir1.2-ibus-1.0
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -617,6 +617,7 @@ jobs:
             test -f "$bin"
             ! ldd "$bin" | grep -F 'not found'
           done
+          sh crates/fcitx5/tests/run-dbus-harness.sh /usr
           sh crates/ibus/tests/run-ibus-harness.sh /usr
           python3 crates/server/tests/packaged_server.py /usr/bin/sweet-server
           sudo apt-get purge -y sweet-ime
@@ -635,7 +636,7 @@ jobs:
           docker run --rm -v "$PWD:/work:ro" fedora:41 bash -euo pipefail -c '
             dnf install -y --setopt=install_weak_deps=False \
               "/work/out/SweetIME-Linux-'"${{ matrix.arch }}"'.rpm" \
-              ibus dbus-daemon python3-gobject
+              fcitx5 ibus dbus-daemon python3-gobject python3-dbus
             for bin in \
               /usr/lib64/fcitx5/sweetime.so \
               /usr/lib64/fcitx5/sweetui.so \
@@ -647,6 +648,7 @@ jobs:
               test -f "$bin"
               ! ldd "$bin" | grep -F "not found"
             done
+            sh /work/crates/fcitx5/tests/run-dbus-harness.sh /usr
             sh /work/crates/ibus/tests/run-ibus-harness.sh /usr
             python3 /work/crates/server/tests/packaged_server.py /usr/bin/sweet-server
             dnf remove -y sweet-ime
