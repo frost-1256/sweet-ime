@@ -10,15 +10,16 @@
   dist\get-zenz.ps1, dist\licenses\*
   dist\sweet-core-server.exe, dist\sweet-core-broker.exe, dist\core-mode.txt
 
-  With -Wai the installer is out\SweetIME-Setup-WAI.exe and core-mode.txt
-  selects the broker + AppContainer core. Without it, the installer is
-  out\SweetIME-Setup.exe and core-mode.txt selects the medium-IL core.
+  By default the installer is out\SweetIME-Setup.exe and core-mode.txt
+  selects the WAI broker + AppContainer core (`wai`). Pass -NoWai to build
+  out\SweetIME-Setup-NoWai.exe with the medium-IL core (`remote`).
 
   The zenz neural model is NOT bundled (it is CC BY-SA 4.0); users fetch
   it themselves with get-zenz.ps1.
 #>
 param(
     [switch]$Wai,
+    [switch]$NoWai,
     [string]$MozcData = "$PSScriptRoot\..\third_party\mozc-data\src\data\dictionary_oss",
     [string]$Dictionary = '',
     [string]$CargoConfig = ''
@@ -101,10 +102,12 @@ try {
     Get-ChildItem -Recurse $dist | Where-Object { -not $_.PSIsContainer } |
         Format-Table FullName, Length -AutoSize
 
-    # core-mode.txt selects the WAI-free medium-IL core or the WAI broker.
-    $coreMode = if ($Wai) { 'wai' } else { 'remote' }
+    # core-mode.txt selects the WAI broker + AppContainer core by default, or
+    # the medium-IL server when -NoWai is requested.
+    $useWai = -not $NoWai
+    $coreMode = if ($useWai) { 'wai' } else { 'remote' }
     [IO.File]::WriteAllText("$dist\core-mode.txt", "$coreMode`n")
-    $setupName = if ($Wai) { 'SweetIME-Setup-WAI.exe' } else { 'SweetIME-Setup.exe' }
+    $setupName = if ($NoWai) { 'SweetIME-Setup-NoWai.exe' } else { 'SweetIME-Setup.exe' }
 
     # Single-file graphical installer.
     New-Item -ItemType Directory -Force out | Out-Null

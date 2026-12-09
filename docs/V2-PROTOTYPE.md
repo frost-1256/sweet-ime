@@ -7,8 +7,8 @@ There are two builds:
 
 | Build | Core | Command |
 |---|---|---|
-| WAI-free | medium-IL `sweet-core-server.exe` | `scripts\build.ps1` → `out\SweetIME-Setup.exe` |
-| WAI | medium-IL `sweet-core-broker.exe` + AppContainer `sweet-core-server.exe --stdio` | `scripts\build.ps1 -Wai` → `out\SweetIME-Setup-WAI.exe` |
+| WAI (default) | medium-IL `sweet-core-broker.exe` + AppContainer `sweet-core-server.exe --stdio` | `scripts\build.ps1` → `out\SweetIME-Setup.exe` |
+| WAI-free | medium-IL `sweet-core-server.exe` | `scripts\build.ps1 -NoWai` → `out\SweetIME-Setup-NoWai.exe` |
 
 Both installers ship both server binaries; `core-mode.txt` (or
 `SWEET_IME_CORE=remote|wai`) selects the mode. The installer registers the

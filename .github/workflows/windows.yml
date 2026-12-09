@@ -91,8 +91,11 @@ jobs:
               Cargo.toml|*/Cargo.toml|Cargo.lock|crates/engine/*|crates/zenz/*|crates/dictc/*|crates/ui/*|scripts/build-dictionary.ps1|scripts/fetch-sudachidict.ps1|.github/workflows/windows.yml)
                 win=true; tst=true; and=true; lnx=true; mac=true
                 ;;
-              crates/tsf/*|crates/tsf-shim/*|crates/installer/*)
+              crates/tsf/*|crates/tsf-shim/*|crates/installer/*|crates/core-broker/*)
                 win=true; tst=true
+                ;;
+              crates/core-ipc/*|crates/core-server/*|crates/core-client/*)
+                win=true; lnx=true; mac=true; tst=true
                 ;;
               scripts/build.ps1|scripts/get-zenz.ps1|scripts/test-unattended-install.ps1)
                 win=true
@@ -220,7 +223,7 @@ jobs:
           }
           # Same package set as scripts/build.ps1, so Cargo resolves the same
           # features and reuses the installer's release artifacts.
-          cargo --config $env:WINDOWS_RELEASE_CONFIG build --locked --release -p sweet-tsf -p sweet-tsf-shim -p sweet-zenz -p sweet-settings -p sweet-server -p sweet-installer --example harness
+          cargo --config $env:WINDOWS_RELEASE_CONFIG build --locked --release -p sweet-tsf -p sweet-tsf-shim -p sweet-zenz -p sweet-settings -p sweet-server -p sweet-installer -p sweet-core-server -p sweet-core-broker --example harness
           if ($LASTEXITCODE) { throw 'harness build failed' }
           ./target/release/examples/harness.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

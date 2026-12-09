@@ -48,7 +48,7 @@ let
 in
 stdenv.mkDerivation (finalAttrs: {
   pname = "sweet-ime";
-  version = "2.0.0-wai-prototype.2";
+  version = "1.6.1";
 
   src = lib.fileset.toSource {
     root = ../.;
