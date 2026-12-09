@@ -714,7 +714,7 @@ pub mod windows_app_container {
         }
     }
 
-    pub(crate) fn build_minimal_windows_env() -> Vec<u16> {
+    pub(crate) fn should_keep_windows_env(ks: &str) -> bool {
         // `CreateProcessW` with `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`
         // requires `LOCALAPPDATA` (failing with error 203 if absent) and
         // automatically redirects it to the AppContainer profile.
@@ -731,17 +731,30 @@ pub mod windows_app_container {
             "PROCESSOR_REVISION",
             "RUST_BACKTRACE",
         ];
+        if ks.is_empty() || ks.contains('\0') || ks.contains('=') {
+            return false;
+        }
+        ALLOW_EXACT.iter().any(|name| ks.eq_ignore_ascii_case(name))
+            || ks
+                .as_bytes()
+                .get(..10)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"SWEET_IME_"))
+            || cfg!(test)
+                && ks
+                    .as_bytes()
+                    .get(..11)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"SWEET_TEST_"))
+    }
+
+    pub(crate) fn build_minimal_windows_env() -> Vec<u16> {
         let mut pairs: Vec<(String, String)> = Vec::new();
         for (k, v) in std::env::vars_os() {
             let Ok(ks) = k.into_string() else { continue };
             let Ok(vs) = v.into_string() else { continue };
-            if ks.is_empty() || ks.contains('\0') || ks.contains('=') || vs.contains('\0') {
+            if vs.contains('\0') {
                 continue;
             }
-            let keep = ALLOW_EXACT.iter().any(|name| ks.eq_ignore_ascii_case(name))
-                || ks.len() >= 10 && ks[..10].eq_ignore_ascii_case("SWEET_IME_")
-                || cfg!(test) && ks.len() >= 11 && ks[..11].eq_ignore_ascii_case("SWEET_TEST_");
-            if keep {
+            if should_keep_windows_env(&ks) {
                 pairs.push((ks, vs));
             }
         }
@@ -1898,6 +1911,15 @@ mod tests {
         assert!(!windows_app_container::is_system_path(Path::new(
             r"C:\Users\alice\AppData\Local\SweetIME"
         )));
+        assert!(!windows_app_container::should_keep_windows_env(
+            "MYAPP_設定"
+        ));
+        assert!(!windows_app_container::should_keep_windows_env(
+            "設定KEY_LONG_NAME"
+        ));
+        assert!(windows_app_container::should_keep_windows_env(
+            "sweet_ime_dict"
+        ));
         assert!(windows_app_container::build_minimal_windows_env().len() >= 2);
     }
 

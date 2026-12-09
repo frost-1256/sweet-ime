@@ -280,7 +280,19 @@ fn run(listener: TcpListener, server: Arc<Server>) {
                 .spawn(move || {
                     let _slot = slot;
                     let _ = stream.set_write_timeout(Some(BUSY_TIMEOUT));
-                    let _ = respond(&mut stream, 503, r#"{"error":"busy"}"#, true);
+                    if respond(&mut stream, 503, r#"{"error":"busy"}"#, true).is_ok() {
+                        let _ = stream.shutdown(Shutdown::Write);
+                        // Drain already-buffered request bytes briefly so Windows sends FIN
+                        // rather than resetting the socket before the client reads 503.
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                        let mut buf = [0u8; 2048];
+                        for _ in 0..4 {
+                            match stream.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {}
+                            }
+                        }
+                    }
                 });
         }
     }

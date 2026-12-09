@@ -20,11 +20,13 @@ function validate(value) {
     const records = [];
     for (const record of value.records) {
         if (!record || !validText(record.reading, readingPattern) || !validText(record.text, textPattern) ||
-            (record.original !== undefined && (record.original === record.text || !validText(record.original, textPattern)))) {
+            (record.original !== undefined && !validText(record.original, textPattern))) {
             return null;
         }
         const { reading, text, original } = record;
-        records.push(original === undefined ? { reading, text } : { reading, text, original });
+        records.push(
+            original === undefined || original === text ? { reading, text } : { reading, text, original }
+        );
     }
     return { schema: 2, policy: value.policy, version: value.version, records };
 }

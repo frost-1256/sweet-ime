@@ -735,18 +735,21 @@ fn check_conversion(conversion: &sweet_engine::Conversion) -> Result<(), &'stati
         if total_words > MAX_TOTAL_WORDS {
             return Err("conversion exceeds total word limit");
         }
-        total_chars = total_chars
-            .saturating_add(segment.reading.chars().count())
-            .saturating_add(segment.surface.chars().count());
+        let seg_reading_chars = segment.reading.chars().count();
+        let seg_surface_chars = segment.surface.chars().count();
+        let mut words_reading_chars = 0usize;
+        let mut words_surface_chars = 0usize;
         let mut concat_reading = String::new();
         for word in &segment.words {
             check_text(&word.reading, MAX_TEXT_CHARS)?;
             check_text(&word.surface, MAX_TEXT_CHARS)?;
-            total_chars = total_chars
-                .saturating_add(word.reading.chars().count())
-                .saturating_add(word.surface.chars().count());
+            words_reading_chars = words_reading_chars.saturating_add(word.reading.chars().count());
+            words_surface_chars = words_surface_chars.saturating_add(word.surface.chars().count());
             concat_reading.push_str(&word.reading);
         }
+        total_chars = total_chars
+            .saturating_add(seg_reading_chars.max(words_reading_chars))
+            .saturating_add(seg_surface_chars.max(words_surface_chars));
         if total_chars > MAX_CONVERSION_CHARS {
             return Err("conversion text exceeds safety limit");
         }
@@ -1111,6 +1114,29 @@ mod tests {
         assert!(
             sanitize_request(Request::Bunsetsu {
                 conversion: bad_conv
+            })
+            .is_ok()
+        );
+
+        let long_conv = sweet_engine::Conversion {
+            segments: vec![sweet_engine::Segment {
+                reading: "あ".repeat(400),
+                surface: "亜".repeat(400),
+                words: vec![sweet_engine::Word {
+                    reading: "あ".repeat(400),
+                    surface: "亜".repeat(400),
+                    lid: 0,
+                    rid: 0,
+                    cost: 0,
+                    learned: false,
+                    user: false,
+                }],
+            }],
+            cost: 0,
+        };
+        assert!(
+            sanitize_request(Request::Bunsetsu {
+                conversion: long_conv
             })
             .is_ok()
         );
