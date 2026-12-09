@@ -123,6 +123,29 @@ else
     exit 1
 fi
 
+# Match the signature digest to the signing key's curve (RFC 6637 requires
+# SHA-384+ for NIST P-384 and SHA-512 for P-521).
+SIGN_CURVE="$(
+    gpg --batch --with-colons --list-secret-keys "$KEY_FPR" \
+        | awk -F: '
+            $1 == "ssb" && $2 != "e" && $2 != "r" && $12 ~ /s/ { sub_curve = $17 }
+            $1 == "sec" && $12 ~ /s/ { pri_curve = $17 }
+            END { print (sub_curve != "" ? sub_curve : pri_curve) }
+        '
+)"
+case "$SIGN_CURVE" in
+    nistp384|brainpoolP384r1)
+        GPG_DIGEST="SHA384"
+        ;;
+    nistp521|brainpoolP512r1|ed448)
+        GPG_DIGEST="SHA512"
+        ;;
+    *)
+        GPG_DIGEST="SHA256"
+        ;;
+esac
+RPM_DIGEST="${GPG_DIGEST,,}"
+
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
 touch "$OUT_DIR/.nojekyll"
@@ -186,11 +209,11 @@ if [ "${#DEBS[@]}" -gt 0 ]; then
         release "$APT_DIR/dists/stable" > "$RELEASE_TMP"
     mv "$RELEASE_TMP" "$APT_DIR/dists/stable/Release"
 
-    gpg "${GPG_COMMON[@]}" --local-user "$KEY_FPR" --digest-algo SHA256 \
+    gpg "${GPG_COMMON[@]}" --local-user "$KEY_FPR" --digest-algo "$GPG_DIGEST" \
         --detach-sign --armor \
         --output "$APT_DIR/dists/stable/Release.gpg" \
         "$APT_DIR/dists/stable/Release"
-    gpg "${GPG_COMMON[@]}" --local-user "$KEY_FPR" --digest-algo SHA256 \
+    gpg "${GPG_COMMON[@]}" --local-user "$KEY_FPR" --digest-algo "$GPG_DIGEST" \
         --clearsign \
         --output "$APT_DIR/dists/stable/InRelease" \
         "$APT_DIR/dists/stable/Release"
@@ -215,7 +238,7 @@ if [ "${#RPMS[@]}" -gt 0 ]; then
 
     # rpmsign invokes execve(argv[0], argv + 1, ...), so the binary path must be
     # followed by argv[0] ("gpg") before any gpg options.
-    RPM_GPG_SIGN_CMD="/usr/bin/gpg gpg --homedir %{_gpg_path} --batch --yes --no-verbose --no-armor --pinentry-mode loopback --digest-algo sha256"
+    RPM_GPG_SIGN_CMD="/usr/bin/gpg gpg --homedir %{_gpg_path} --batch --yes --no-verbose --no-armor --pinentry-mode loopback --digest-algo ${RPM_DIGEST}"
     if [ -n "${PASS_COPY:-}" ]; then
         RPM_GPG_SIGN_CMD+=" --passphrase-file ${PASS_COPY}"
     fi
@@ -245,7 +268,7 @@ if [ "${#RPMS[@]}" -gt 0 ]; then
         rpmsign \
             --define "_gpg_path $GNUPGHOME" \
             --define "_gpg_name $KEY_FPR" \
-            --define "_gpg_digest_algo sha256" \
+            --define "_gpg_digest_algo $RPM_DIGEST" \
             --define "__gpg_sign_cmd $RPM_GPG_SIGN_CMD" \
             --addsign "$dst_rpm"
 
@@ -269,7 +292,7 @@ if [ "${#RPMS[@]}" -gt 0 ]; then
     for arch in "${RPM_ARCHES[@]}"; do
         arch_dir="$RPM_DIR/$arch"
         createrepo_c "$arch_dir"
-        gpg "${GPG_COMMON[@]}" --local-user "$KEY_FPR" --digest-algo SHA256 \
+        gpg "${GPG_COMMON[@]}" --local-user "$KEY_FPR" --digest-algo "$GPG_DIGEST" \
             --detach-sign --armor \
             --output "$arch_dir/repodata/repomd.xml.asc" \
             "$arch_dir/repodata/repomd.xml"
@@ -329,4 +352,4 @@ sudo dnf install sweet-ime</code></pre>
 </html>
 EOF
 
-echo "Built Linux package repositories in $OUT_DIR (version: ${PUBLISHED_VERSION:-unknown}, key: $KEY_FPR)"
+echo "Built Linux package repositories in $OUT_DIR (version: ${PUBLISHED_VERSION:-unknown}, key: $KEY_FPR, curve: ${SIGN_CURVE:-default}, digest: $GPG_DIGEST)"

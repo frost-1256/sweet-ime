@@ -675,7 +675,7 @@ jobs:
           mkdir -p "$gpg_dir"
           chmod 700 "$gpg_dir"
           GNUPGHOME="$gpg_dir" gpg --batch --passphrase '' --quick-generate-key \
-            "Sweet IME CI <ci@example.invalid>" ed25519 sign 1d
+            "Sweet IME CI <ci@example.invalid>" nistp384 sign 1d
           GNUPGHOME="$gpg_dir" gpg --batch --armor --export-secret-keys "ci@example.invalid" > "$gpg_key"
           chmod 600 "$gpg_key"
 
@@ -876,10 +876,16 @@ jobs:
             want=$(printf '%s' "$GPG_FINGERPRINT" | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')
             test "${fpr^^}" = "$want" || { echo "::error::GPG fingerprint mismatch: got $fpr, expected $want"; exit 1; }
           fi
+          curve=$(gpg --batch --with-colons --list-secret-keys "$fpr" | awk -F: '$1 == "ssb" && $2 != "e" && $2 != "r" && $12 ~ /s/ { sc = $17 } $1 == "sec" && $12 ~ /s/ { pc = $17 } END { print (sc != "" ? sc : pc) }')
+          case "$curve" in
+            nistp384|brainpoolP384r1) digest=SHA384 ;;
+            nistp521|brainpoolP512r1|ed448) digest=SHA512 ;;
+            *) digest=SHA256 ;;
+          esac
           printf 'test\n' > "$work/msg"
-          gpg "${gpg_opts[@]}" --local-user "$fpr" --digest-algo SHA256 --detach-sign --armor -o "$work/msg.asc" "$work/msg"
+          gpg "${gpg_opts[@]}" --local-user "$fpr" --digest-algo "$digest" --detach-sign --armor -o "$work/msg.asc" "$work/msg"
           gpg --batch --verify "$work/msg.asc" "$work/msg"
-          echo "Linux repo GPG signing key verified ($fpr)"
+          echo "Linux repo GPG signing key verified ($fpr, curve=${curve:-default}, digest=$digest)"
 
   release:
     name: Publish GitHub Release
