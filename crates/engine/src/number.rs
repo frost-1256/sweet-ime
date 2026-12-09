@@ -286,7 +286,7 @@ fn walk(text: &str, pos: usize, st: &mut State, out: &mut Vec<NumberReading>) {
             }
         };
         // A sokuon digit must be followed by a unit or end the number.
-        let sokuon_digit_ok = !matches!(saved.digit, Some(_))
+        let sokuon_digit_ok = saved.digit.is_none()
             || !saved.prev.is_some_and(|p| p.ends_with('っ'))
             || matches!(tok, Tok::Unit { .. });
         if ok && sokuon_digit_ok {

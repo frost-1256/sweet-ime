@@ -19,8 +19,10 @@ mod sudachi;
 /// dictionary.
 fn external(input: &Path, output: &Path) -> Result<()> {
     let bytes = fs::read(input).with_context(|| input.display().to_string())?;
-    let text = sweet_engine::text_file::decode_text(&bytes).with_context(|| input.display().to_string())?;
-    let (lexicon, count) = sweet_engine::external_dict::compile(&text).context("no words to add")?;
+    let text = sweet_engine::text_file::decode_text(&bytes)
+        .with_context(|| input.display().to_string())?;
+    let (lexicon, count) =
+        sweet_engine::external_dict::compile(&text).context("no words to add")?;
     fs::write(output, lexicon).with_context(|| output.display().to_string())?;
     eprintln!("{count} words -> {}", output.display());
     Ok(())
@@ -61,26 +63,46 @@ fn main() -> Result<()> {
         bail!("matrix dim {n} != id.def count {dim}");
     }
     let matrix: Vec<i16> = it
-        .map(|l| l.trim().parse::<i32>().map(|v| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16))
+        .map(|l| {
+            l.trim()
+                .parse::<i32>()
+                .map(|v| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16)
+        })
         .collect::<Result<_, _>>()?;
     drop(conn);
-    if matrix.len() != dim * dim {
-        bail!("matrix has {} values, expected {}", matrix.len(), dim * dim);
+    let expected_matrix = dim.checked_mul(dim).context("matrix dimension overflow")?;
+    if dim == 0 || dim > usize::from(u16::MAX) {
+        bail!("POS id count {dim} out of range");
+    }
+    if matrix.len() != expected_matrix {
+        bail!(
+            "matrix has {} values, expected {expected_matrix}",
+            matrix.len()
+        );
     }
 
     let mut entries = Vec::new();
     for i in 0..10 {
         let path = src.join(format!("dictionary{i:02}.txt"));
         let text = fs::read_to_string(&path).with_context(|| path.display().to_string())?;
-        for line in text.lines() {
+        for (line_no, line) in text.lines().enumerate() {
             let f: Vec<&str> = line.split('\t').collect();
             if f.len() < 5 {
                 continue;
             }
+            let lid: u16 = f[1].parse()?;
+            let rid: u16 = f[2].parse()?;
+            if usize::from(lid) >= dim || usize::from(rid) >= dim {
+                bail!(
+                    "{}:{}: POS id ({lid}, {rid}) out of range ({dim})",
+                    path.display(),
+                    line_no + 1
+                );
+            }
             entries.push(SourceEntry {
                 reading: f[0].to_string(),
-                lid: f[1].parse()?,
-                rid: f[2].parse()?,
+                lid,
+                rid,
                 cost: f[3].parse::<i32>()?.clamp(0, i16::MAX as i32) as i16,
                 surface: f[4].to_string(),
             });
@@ -117,6 +139,7 @@ fn main() -> Result<()> {
     }
     add_compounds(&mut entries, &matrix, dim, include_str!("compounds.tsv"))?;
     if let Some(noun) = features.iter().position(|f| f == "名詞,一般,*,*,*,*,*") {
+        let noun = u16::try_from(noun).context("noun POS id overflow")?;
         for (file, terms) in [
             ("vrchat.tsv", VRCHAT_TERMS),
             ("tech_terms.tsv", TECH_TERMS),
@@ -141,8 +164,8 @@ fn main() -> Result<()> {
                 }
                 let entry = SourceEntry {
                     reading: reading.into(),
-                    lid: noun as u16,
-                    rid: noun as u16,
+                    lid: noun,
+                    rid: noun,
                     cost: cost
                         .parse()
                         .with_context(|| format!("{file}:{}: invalid cost", i + 1))?,
@@ -214,7 +237,7 @@ fn add_compounds(
             );
         };
         let mut paths: Vec<(&SourceEntry, u16, i32)> = Vec::new();
-        for pair in pairs.chunks_exact(2) {
+        for pair in pairs.as_chunks::<2>().0 {
             let (reading, surface) = (pair[0], pair[1]);
             let start = entries.partition_point(|e| e.reading.as_str() < reading);
             let next: Vec<_> = entries[start..]
@@ -241,8 +264,18 @@ fn add_compounds(
         }
         let (last, lid, _) = paths.into_iter().min_by_key(|&(_, _, cost)| cost).unwrap();
         compounds.push(SourceEntry {
-            reading: pairs.chunks_exact(2).map(|pair| pair[0]).collect(),
-            surface: pairs.chunks_exact(2).map(|pair| pair[1]).collect(),
+            reading: pairs
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| pair[0])
+                .collect(),
+            surface: pairs
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| pair[1])
+                .collect(),
             lid,
             rid: last.rid,
             cost: cost.parse().with_context(source)?,
@@ -259,16 +292,27 @@ fn adjust_costs(entries: &mut [SourceEntry]) -> Result<()> {
             continue;
         }
         let [reading, surface, offset] = line.split('\t').collect::<Vec<_>>()[..] else {
-            bail!("cost_adjustments.tsv:{}: expected reading, surface and offset", i + 1);
+            bail!(
+                "cost_adjustments.tsv:{}: expected reading, surface and offset",
+                i + 1
+            );
         };
-        let offset: i32 = offset.parse().with_context(|| format!("cost_adjustments.tsv:{}: invalid offset", i + 1))?;
+        let offset: i32 = offset
+            .parse()
+            .with_context(|| format!("cost_adjustments.tsv:{}: invalid offset", i + 1))?;
         let mut found = false;
-        for e in entries.iter_mut().filter(|e| e.reading == reading && e.surface == surface) {
+        for e in entries
+            .iter_mut()
+            .filter(|e| e.reading == reading && e.surface == surface)
+        {
             e.cost = (e.cost as i32 + offset).clamp(0, i16::MAX as i32) as i16;
             found = true;
         }
         if !found {
-            bail!("cost_adjustments.tsv:{}: no entry for {reading} {surface}", i + 1);
+            bail!(
+                "cost_adjustments.tsv:{}: no entry for {reading} {surface}",
+                i + 1
+            );
         }
     }
     Ok(())

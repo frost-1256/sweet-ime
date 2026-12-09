@@ -46,7 +46,7 @@ pub(super) fn key(file: &File, map: &[u8], header_len: usize) -> u64 {
     fnv(&mut h, &map[..header_len.min(map.len())]);
     let last = map.len().saturating_sub(SAMPLE_LEN);
     for i in 0..SAMPLES {
-        let at = last * i / (SAMPLES - 1);
+        let at = ((last as u64 * i as u64) / (SAMPLES - 1) as u64) as usize;
         fnv(&mut h, &map[at..(at + SAMPLE_LEN).min(map.len())]);
     }
     h

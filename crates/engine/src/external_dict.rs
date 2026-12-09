@@ -49,27 +49,29 @@ impl ExternalDictionary {
     /// downloaded or shared file: limit its size, reject panics from the
     /// structure checks, and never let a malformed file crash a lookup.
     pub fn open(path: &Path, system: &Dictionary) -> io::Result<Self> {
-        crate::trust::verify_sidecar(path)?;
-        let size = std::fs::metadata(path)?.len();
+        let mut file = crate::user_file::open_regular(path)?;
+        let size = file.metadata()?.len();
         if size > MAX_LEXICON_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "external dictionary is too large",
             ));
         }
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::open_inner(path, system)))
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "external dictionary is invalid",
-                )
-            })?
+        crate::trust::verify_sidecar_file(path, &mut file)?;
+        let name = file_name(path);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Self::open_file_inner(file, name, system)
+        }))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "external dictionary is invalid"))?
     }
 
-    fn open_inner(path: &Path, system: &Dictionary) -> io::Result<Self> {
-        let lexicon = Dictionary::open(path)?;
+    fn open_file_inner(file: std::fs::File, name: String, system: &Dictionary) -> io::Result<Self> {
+        let lexicon = Dictionary::from_file(file)?;
         if !lexicon.is_lexicon() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "not an external dictionary"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "not an external dictionary",
+            ));
         }
         let mut by_feature: HashMap<&str, u16> = HashMap::new();
         for id in 0..system.pos_count() {
@@ -91,11 +93,7 @@ impl ExternalDictionary {
                 )
             })
             .collect();
-        Ok(Self {
-            name: file_name(path),
-            lexicon,
-            ids,
-        })
+        Ok(Self { name, lexicon, ids })
     }
 
     /// The file name, which also identifies the dictionary in the settings.
@@ -109,14 +107,21 @@ impl ExternalDictionary {
 
     /// Calls `f(reading_len_bytes, word)` for words placed in the lattice
     /// whose reading is a prefix of `text`.
-    pub(crate) fn common_prefix<'s>(&'s self, text: &str, mut f: impl FnMut(usize, ExternalWord<'s>)) {
+    pub(crate) fn common_prefix<'s>(
+        &'s self,
+        text: &str,
+        mut f: impl FnMut(usize, ExternalWord<'s>),
+    ) {
         self.lexicon.common_prefix(text, |len, e| {
             if let Some(Some(id)) = self.ids.get(usize::from(e.lid)) {
-                f(len, ExternalWord {
-                    id: *id,
-                    cost: e.cost,
-                    surface: e.surface,
-                });
+                f(
+                    len,
+                    ExternalWord {
+                        id: *id,
+                        cost: e.cost,
+                        surface: e.surface,
+                    },
+                );
             }
         });
     }
@@ -133,7 +138,9 @@ impl ExternalDictionary {
 }
 
 fn file_name(path: &Path) -> String {
-    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// Compiles a word list in the user dictionary's TSV format into a lexicon.
@@ -161,7 +168,10 @@ pub fn compile(text: &str) -> io::Result<(Vec<u8>, usize)> {
         });
     }
     if entries.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "no words to add"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "no words to add",
+        ));
     }
     let count = entries.len();
     let mut out = Vec::new();
@@ -212,7 +222,11 @@ pub fn files(dir: &Path) -> Vec<PathBuf> {
         .flatten()
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case(EXTENSION)))
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .is_some_and(|x| x.eq_ignore_ascii_case(EXTENSION))
+        })
         .collect();
     files.sort();
     files
@@ -332,10 +346,16 @@ mod tests {
         assert!(lexicon.is_lexicon());
         assert_eq!(lexicon.entry_count(), 3);
         assert_eq!(lexicon.connection(0, 0), 0);
-        let mut surfaces: Vec<_> = lexicon.lookup("すいーと").iter().map(|e| e.surface.to_owned()).collect();
+        let mut surfaces: Vec<_> = lexicon
+            .lookup("すいーと")
+            .iter()
+            .map(|e| e.surface.to_owned())
+            .collect();
         surfaces.sort();
         assert_eq!(surfaces, ["Sweet IME", "スイート"]);
-        let features: Vec<_> = (0..lexicon.pos_count()).map(|i| lexicon.feature(i as u16).unwrap()).collect();
+        let features: Vec<_> = (0..lexicon.pos_count())
+            .map(|i| lexicon.feature(i as u16).unwrap())
+            .collect();
         assert!(features.contains(&"名詞,固有名詞,一般,*,*,*,*"));
         assert!(features.contains(&""));
         std::fs::remove_dir_all(&dir).unwrap();
@@ -343,7 +363,8 @@ mod tests {
 
     #[test]
     fn settings_turn_dictionaries_off_and_on() {
-        let dir = std::env::temp_dir().join(format!("sweet-ime-lexicon-settings-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("sweet-ime-lexicon-settings-{}", std::process::id()));
         let settings = dir.join("dictionaries.txt");
         assert!(disabled(&settings).is_empty());
         set_enabled(&settings, "a.dict", false).unwrap();
@@ -351,5 +372,45 @@ mod tests {
         set_enabled(&settings, "a.dict", true).unwrap();
         assert_eq!(disabled(&settings), HashSet::from(["b.dict".to_owned()]));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn open_verifies_sidecar_and_rejects_mismatched_hash() {
+        let dir = std::env::temp_dir().join(format!("sweet-ime-ext-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut sys_bytes = Vec::new();
+        crate::dict::build(
+            &mut sys_bytes,
+            vec![crate::dict::SourceEntry {
+                reading: "あ".into(),
+                lid: 0,
+                rid: 0,
+                cost: 100,
+                surface: "亜".into(),
+            }],
+            &["名詞,一般,*,*,*,*,*".into()],
+            &[0i16],
+        )
+        .unwrap();
+        let sys_path = dir.join("sys.dict");
+        std::fs::write(&sys_path, sys_bytes).unwrap();
+        let system = Dictionary::open(&sys_path).unwrap();
+
+        let (lex_bytes, _) = compile("ぽむ\tぽむ車\t名詞\n").unwrap();
+        let lex_path = dir.join("words.dict");
+        std::fs::write(&lex_path, lex_bytes).unwrap();
+        crate::trust::write_sidecar(&lex_path).unwrap();
+
+        let opened = ExternalDictionary::open(&lex_path, &system).unwrap();
+        assert_eq!(opened.word_count(), 1);
+
+        std::fs::write(
+            crate::trust::sidecar_path(&lex_path),
+            format!("{}\n", "0".repeat(64)),
+        )
+        .unwrap();
+        assert!(ExternalDictionary::open(&lex_path, &system).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -10,3 +10,4 @@ base64 = "0.22"
 getrandom = "0.4"
 libcrux-ml-dsa = { version = "0.0.12", default-features = false, features = ["std", "mldsa65"] }
 p384 = "0.14.0"
+zeroize = "1"

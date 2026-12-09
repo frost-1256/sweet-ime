@@ -8,12 +8,13 @@
 //! `SWEET_IME_REQUIRE_SIDECAR=1` is set.
 
 use std::ffi::OsString;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
 const SIDECAR_SUFFIX: &str = ".sha256";
+const MAX_SIDECAR_BYTES: u64 = 4096;
 
 /// Whether missing sidecars should be rejected (opt-in strict mode).
 pub fn require_sidecar() -> bool {
@@ -37,11 +38,31 @@ pub fn verify_sidecar(path: &Path) -> io::Result<()> {
     verify_sidecar_inner(path, require_sidecar())
 }
 
+/// Verifies an already-open regular `file` for `path` against its sidecar and
+/// rewinds `file` back to offset 0 afterwards.
+pub fn verify_sidecar_file(path: &Path, file: &mut std::fs::File) -> io::Result<()> {
+    verify_sidecar_with(path, require_sidecar(), || sha256_open_file(file))
+}
+
 fn verify_sidecar_inner(path: &Path, require: bool) -> io::Result<()> {
+    verify_sidecar_with(path, require, || sha256_file(path))
+}
+
+fn verify_sidecar_with(
+    path: &Path,
+    require: bool,
+    hash_actual: impl FnOnce() -> io::Result<String>,
+) -> io::Result<()> {
     let sidecar = sidecar_path(path);
-    let text = match std::fs::read_to_string(&sidecar) {
-        Ok(text) => text,
+    let file = match crate::user_file::open_regular(&sidecar) {
+        Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound && !require => return Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the integrity hash is malformed",
+            ));
+        }
         Err(_) => {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -49,6 +70,20 @@ fn verify_sidecar_inner(path: &Path, require: bool) -> io::Result<()> {
             ));
         }
     };
+    let mut raw = Vec::new();
+    file.take(MAX_SIDECAR_BYTES + 1).read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_SIDECAR_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the integrity hash is malformed",
+        ));
+    }
+    let text = String::from_utf8(raw).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the integrity hash is malformed",
+        )
+    })?;
     let expected = text.trim();
     if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(io::Error::new(
@@ -56,7 +91,7 @@ fn verify_sidecar_inner(path: &Path, require: bool) -> io::Result<()> {
             "the integrity hash is malformed",
         ));
     }
-    let actual = sha256_file(path)?;
+    let actual = hash_actual()?;
     if !actual.eq_ignore_ascii_case(expected) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -72,12 +107,18 @@ pub fn write_sidecar(path: &Path) -> io::Result<()> {
     crate::user_file::write(&sidecar_path(path), &format!("{digest}\n"))
 }
 
-pub fn sha256_file(path: &Path) -> io::Result<String> {
-    let mut file = crate::user_file::open_regular(path)?;
+fn sha256_open_file(file: &mut std::fs::File) -> io::Result<String> {
+    file.seek(SeekFrom::Start(0))?;
+    let digest = sha256_reader(file)?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok(digest)
+}
+
+fn sha256_reader(reader: &mut impl Read) -> io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
-        let read = file.read(&mut buffer)?;
+        let read = reader.read(&mut buffer)?;
         if read == 0 {
             break;
         }
@@ -90,6 +131,11 @@ pub fn sha256_file(path: &Path) -> io::Result<String> {
         let _ = write!(out, "{byte:02x}");
     }
     Ok(out)
+}
+
+pub fn sha256_file(path: &Path) -> io::Result<String> {
+    let mut file = crate::user_file::open_regular(path)?;
+    sha256_reader(&mut file)
 }
 
 #[cfg(test)]

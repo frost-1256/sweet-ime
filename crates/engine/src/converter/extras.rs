@@ -69,7 +69,9 @@ fn vowel(c: char) -> Option<char> {
         ("えけせてねへめれげぜでべぺぇ", 'え'),
         ("おこそとのほもよろをごぞどぼぽぉょ", 'お'),
     ];
-    ROWS.iter().find(|(row, _)| row.contains(c)).map(|&(_, v)| v)
+    ROWS.iter()
+        .find(|(row, _)| row.contains(c))
+        .map(|&(_, v)| v)
 }
 
 /// The readings of `reading` with each ー spelled out the way it is in
@@ -199,7 +201,11 @@ impl Converter {
             for d in external.dicts() {
                 d.common_prefix(&text[pos..], |l, w| {
                     let reading = &text[pos..pos + l];
-                    if self.dict.lookup_entries(reading).any(|e| e.surface == w.surface) {
+                    if self
+                        .dict
+                        .lookup_entries(reading)
+                        .any(|e| e.surface == w.surface)
+                    {
                         return;
                     }
                     out.push(Extra {
@@ -277,7 +283,11 @@ impl Converter {
                     NUMBER_ARABIC_EXTRA
                 };
                 let kanji_extra = if n.value >= 10 { 800 } else { 0 };
-                push(kanji_id, cost + kanji_extra, crate::number::to_kanji(n.value));
+                push(
+                    kanji_id,
+                    cost + kanji_extra,
+                    crate::number::to_kanji(n.value),
+                );
                 push(arabic_id, cost + arabic_extra, digits(n.value));
                 if let Some(s) = crate::number::to_arabic_big(n.value) {
                     let s = widen(&s);
@@ -333,17 +343,81 @@ impl Converter {
             "節", "段", "級", "号", "区",
         ];
         let counter_idx = match rest {
-            "人" => 0, "個" => 1, "本" => 2, "枚" => 3, "冊" => 4, "台" => 5, "回" => 6,
-            "階" => 7, "年" => 8, "月" => 9, "日" => 10, "時" => 11, "分" => 12, "秒" => 13,
-            "円" => 14, "歳" => 15, "才" => 16, "票" => 17, "位" => 18, "番" => 19, "件" => 20,
-            "名" => 21, "つ" => 22, "度" => 23, "軒" => 24, "匹" => 25, "頭" => 26, "羽" => 27,
-            "杯" => 28, "脚" => 29, "組" => 30, "点" => 31, "社" => 32, "校" => 33, "駅" => 34,
-            "曲" => 35, "話" => 36, "章" => 37, "行" => 38, "列" => 39, "面" => 40, "勝" => 41,
-            "敗" => 42, "倍" => 43, "割" => 44, "歩" => 45, "泊" => 46, "巻" => 47, "着" => 48,
-            "足" => 49, "丁" => 50, "粒" => 51, "袋" => 52, "箱" => 53, "缶" => 54, "瓶" => 55,
-            "皿" => 56, "玉" => 57, "つ目" => 58, "基" => 59, "隻" => 60, "機" => 61, "両" => 62,
-            "種" => 63, "期" => 64, "版" => 65, "型" => 66, "層" => 67, "条" => 68, "項" => 69,
-            "節" => 70, "段" => 71, "級" => 72, "号" => 73, "区" => 74,
+            "人" => 0,
+            "個" => 1,
+            "本" => 2,
+            "枚" => 3,
+            "冊" => 4,
+            "台" => 5,
+            "回" => 6,
+            "階" => 7,
+            "年" => 8,
+            "月" => 9,
+            "日" => 10,
+            "時" => 11,
+            "分" => 12,
+            "秒" => 13,
+            "円" => 14,
+            "歳" => 15,
+            "才" => 16,
+            "票" => 17,
+            "位" => 18,
+            "番" => 19,
+            "件" => 20,
+            "名" => 21,
+            "つ" => 22,
+            "度" => 23,
+            "軒" => 24,
+            "匹" => 25,
+            "頭" => 26,
+            "羽" => 27,
+            "杯" => 28,
+            "脚" => 29,
+            "組" => 30,
+            "点" => 31,
+            "社" => 32,
+            "校" => 33,
+            "駅" => 34,
+            "曲" => 35,
+            "話" => 36,
+            "章" => 37,
+            "行" => 38,
+            "列" => 39,
+            "面" => 40,
+            "勝" => 41,
+            "敗" => 42,
+            "倍" => 43,
+            "割" => 44,
+            "歩" => 45,
+            "泊" => 46,
+            "巻" => 47,
+            "着" => 48,
+            "足" => 49,
+            "丁" => 50,
+            "粒" => 51,
+            "袋" => 52,
+            "箱" => 53,
+            "缶" => 54,
+            "瓶" => 55,
+            "皿" => 56,
+            "玉" => 57,
+            "つ目" => 58,
+            "基" => 59,
+            "隻" => 60,
+            "機" => 61,
+            "両" => 62,
+            "種" => 63,
+            "期" => 64,
+            "版" => 65,
+            "型" => 66,
+            "層" => 67,
+            "条" => 68,
+            "項" => 69,
+            "節" => 70,
+            "段" => 71,
+            "級" => 72,
+            "号" => 73,
+            "区" => 74,
             _ => return None,
         };
         struct CounterTable {
@@ -570,8 +644,10 @@ impl Converter {
         static KANA_SPELLED: std::sync::OnceLock<KanaSpelledIndex> = std::sync::OnceLock::new();
         let kana_index = KANA_SPELLED.get_or_init(|| {
             let mut anywhere = Vec::new();
-            let mut by_first_char: std::collections::HashMap<char, Vec<(&'static str, &'static str)>> =
-                std::collections::HashMap::new();
+            let mut by_first_char: std::collections::HashMap<
+                char,
+                Vec<(&'static str, &'static str)>,
+            > = std::collections::HashMap::new();
             for (reading, spelling) in crate::english::kana_spelled_readings() {
                 let is_anywhere = *spelling == "issue"
                     || reading
@@ -676,17 +752,19 @@ impl Converter {
         if !self.english_words_enabled() {
             return;
         }
-        for (reading, word) in self.typed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            for (start, _) in text.match_indices(reading.as_str()) {
-                out.push(Extra {
-                    start,
-                    end: start + reading.len(),
-                    lid: id,
-                    rid: id,
-                    cost: SPELLING_COST + 200,
-                    surface: word.clone(),
-                    origin: Origin::Spelling,
-                });
+        if !self.private_mode() {
+            for (reading, word) in self.typed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                for (start, _) in text.match_indices(reading.as_str()) {
+                    out.push(Extra {
+                        start,
+                        end: start + reading.len(),
+                        lid: id,
+                        rid: id,
+                        cost: SPELLING_COST + 200,
+                        surface: word.clone(),
+                        origin: Origin::Spelling,
+                    });
+                }
             }
         }
         // Common English words ("kinoutestwo" reads きのうてstを).
@@ -1029,10 +1107,7 @@ impl Converter {
                 } else {
                     let stored = (current_pos(e.lid), current_pos(e.rid));
                     let min_cost = pos_costs.iter().map(|&(_, _, c)| c).min().unwrap_or(4000);
-                    if !pos_costs
-                        .iter()
-                        .any(|&(lid, rid, _)| (lid, rid) == stored)
-                    {
+                    if !pos_costs.iter().any(|&(lid, rid, _)| (lid, rid) == stored) {
                         pos_costs.push((stored.0, stored.1, min_cost));
                     }
                     for &(lid, rid, dict_cost) in &pos_costs {

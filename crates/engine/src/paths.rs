@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 
 static CONFIG_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
 static DATA_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+static CACHE_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
 
 /// The v2.0.0 core can run in an AppContainer whose view of `%APPDATA%`
 /// differs from the desktop, so the broker passes the real paths in.
@@ -14,6 +15,47 @@ pub fn set_config_dir_override(path: PathBuf) {
 
 pub fn set_data_dir_override(path: PathBuf) {
     let _ = DATA_DIR_OVERRIDE.set(path);
+}
+
+pub fn set_cache_dir_override(path: PathBuf) {
+    let _ = CACHE_DIR_OVERRIDE.set(path);
+}
+
+#[cfg(windows)]
+fn win_dir(fallback: &str, query: impl Fn(*mut u16, u32) -> u32) -> PathBuf {
+    let mut buf = [0u16; 260];
+    let len = query(buf.as_mut_ptr(), buf.len() as u32);
+    if len > 0 && (len as usize) < buf.len() {
+        return PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
+    }
+    if len as usize >= buf.len() {
+        let mut large = vec![0u16; len as usize];
+        let got = query(large.as_mut_ptr(), large.len() as u32);
+        if got > 0 && (got as usize) < large.len() {
+            return PathBuf::from(String::from_utf16_lossy(&large[..got as usize]));
+        }
+    }
+    PathBuf::from(fallback)
+}
+
+/// Trusted Windows `System32` directory via `GetSystemDirectoryW`.
+#[cfg(windows)]
+pub fn system_dir() -> PathBuf {
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    // SAFETY: `buf` is writable for `size` UTF-16 code units.
+    win_dir(r"C:\Windows\System32", |buf, size| unsafe {
+        GetSystemDirectoryW(buf, size)
+    })
+}
+
+/// Trusted Windows directory via `GetSystemWindowsDirectoryW`.
+#[cfg(windows)]
+pub fn windows_dir() -> PathBuf {
+    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+    // SAFETY: `buf` is writable for `size` UTF-16 code units.
+    win_dir(r"C:\Windows", |buf, size| unsafe {
+        GetSystemWindowsDirectoryW(buf, size)
+    })
 }
 
 #[cfg(windows)]
@@ -161,17 +203,14 @@ pub fn sync_app_container_settings() -> std::io::Result<()> {
     use std::sync::Mutex;
 
     static PREPARED: Mutex<bool> = Mutex::new(false);
-    let mut prepared = PREPARED.lock().unwrap();
+    let mut prepared = PREPARED.lock().unwrap_or_else(|e| e.into_inner());
     let source = config_dir().ok_or_else(|| Error::other("no settings directory"))?;
     let shared = data_dir()
         .ok_or_else(|| Error::other("no local data directory"))?
         .join("app-container-settings");
     if !*prepared || !shared.is_dir() {
         std::fs::create_dir_all(&shared)?;
-        let icacls = std::env::var_os("SystemRoot")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-            .join(r"System32\icacls.exe");
+        let icacls = system_dir().join("icacls.exe");
         let status = std::process::Command::new(icacls)
             .arg(&shared)
             .args(["/grant:r", "*S-1-15-2-1:(OI)(CI)RX", "/Q"])
@@ -196,13 +235,7 @@ pub fn sync_app_container_settings() -> std::io::Result<()> {
                 if read_limited(&dest, limit).is_ok_and(|existing| existing == bytes) {
                     continue;
                 }
-                let temp = shared.join(format!("{name}.{}.tmp", std::process::id()));
-                let result =
-                    std::fs::write(&temp, bytes).and_then(|()| std::fs::rename(&temp, &dest));
-                if result.is_err() {
-                    let _ = std::fs::remove_file(&temp);
-                }
-                result?;
+                crate::user_file::write_bytes_synced(&dest, &bytes)?;
             }
             Err(e) if e.kind() == ErrorKind::NotFound => match std::fs::remove_file(dest) {
                 Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
@@ -384,8 +417,9 @@ pub fn with_user_data(mut converter: crate::Converter) -> crate::Converter {
         converter = converter.with_user_dict(crate::UserDictionary::with_file(path));
     }
     if let (Some(dir), Some(settings)) = (external_dict_dir(), external_dict_settings_file()) {
-        converter = converter
-            .with_external_dictionaries(crate::external_dict::ExternalDictionaries::new(dir, settings));
+        converter = converter.with_external_dictionaries(
+            crate::external_dict::ExternalDictionaries::new(dir, settings),
+        );
     }
     converter
 }
@@ -399,6 +433,9 @@ pub fn modified(path: Option<PathBuf>) -> Option<std::time::SystemTime> {
 /// the model maps: `cache` in [`data_dir`] on Windows and macOS,
 /// `$XDG_CACHE_HOME/sweet-ime` elsewhere.
 pub fn zenz_cache_dir() -> Option<PathBuf> {
+    if let Some(path) = CACHE_DIR_OVERRIDE.get() {
+        return Some(path.clone());
+    }
     #[cfg(any(windows, target_os = "macos"))]
     return data_dir().map(|d| d.join("cache"));
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -442,7 +479,7 @@ pub fn save_options(o: &crate::Options) -> std::io::Result<()> {
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d)?;
     }
-    crate::user_file::write(&p, &o.to_text())?;
+    crate::user_file::write_bytes_synced(&p, o.to_text().as_bytes())?;
     settings_saved()
 }
 
@@ -450,8 +487,7 @@ pub fn save_options(o: &crate::Options) -> std::io::Result<()> {
 /// settings as they are on disk. A settings file that exists but cannot be
 /// read is left as it is rather than replaced with the defaults.
 pub fn save_private_mode(on: bool) -> std::io::Result<()> {
-    let path = settings_read_path("config.txt")
-        .ok_or_else(|| std::io::Error::other("no settings directory"))?;
+    let path = config_file().ok_or_else(|| std::io::Error::other("no settings directory"))?;
     let mut options = match read_setting(&path) {
         Ok(text) => crate::Options::parse(&text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => crate::Options::default(),
@@ -612,7 +648,10 @@ pub fn reset_keymap() -> std::io::Result<()> {
 
 /// Reads a settings file for export. A missing file counts as defaults; any
 /// other read error is returned, so an export never silently drops settings.
-fn read_setting_or_default<T: Default>(name: &str, parse: impl Fn(&str) -> T) -> std::io::Result<T> {
+fn read_setting_or_default<T: Default>(
+    name: &str,
+    parse: impl Fn(&str) -> T,
+) -> std::io::Result<T> {
     match settings_read_path(name) {
         Some(path) => match read_setting(&path) {
             Ok(text) => Ok(parse(&text)),
@@ -633,7 +672,10 @@ pub fn export_theme(
     // left out cannot block the export.
     let bundle = crate::theme_bundle::ThemeBundle {
         display: if selection.appearance {
-            Some(read_setting_or_default("config.txt", crate::Options::parse)?)
+            Some(read_setting_or_default(
+                "config.txt",
+                crate::Options::parse,
+            )?)
         } else {
             None
         },
@@ -703,10 +745,8 @@ pub fn import_theme(
         save_user_theme(&user_theme)?;
     }
     if !bundle.presets.is_empty() {
-        let (merged, merge_summary) = crate::theme_bundle::merge_presets(
-            &load_saved_user_themes()?,
-            &bundle.presets,
-        );
+        let (merged, merge_summary) =
+            crate::theme_bundle::merge_presets(&load_saved_user_themes()?, &bundle.presets);
         summary = merge_summary;
         if summary.presets_added > 0 {
             save_saved_user_themes(&merged)?;

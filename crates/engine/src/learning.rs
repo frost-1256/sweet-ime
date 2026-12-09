@@ -4,7 +4,7 @@
 //!
 //! Line format: `reading \t surface \t lid \t rid \t count \t last_used_unix`
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -198,11 +198,20 @@ impl UserHistory {
             self.entries.entry(reading.to_string()).or_default().push(e);
         }
         for v in self.entries.values_mut() {
-            // Sort once per reading, then keep the newest 64. Retaining on
-            // every line was quadratic for a crafted file with one reading.
-            v.sort_by(|a, b| b.last.cmp(&a.last));
-            v.dedup_by(|a, b| a.surface == b.surface);
-            v.truncate(MAX_PER_READING);
+            // Sort once per reading, deduplicate surfaces in O(N), then keep at
+            // most MAX_PER_READING newest items.
+            v.sort_by_key(|a| std::cmp::Reverse(a.last));
+            let mut kept = Vec::with_capacity(v.len().min(MAX_PER_READING));
+            let mut seen = HashSet::with_capacity(v.len().min(MAX_PER_READING));
+            for e in std::mem::take(v) {
+                if seen.insert(e.surface.clone()) {
+                    kept.push(e);
+                    if kept.len() == MAX_PER_READING {
+                        break;
+                    }
+                }
+            }
+            *v = kept;
             v.shrink_to_fit();
         }
         self.rebuild_stats();
@@ -252,6 +261,13 @@ impl UserHistory {
     }
 
     fn insert(&mut self, reading: &str, e: Learned) {
+        if reading.is_empty()
+            || e.surface.is_empty()
+            || reading.contains(['\t', '\n', '\r', '\0'])
+            || e.surface.contains(['\t', '\n', '\r', '\0'])
+        {
+            return;
+        }
         self.max_reading_len = self.max_reading_len.max(reading.len());
         if let Some(first) = reading.chars().next() {
             let entry = self.max_len_by_first.entry(first).or_insert(0);
@@ -263,7 +279,7 @@ impl UserHistory {
         // Newest first; on equal timestamps the just-inserted entry wins
         // because the sort is stable.
         v.insert(0, e);
-        v.sort_by(|a, b| b.last.cmp(&a.last));
+        v.sort_by_key(|a| std::cmp::Reverse(a.last));
         v.truncate(MAX_PER_READING);
         self.total_entries = self.total_entries.saturating_sub(before) + v.len();
     }
@@ -272,8 +288,8 @@ impl UserHistory {
     pub fn learn(&mut self, reading: &str, surface: &str, lid: u16, rid: u16) {
         if reading.is_empty()
             || surface.is_empty()
-            || reading.contains(['\t', '\n'])
-            || surface.contains(['\t', '\n'])
+            || reading.contains(['\t', '\n', '\r', '\0'])
+            || surface.contains(['\t', '\n', '\r', '\0'])
         {
             return;
         }
@@ -384,7 +400,7 @@ impl UserHistory {
             .iter()
             .flat_map(|(r, es)| es.iter().map(move |e| (r.clone(), e.clone())))
             .collect();
-        v.sort_by(|a, b| b.1.last.cmp(&a.1.last));
+        v.sort_by_key(|a| std::cmp::Reverse(a.1.last));
         v
     }
 
@@ -454,7 +470,7 @@ impl UserHistory {
             .take_while(|(r, _)| r.starts_with(prefix))
             .flat_map(|(r, es)| es.iter().map(move |e| (r.as_str(), e)))
             .collect();
-        v.sort_by(|a, b| b.1.last.cmp(&a.1.last));
+        v.sort_by_key(|a| std::cmp::Reverse(a.1.last));
         v
     }
 
@@ -702,6 +718,29 @@ mod tests {
         h.clear().unwrap();
         assert!(!h.is_unreadable());
         assert_ne!(std::fs::read(&path).unwrap(), bytes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_deduplicates_non_adjacent_surfaces_and_ignores_control_chars() {
+        let dir =
+            std::env::temp_dir().join(format!("sweet-ime-dedup-control-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.tsv");
+        std::fs::write(
+            &path,
+            "きしゃ\t汽車\t1\t1\t1\t30\nきしゃ\t記者\t1\t1\t1\t20\nきしゃ\t汽車\t1\t1\t9\t10\n",
+        )
+        .unwrap();
+        let mut h = UserHistory::with_file(&path);
+        let entries = h.lookup("きしゃ");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].surface, "汽車");
+        assert_eq!(entries[1].surface, "記者");
+        h.learn("あ\r", "亜", 1, 1);
+        h.learn("あ", "亜\0", 1, 1);
+        assert!(h.lookup("あ").is_empty());
+        assert!(h.lookup("あ\r").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -210,13 +210,18 @@ impl Dictionary {
     /// Opens a dictionary or lexicon file. A panic from a malformed index is
     /// returned as an error instead of unwinding into the host process.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        let path = path.as_ref();
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::open_checked(path)))
-            .map_err(|_| invalid("dictionary panicked"))?
+        let file = File::open(path.as_ref())?;
+        Self::from_file(file)
     }
 
-    fn open_checked(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
+    pub fn from_file(file: File) -> io::Result<Self> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Self::open_file_checked(file)
+        }))
+        .map_err(|_| invalid("dictionary panicked"))?
+    }
+
+    fn open_file_checked(file: File) -> io::Result<Self> {
         // SAFETY: the dictionary file is treated as read-only and must not be
         // modified while mapped; all offsets are bounds-checked below.
         let map = Arc::new(unsafe { Mmap::map(&file)? });
@@ -298,11 +303,21 @@ impl Dictionary {
             // The CRC does not cover node addresses. Walk every key so a
             // crafted lexicon panics here (caught) instead of during a lookup
             // in the host process.
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let walked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut stream = fst.stream();
-                while stream.next().is_some() {}
+                let mut count = 0usize;
+                while let Some((key, _)) = stream.next() {
+                    count += 1;
+                    if count > ent_count || key.len() > 4096 {
+                        return false;
+                    }
+                }
+                true
             }))
             .map_err(|_| invalid("invalid dictionary index"))?;
+            if !walked {
+                return Err(invalid("invalid dictionary index"));
+            }
         }
         let mut pos_meta = Vec::with_capacity(dim);
         let feat_offs: Box<[u32]> = if feat_off != 0 {
@@ -421,7 +436,7 @@ impl Dictionary {
                 .checked_add(self.conn_off)?;
             let len = self.dim.checked_mul(2)?;
             let bytes = self.map.get(start..start.checked_add(len)?)?;
-            if (bytes.as_ptr() as usize) % std::mem::align_of::<i16>() == 0 {
+            if (bytes.as_ptr() as usize).is_multiple_of(std::mem::align_of::<i16>()) {
                 // SAFETY: length is `self.dim * 2` bytes, pointer is aligned to `i16`,
                 // and target endianness matches the little-endian dictionary layout.
                 return Some(unsafe {
@@ -678,9 +693,9 @@ impl Dictionary {
         while let Some((k, v)) = stream.next() {
             // Dictionary keys are valid UTF-8; counting non-continuation bytes
             // matches `chars().count()` without re-validating every key.
-            let extra_chars = k
-                .get(prefix.len()..)
-                .map_or(0, |tail| tail.iter().filter(|&&byte| (byte & 0xc0) != 0x80).count());
+            let extra_chars = k.get(prefix.len()..).map_or(0, |tail| {
+                tail.iter().filter(|&&byte| (byte & 0xc0) != 0x80).count()
+            });
             if let Some(range) = self.entry_range(v) {
                 for i in range {
                     let o = self.ent_off + i * ENTRY_LEN;
@@ -740,7 +755,10 @@ pub fn build(
     matrix: &[i16],
 ) -> io::Result<()> {
     let dim = pos_features.len();
-    if matrix.len() != dim * dim {
+    let Some(matrix_expected) = dim.checked_mul(dim) else {
+        return Err(invalid("matrix size does not match POS count"));
+    };
+    if matrix.len() != matrix_expected {
         return Err(invalid("matrix size does not match POS count"));
     }
     write_dictionary(out, MAGIC, entries, pos_features, Some(matrix))
@@ -754,10 +772,12 @@ fn write_dictionary(
     matrix: Option<&[i16]>,
 ) -> io::Result<()> {
     let dim = pos_features.len();
-    let unk_id = pos_features
+    let dim_u32 = u32::try_from(dim).map_err(|_| invalid("too many POS features"))?;
+    let unk_pos = pos_features
         .iter()
         .position(|f| f.starts_with("名詞,一般,"))
-        .unwrap_or(0) as u16;
+        .unwrap_or(0);
+    let unk_id = u16::try_from(unk_pos).map_err(|_| invalid("unknown POS id out of range"))?;
 
     entries.sort_by(|a, b| {
         a.reading
@@ -791,18 +811,21 @@ fn write_dictionary(
             )
             .map_err(|e| invalid(&e.to_string()))?;
         for e in &entries[i..j] {
-            let off = *string_ids.entry(&e.surface).or_insert_with(|| {
-                let o = strings.len() as u32;
+            let off = if let Some(&existing) = string_ids.get(e.surface.as_str()) {
+                existing
+            } else {
+                let o = u32::try_from(strings.len())
+                    .map_err(|_| invalid("dictionary strings too large"))?;
                 strings.extend_from_slice(e.surface.as_bytes());
+                string_ids.insert(e.surface.as_str(), o);
                 o
-            });
-            if e.surface.len() > usize::from(u16::MAX) {
-                return Err(invalid("dictionary surface too long"));
-            }
+            };
+            let surf_len = u16::try_from(e.surface.len())
+                .map_err(|_| invalid("dictionary surface too long"))?;
             ent_bytes.extend_from_slice(&e.lid.to_le_bytes());
             ent_bytes.extend_from_slice(&e.rid.to_le_bytes());
             ent_bytes.extend_from_slice(&e.cost.to_le_bytes());
-            ent_bytes.extend_from_slice(&(e.surface.len() as u16).to_le_bytes());
+            ent_bytes.extend_from_slice(&surf_len.to_le_bytes());
             ent_bytes.extend_from_slice(&off.to_le_bytes());
         }
         i = j;
@@ -821,7 +844,7 @@ fn write_dictionary(
     let matrix_len = matrix.map_or(0, <[i16]>::len);
     let mut buf: Vec<u8> = Vec::with_capacity(conn_off + matrix_len * 2 + dim);
     buf.extend_from_slice(magic);
-    buf.extend_from_slice(&(dim as u32).to_le_bytes());
+    buf.extend_from_slice(&dim_u32.to_le_bytes());
     buf.extend_from_slice(&unk_id.to_le_bytes());
     buf.extend_from_slice(&0u16.to_le_bytes());
     for v in [
@@ -852,7 +875,8 @@ fn write_dictionary(
     }
     let feat_off = buf.len();
     for f in pos_features {
-        buf.extend_from_slice(&(f.len() as u16).to_le_bytes());
+        let flen = u16::try_from(f.len()).map_err(|_| invalid("POS feature string too long"))?;
+        buf.extend_from_slice(&flen.to_le_bytes());
         buf.extend_from_slice(f.as_bytes());
     }
     buf[72..80].copy_from_slice(&(feat_off as u64).to_le_bytes());

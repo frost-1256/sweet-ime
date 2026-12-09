@@ -118,11 +118,7 @@ pub fn state() -> LoadState {
     s.state
 }
 
-fn update_hysteresis(
-    prev: LoadState,
-    cpu_pct: Option<u8>,
-    mem_pct: Option<u8>,
-) -> LoadState {
+fn update_hysteresis(prev: LoadState, cpu_pct: Option<u8>, mem_pct: Option<u8>) -> LoadState {
     let high_cpu = match cpu_pct {
         Some(pct) if prev.high_cpu => pct > CPU_HIGH_EXIT,
         Some(pct) => pct >= CPU_HIGH_ENTER,
@@ -163,16 +159,12 @@ fn sample_cpu_counters() -> Option<CpuCounters> {
         high: u32,
     }
     impl FileTime {
-        fn as_u64(self) -> u64 {
+        fn ticks(self) -> u64 {
             (u64::from(self.high) << 32) | u64::from(self.low)
         }
     }
     unsafe extern "system" {
-        fn GetSystemTimes(
-            idle: *mut FileTime,
-            kernel: *mut FileTime,
-            user: *mut FileTime,
-        ) -> i32;
+        fn GetSystemTimes(idle: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
     }
     let (mut idle, mut kernel, mut user) = (
         FileTime::default(),
@@ -184,9 +176,9 @@ fn sample_cpu_counters() -> Option<CpuCounters> {
     if ok == 0 {
         return None;
     }
-    let idle = idle.as_u64();
+    let idle = idle.ticks();
     // On Windows, `kernel` includes `idle`.
-    let total = kernel.as_u64().saturating_add(user.as_u64());
+    let total = kernel.ticks().saturating_add(user.ticks());
     let busy = total.saturating_sub(idle);
     Some(CpuCounters { busy, total })
 }
@@ -280,11 +272,21 @@ fn parse_proc_meminfo(text: &str) -> Option<u8> {
 }
 
 #[cfg(target_os = "macos")]
+fn mach_host() -> u32 {
+    unsafe extern "C" {
+        fn mach_host_self() -> u32;
+    }
+    static HOST: OnceLock<u32> = OnceLock::new();
+    // SAFETY: `mach_host_self()` returns a send right for the current host
+    // port; caching it avoids leaking a new reference on every sample.
+    *HOST.get_or_init(|| unsafe { mach_host_self() })
+}
+
+#[cfg(target_os = "macos")]
 fn sample_cpu_counters() -> Option<CpuCounters> {
     const HOST_CPU_LOAD_INFO: i32 = 3;
     const HOST_CPU_LOAD_INFO_COUNT: u32 = 4;
     unsafe extern "C" {
-        fn mach_host_self() -> u32;
         fn host_statistics(
             host_priv: u32,
             flavor: i32,
@@ -297,7 +299,7 @@ fn sample_cpu_counters() -> Option<CpuCounters> {
     // SAFETY: `ticks` has 4 u32 elements matching HOST_CPU_LOAD_INFO_COUNT.
     let kr = unsafe {
         host_statistics(
-            mach_host_self(),
+            mach_host(),
             HOST_CPU_LOAD_INFO,
             ticks.as_mut_ptr(),
             &mut count,
@@ -353,7 +355,6 @@ fn sample_memory_percent() -> Option<u8> {
         total_uncompressed_pages_in_compressor: u64,
     }
     unsafe extern "C" {
-        fn mach_host_self() -> u32;
         fn host_statistics64(
             host_priv: u32,
             flavor: i32,
@@ -408,7 +409,7 @@ fn sample_memory_percent() -> Option<u8> {
     let mut vm = VmStatistics64::default();
     let mut count = (std::mem::size_of::<VmStatistics64>() / std::mem::size_of::<u32>()) as u32;
     // SAFETY: `vm` size matches `count` in natural_t (u32) units.
-    if unsafe { host_statistics64(mach_host_self(), HOST_VM_INFO64, &mut vm, &mut count) } != 0 {
+    if unsafe { host_statistics64(mach_host(), HOST_VM_INFO64, &mut vm, &mut count) } != 0 {
         return None;
     }
     // Pressure-bearing memory on macOS: internal (anonymous) + wired + compressed.
@@ -464,7 +465,8 @@ mod tests {
         let c2 = parse_proc_stat_cpu(stat2).unwrap();
         assert_eq!(cpu_percent(c1, c2), Some(90));
 
-        let mem = "MemTotal:       16000000 kB\nMemFree:         500000 kB\nMemAvailable:   1600000 kB\n";
+        let mem =
+            "MemTotal:       16000000 kB\nMemFree:         500000 kB\nMemAvailable:   1600000 kB\n";
         assert_eq!(parse_proc_meminfo(mem), Some(90));
     }
 

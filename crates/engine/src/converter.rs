@@ -270,8 +270,12 @@ impl ConverterApi for Converter {
         left_context: &str,
         min_step_cost: i32,
     ) -> (Option<Conversion>, Vec<(usize, usize)>, bool) {
-        let (conversion, spans) =
-            Converter::convert_with_suspicious_spans_in_context(self, text, left_context, min_step_cost);
+        let (conversion, spans) = Converter::convert_with_suspicious_spans_in_context(
+            self,
+            text,
+            left_context,
+            min_step_cost,
+        );
         (conversion, spans, true)
     }
 
@@ -322,12 +326,12 @@ impl ConverterApi for Converter {
             let base = cost(typed);
             let mut best = None;
             let mut best_gain = i64::MIN;
-            for index in 0..readings.len() {
+            for (index, reading) in readings.iter().enumerate() {
                 if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                     break;
                 }
                 let gain = i64::from(base)
-                    - i64::from(cost(&readings[index]))
+                    - i64::from(cost(reading))
                     - i64::from(penalties.get(index).copied().unwrap_or(0));
                 if gain > min_gains.get(index).copied().unwrap_or(i64::MAX) && gain > best_gain {
                     best_gain = gain;
@@ -408,6 +412,9 @@ impl Converter {
     /// reads sysてmctl), so conversions place the word there. Only a few
     /// recent words are kept; committing one learns it for good.
     pub fn note_typed_word(&self, reading: &str, word: &str) {
+        if self.private_mode() || reading.is_empty() || word.is_empty() {
+            return;
+        }
         let mut typed = self.typed.lock().unwrap_or_else(|e| e.into_inner());
         typed.retain(|(r, _)| r != reading);
         typed.push((reading.to_string(), word.to_string()));
@@ -483,10 +490,14 @@ impl Converter {
 
     /// Applies the conversion settings used by all input frontends.
     pub fn apply_options(&self, options: &crate::Options) {
-        self.private_mode_on.store(options.private_mode, Relaxed);
+        let was_private = self.private_mode_on.swap(options.private_mode, Relaxed);
         self.configure(options.neural, options.learning && !options.private_mode);
         self.set_english_words(options.english_words, options.english_katakana);
         crate::system_load::set_enabled(options.auto_low_load);
+        if options.private_mode || was_private != options.private_mode {
+            self.typed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.release_memory();
+        }
     }
 
     /// User dictionary abbreviations whose reading is exactly `reading`
@@ -694,7 +705,10 @@ impl Converter {
             if !out.is_empty() {
                 break;
             }
-            tail = &tail[word.reading.len()..];
+            let Some(rest) = tail.get(word.reading.len()..) else {
+                break;
+            };
+            tail = rest;
             surface.push_str(&word.surface);
             if tail.chars().count() < min_tail {
                 break;

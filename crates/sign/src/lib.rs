@@ -14,6 +14,7 @@ use p384::ecdsa::{
     Signature as P384Signature, SigningKey as P384SigningKey, VerifyingKey as P384VerifyingKey,
 };
 use p384::elliptic_curve::Generate as P384Generate;
+use zeroize::Zeroizing;
 
 const B64: base64::engine::general_purpose::GeneralPurpose =
     base64::engine::general_purpose::STANDARD;
@@ -85,10 +86,12 @@ pub fn seed_b64(seed: &[u8; 32]) -> String {
 
 /// Decodes a base64 32-byte seed.
 pub fn decode_seed(text: &str) -> Result<[u8; 32], String> {
-    let bytes = B64
-        .decode(text.trim())
-        .map_err(|e| format!("署名鍵を読めません: {e}"))?;
+    let bytes = Zeroizing::new(
+        B64.decode(text.trim())
+            .map_err(|e| format!("署名鍵を読めません: {e}"))?,
+    );
     bytes
+        .as_slice()
         .try_into()
         .map_err(|_| "署名鍵の長さが違います".to_string())
 }
@@ -96,12 +99,14 @@ pub fn decode_seed(text: &str) -> Result<[u8; 32], String> {
 /// The P-384 secret key is a 48-byte scalar; the public key is an
 /// uncompressed SEC1 point (97 bytes).
 pub const P384_SECRET_BYTES: usize = 48;
+pub const P384_PUBLIC_KEY_BYTES: usize = 97;
 
 /// Generates a P-384 key pair: the base64 secret scalar and the base64
 /// uncompressed public point.
 pub fn p384_generate() -> (String, String) {
     let key = P384SigningKey::generate();
-    let secret = B64.encode(key.to_bytes().as_slice());
+    let raw_secret = Zeroizing::new(key.to_bytes());
+    let secret = B64.encode(raw_secret.as_slice());
     let public = B64.encode(key.verifying_key().to_sec1_point(false).as_ref());
     (secret, public)
 }
@@ -121,15 +126,19 @@ pub fn decode_p384_public_key(text: &str) -> Result<P384VerifyingKey, String> {
     let bytes = B64
         .decode(text.trim())
         .map_err(|e| format!("公開鍵を読めません: {e}"))?;
+    if bytes.len() != P384_PUBLIC_KEY_BYTES || bytes.first().copied() != Some(0x04) {
+        return Err("P-384 公開鍵が不正です".to_string());
+    }
     P384VerifyingKey::from_sec1_bytes(&bytes).map_err(|_| "P-384 公開鍵が不正です".to_string())
 }
 
 /// Signs `data` with a base64 P-384 secret scalar and returns the base64
-/// fixed-size signature (r || s). The signature uses the curve's SHA-384
-/// digest and RFC 6979 deterministic nonces.
+/// fixed-size signature (r || s), normalized to low-S. The signature uses the
+/// curve's SHA-384 digest and RFC 6979 deterministic nonces.
 pub fn p384_sign(secret: &str, data: &[u8]) -> Result<String, String> {
     let key = p384_signing_key(secret)?;
     let signature: P384Signature = key.sign(data);
+    let signature = signature.normalize_s();
     Ok(B64.encode(signature.to_bytes().as_slice()))
 }
 
@@ -150,9 +159,10 @@ pub fn p384_verify(
 }
 
 fn p384_signing_key(secret: &str) -> Result<P384SigningKey, String> {
-    let bytes = B64
-        .decode(secret.trim())
-        .map_err(|e| format!("署名鍵を読めません: {e}"))?;
+    let bytes = Zeroizing::new(
+        B64.decode(secret.trim())
+            .map_err(|e| format!("署名鍵を読めません: {e}"))?,
+    );
     if bytes.len() != P384_SECRET_BYTES {
         return Err("P-384 署名鍵の長さが違います".to_string());
     }
@@ -218,5 +228,23 @@ mod tests {
     #[test]
     fn rejects_a_public_key_of_the_wrong_length() {
         assert!(decode_public_key("AAAA").is_err());
+    }
+
+    #[test]
+    fn p384_enforces_uncompressed_public_key_and_low_s() {
+        use p384::elliptic_curve::scalar::IsHigh;
+        let (secret, public) = p384_generate();
+        let vk = decode_p384_public_key(&public).unwrap();
+        let compressed = B64.encode(vk.to_sec1_point(true).as_ref());
+        assert!(decode_p384_public_key(&compressed).is_err());
+
+        for i in 0..16 {
+            let msg = format!("manifest-{i}");
+            let sig_b64 = p384_sign(&secret, msg.as_bytes()).unwrap();
+            let sig_bytes = B64.decode(&sig_b64).unwrap();
+            let sig = P384Signature::from_slice(&sig_bytes).unwrap();
+            assert!(!bool::from(sig.s().is_high()));
+            assert!(p384_verify(&vk, msg.as_bytes(), &sig_b64).is_ok());
+        }
     }
 }

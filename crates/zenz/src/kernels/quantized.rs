@@ -4,7 +4,11 @@
 
 use std::sync::Arc;
 
+#[cfg(target_arch = "x86_64")]
+use super::has_avx512vnni;
 use super::{GROUP, Q8Matrix, QuantizedRows, SendPtr, parallel_run, pool};
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+use super::{has_avx2_fma, has_avxvnni};
 use crate::model::f16_to_f32;
 
 /// Number of weights per GGML `IQ4_XS` super-block.
@@ -268,7 +272,7 @@ impl Q8_0Matrix {
     pub fn dequantize_row(&self, row: usize, dst: &mut [f32]) {
         assert!(row < self.n && dst.len() >= self.k);
         let raw = &self.bytes()[row * self.row_bytes..(row + 1) * self.row_bytes];
-        for (b, block) in raw.chunks_exact(Q8_0_BLOCK_BYTES).enumerate() {
+        for (b, block) in raw.as_chunks::<Q8_0_BLOCK_BYTES>().0.iter().enumerate() {
             let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
             let out = &mut dst[b * 32..(b + 1) * 32];
             for (o, &q) in out.iter_mut().zip(&block[2..34]) {
@@ -282,7 +286,7 @@ impl Q8_0Matrix {
     pub fn dequantize_row_add(&self, row: usize, add: &[f32], dst: &mut [f32]) {
         assert!(row < self.n && add.len() >= self.k && dst.len() >= self.k);
         let raw = &self.bytes()[row * self.row_bytes..(row + 1) * self.row_bytes];
-        for (b, block) in raw.chunks_exact(Q8_0_BLOCK_BYTES).enumerate() {
+        for (b, block) in raw.as_chunks::<Q8_0_BLOCK_BYTES>().0.iter().enumerate() {
             let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
             let out = &mut dst[b * 32..(b + 1) * 32];
             let pe = &add[b * 32..(b + 1) * 32];
@@ -559,6 +563,24 @@ pub(crate) fn matmul_q8_0_cols(
     });
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx512vnni_f16c() -> bool {
+    has_avx512vnni() && std::arch::is_x86_feature_detected!("f16c")
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline]
+fn has_avxvnni_f16c() -> bool {
+    has_avxvnni() && std::arch::is_x86_feature_detected!("f16c")
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline]
+fn has_avx2_fma_f16c() -> bool {
+    has_avx2_fma() && std::arch::is_x86_feature_detected!("f16c")
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn matmul_iq4xs_dispatch(
     a: &QuantizedRows,
@@ -574,28 +596,17 @@ unsafe fn matmul_iq4xs_dispatch(
 ) {
     let _ = (scales_t, m_pad);
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx512vnni")
-        && std::arch::is_x86_feature_detected!("avx512vl")
-        && std::arch::is_x86_feature_detected!("avx512bw")
-        && std::arch::is_x86_feature_detected!("f16c")
-    {
+    if has_avx512vnni_f16c() {
         unsafe { matmul_iq4xs_avx512vnni(a, scales_t, m_pad, w, bp, y, m, c0, c1, accumulate) };
         return;
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if std::arch::is_x86_feature_detected!("avxvnni")
-        && std::arch::is_x86_feature_detected!("avx2")
-        && std::arch::is_x86_feature_detected!("fma")
-        && std::arch::is_x86_feature_detected!("f16c")
-    {
+    if has_avxvnni_f16c() {
         unsafe { matmul_iq4xs_avxvnni(a, scales_t, m_pad, w, bp, y, m, c0, c1, accumulate) };
         return;
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if std::arch::is_x86_feature_detected!("avx2")
-        && std::arch::is_x86_feature_detected!("fma")
-        && std::arch::is_x86_feature_detected!("f16c")
-    {
+    if has_avx2_fma_f16c() {
         if a.qmax <= 63 {
             unsafe {
                 matmul_iq4xs_avx2::<true>(a, scales_t, m_pad, w, bp, y, m, c0, c1, accumulate)
@@ -635,28 +646,17 @@ unsafe fn matmul_q8_0_dispatch(
 ) {
     let _ = (scales_t, m_pad);
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx512vnni")
-        && std::arch::is_x86_feature_detected!("avx512vl")
-        && std::arch::is_x86_feature_detected!("avx512bw")
-        && std::arch::is_x86_feature_detected!("f16c")
-    {
+    if has_avx512vnni_f16c() {
         unsafe { matmul_q8_0_avx512vnni(a, scales_t, m_pad, w, bp, y, m, c0, c1, accumulate) };
         return;
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if std::arch::is_x86_feature_detected!("avxvnni")
-        && std::arch::is_x86_feature_detected!("avx2")
-        && std::arch::is_x86_feature_detected!("fma")
-        && std::arch::is_x86_feature_detected!("f16c")
-    {
+    if has_avxvnni_f16c() {
         unsafe { matmul_q8_0_avxvnni(a, scales_t, m_pad, w, bp, y, m, c0, c1, accumulate) };
         return;
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if std::arch::is_x86_feature_detected!("avx2")
-        && std::arch::is_x86_feature_detected!("fma")
-        && std::arch::is_x86_feature_detected!("f16c")
-    {
+    if has_avx2_fma_f16c() {
         if a.qmax <= 63 {
             unsafe {
                 matmul_q8_0_avx2::<true>(a, scales_t, m_pad, w, bp, y, m, c0, c1, accumulate)
@@ -719,7 +719,12 @@ unsafe fn matmul_iq4xs_generic(
         for i in 0..m {
             let (xq, xs) = a.row(i);
             let mut sum = 0.0f32;
-            for (b, block) in col_raw.chunks_exact(IQ4_XS_BLOCK_BYTES).enumerate() {
+            for (b, block) in col_raw
+                .as_chunks::<IQ4_XS_BLOCK_BYTES>()
+                .0
+                .iter()
+                .enumerate()
+            {
                 let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
                 let scales_h = u16::from_le_bytes([block[2], block[3]]);
                 let scales_l = &block[4..8];
@@ -773,7 +778,7 @@ unsafe fn matmul_q8_0_generic(
         for i in 0..m {
             let (xq, xs) = a.row(i);
             let mut sum = 0.0f32;
-            for (g, block) in col_raw.chunks_exact(Q8_0_BLOCK_BYTES).enumerate() {
+            for (g, block) in col_raw.as_chunks::<Q8_0_BLOCK_BYTES>().0.iter().enumerate() {
                 let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
                 let x_sub = &xq[g * 32..g * 32 + 32];
                 let w_sub = &block[2..34];
@@ -800,23 +805,11 @@ mod x86_simd {
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
 
+    use super::super::hsum256_ps;
     use super::{
         GROUP, IQ4_XS_BLOCK_BYTES, IQ4_XS_BLOCK_ELEMS, Iq4XsMatrix, KVALUES_IQ4NL,
         Q8_0_BLOCK_BYTES, Q8_0_BLOCK_ELEMS, Q8_0Matrix, QuantizedRows, write_out,
     };
-
-    #[target_feature(enable = "avx2")]
-    #[inline]
-    unsafe fn hsum256_ps(v: __m256) -> f32 {
-        let lo = _mm256_castps256_ps128(v);
-        let hi = _mm256_extractf128_ps(v, 1);
-        let s = _mm_add_ps(lo, hi);
-        let shuf = _mm_movehdup_ps(s);
-        let s = _mm_add_ps(s, shuf);
-        let shuf = _mm_movehl_ps(shuf, s);
-        let s = _mm_add_ss(s, shuf);
-        _mm_cvtss_f32(s)
-    }
 
     #[target_feature(enable = "avx2,f16c")]
     #[inline]
@@ -954,8 +947,8 @@ mod x86_simd {
         let mut tmp = [0.0f32; 8];
         unsafe {
             _mm256_storeu_ps(tmp.as_mut_ptr(), acc);
-            for r in 0..8 {
-                write_out(y, (i + r) * n + j, tmp[r], bval, accumulate);
+            for (r, &val) in tmp.iter().enumerate() {
+                write_out(y, (i + r) * n + j, val, bval, accumulate);
             }
         }
     }
@@ -973,8 +966,8 @@ mod x86_simd {
         let mut tmp = [0.0f32; 4];
         unsafe {
             _mm_storeu_ps(tmp.as_mut_ptr(), acc);
-            for r in 0..4 {
-                write_out(y, (i + r) * n + j, tmp[r], bval, accumulate);
+            for (r, &val) in tmp.iter().enumerate() {
+                write_out(y, (i + r) * n + j, val, bval, accumulate);
             }
         }
     }
@@ -1660,7 +1653,7 @@ mod x86_simd {
                 let cp7 = unsafe { cp6.add(row_bytes) };
                 let mut acc = _mm256_setzero_ps();
 
-                for g in 0..k_groups {
+                for (g, &xs_val) in xs.iter().enumerate().take(k_groups) {
                     let boff = g * Q8_0_BLOCK_BYTES;
                     let b0 = unsafe { cp0.add(boff) };
                     let b1 = unsafe { cp1.add(boff) };
@@ -1694,7 +1687,7 @@ mod x86_simd {
                         ones16,
                     );
                     let dots = _mm256_cvtepi32_ps(combine8_halves(h03, h47));
-                    let sx = _mm256_set1_ps(xs[g]);
+                    let sx = _mm256_set1_ps(xs_val);
                     acc = _mm256_fmadd_ps(dots, _mm256_mul_ps(d8, sx), acc);
                 }
                 store_8_cols(acc, bp, y, i, j, n, accumulate);
@@ -1708,7 +1701,7 @@ mod x86_simd {
                     unsafe { *bp.add(j) }
                 };
                 let mut acc = _mm256_setzero_ps();
-                for g in 0..k_groups {
+                for (g, &xs_val) in xs.iter().enumerate().take(k_groups) {
                     let blk = unsafe { col_ptr.add(g * Q8_0_BLOCK_BYTES) };
                     let d = f16_scalar(blk);
                     let wv = unsafe { _mm256_loadu_si256(blk.add(2) as *const __m256i) };
@@ -1717,7 +1710,7 @@ mod x86_simd {
                         _mm256_maddubs_epi16(_mm256_abs_epi8(wv), _mm256_sign_epi8(xv, wv)),
                         ones16,
                     );
-                    acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(d * xs[g]), acc);
+                    acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(d * xs_val), acc);
                 }
                 unsafe { write_out(y, i * n + j, hsum256_ps(acc), bval, accumulate) };
                 j += 1;
@@ -2251,7 +2244,12 @@ unsafe fn matmul_iq4xs_dotprod(
         for i in 0..m {
             let (xq, xs) = a.row(i);
             let mut acc = vdupq_n_f32(0.0);
-            for (b, block) in col_raw.chunks_exact(IQ4_XS_BLOCK_BYTES).enumerate() {
+            for (b, block) in col_raw
+                .as_chunks::<IQ4_XS_BLOCK_BYTES>()
+                .0
+                .iter()
+                .enumerate()
+            {
                 let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
                 let scales_h = u16::from_le_bytes([block[2], block[3]]);
                 let scales_l = &block[4..8];
@@ -2306,7 +2304,7 @@ unsafe fn matmul_q8_0_dotprod(
         for i in 0..m {
             let (xq, xs) = a.row(i);
             let mut acc = vdupq_n_f32(0.0);
-            for (g, block) in col_raw.chunks_exact(Q8_0_BLOCK_BYTES).enumerate() {
+            for (g, block) in col_raw.as_chunks::<Q8_0_BLOCK_BYTES>().0.iter().enumerate() {
                 let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
                 let scale = vdupq_n_f32(d * xs[g]);
                 let w_lo = unsafe { vld1q_s8(block.as_ptr().add(2) as *const i8) };

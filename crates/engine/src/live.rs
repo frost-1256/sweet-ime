@@ -2,7 +2,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Once};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::{Converter, ConverterApi};
@@ -37,6 +37,7 @@ impl Job {
 type Running = (Option<isize>, String, String, Arc<AtomicBool>);
 
 struct PendingState {
+    started: bool,
     job: Option<Job>,
     generation: u64,
     running: Option<Running>,
@@ -44,7 +45,6 @@ struct PendingState {
 
 /// A process-lifetime worker that retains only the latest pending request.
 pub struct LiveConversionWorker {
-    started: Once,
     pending: Mutex<PendingState>,
     ready: Condvar,
 }
@@ -58,8 +58,8 @@ impl Default for LiveConversionWorker {
 impl LiveConversionWorker {
     pub const fn new() -> Self {
         Self {
-            started: Once::new(),
             pending: Mutex::new(PendingState {
+                started: false,
                 job: None,
                 generation: 0,
                 running: None,
@@ -131,14 +131,41 @@ impl LiveConversionWorker {
         });
     }
 
+    /// Cancels any active or queued live conversion belonging to `window`.
+    pub fn cancel_window(&self, window: isize) {
+        let dropped = {
+            let mut state = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((running_window, _, _, cancel)) = &state.running
+                && *running_window == Some(window)
+            {
+                crate::cancel::signal(cancel);
+            }
+            if state
+                .job
+                .as_ref()
+                .is_some_and(|job| job.window == Some(window))
+            {
+                state.generation = state.generation.wrapping_add(1);
+                state.job.take()
+            } else {
+                None
+            }
+        };
+        self.ready.notify_one();
+        drop(dropped);
+    }
+
     fn enqueue(&'static self, job: Job) {
-        self.started.call_once(|| {
-            let _ = std::thread::Builder::new()
-                .name("sweet-ime-live".into())
-                .spawn(|| self.run());
-        });
         let replaced = {
             let mut state = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.started
+                && std::thread::Builder::new()
+                    .name("sweet-ime-live".into())
+                    .spawn(|| self.run())
+                    .is_ok()
+            {
+                state.started = true;
+            }
             if let Some((window, reading, left_context, cancel)) = &state.running
                 && job.window.is_some()
                 && job.window == *window
@@ -422,5 +449,73 @@ mod tests {
             (reading.into(), expected)
         );
         assert!(result_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn cancel_window_cancels_active_and_drops_pending_for_target_window() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/system.dict");
+        let Ok(dictionary) = Dictionary::open(path) else {
+            return;
+        };
+        struct CancelReranker {
+            started: std::sync::mpsc::Sender<()>,
+            release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            saw_cancelled: Mutex<Option<std::sync::mpsc::Sender<bool>>>,
+        }
+        impl crate::Reranker for CancelReranker {
+            fn candidates(&self) -> usize {
+                2
+            }
+            fn choose(&self, _: &str, _: &str, _: &[crate::Conversion]) -> Option<usize> {
+                let _ = self.started.send(());
+                if let Some(rx) = self.release.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+                if let Some(tx) = self.saw_cancelled.lock().unwrap().take() {
+                    let _ = tx.send(crate::cancel::is_cancelled());
+                }
+                None
+            }
+        }
+        let (started_tx, started_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        let (cancelled_tx, cancelled_rx) = channel();
+        static WORKER: LiveConversionWorker = LiveConversionWorker::new();
+        let converter = Box::leak(Box::new(Converter::new(dictionary).with_reranker(
+            Box::new(CancelReranker {
+                started: started_tx,
+                release: Mutex::new(Some(release_rx)),
+                saw_cancelled: Mutex::new(Some(cancelled_tx)),
+            }),
+        )));
+        let (done_tx, done_rx) = channel();
+        WORKER.submit_for_window(
+            7,
+            converter,
+            "こうえん".into(),
+            String::new(),
+            Duration::ZERO,
+            move |reading, _| {
+                let _ = done_tx.send(reading);
+            },
+        );
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Queue a second pending job for the same window, then cancel the window.
+        let (pending_tx, pending_rx) = channel();
+        WORKER.submit_for_window(
+            7,
+            converter,
+            "こうえん".into(),
+            String::new(),
+            Duration::from_secs(1),
+            move |reading, _| {
+                let _ = pending_tx.send(reading);
+            },
+        );
+        WORKER.cancel_window(7);
+        release_tx.send(()).unwrap();
+        assert!(cancelled_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        assert!(pending_rx.try_recv().is_err());
     }
 }

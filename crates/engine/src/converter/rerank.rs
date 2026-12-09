@@ -239,7 +239,9 @@ fn diverse(
         if picked.len() >= n {
             break;
         }
-        let r = keeps_personal_words(c, &personal).then(|| region(c)).flatten();
+        let r = keeps_personal_words(c, &personal)
+            .then(|| region(c))
+            .flatten();
         if let Some(span) = r {
             if let Some((_, count)) = region_counts.iter_mut().find(|(s, _)| *s == span) {
                 if *count >= MAX_PER_REGION {
@@ -364,8 +366,11 @@ fn homophone_pool(
     );
 }
 
-/// Reranker key: (reading, left context, candidate surfaces).
-type RerankKey = std::sync::Arc<(String, String, Vec<Conversion>)>;
+/// Reranker key: (reading, left context, candidate surfaces, allow_generate).
+type RerankKey = std::sync::Arc<(String, String, Vec<Conversion>, bool)>;
+
+/// Fast-path reranker key: (reading, left context, candidate surfaces).
+type FastKey = std::sync::Arc<(String, String, Vec<Conversion>)>;
 
 /// Generation cache key: (reading, left context, best total cost, best words'
 /// `(reading, surface, cost, learned, user)`).
@@ -388,9 +393,9 @@ struct Decisions {
     /// Generation runs in progress on some thread.
     gen_running: Vec<GenerateKey>,
     /// Recent combined fast-path decisions (including `None` fallbacks).
-    fast_cache: Vec<(RerankKey, Option<FastDecision>)>,
+    fast_cache: Vec<(FastKey, Option<FastDecision>)>,
     /// Fast-path runs in progress on some thread.
-    fast_running: Vec<RerankKey>,
+    fast_running: Vec<FastKey>,
 }
 
 /// How long a conversion waits for another thread's identical reranker run
@@ -420,6 +425,7 @@ impl Converter {
     /// when the application loses focus. The next conversion is a little
     /// slower while it rebuilds them.
     pub fn release_memory(&self) {
+        self.rerank.clear();
         if let Some(reranker) = &self.reranker {
             reranker.release_memory();
         }
@@ -463,8 +469,7 @@ impl Converter {
                 .reranker
                 .as_ref()
                 .is_some_and(|r| r.repeated_homophones());
-            let pool =
-                self.convert_pool_in_context(text, boundaries, left_context, normal, expand);
+            let pool = self.convert_pool_in_context(text, boundaries, left_context, normal, expand);
             let mut candidates = diverse(
                 self,
                 &pool[..normal.min(pool.len())],
@@ -526,6 +531,7 @@ impl Converter {
                         *spelled.borrow_mut() = Some((surface.to_owned(), conversion));
                         cost
                     },
+                    !self.private_mode(),
                 );
                 if !still_needed() {
                     return Vec::new();
@@ -538,9 +544,7 @@ impl Converter {
                     {
                         let idx = if self.katakana_on.load(Relaxed) {
                             let key = english_key(&res[i]);
-                            res.iter()
-                                .position(|c| english_key(c) == key)
-                                .unwrap_or(i)
+                            res.iter().position(|c| english_key(c) == key).unwrap_or(i)
                         } else {
                             i
                         };
@@ -555,9 +559,7 @@ impl Converter {
                             if i == 0 || !super::negative_adverb::lacks_negation(text, &res[i]) {
                                 let idx = if self.katakana_on.load(Relaxed) {
                                     let key = english_key(&res[i]);
-                                    res.iter()
-                                        .position(|c| english_key(c) == key)
-                                        .unwrap_or(i)
+                                    res.iter().position(|c| english_key(c) == key).unwrap_or(i)
                                 } else {
                                     i
                                 };
@@ -621,8 +623,7 @@ impl Converter {
                 }
             }
             if skip_generate_if_unchanged {
-                if let Some(i) =
-                    self.rerank_index_opt(r.as_ref(), text, left_context, &res, false)
+                if let Some(i) = self.rerank_index_opt(r.as_ref(), text, left_context, &res, false)
                     && i > 0
                 {
                     let c = res.remove(i);
@@ -636,11 +637,11 @@ impl Converter {
                     return Vec::new();
                 }
             }
-            if let Some(i) = self.rerank_index(r.as_ref(), text, left_context, &res) {
-                if i > 0 {
-                    let c = res.remove(i);
-                    res.insert(0, c);
-                }
+            if let Some(i) = self.rerank_index(r.as_ref(), text, left_context, &res)
+                && i > 0
+            {
+                let c = res.remove(i);
+                res.insert(0, c);
             }
             let spelled = RefCell::new(None);
             if still_needed()
@@ -648,14 +649,19 @@ impl Converter {
                 && let Some(best) = res.first()
                 && personal_spans(best).is_empty()
                 && super::extras::casual_phrases(text).next().is_none()
-                && let Some(surface) =
-                    self.rerank
-                        .cached_generate(r.as_ref(), text, left_context, best, &|surface| {
-                            let conversion = self.spell_in_context(text, surface, left_context);
-                            let cost = conversion.as_ref().map(|c| c.cost);
-                            *spelled.borrow_mut() = Some((surface.to_owned(), conversion));
-                            cost
-                        })
+                && let Some(surface) = self.rerank.cached_generate(
+                    r.as_ref(),
+                    text,
+                    left_context,
+                    best,
+                    &|surface| {
+                        let conversion = self.spell_in_context(text, surface, left_context);
+                        let cost = conversion.as_ref().map(|c| c.cost);
+                        *spelled.borrow_mut() = Some((surface.to_owned(), conversion));
+                        cost
+                    },
+                    !self.private_mode(),
+                )
                 && !res.iter().any(|c| has_surface(c, &surface))
             {
                 // Dictionary words keep their segments for later editing.
@@ -808,9 +814,14 @@ impl Converter {
         if candidates.len() < 2 {
             return None;
         }
-        let index = self
-            .rerank
-            .cached_choice(reranker, reading, context, candidates, allow_generate)?;
+        let index = self.rerank.cached_choice(
+            reranker,
+            reading,
+            context,
+            candidates,
+            allow_generate,
+            !self.private_mode(),
+        )?;
         let picked = candidates.get(index)?;
         if self.katakana_on.load(Relaxed) {
             // Preserve the lattice choice between spellings like best and ベスト.
@@ -821,7 +832,100 @@ impl Converter {
     }
 }
 
+type SplitState<K, V> = fn(&mut Decisions) -> (&mut Vec<(K, Option<V>)>, &mut Vec<K>);
+
 impl RerankState {
+    fn clear(&self) {
+        let mut st = self.decisions.lock().unwrap_or_else(|e| e.into_inner());
+        st.cache.clear();
+        st.gen_cache.clear();
+        st.fast_cache.clear();
+    }
+
+    fn coalesced_cache<K, V>(
+        &self,
+        key: K,
+        memoize: bool,
+        split: SplitState<K, V>,
+        compute: impl FnOnce() -> Option<V>,
+    ) -> Option<V>
+    where
+        K: PartialEq + Clone,
+        V: Clone,
+    {
+        if !memoize {
+            return compute();
+        }
+        let mut st = self.decisions.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = std::time::Instant::now() + RERANK_WAIT;
+        loop {
+            {
+                let (cache, _) = split(&mut st);
+                if let Some(hit) = cache
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| v.clone())
+                {
+                    return hit;
+                }
+            }
+            let now = std::time::Instant::now();
+            if !split(&mut st).1.contains(&key) || now >= deadline {
+                break;
+            }
+            st = self
+                .done
+                .wait_timeout(st, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        split(&mut st).1.push(key.clone());
+        drop(st);
+        // Not holding the lock while the model runs. A panic still clears the
+        // running entry, so waiters don't stall.
+        struct Done<'a, K: PartialEq + Clone, V: Clone> {
+            state: &'a RerankState,
+            key: &'a K,
+            outcome: Option<Option<V>>,
+            split: SplitState<K, V>,
+        }
+        impl<K: PartialEq + Clone, V: Clone> Drop for Done<'_, K, V> {
+            fn drop(&mut self) {
+                let mut st = self
+                    .state
+                    .decisions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let (cache, running) = (self.split)(&mut st);
+                if let Some(pos) = running.iter().position(|k| k == self.key) {
+                    running.swap_remove(pos);
+                }
+                if let Some(val) = self.outcome.take() {
+                    // Other snapshots with the same text and context stay cached.
+                    cache.retain(|(k, _)| k != self.key);
+                    cache.push((self.key.clone(), val));
+                    if cache.len() > RERANK_CACHE {
+                        cache.remove(0);
+                    }
+                }
+                drop(st);
+                self.state.done.notify_all();
+            }
+        }
+        let mut done = Done {
+            state: self,
+            key: &key,
+            outcome: None,
+            split,
+        };
+        let result = compute();
+        // A cancelled run may have stopped early, so it is not remembered.
+        if !crate::cancel::is_cancelled() {
+            done.outcome = Some(result.clone());
+        }
+        result
+    }
+
     /// `Reranker::choose`, memoized so that a result computed in the
     /// background (live conversion) makes the following Space instant.
     fn cached_choice(
@@ -831,62 +935,27 @@ impl RerankState {
         left_context: &str,
         res: &[Conversion],
         allow_generate: bool,
+        memoize: bool,
     ) -> Option<usize> {
-        // Learning can change costs and word origins without changing the surfaces.
-        let key: RerankKey = std::sync::Arc::new((text.to_string(), left_context.to_string(), res.to_vec()));
-        let mut st = self.decisions.lock().unwrap_or_else(|e| e.into_inner());
-        // The same run already in progress (the live conversion worker, when
-        // Space follows the last key): wait for it rather than run the model
-        // twice at once, which would slow both down.
-        let deadline = std::time::Instant::now() + RERANK_WAIT;
-        loop {
-            if let Some(hit) = st.cache.iter().find(|(k, _)| *k == key).map(|e| e.1) {
-                return hit;
-            }
-            let now = std::time::Instant::now();
-            if !st.running.contains(&key) || now >= deadline {
-                break;
-            }
-            st = self
-                .done
-                .wait_timeout(st, deadline - now)
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
-        }
-        st.running.push(key.clone());
-        drop(st);
-        // Not holding the lock while the model runs. A panic still clears the
-        // running entry, so waiters don't stall.
-        struct Done<'a>(&'a RerankState, &'a RerankKey, Option<Option<usize>>);
-        impl Drop for Done<'_> {
-            fn drop(&mut self) {
-                let mut st = self.0.decisions.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(pos) = st.running.iter().position(|k| k == self.1) {
-                    st.running.swap_remove(pos);
+        // Learning and `allow_generate` can change outcomes without changing surfaces.
+        let key: RerankKey = std::sync::Arc::new((
+            text.to_string(),
+            left_context.to_string(),
+            res.to_vec(),
+            allow_generate,
+        ));
+        self.coalesced_cache(
+            key,
+            memoize,
+            |d| (&mut d.cache, &mut d.running),
+            || {
+                if allow_generate {
+                    r.choose(text, left_context, res)
+                } else {
+                    r.choose_without_generate(text, left_context, res)
                 }
-                if let Some(choice) = self.2 {
-                    // Other snapshots with the same text and context stay cached.
-                    st.cache.retain(|(k, _)| k != self.1);
-                    st.cache.push((self.1.clone(), choice));
-                    if st.cache.len() > RERANK_CACHE {
-                        st.cache.remove(0);
-                    }
-                }
-                drop(st);
-                self.0.done.notify_all();
-            }
-        }
-        let mut done = Done(self, &key, None);
-        let choice = if allow_generate {
-            r.choose(text, left_context, res)
-        } else {
-            r.choose_without_generate(text, left_context, res)
-        };
-        // A cancelled run may have stopped early, so it is not remembered.
-        if !crate::cancel::is_cancelled() {
-            done.2 = Some(choice);
-        }
-        choice
+            },
+        )
     }
 
     /// `Reranker::generate`, memoized (including `None`) and coalesced across
@@ -899,6 +968,7 @@ impl RerankState {
         left_context: &str,
         best: &Conversion,
         spelled_cost: &dyn Fn(&str) -> Option<i32>,
+        memoize: bool,
     ) -> Option<String> {
         let words = best
             .segments
@@ -916,53 +986,12 @@ impl RerankState {
             .collect();
         let key: GenerateKey =
             std::sync::Arc::new((text.to_string(), left_context.to_string(), best.cost, words));
-        let mut st = self.decisions.lock().unwrap_or_else(|e| e.into_inner());
-        let deadline = std::time::Instant::now() + RERANK_WAIT;
-        loop {
-            if let Some(hit) = st
-                .gen_cache
-                .iter()
-                .find(|(k, _)| *k == key)
-                .map(|(_, v)| v.clone())
-            {
-                return hit;
-            }
-            let now = std::time::Instant::now();
-            if !st.gen_running.contains(&key) || now >= deadline {
-                break;
-            }
-            st = self
-                .done
-                .wait_timeout(st, deadline - now)
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
-        }
-        st.gen_running.push(key.clone());
-        drop(st);
-        struct Done<'a>(&'a RerankState, &'a GenerateKey, Option<Option<String>>);
-        impl Drop for Done<'_> {
-            fn drop(&mut self) {
-                let mut st = self.0.decisions.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(pos) = st.gen_running.iter().position(|k| k == self.1) {
-                    st.gen_running.swap_remove(pos);
-                }
-                if let Some(outcome) = self.2.take() {
-                    st.gen_cache.retain(|(k, _)| k != self.1);
-                    st.gen_cache.push((self.1.clone(), outcome));
-                    if st.gen_cache.len() > RERANK_CACHE {
-                        st.gen_cache.remove(0);
-                    }
-                }
-                drop(st);
-                self.0.done.notify_all();
-            }
-        }
-        let mut done = Done(self, &key, None);
-        let generated = r.generate_spelled(text, left_context, best, spelled_cost);
-        if !crate::cancel::is_cancelled() {
-            done.2 = Some(generated.clone());
-        }
-        generated
+        self.coalesced_cache(
+            key,
+            memoize,
+            |d| (&mut d.gen_cache, &mut d.gen_running),
+            || r.generate_spelled(text, left_context, best, spelled_cost),
+        )
     }
 
     /// `Reranker::fast_decide`, memoized and coalesced across concurrent
@@ -974,57 +1003,38 @@ impl RerankState {
         left_context: &str,
         res: &[Conversion],
         spelled_cost: &dyn Fn(&str) -> Option<i32>,
+        memoize: bool,
     ) -> Option<FastDecision> {
-        let key: RerankKey =
+        let key: FastKey =
             std::sync::Arc::new((text.to_string(), left_context.to_string(), res.to_vec()));
-        let mut st = self.decisions.lock().unwrap_or_else(|e| e.into_inner());
-        let deadline = std::time::Instant::now() + RERANK_WAIT;
-        loop {
-            if let Some(hit) = st
-                .fast_cache
-                .iter()
-                .find(|(k, _)| *k == key)
-                .map(|(_, v)| v.clone())
-            {
-                return hit;
-            }
-            let now = std::time::Instant::now();
-            if !st.fast_running.contains(&key) || now >= deadline {
-                break;
-            }
-            st = self
-                .done
-                .wait_timeout(st, deadline - now)
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
-        }
-        st.fast_running.push(key.clone());
-        drop(st);
-        struct Done<'a>(&'a RerankState, &'a RerankKey, Option<Option<FastDecision>>);
-        impl Drop for Done<'_> {
-            fn drop(&mut self) {
-                let mut st = self.0.decisions.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(pos) = st.fast_running.iter().position(|k| k == self.1) {
-                    st.fast_running.swap_remove(pos);
-                }
-                if let Some(outcome) = self.2.take() {
-                    st.fast_cache.retain(|(k, _)| k != self.1);
-                    st.fast_cache.push((self.1.clone(), outcome));
-                    if st.fast_cache.len() > RERANK_CACHE {
-                        st.fast_cache.remove(0);
-                    }
-                }
-                drop(st);
-                self.0.done.notify_all();
-            }
-        }
-        let mut done = Done(self, &key, None);
-        let decision = r.fast_decide(text, left_context, res, spelled_cost);
-        if !crate::cancel::is_cancelled() {
-            done.2 = Some(decision.clone());
-        }
-        decision
+        self.coalesced_cache(
+            key,
+            memoize,
+            |d| (&mut d.fast_cache, &mut d.fast_running),
+            || r.fast_decide(text, left_context, res, spelled_cost),
+        )
     }
+}
+
+/// The surface with each listed English word spelled out, so that a word
+/// and its katakana loanword compare equal.
+fn english_key(c: &Conversion) -> String {
+    let index = crate::english::word_index();
+    let mut key = String::new();
+    for w in c.segments.iter().flat_map(|s| &s.words) {
+        match index.get(&w.reading) {
+            Some(word)
+                if w.surface.eq_ignore_ascii_case(word)
+                    || w.surface
+                        .chars()
+                        .all(|ch| ('\u{30A1}'..='\u{30FC}').contains(&ch)) =>
+            {
+                key.push_str(word)
+            }
+            _ => key.push_str(&w.surface),
+        }
+    }
+    key
 }
 
 #[cfg(test)]
@@ -1094,7 +1104,7 @@ mod tests {
         ];
         for _ in 0..2 {
             assert_eq!(
-                state.cached_choice(&reranker, "あずみの", "", &candidates, true),
+                state.cached_choice(&reranker, "あずみの", "", &candidates, true, true),
                 Some(0)
             );
         }
@@ -1102,10 +1112,44 @@ mod tests {
 
         candidates[1].cost = 11000;
         assert_eq!(
-            state.cached_choice(&reranker, "あずみの", "", &candidates, true),
+            state.cached_choice(&reranker, "あずみの", "", &candidates, true, true),
             Some(1)
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // Changing `allow_generate` uses a distinct cache entry and calls choose_without_generate.
+        struct SplitReranker {
+            calls: Arc<AtomicUsize>,
+        }
+        impl Reranker for SplitReranker {
+            fn choose(&self, _: &str, _: &str, _: &[Conversion]) -> Option<usize> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Some(0)
+            }
+            fn choose_without_generate(&self, _: &str, _: &str, _: &[Conversion]) -> Option<usize> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Some(1)
+            }
+        }
+        let split_calls = Arc::new(AtomicUsize::new(0));
+        let split = SplitReranker {
+            calls: Arc::clone(&split_calls),
+        };
+        let split_state = RerankState::default();
+        assert_eq!(
+            split_state.cached_choice(&split, "あずみの", "", &candidates, true, true),
+            Some(0)
+        );
+        assert_eq!(
+            split_state.cached_choice(&split, "あずみの", "", &candidates, false, true),
+            Some(1)
+        );
+        assert_eq!(split_calls.load(Ordering::SeqCst), 2);
+        // Private mode skips reading and writing cache entries.
+        assert_eq!(
+            state.cached_choice(&reranker, "あずみの", "", &candidates, true, false),
+            Some(1)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
     #[test]
@@ -1121,13 +1165,13 @@ mod tests {
         };
         assert_eq!(
             state
-                .cached_generate(&r_some, "あずみの", "", &best, &|_| None)
+                .cached_generate(&r_some, "あずみの", "", &best, &|_| None, true)
                 .as_deref(),
             Some("安曇野")
         );
         assert_eq!(
             state
-                .cached_generate(&r_some, "あずみの", "", &best, &|_| None)
+                .cached_generate(&r_some, "あずみの", "", &best, &|_| None, true)
                 .as_deref(),
             Some("安曇野")
         );
@@ -1137,7 +1181,7 @@ mod tests {
         let changed = sample_conversion("阿曇野", 12000, 9500);
         assert_eq!(
             state
-                .cached_generate(&r_some, "あずみの", "", &changed, &|_| None)
+                .cached_generate(&r_some, "あずみの", "", &changed, &|_| None, true)
                 .as_deref(),
             Some("安曇野")
         );
@@ -1151,11 +1195,11 @@ mod tests {
             barrier: None,
         };
         assert_eq!(
-            state.cached_generate(&r_none, "ほげ", "", &best, &|_| None),
+            state.cached_generate(&r_none, "ほげ", "", &best, &|_| None, true),
             None
         );
         assert_eq!(
-            state.cached_generate(&r_none, "ほげ", "", &best, &|_| None),
+            state.cached_generate(&r_none, "ほげ", "", &best, &|_| None, true),
             None
         );
         assert_eq!(calls_none.load(Ordering::SeqCst), 1);
@@ -1194,12 +1238,12 @@ mod tests {
         let r1 = reranker.clone();
         let b1 = best.clone();
         let t1 = std::thread::spawn(move || {
-            s1.cached_generate(r1.as_ref(), "あずみの", "", &b1, &|_| None)
+            s1.cached_generate(r1.as_ref(), "あずみの", "", &b1, &|_| None, true)
         });
 
         // Wait until t1 has entered `generate` (so key is in `gen_running`), then invoke t2.
         started.wait();
-        let res2 = state.cached_generate(reranker.as_ref(), "あずみの", "", &best, &|_| None);
+        let res2 = state.cached_generate(reranker.as_ref(), "あずみの", "", &best, &|_| None, true);
         let res1 = t1.join().unwrap();
 
         assert_eq!(res1.as_deref(), Some("安曇野"));
@@ -1346,7 +1390,10 @@ mod tests {
         assert!(
             picked[..6].iter().any(|c| c.surface() == "構成を開設する"),
             "expected second-region candidate in primary slots: {:?}",
-            picked[..6].iter().map(Conversion::surface).collect::<Vec<_>>()
+            picked[..6]
+                .iter()
+                .map(Conversion::surface)
+                .collect::<Vec<_>>()
         );
     }
 
@@ -1383,34 +1430,60 @@ mod tests {
             sample_conversion("あずみ野", 200, 200),
         ];
         assert_eq!(
-            state.cached_fast_decide(&reranker, "あずみの", "", &cands, &|_| None),
+            state.cached_fast_decide(&reranker, "あずみの", "", &cands, &|_| None, true),
             Some(FastDecision::Pick(1))
         );
         assert_eq!(
-            state.cached_fast_decide(&reranker, "あずみの", "", &cands, &|_| None),
+            state.cached_fast_decide(&reranker, "あずみの", "", &cands, &|_| None, true),
             Some(FastDecision::Pick(1))
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        state.clear();
+        assert_eq!(
+            state.cached_fast_decide(&reranker, "あずみの", "", &cands, &|_| None, true),
+            Some(FastDecision::Pick(1))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
-}
 
-/// The surface with each listed English word spelled out, so that a word
-/// and its katakana loanword compare equal.
-fn english_key(c: &Conversion) -> String {
-    let index = crate::english::word_index();
-    let mut key = String::new();
-    for w in c.segments.iter().flat_map(|s| &s.words) {
-        match index.get(&w.reading) {
-            Some(word)
-                if w.surface.eq_ignore_ascii_case(word)
-                    || w.surface
-                        .chars()
-                        .all(|ch| ('\u{30A1}'..='\u{30FC}').contains(&ch)) =>
-            {
-                key.push_str(word)
-            }
-            _ => key.push_str(&w.surface),
+    #[test]
+    fn private_mode_clears_and_bypasses_rerank_caches_and_typed_words() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/system.dict");
+        let Ok(dict) = crate::Dictionary::open(path) else {
+            return;
+        };
+        struct CountingFast {
+            calls: Arc<AtomicUsize>,
         }
+        impl Reranker for CountingFast {
+            fn candidates(&self) -> usize {
+                4
+            }
+            fn choose(&self, _: &str, _: &str, _: &[Conversion]) -> Option<usize> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Some(1)
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let conv = Converter::new(dict).with_reranker(Box::new(CountingFast {
+            calls: Arc::clone(&calls),
+        }));
+        conv.note_typed_word("てすと", "test");
+        let _ = conv.convert_best("あずみの", &[], "");
+        let _ = conv.convert_best("あずみの", &[], "");
+        let after_warm = calls.load(Ordering::SeqCst);
+        assert!(after_warm >= 1);
+
+        conv.apply_options(&crate::Options {
+            private_mode: true,
+            neural: true,
+            ..crate::Options::default()
+        });
+        assert!(conv.typed.lock().unwrap().is_empty());
+        conv.note_typed_word("ないしょ", "secret");
+        assert!(conv.typed.lock().unwrap().is_empty());
+        let _ = conv.convert_best("あずみの", &[], "");
+        let _ = conv.convert_best("あずみの", &[], "");
+        assert_eq!(calls.load(Ordering::SeqCst), after_warm + 2);
     }
-    key
 }

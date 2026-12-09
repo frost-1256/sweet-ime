@@ -64,7 +64,11 @@ impl Session {
         false
     }
 
-    pub fn apply_simeji(&mut self, conv: &dyn ConverterApi, response: crate::simeji::Response) -> bool {
+    pub fn apply_simeji(
+        &mut self,
+        conv: &dyn ConverterApi,
+        response: crate::simeji::Response,
+    ) -> bool {
         let _punctuation = self.punctuation_scope();
         if self.simeji_request != Some(response.id) {
             return false;
@@ -177,7 +181,8 @@ impl Session {
             Vec::new()
         };
         if !shortcodes.is_empty() {
-            let segs = Self::shortcode_segments(conv, &kana, &shortcodes, self.left_context.clone());
+            let segs =
+                Self::shortcode_segments(conv, &kana, &shortcodes, self.left_context.clone());
             self.conv = Some(Converting {
                 segs,
                 focus: 0,
@@ -251,46 +256,47 @@ impl Session {
             .is_some_and(|fix| explicit_spelling_overrides(conv, &kana, &fix.reading));
         let correction = correction.filter(|_| !explicit_spelling);
         let corrected = live_reading.is_some() || correction.is_some();
-        if !explicit_spelling && unresolved {
-            if let Some(word) = self.comp.english(&kana, corrected, listed) {
-                // Keys that are not romaji: the word as typed, capitalized,
-                // then the kana reading's conversion.
-                let mut cands: Vec<String> = conv
-                    .loanword_for(&word)
-                    .into_iter()
-                    .chain([word.clone()])
-                    .collect();
-                let mut chars = word.chars();
-                let capitalized: String = chars
-                    .next()
-                    .map(|c| c.to_ascii_uppercase())
-                    .into_iter()
-                    .chain(chars)
-                    .collect();
-                let kana_text = conv
-                    .convert_best(&kana, &[], &self.left_context)
-                    .first()
-                    .map(|r| r.surface());
-                for c in std::iter::once(capitalized).chain(kana_text) {
-                    if !cands.contains(&c) {
-                        cands.push(c);
-                    }
+        if !explicit_spelling
+            && unresolved
+            && let Some(word) = self.comp.english(&kana, corrected, listed)
+        {
+            // Keys that are not romaji: the word as typed, capitalized,
+            // then the kana reading's conversion.
+            let mut cands: Vec<String> = conv
+                .loanword_for(&word)
+                .into_iter()
+                .chain([word.clone()])
+                .collect();
+            let mut chars = word.chars();
+            let capitalized: String = chars
+                .next()
+                .map(|c| c.to_ascii_uppercase())
+                .into_iter()
+                .chain(chars)
+                .collect();
+            let kana_text = conv
+                .convert_best(&kana, &[], &self.left_context)
+                .first()
+                .map(|r| r.surface());
+            for c in std::iter::once(capitalized).chain(kana_text) {
+                if !cands.contains(&c) {
+                    cands.push(c);
                 }
-                self.conv = Some(Converting {
-                    segs: vec![SegState {
-                        reading: kana,
-                        cands,
-                        expanded: false,
-                        selected: 0,
-                        predicted: false,
-                        cloud: 0..0,
-                    }],
-                    focus: 0,
-                    window: false,
-                    corrected: false,
-                });
-                return;
             }
+            self.conv = Some(Converting {
+                segs: vec![SegState {
+                    reading: kana,
+                    cands,
+                    expanded: false,
+                    selected: 0,
+                    predicted: false,
+                    cloud: 0..0,
+                }],
+                focus: 0,
+                window: false,
+                corrected: false,
+            });
+            return;
         }
         let reading = live_reading
             .as_deref()
@@ -359,10 +365,9 @@ impl Session {
                 s.cands.push(c);
             }
         }
-        for c in [width::to_half_katakana(&romaji::to_katakana(&s.reading))] {
-            if !s.cands.contains(&c) {
-                s.cands.push(c);
-            }
+        let half_kata = width::to_half_katakana(&romaji::to_katakana(&s.reading));
+        if !s.cands.contains(&half_kata) {
+            s.cands.push(half_kata);
         }
         conv.append_exact_candidates(&s.reading, &mut s.cands);
         for c in romaji {
@@ -517,12 +522,21 @@ impl Session {
                 }
                 segs.extend(Self::shortcode_segments(conv, &rest, &spans, left));
             }
+            let focus = focus.min(segs.len().saturating_sub(1));
             if let Some(s) = segs.get_mut(focus)
                 && let Some(emoji) = special::emoji_shortcode(&s.reading)
             {
                 s.cands = vec![emoji.to_owned(), s.reading.clone()];
             }
+            self.conv = Some(Converting {
+                segs,
+                focus,
+                window: false,
+                corrected: old.corrected,
+            });
+            return;
         }
+        let focus = focus.min(segs.len().saturating_sub(1));
         self.conv = Some(Converting {
             segs,
             focus,
@@ -567,7 +581,7 @@ impl Session {
                 true
             }
             Key::PageDown | Key::PageUp if window => {
-                let ps = self.page_size;
+                let ps = self.page_size.max(1);
                 let cv = self.conv.as_mut().unwrap();
                 let s = &mut cv.segs[cv.focus];
                 let n = s.cands.len();

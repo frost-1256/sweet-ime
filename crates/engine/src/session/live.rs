@@ -136,7 +136,11 @@ impl Session {
             && c.after.is_empty()
             && !settled.is_empty()
             && !is_plain_interjection(&settled);
-        let min_suggest_chars = if self.options.always_show_suggestions { 1 } else { 2 };
+        let min_suggest_chars = if self.options.always_show_suggestions {
+            1
+        } else {
+            2
+        };
         let suggest = self.options.suggestions
             && c.after.is_empty()
             && settled.chars().count() >= min_suggest_chars;
@@ -161,8 +165,8 @@ impl Session {
                 } else {
                     self.left_context.as_str()
                 };
-                let (converted, spans, applied_ctx) =
-                    conv.convert_with_suspicious_spans_in_context(&settled, live_ctx, min_step_cost);
+                let (converted, spans, applied_ctx) = conv
+                    .convert_with_suspicious_spans_in_context(&settled, live_ctx, min_step_cost);
                 preconverted_settled = converted;
                 preconverted_has_context = applied_ctx;
                 if spans.is_empty() {
@@ -270,17 +274,17 @@ impl Session {
             // its x pending) convert with it.
             let with_pending = (live_kana != live_settled
                 && english::has_spelling_suffix(&live_kana, listed))
-                .then(|| conv.convert(&live_kana, &[], 1).into_iter().next())
-                .flatten()
-                .filter(|r| {
-                    r.segments
-                        .last()
-                        .and_then(|s| s.words.last())
-                        .is_some_and(|w| {
-                            w.reading.bytes().any(|b| b.is_ascii_alphabetic())
-                                && english::is_spelling(&w.reading, &w.surface)
-                        })
-                });
+            .then(|| conv.convert(&live_kana, &[], 1).into_iter().next())
+            .flatten()
+            .filter(|r| {
+                r.segments
+                    .last()
+                    .and_then(|s| s.words.last())
+                    .is_some_and(|w| {
+                        w.reading.bytes().any(|b| b.is_ascii_alphabetic())
+                            && english::is_spelling(&w.reading, &w.surface)
+                    })
+            });
             c.live_pending = with_pending.is_some();
             // When a pending consonant did not change `live_settled` (and no
             // new typo/pending spelling intervened), reuse the previous settled
@@ -335,10 +339,11 @@ impl Session {
         if reused_live_and_suggestions {
             return;
         }
-        if suggest && self.options.calculator {
-            if let Some(value) = special::calculator_candidates(&settled).into_iter().next() {
-                c.suggestions.push(value);
-            }
+        if suggest
+            && self.options.calculator
+            && let Some(value) = special::calculator_candidates(&settled).into_iter().next()
+        {
+            c.suggestions.push(value);
         }
         if suggest {
             let shown = c
@@ -348,14 +353,15 @@ impl Session {
             let symbols = special::symbol_candidates(&settled);
             // Without live conversion the plain conversion (シグマ for しぐま)
             // would otherwise lose its slot to the symbols and predictions.
-            if c.live.is_none() && !symbols.is_empty() {
-                if let Some(best) = conv.convert(&settled, &[], 1).into_iter().next() {
-                    let surface = best.surface();
-                    if surface != shown && c.suggestions.len() < SUGGESTION_LIMIT {
-                        c.suggestions.push(surface);
-                    }
-                    live_best = Some(best);
+            if c.live.is_none()
+                && !symbols.is_empty()
+                && let Some(best) = conv.convert(&settled, &[], 1).into_iter().next()
+            {
+                let surface = best.surface();
+                if surface != shown && c.suggestions.len() < SUGGESTION_LIMIT {
+                    c.suggestions.push(surface);
                 }
+                live_best = Some(best);
             }
             c.suggestions.extend(
                 symbols
@@ -450,11 +456,10 @@ fn continue_typo(
             let reading = fix.kana();
             // More text can clarify an ambiguous repair. Keep the displayed
             // repair unless the new reading is materially better.
-            next.reading != reading
-                && {
-                    let costs = conv.typo_costs(&[next.reading.clone(), reading.clone()]);
-                    costs.len() == 2 && costs[0] + TYPO_REPLACEMENT_MARGIN < costs[1]
-                }
+            next.reading != reading && {
+                let costs = conv.typo_costs(&[next.reading.clone(), reading.clone()]);
+                costs.len() == 2 && costs[0] + TYPO_REPLACEMENT_MARGIN < costs[1]
+            }
         })
     });
     match challenger {
@@ -489,9 +494,11 @@ fn is_plain_interjection(reading: &str) -> bool {
 fn stable_live(refined: Option<&LiveConversion>, reading: &str, lattice: &Conversion) -> String {
     let surface = lattice.surface();
     let Some(r) = refined else { return surface };
-    let Some(tail) = reading.strip_prefix(r.reading.as_str()) else { return surface };
-    if surface.starts_with(&r.surface) ||
-        (!r.reading.ends_with(['。', '．', '！', '？']) && tail.chars().nth(2).is_some())
+    let Some(tail) = reading.strip_prefix(r.reading.as_str()) else {
+        return surface;
+    };
+    if surface.starts_with(&r.surface)
+        || (!r.reading.ends_with(['。', '．', '！', '？']) && tail.chars().nth(2).is_some())
     {
         return surface;
     }
@@ -548,13 +555,13 @@ mod tests {
         );
         // A newly typed particle need not flip the displayed homophone.
         let flip = conv(&[("きかい", "機会"), ("が", "が")]);
-        assert_eq!(
-            stable_live(Some(&r), "きかいが", &flip),
-            "機械が"
-        );
+        assert_eq!(stable_live(Some(&r), "きかいが", &flip), "機械が");
         // Once the continuation disambiguates the reading, prefer the full lattice.
         let clarified = conv(&[("きかい", "機会"), ("をいかす", "を生かす")]);
-        assert_eq!(stable_live(Some(&r), "きかいをいかす", &clarified), "機会を生かす");
+        assert_eq!(
+            stable_live(Some(&r), "きかいをいかす", &clarified),
+            "機会を生かす"
+        );
         assert_eq!(
             stable_live(Some(&r), "きかい", &conv(&[("きかい", "機会")])),
             "機械"
