@@ -158,20 +158,61 @@ fn delete_before_caret(ctx: &ITfContext, ec: u32, text: &str) -> Result<bool> {
     }
 }
 
-fn private_scopes(scopes: &[InputScope]) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FieldKind {
+    Normal,
+    /// Japanese conversion is allowed, but nothing may be learned (a private
+    /// browser window).
+    NoLearn,
+    /// A password or PIN field: keys pass through to the application.
+    Password,
+}
+
+fn password_scopes(scopes: &[InputScope]) -> bool {
     scopes.iter().any(|s| {
         matches!(
             *s,
-            IS_PASSWORD | IS_PRIVATE | IS_NUMERIC_PASSWORD | IS_NUMERIC_PIN
-                | IS_ALPHANUMERIC_PIN | IS_ALPHANUMERIC_PIN_SET
+            IS_PASSWORD
+                | IS_NUMERIC_PASSWORD
+                | IS_NUMERIC_PIN
+                | IS_ALPHANUMERIC_PIN
+                | IS_ALPHANUMERIC_PIN_SET
         )
     })
 }
 
-/// Whether the field at the selection is a password or a private browser
-/// window (input scopes IS_PASSWORD, IS_PRIVATE).
+fn private_scopes(scopes: &[InputScope]) -> bool {
+    password_scopes(scopes) || scopes.contains(&IS_PRIVATE)
+}
+
+fn classify_scopes(scopes: &[InputScope]) -> FieldKind {
+    if password_scopes(scopes) {
+        FieldKind::Password
+    } else if scopes.contains(&IS_PRIVATE) {
+        FieldKind::NoLearn
+    } else {
+        FieldKind::Normal
+    }
+}
+
+/// Whether a context with these compartment values refuses keyboard input.
+///
+/// `GUID_COMPARTMENT_KEYBOARD_DISABLED` is the password signal. Chromium also
+/// sets `GUID_COMPARTMENT_EMPTYCONTEXT` on the same context, but Windows 11
+/// UWP text fields set the empty-context compartment while they are empty, so
+/// it must not be treated as a password by itself.
+pub(super) fn compartments_disable_input(disabled: i32, _empty: i32) -> bool {
+    disabled != 0
+}
+
+/// Whether the field at the selection is a password / PIN or a private
+/// browser window (nothing there is learned).
 pub(super) fn private_field(ctx: &ITfContext, ec: u32) -> Result<bool> {
     input_scopes(ctx, ec, private_scopes)
+}
+
+pub(super) fn field_kind(ctx: &ITfContext, ec: u32) -> Result<FieldKind> {
+    input_scopes(ctx, ec, classify_scopes)
 }
 
 pub(super) fn feedback_field(ctx: &ITfContext, ec: u32) -> bool {
@@ -218,6 +259,31 @@ fn feedback_requires_explicit_non_sensitive_input_scopes() {
     assert!(!feedback_scopes(&[IS_ALPHANUMERIC_PIN_SET]));
 }
 
+#[cfg(test)]
+#[test]
+fn only_the_keyboard_disabled_compartment_passes_keys_through() {
+    assert!(compartments_disable_input(1, 0));
+    assert!(!compartments_disable_input(0, 1));
+    assert!(compartments_disable_input(1, 1));
+    assert!(!compartments_disable_input(0, 0));
+}
+
+#[cfg(test)]
+#[test]
+fn password_and_private_scopes_are_distinct() {
+    assert_eq!(classify_scopes(&[IS_PASSWORD]), FieldKind::Password);
+    assert_eq!(classify_scopes(&[IS_NUMERIC_PIN]), FieldKind::Password);
+    assert_eq!(classify_scopes(&[IS_PRIVATE]), FieldKind::NoLearn);
+    assert_eq!(
+        classify_scopes(&[IS_PRIVATE, IS_PASSWORD]),
+        FieldKind::Password
+    );
+    assert_eq!(classify_scopes(&[IS_DEFAULT]), FieldKind::Normal);
+    assert_eq!(classify_scopes(&[]), FieldKind::Normal);
+    assert!(private_scopes(&[IS_PRIVATE]));
+    assert!(private_scopes(&[IS_PASSWORD]));
+}
+
 fn update_document_inner(
     this: &ComObject<TextService>,
     st: &mut State,
@@ -231,14 +297,24 @@ fn update_document_inner(
         let need_private = opts.private_fields || opts.show_typed_input;
         let need_feedback = consent.is_some();
         let scopes = (need_private || need_feedback)
-            .then(|| input_scopes(ctx, ec, |s| (private_scopes(s), feedback_scopes(s))).ok())
+            .then(|| {
+                input_scopes(ctx, ec, |s| {
+                    (
+                        private_scopes(s),
+                        feedback_scopes(s),
+                        classify_scopes(s),
+                    )
+                })
+                .ok()
+            })
             .flatten();
-        let private = need_private.then(|| scopes.map(|(p, _)| p)).flatten();
+        let private = need_private.then(|| scopes.map(|(p, _, _)| p)).flatten();
+        let kind = need_private.then(|| scopes.map(|(_, _, k)| k)).flatten();
         st.session.private = opts.private_fields && private == Some(true);
         // A settings reload can enable the preview during an existing
         // composition. Only allow it if we checked at composition start.
-        st.typed_input_allowed = opts.show_typed_input && private == Some(false);
-        let eligible = need_feedback && scopes.is_some_and(|(_, f)| f);
+        st.typed_input_allowed = opts.show_typed_input && kind == Some(FieldKind::Normal);
+        let eligible = need_feedback && scopes.is_some_and(|(_, f, _)| f);
         if consent.is_some() {
             alpha_feedback::note_field(if eligible {
                 "対象"

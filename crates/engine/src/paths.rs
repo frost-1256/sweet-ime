@@ -1,6 +1,20 @@
 //! Per-user file locations shared by the text service and the settings app.
 
 use std::path::PathBuf;
+use std::sync::OnceLock;
+
+static CONFIG_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+static DATA_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+
+/// The v2.0.0 core can run in an AppContainer whose view of `%APPDATA%`
+/// differs from the desktop, so the broker passes the real paths in.
+pub fn set_config_dir_override(path: PathBuf) {
+    let _ = CONFIG_DIR_OVERRIDE.set(path);
+}
+
+pub fn set_data_dir_override(path: PathBuf) {
+    let _ = DATA_DIR_OVERRIDE.set(path);
+}
 
 #[cfg(windows)]
 fn env_dir(var: &str) -> Option<PathBuf> {
@@ -20,6 +34,9 @@ fn xdg_dir(var: &str, fallback: &str) -> Option<PathBuf> {
 /// Settings directory: `%APPDATA%\SweetIME` on Windows,
 /// `~/Library/Application Support/SweetIME` on macOS, XDG elsewhere.
 pub fn config_dir() -> Option<PathBuf> {
+    if let Some(path) = CONFIG_DIR_OVERRIDE.get() {
+        return Some(path.clone());
+    }
     #[cfg(windows)]
     return env_dir("APPDATA");
     #[cfg(target_os = "macos")]
@@ -32,6 +49,9 @@ pub fn config_dir() -> Option<PathBuf> {
 /// Directory for large per-user data (the neural model):
 /// `%LOCALAPPDATA%\SweetIME` on Windows, the settings directory on macOS, XDG elsewhere.
 pub fn data_dir() -> Option<PathBuf> {
+    if let Some(path) = DATA_DIR_OVERRIDE.get() {
+        return Some(path.clone());
+    }
     #[cfg(windows)]
     return env_dir("LOCALAPPDATA");
     #[cfg(target_os = "macos")]

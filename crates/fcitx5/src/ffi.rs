@@ -116,7 +116,7 @@ pub unsafe extern "C" fn sweet_select_candidate(p: *mut SweetContext, index: u32
 pub unsafe extern "C" fn sweet_commit_all(p: *mut SweetContext) {
     let c = unsafe { ctx(p) };
     guard((), || {
-        c.session.commit_all(converter());
+        c.session.commit_all(converter().map(|c| c as &dyn sweet_engine::ConverterApi));
         c.snapshot();
     })
 }
@@ -285,7 +285,7 @@ pub unsafe extern "C" fn sweet_set_open(p: *mut SweetContext, open: bool) {
     let c = unsafe { ctx(p) };
     guard((), || {
         if !open && c.session.is_active() {
-            c.session.commit_all(converter());
+            c.session.commit_all(converter().map(|c| c as &dyn sweet_engine::ConverterApi));
         }
         c.open = open;
         c.snapshot();

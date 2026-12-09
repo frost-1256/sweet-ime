@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once};
 use std::time::{Duration, Instant};
 
-use crate::Converter;
+use crate::{Converter, ConverterApi};
 
 /// Default settle window before running neural live refinement (0 = off).
 const DEFAULT_LIVE_DEBOUNCE: Duration = Duration::ZERO;
@@ -14,7 +14,7 @@ type Completion = Box<dyn FnOnce(String, String) + Send>;
 
 struct Job {
     window: Option<isize>,
-    converter: &'static Converter,
+    converter: &'static (dyn ConverterApi + Send + Sync),
     reading: String,
     left_context: String,
     debounce: Duration,
@@ -72,7 +72,7 @@ impl LiveConversionWorker {
     /// callback receives the reading and refined surface on the worker thread.
     pub fn submit(
         &'static self,
-        converter: &'static Converter,
+        converter: &'static (dyn ConverterApi + Send + Sync),
         reading: String,
         left_context: String,
         done: impl FnOnce(String, String) + Send + 'static,
@@ -90,7 +90,7 @@ impl LiveConversionWorker {
     /// `Duration::ZERO` runs immediately without waiting.
     pub fn submit_with_debounce(
         &'static self,
-        converter: &'static Converter,
+        converter: &'static (dyn ConverterApi + Send + Sync),
         reading: String,
         left_context: String,
         debounce: Duration,
@@ -113,7 +113,7 @@ impl LiveConversionWorker {
     pub fn submit_for_window(
         &'static self,
         window: isize,
-        converter: &'static Converter,
+        converter: &'static (dyn ConverterApi + Send + Sync),
         reading: String,
         left_context: String,
         debounce: Duration,
@@ -144,7 +144,7 @@ impl LiveConversionWorker {
                 && job.window == *window
                 && (job.reading != *reading || job.left_context != *left_context)
             {
-                cancel.store(true, Ordering::Relaxed);
+                crate::cancel::signal(cancel);
             }
             state.generation = state.generation.wrapping_add(1);
             state.job.replace(job)
@@ -203,7 +203,7 @@ impl LiveConversionWorker {
             let result = catch_unwind(AssertUnwindSafe(|| {
                 crate::cancel::with_flag(&job.cancel, || {
                     job.converter
-                        .convert_best_while(&job.reading, &[], &job.left_context, still_needed)
+                        .convert_best_while(&job.reading, &[], &job.left_context, &still_needed)
                         .first()
                         .map(|conversion| conversion.surface())
                 })

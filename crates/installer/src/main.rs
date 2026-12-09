@@ -129,7 +129,14 @@ fn run(args: &[String]) -> i32 {
     // --preview: show the UI without elevating or changing anything.
     if !cli.preview && !elevated() {
         // The elevated run appends to the same log.
-        return relaunch_elevated(args, log.as_deref());
+        let code = relaunch_elevated(args, log.as_deref());
+        if code == EXIT_OK && !cli.uninstall {
+            // Start the new core from this unelevated process: the broker and
+            // server must not inherit administrator rights. This also makes
+            // UWP work immediately after an update, not only after sign-in.
+            ops::start_core(&ops::target_dir());
+        }
+        return code;
     }
     // Don't keep the install directory busy (uninstall.exe runs from it).
     let _ = std::env::set_current_dir(std::env::temp_dir());

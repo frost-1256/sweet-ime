@@ -1470,7 +1470,7 @@ impl Converter {
     /// one adjective, 大きな声 as one adnominal and とても早く as one adverb.
     /// The surfaces stay as converted. Only the editing segments split: the
     /// reranker and the learned, registered and casual words keep the words.
-    pub(crate) fn bunsetsu(&self, c: &Conversion) -> Vec<Segment> {
+    pub fn bunsetsu(&self, c: &Conversion) -> Vec<Segment> {
         let words = c
             .segments
             .iter()
@@ -1847,7 +1847,7 @@ impl Converter {
     /// Returns kana byte ranges `(start, end)` on the Viterbi best path where
     /// `connection(prev, node) + node.wcost >= min_step_cost`, indicating a
     /// likely typo-damaged region.
-    pub(crate) fn suspicious_kana_spans(
+    pub fn suspicious_kana_spans(
         &self,
         text: &str,
         min_step_cost: i32,
@@ -1858,7 +1858,7 @@ impl Converter {
 
     /// Runs a single lattice + Viterbi pass to return both the best conversion
     /// and any high-cost spans along that path.
-    pub(crate) fn convert_with_suspicious_spans(
+    pub fn convert_with_suspicious_spans(
         &self,
         text: &str,
         min_step_cost: i32,
@@ -2115,6 +2115,12 @@ impl Converter {
     }
 
     /// Remembers that the user chose `surface` for `reading`.
+    /// The typo cost of `reading`, for callers that cannot pass the closure
+    /// used by [`Converter::score_typos`] across a process boundary.
+    pub fn typo_cost(&self, reading: &str) -> i32 {
+        self.score_typos(|cost| cost(reading))
+    }
+
     pub fn learn(&self, reading: &str, surface: &str) {
         if reading == surface
             || !self.learning_enabled()
@@ -2223,7 +2229,7 @@ impl Converter {
     }
 
     /// Adds exact dictionary matches that did not make the ranked lattice list.
-    pub(crate) fn append_exact_candidates(&self, reading: &str, candidates: &mut Vec<String>) {
+    pub fn append_exact_candidates(&self, reading: &str, candidates: &mut Vec<String>) {
         let mut seen: HashSet<_> = candidates.iter().map(String::as_str).collect();
         let missing: Vec<_> = self
             .dict

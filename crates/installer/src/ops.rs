@@ -2,7 +2,8 @@
 
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IPersistFile,
@@ -21,6 +22,7 @@ pub const DISPLAY_NAME: &str = "Sweet IME";
 const UNINSTALL_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SweetIME";
 const RUN_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
 const UPDATE_CHECK_VALUE: &str = "SweetIMEUpdateCheck";
+const CORE_RUN_VALUE: &str = "SweetIMECore";
 const TIP: &str = "0411:{7E1D3C2A-5B8F-4C1E-9A3D-2F6B8C4E1A01}{7E1D3C2A-5B8F-4C1E-9A3D-2F6B8C4E1A02}";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -324,9 +326,97 @@ pub fn register_uninstall(target: &Path) -> Result<()> {
         ("EstimatedSize", Value::Dword((dir_size(target) / 1024) as u32)),
     ];
     write_values(UNINSTALL_KEY, &values)?;
-    // Run enabled per-user tasks at sign-in: the server and the update check.
-    let check = [(UPDATE_CHECK_VALUE, Value::Str(format!("\"{t}\\sweet-settings.exe\" --sign-in")))];
+    // Run enabled per-user tasks at sign-in: the conversion core (or the WAI
+    // broker, which starts the AppContainer core) and the update check.
+    let check = [
+        (UPDATE_CHECK_VALUE, Value::Str(format!("\"{t}\\sweet-settings.exe\" --sign-in"))),
+        (CORE_RUN_VALUE, Value::Str(core_command(target))),
+    ];
     write_values(RUN_KEY, &check)
+}
+
+/// The sign-in command for the core this install selected. The WAI broker
+/// starts its AppContainer core itself.
+fn core_command(target: &Path) -> String {
+    let wai = std::fs::read_to_string(target.join("core-mode.txt"))
+        .is_ok_and(|text| text.trim().eq_ignore_ascii_case("wai"));
+    let name = if wai {
+        "sweet-core-broker.exe"
+    } else {
+        "sweet-core-server.exe"
+    };
+    format!("\"{}\" --serve", target.join(name).display())
+}
+
+/// Stops the running core before files are replaced or removed. The helper
+/// also stops a WAI broker, because both own the same per-user pipe name.
+pub fn stop_core(target: &Path) {
+    let exe = target.join("sweet-core-server.exe");
+    if exe.is_file() {
+        // Graceful shutdown for the user running the installer. This also
+        // flushes pending history writes for that user.
+        let _ = Command::new(&exe)
+            .arg("--shutdown")
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    // Other signed-in users keep their own broker and core. The installer is
+    // elevated, so taskkill can reach them; without this an old core keeps
+    // the DLLs and the dictionary mapped after an update or uninstall.
+    // Their pending history is not flushed, which is acceptable for this
+    // prototype and documented as a limitation.
+    for name in ["sweet-core-broker.exe", "sweet-core-server.exe"] {
+        let _ = Command::new(system_dir(r"System32\taskkill.exe"))
+            .args(["/F", "/IM", name])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    std::thread::sleep(Duration::from_millis(300));
+}
+
+/// Starts the core selected by `core-mode.txt` at the caller's integrity
+/// level. The unelevated setup parent calls this after the elevated run, so
+/// the broker stays at medium IL instead of inheriting administrator rights.
+pub fn start_core(target: &Path) {
+    let wai = std::fs::read_to_string(target.join("core-mode.txt"))
+        .is_ok_and(|text| text.trim().eq_ignore_ascii_case("wai"));
+    let name = if wai {
+        "sweet-core-broker.exe"
+    } else {
+        "sweet-core-server.exe"
+    };
+    let exe = target.join(name);
+    if !exe.is_file() {
+        return;
+    }
+    // A duplicate exits when it loses the per-user lock, so this is safe even
+    // if the sign-in task or a TSF already started it.
+    let _ = Command::new(exe)
+        .arg("--serve")
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+/// Lets UWP / AppContainer hosts load the TSF DLLs and read the dictionary.
+/// The AppContainer SID only gets read and execute; user data stays private.
+pub fn allow_app_container_read(target: &Path) {
+    let _ = Command::new(system_dir(r"System32\icacls.exe"))
+        .arg(target)
+        .args(["/grant", "*S-1-15-2-1:(OI)(CI)RX", "/T", "/C", "/Q"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 /// Creates `HKLM\<subkey>` if needed and sets `values` in it.
@@ -358,6 +448,7 @@ pub fn unregister_uninstall() -> Result<()> {
     unsafe {
         let _ = RegDeleteTreeW(HKEY_LOCAL_MACHINE, &HSTRING::from(UNINSTALL_KEY));
         let _ = RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, &HSTRING::from(RUN_KEY), &HSTRING::from(UPDATE_CHECK_VALUE));
+        let _ = RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, &HSTRING::from(RUN_KEY), &HSTRING::from(CORE_RUN_VALUE));
     }
     if is_installed() {
         Err("アプリの一覧から削除できませんでした".into())
@@ -518,6 +609,16 @@ mod tests {
         assert!(target.join("uninstall.exe").exists());
         assert!(remove_files(&target) || !target.join("system.dict").exists());
         assert!(!target.join("system.dict").exists());
+    }
+
+    #[test]
+    fn sign_in_command_follows_core_mode() {
+        let target = temp("core-mode");
+        std::fs::create_dir_all(&target).unwrap();
+        assert!(core_command(&target).ends_with("sweet-core-server.exe\" --serve"));
+        std::fs::write(target.join("core-mode.txt"), "wai\n").unwrap();
+        assert!(core_command(&target).contains("sweet-core-broker.exe"));
+        let _ = std::fs::remove_dir_all(&target);
     }
 
     #[test]

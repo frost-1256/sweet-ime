@@ -391,7 +391,7 @@ impl Context {
     pub fn symbol(&mut self, ch: char) -> Option<String> {
         let conv = converter()?;
         self.session
-            .handle_symbol(&conv, ch)
+            .handle_symbol(conv.as_ref(), ch)
             .then(|| {
                 self.cloud.clear();
                 self.snapshot()
@@ -414,8 +414,8 @@ impl Context {
             return self.snapshot();
         };
         if let Some(conv) = converter() {
-            self.session.select_candidate(&conv, index);
-            self.session.open_candidates(&conv);
+            self.session.select_candidate(conv.as_ref(), index);
+            self.session.open_candidates(conv.as_ref());
         }
         self.snapshot()
     }
@@ -441,7 +441,7 @@ impl Context {
 
     pub fn commit_all(&mut self) -> String {
         let conv = converter();
-        self.session.commit_all(conv.as_deref());
+        self.session.commit_all(conv.as_deref().map(|c| c as &dyn sweet_engine::ConverterApi));
         self.snapshot()
     }
 
@@ -469,7 +469,7 @@ impl Context {
             return None;
         }
         let conv = converter()?;
-        if !self.session.handle(&conv, key) {
+        if !self.session.handle(conv.as_ref(), key) {
             return None;
         }
         self.session.take_undo();

@@ -14,13 +14,17 @@
 
 use std::ffi::{CString, c_void};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use sweet_core_client::RemoteConverter;
 use sweet_engine::keymap::{Action, Chord, Keymap, ModifierTap, is_modifier_key};
 use sweet_engine::live::LiveConversionWorker;
 use sweet_engine::simeji;
-use sweet_engine::{Converter, Dictionary, Key, ListKind, Session, SpanAttr, alpha_feedback, paths};
+use sweet_engine::{
+    Converter, ConverterApi, Dictionary, Key, ListKind, Session, SpanAttr, alpha_feedback, paths,
+};
 
 mod ffi;
 mod keysym;
@@ -68,7 +72,7 @@ fn dictionary_paths() -> Vec<PathBuf> {
     v
 }
 
-static CONV: OnceLock<Option<Converter>> = OnceLock::new();
+static CONV: OnceLock<Option<Box<dyn ConverterApi + Send + Sync>>> = OnceLock::new();
 
 /// Frees what the loaded converter keeps only to speed up the next
 /// conversion (the AI model's prompt state and scratch buffers). Does not
@@ -130,20 +134,89 @@ fn idle_release_worker() {
     }
 }
 
+fn core_mode() -> Option<String> {
+    std::env::var("SWEET_IME_CORE")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+}
+
+fn remote_core_server_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("SWEET_IME_CORE_SERVER") {
+        let path = PathBuf::from(path);
+        return path.is_file().then_some(path);
+    }
+    let mut candidates = Vec::new();
+    if let Some(dir) = option_env!("SWEET_IME_BINDIR") {
+        candidates.push(PathBuf::from(dir).join("sweet-core-server"));
+    }
+    if let Some(dir) = option_env!("SWEET_IME_DATADIR")
+        && let Some(prefix) = PathBuf::from(dir).parent().and_then(|p| p.parent())
+    {
+        candidates.push(prefix.join("bin").join("sweet-core-server"));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("sweet-core-server"));
+        if let Some(prefix) = dir.parent() {
+            candidates.push(prefix.join("bin").join("sweet-core-server"));
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            candidates.push(dir.join("sweet-core-server"));
+        }
+    }
+    if let Some(dir) = paths::data_dir() {
+        candidates.push(dir.join("sweet-core-server"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
 /// The converter shared by every input context in the process.
-pub fn converter() -> Option<&'static Converter> {
+///
+/// Uses a private out-of-process sandboxed `sweet-core-server --stdio` child
+/// (Landlock + seccomp with all sockets denied on Linux) when available,
+/// unless `SWEET_IME_CORE=inproc` (in-process) or `SWEET_IME_CORE=serve`
+/// (shared per-user Unix socket) is set.
+pub fn converter() -> Option<&'static (dyn ConverterApi + Send + Sync)> {
     CONV.get_or_init(|| {
+        let mode = core_mode();
+        let force_inproc = matches!(mode.as_deref(), Some("inproc" | "local"));
+        let use_shared_socket = matches!(mode.as_deref(), Some("serve" | "socket"));
+        let force_remote = matches!(
+            mode.as_deref(),
+            Some("remote" | "sandbox" | "wai" | "stdio" | "serve" | "socket")
+        );
+        if !force_inproc && let Some(server) = remote_core_server_path() {
+            let dict = dictionary_paths().into_iter().find(|p| p.is_file());
+            let remote = if use_shared_socket {
+                RemoteConverter::with_server_and_dict(server, dict)
+            } else {
+                RemoteConverter::with_stdio_server(server, dict)
+            };
+            if remote.is_available() {
+                return Some(Box::new(remote) as Box<dyn ConverterApi + Send + Sync>);
+            }
+            if force_remote {
+                return None;
+            }
+        } else if force_remote {
+            return None;
+        }
         let conv = dictionary_paths()
             .into_iter()
             .find_map(|p| Dictionary::open(&p).ok())
             .map(Converter::new)?;
         let conv = paths::with_user_data(conv);
-        Some(match load_zenz() {
+        let conv = match load_zenz() {
             Some(r) => conv.with_reranker(Box::new(r)),
             None => conv,
-        })
+        };
+        Some(Box::new(conv) as Box<dyn ConverterApi + Send + Sync>)
     })
-    .as_ref()
+    .as_deref()
 }
 
 /// Optional neural reranker (not bundled; see `get-zenz.sh`).
@@ -204,7 +277,10 @@ struct Snapshot {
     kind: u32,
 }
 
+static NEXT_WINDOW_ID: AtomicIsize = AtomicIsize::new(1);
+
 pub struct SweetContext {
+    window_id: isize,
     session: Session,
     keymap: Keymap,
     modifier_tap: ModifierTap,
@@ -237,6 +313,7 @@ impl SweetContext {
     /// Built-in settings, no files read.
     fn bare() -> Self {
         Self {
+            window_id: NEXT_WINDOW_ID.fetch_add(1, Ordering::Relaxed),
             session: Session::new(),
             keymap: Keymap::default(),
             modifier_tap: ModifierTap::default(),
@@ -354,7 +431,7 @@ impl SweetContext {
             Some(Input::Toggle(t)) => {
                 let new = t.unwrap_or(!self.open);
                 if !new && self.session.is_active() {
-                    self.session.commit_all(converter());
+                    self.session.commit_all(converter().map(|c| c as &dyn sweet_engine::ConverterApi));
                 }
                 let changed = new != self.open;
                 self.open = new;
@@ -407,7 +484,7 @@ impl SweetContext {
         RESULT_CONSUMED
     }
 
-    fn request_live_refinement(&self, conv: &'static Converter) {
+    fn request_live_refinement(&self, conv: &'static (dyn ConverterApi + Send + Sync)) {
         if !conv.has_reranker() {
             return;
         }
@@ -420,14 +497,21 @@ impl SweetContext {
         // earlier composition with the same reading is not applied after the
         // cursor moved.
         let requested_context = left_context.clone();
-        LIVE.submit_with_debounce(conv, reading, left_context, debounce, move |reading, surface| {
-            let Some(shared) = shared.upgrade() else {
-                return;
-            };
-            *shared.result.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some((reading, requested_context, surface));
-            shared.notify_ready();
-        });
+        LIVE.submit_for_window(
+            self.window_id,
+            conv,
+            reading,
+            left_context,
+            debounce,
+            move |reading, surface| {
+                let Some(shared) = shared.upgrade() else {
+                    return;
+                };
+                *shared.result.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((reading, requested_context, surface));
+                shared.notify_ready();
+            },
+        );
     }
 
     fn apply_live(&mut self, allow_cloud: bool) -> bool {

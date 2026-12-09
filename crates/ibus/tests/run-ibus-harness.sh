@@ -52,6 +52,9 @@ dbus-run-session "$@" -- sh -c '
     status=$?
     kill $pid 2>/dev/null
     wait "$pid" 2>/dev/null || :
+    if [ -x "$3/bin/sweet-core-server" ]; then
+        "$3/bin/sweet-core-server" --shutdown >/dev/null 2>&1 || :
+    fi
     [ $status -eq 0 ] || { echo "--- ibus-daemon log"; tail -60 "$1/ibus.log"; }
     exit $status
-' sh "$tmp" "$here"
+' sh "$tmp" "$here" "$prefix"

@@ -1,0 +1,9 @@
+[package]
+name = "sweet-core-broker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sweet-core-ipc = { path = "../core-ipc" }
+sweet-engine = { path = "../engine" }

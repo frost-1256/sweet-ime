@@ -49,6 +49,7 @@ impl ExternalDictionary {
     /// downloaded or shared file: limit its size, reject panics from the
     /// structure checks, and never let a malformed file crash a lookup.
     pub fn open(path: &Path, system: &Dictionary) -> io::Result<Self> {
+        crate::trust::verify_sidecar(path)?;
         let size = std::fs::metadata(path)?.len();
         if size > MAX_LEXICON_BYTES {
             return Err(io::Error::new(

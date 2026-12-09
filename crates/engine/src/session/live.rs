@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use crate::romaji::Composer;
-use crate::{Conversion, Converter, english, special, typo};
+use crate::{Conversion, ConverterApi, english, special, typo};
 
 use super::{KANA_TYPO_MARGIN, MIN_KANA_TYPO_KEYS, Session, explicit_spelling_overrides};
 
@@ -103,7 +103,7 @@ impl Session {
     }
 
     /// Recomputes live conversion and suggestions after a composing edit.
-    pub(super) fn refresh(&mut self, conv: &Converter) {
+    pub(super) fn refresh(&mut self, conv: &dyn ConverterApi) {
         let restricted = self.is_restricted();
         let c = &mut self.comp;
         let previous_typo = c.live_typo.take();
@@ -414,7 +414,7 @@ impl Session {
 }
 
 fn continue_typo(
-    conv: &Converter,
+    conv: &dyn ConverterApi,
     raw: &str,
     previous: Option<LiveTypo>,
     challenger: Option<typo::Correction>,
@@ -424,7 +424,10 @@ fn continue_typo(
         fix.rebuild(raw);
         // A new suffix can make the original kana reading plausible again.
         original
-            .is_none_or(|reading| conv.score_typos(|cost| cost(&fix.kana()) < cost(reading)))
+            .is_none_or(|reading| {
+                let costs = conv.typo_costs(&[fix.kana(), reading.to_string()]);
+                costs.len() == 2 && costs[0] < costs[1]
+            })
             .then_some(fix)
     });
     let challenger = challenger.filter(|next| {
@@ -433,9 +436,10 @@ fn continue_typo(
             // More text can clarify an ambiguous repair. Keep the displayed
             // repair unless the new reading is materially better.
             next.reading != reading
-                && conv.score_typos(|cost| {
-                    cost(&next.reading) + TYPO_REPLACEMENT_MARGIN < cost(&reading)
-                })
+                && {
+                    let costs = conv.typo_costs(&[next.reading.clone(), reading.clone()]);
+                    costs.len() == 2 && costs[0] + TYPO_REPLACEMENT_MARGIN < costs[1]
+                }
         })
     });
     match challenger {

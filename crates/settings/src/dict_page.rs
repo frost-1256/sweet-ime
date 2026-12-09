@@ -408,6 +408,10 @@ fn add_external(dir: &Path, source: &Path) -> (String, bool) {
     if let Err(e) = written {
         return (format!("保存できませんでした: {e}"), false);
     }
+    if let Err(e) = sweet_engine::trust::write_sidecar(&target) {
+        let _ = std::fs::remove_file(&target);
+        return (format!("信頼できるハッシュを保存できませんでした: {e}"), false);
+    }
     let count = count.or_else(|| sweet_engine::Dictionary::open(&target).ok().map(|d| d.entry_count()));
     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     match count {

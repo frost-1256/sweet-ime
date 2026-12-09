@@ -473,6 +473,8 @@ fn swap_in(
     if let Some((temp, true)) = &backup {
         let _ = std::fs::remove_file(temp);
     }
+    // v2.0.0: the active model needs a sidecar for release builds.
+    let _ = sweet_engine::trust::write_sidecar(&active);
     Ok(())
 }
 

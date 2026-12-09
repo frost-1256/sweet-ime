@@ -1,0 +1,971 @@
+//! The v2.0.0 out-of-process core: dictionary, user data and zenz live here,
+//! so the TSF client only sends requests and renders the results.
+//!
+//! `sweet-core-server --serve` binds the per-user local socket described in
+//! `sweet-core-ipc`. `--stdio` is the maximally isolated mode: on Windows the
+//! broker launches this process in an AppContainer, and on Linux/macOS the
+//! frontend spawns it over a private `socketpair` with all network/socket
+//! syscalls denied.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::collections::{HashMap, VecDeque};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use sweet_core_ipc::sandbox::{self, SandboxPaths};
+
+use sweet_core_ipc::{
+    CALL_TIMEOUT, Client, Endpoint, READ_TIMEOUT, Request, Response, Server, deadline_after,
+    default_token, read_endpoint, read_json, write_json,
+};
+use sweet_engine::{Converter, ConverterApi, Dictionary, Options, paths};
+
+fn main() {
+    let mut stdio = false;
+    let mut shutdown = false;
+    let mut dict = None;
+    let mut data_dir = None;
+    let mut config_dir = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--version" => {
+                println!("sweet-core-server {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "--stdio" => stdio = true,
+            "--shutdown" => shutdown = true,
+            "--dict" => dict = args.next().map(PathBuf::from),
+            "--data-dir" => data_dir = args.next().map(PathBuf::from),
+            "--config-dir" => config_dir = args.next().map(PathBuf::from),
+            "--serve" => {}
+            other => {
+                log(&format!("unknown argument {other}"));
+                std::process::exit(2);
+            }
+        }
+    }
+    if let Some(path) = config_dir {
+        paths::set_config_dir_override(path);
+    }
+    if let Some(path) = data_dir {
+        paths::set_data_dir_override(path);
+    }
+    if shutdown {
+        std::process::exit(shutdown_running());
+    }
+
+    if stdio {
+        let protected_ready = sweet_engine::user_file::warm_key_store();
+        let sb = sandbox::apply(&collect_sandbox_paths(dict.as_ref(), None, false));
+        log_start("stdio");
+        log(&format!(
+            "sandbox {} key_store={}",
+            sb.summary(),
+            if protected_ready { "ok" } else { "unavailable" }
+        ));
+        serve_stdio(&load_or_exit(dict));
+        return;
+    }
+    // Take the per-user lock before loading the dictionary and model: a
+    // duplicate start (login task and a TSF racing) must fail cheaply.
+    let server = match Server::bind() {
+        Ok(server) => server,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return,
+        Err(error) => {
+            log(&format!(
+                "cannot bind: {:?} (os error {:?})",
+                error.kind(),
+                error.raw_os_error()
+            ));
+            std::process::exit(1);
+        }
+    };
+    let protected_ready = sweet_engine::user_file::warm_key_store();
+    let sb = sandbox::apply(&collect_sandbox_paths(
+        dict.as_ref(),
+        server.socket_path(),
+        true,
+    ));
+    log_start("pipe");
+    log(&format!(
+        "sandbox {} key_store={}",
+        sb.summary(),
+        if protected_ready { "ok" } else { "unavailable" }
+    ));
+    serve_pipe(server, &load_or_exit(dict));
+}
+
+fn collect_sandbox_paths(
+    dict: Option<&PathBuf>,
+    unix_socket: Option<PathBuf>,
+    allow_unix_socket: bool,
+) -> SandboxPaths {
+    let mut read_only = Vec::new();
+    let mut read_write = Vec::new();
+    let push_unique = |list: &mut Vec<PathBuf>, path: PathBuf| {
+        if !list.iter().any(|p| p == &path) {
+            list.push(path);
+        }
+    };
+
+    if let Some(dir) = paths::data_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        if allow_unix_socket {
+            // `--serve` manages `core.lock` and `core-endpoint.json` in `data_dir`.
+            push_unique(&mut read_write, dir);
+        } else {
+            // `--stdio` never touches `core.lock` or `core-endpoint.json`: keep
+            // `data_dir` read-only and grant RW only to `zenz_cache_dir` and
+            // the pre-created `core-server.log` file.
+            push_unique(&mut read_only, dir.clone());
+            let log_file = dir.join("core-server.log");
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_file);
+            push_unique(&mut read_write, log_file);
+        }
+    }
+    if let Some(dir) = paths::config_dir() {
+        // Learning history (`history.tsv`) is atomically renamed inside `config_dir`.
+        let _ = std::fs::create_dir_all(&dir);
+        push_unique(&mut read_write, dir);
+    }
+    if let Some(dir) = paths::zenz_cache_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        push_unique(&mut read_write, dir);
+    }
+    if let Some(dir) = paths::external_dict_dir() {
+        push_unique(&mut read_only, dir);
+    }
+    for path in dictionary_paths(dict.cloned()) {
+        if path.exists() {
+            if let Some(parent) = path.parent() {
+                push_unique(&mut read_only, parent.to_path_buf());
+            }
+            push_unique(&mut read_only, path);
+        }
+    }
+    for path in zenz_paths() {
+        if path.exists() {
+            if let Some(parent) = path.parent() {
+                push_unique(&mut read_only, parent.to_path_buf());
+            }
+            push_unique(&mut read_only, path);
+        }
+    }
+
+    SandboxPaths {
+        read_only,
+        read_write,
+        unix_socket,
+        allow_unix_socket,
+    }
+}
+
+fn log_start(mode: &str) {
+    log(&format!(
+        "start version={} pid={} mode={mode}",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id()
+    ));
+}
+
+fn load_or_exit(dict: Option<PathBuf>) -> Arc<Converter> {
+    match load_converter(dict) {
+        Ok(converter) => Arc::new(converter),
+        Err(error) => {
+            log(&format!("error: {error}"));
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Asks the running server to exit and waits for its pipe to disappear.
+/// Installers use this before replacing files, so the new core takes over
+/// without waiting for sign-out.
+fn shutdown_running() -> i32 {
+    let endpoint = read_endpoint().or_else(|_| {
+        let token =
+            default_token().ok_or_else(|| std::io::Error::other("no core endpoint found"))?;
+        Ok::<Endpoint, std::io::Error>(Endpoint {
+            token,
+            server: std::env::current_exe()?,
+        })
+    });
+    let Ok(endpoint) = endpoint else {
+        log("shutdown: no endpoint");
+        return 0;
+    };
+    let Ok(mut client) = Client::connect(&endpoint) else {
+        log("shutdown: not running");
+        return 0;
+    };
+    let _ = client.call(&Request::Shutdown);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if Client::connect(&endpoint).is_err() {
+            log("shutdown: stopped");
+            return 0;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    log("shutdown: still running");
+    1
+}
+
+/// The release build has no console, so startup failures go to the user data
+/// folder where the settings app can point at them.
+fn log(message: &str) {
+    #[cfg(debug_assertions)]
+    eprintln!("sweet-core-server: {message}");
+    let Some(dir) = paths::data_dir() else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    append_log_line(&dir.join("core-server.log"), message);
+}
+
+fn append_log_line(path: &std::path::Path, message: &str) {
+    // Truncate in-place with a write (non-append) handle so Windows grants
+    // `FILE_WRITE_DATA` for truncation without requiring delete permission on
+    // the read-only parent `data_dir`.
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > 512 * 1024) {
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path);
+    }
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    else {
+        return;
+    };
+    // Windows PowerShell 5.1 reads BOM-less UTF-8 as ANSI, which turns the
+    // localized Windows error text into mojibake.
+    if file.metadata().is_ok_and(|m| m.len() == 0) {
+        let _ = file.write_all(&[0xef, 0xbb, 0xbf]);
+    }
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let _ = writeln!(file, "{secs} {message}");
+}
+
+/// Windows named pipes use overlapped I/O, so the handle deadline is the one
+/// that can cancel a read or write. Other platforms keep the no-op guard.
+#[cfg(windows)]
+fn pipe_deadline(
+    connection: &sweet_core_ipc::Connection,
+    timeout: Duration,
+) -> sweet_core_ipc::Deadline {
+    sweet_core_ipc::deadline_handle(connection.raw_handle(), timeout)
+}
+
+#[cfg(not(windows))]
+fn pipe_deadline(_: &sweet_core_ipc::Connection, timeout: Duration) -> sweet_core_ipc::Deadline {
+    deadline_after(timeout)
+}
+
+/// Tracks cooperative cancellation flags for in-flight `ConvertBest` requests.
+///
+/// A `Cancel` may race ahead of its matching `ConvertBest` when queued on a
+/// channel or over a second connection, so unmatched IDs are kept in a small
+/// bounded ring buffer (`early`) and immediately cancel the matching request
+/// when it registers.
+#[derive(Default)]
+struct CancelRegistry {
+    active: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+    early: Mutex<VecDeque<u64>>,
+}
+
+impl CancelRegistry {
+    const MAX_EARLY: usize = 64;
+
+    fn register(&self, id: u64) -> Arc<AtomicBool> {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let mut early = self.early.lock().unwrap_or_else(|e| e.into_inner());
+        let pre_cancelled = if let Some(pos) = early.iter().position(|&item| item == id) {
+            early.remove(pos);
+            true
+        } else {
+            false
+        };
+        let flag = Arc::new(AtomicBool::new(pre_cancelled));
+        active.insert(id, Arc::clone(&flag));
+        flag
+    }
+
+    fn cancel(&self, id: u64) {
+        if id == 0 {
+            return;
+        }
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(flag) = active.get(&id) {
+            flag.store(true, Ordering::Relaxed);
+            return;
+        }
+        let mut early = self.early.lock().unwrap_or_else(|e| e.into_inner());
+        if !early.contains(&id) {
+            if early.len() >= Self::MAX_EARLY {
+                early.pop_front();
+            }
+            early.push_back(id);
+        }
+    }
+
+    fn cancel_all(&self) {
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        for flag in active.values() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn unregister(&self, id: u64) {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        active.remove(&id);
+    }
+}
+
+struct CancelGuard<'a> {
+    cancels: &'a CancelRegistry,
+    id: u64,
+}
+
+impl Drop for CancelGuard<'_> {
+    fn drop(&mut self) {
+        self.cancels.unregister(self.id);
+    }
+}
+
+const MAX_PIPE_READERS: usize = 16;
+
+struct ReaderSlot(Arc<AtomicUsize>);
+
+impl ReaderSlot {
+    fn try_acquire(counter: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        let mut current = counter.load(Ordering::Relaxed);
+        while current < limit {
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self(Arc::clone(counter))),
+                Err(actual) => current = actual,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for ReaderSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn serve_pipe(server: Server, converter: &Arc<Converter>) {
+    let self_endpoint = server.endpoint().clone();
+    let cancels = Arc::new(CancelRegistry::default());
+    let (tx, rx) = mpsc::sync_channel::<(sweet_core_ipc::Connection, Request)>(16);
+    let worker_converter = Arc::clone(converter);
+    let worker_cancels = Arc::clone(&cancels);
+    let worker = std::thread::Builder::new()
+        .name("sweet-core-pipe-worker".into())
+        .spawn(move || {
+            for (mut connection, request) in rx {
+                let shutdown = matches!(request, Request::Shutdown);
+                let response = handle_guarded(&worker_converter, &worker_cancels, request);
+                let write_deadline = pipe_deadline(&connection, CALL_TIMEOUT);
+                let _ = connection.respond(&response);
+                drop(write_deadline);
+                if shutdown {
+                    log("shutdown by client");
+                    return;
+                }
+            }
+        })
+        .expect("spawn pipe worker");
+
+    let active_readers = Arc::new(AtomicUsize::new(0));
+    let shutting_down = Arc::new(AtomicBool::new(false));
+
+    loop {
+        if shutting_down.load(Ordering::Acquire) {
+            break;
+        }
+        let mut connection = match server.accept() {
+            Ok(connection) => connection,
+            Err(_) => continue,
+        };
+        if shutting_down.load(Ordering::Acquire) {
+            break;
+        }
+        let Some(slot) = ReaderSlot::try_acquire(&active_readers, MAX_PIPE_READERS) else {
+            continue;
+        };
+        let tx_clone = tx.clone();
+        let cancels = Arc::clone(&cancels);
+        let shutting_down = Arc::clone(&shutting_down);
+        let wake_endpoint = self_endpoint.clone();
+        let _ = std::thread::Builder::new()
+            .name("sweet-core-pipe-read".into())
+            .spawn(move || {
+                let _slot = slot;
+                let read_deadline = pipe_deadline(&connection, READ_TIMEOUT);
+                let request = match connection.receive() {
+                    Ok(request) => request,
+                    Err(_) => return,
+                };
+                drop(read_deadline);
+                if let Request::Cancel { id } = request {
+                    cancels.cancel(id);
+                    let write_deadline = pipe_deadline(&connection, CALL_TIMEOUT);
+                    let _ = connection.respond(&Response::Ok);
+                    drop(write_deadline);
+                    return;
+                }
+                if matches!(request, Request::Shutdown) {
+                    shutting_down.store(true, Ordering::Release);
+                    cancels.cancel_all();
+                    let _ = tx_clone.send((connection, request));
+                    let _ = Client::connect_app_container(&wake_endpoint);
+                    return;
+                }
+                if let Err(mpsc::TrySendError::Full((mut connection, _))) =
+                    tx_clone.try_send((connection, request))
+                {
+                    let write_deadline = pipe_deadline(&connection, CALL_TIMEOUT);
+                    let _ = connection.respond(&Response::Error("the core queue is full".into()));
+                    drop(write_deadline);
+                }
+            });
+    }
+    drop(tx);
+    let _ = worker.join();
+}
+
+fn serve_stdio(converter: &Arc<Converter>) {
+    let cancels = Arc::new(CancelRegistry::default());
+    let (tx, rx) = mpsc::sync_channel::<Request>(8);
+    let worker_converter = Arc::clone(converter);
+    let worker_cancels = Arc::clone(&cancels);
+    let worker = std::thread::Builder::new()
+        .name("sweet-core-stdio-worker".into())
+        .spawn(move || {
+            let stdout = std::io::stdout();
+            let mut output = stdout.lock();
+            for request in rx {
+                let shutdown = matches!(request, Request::Shutdown);
+                let response = handle_guarded(&worker_converter, &worker_cancels, request);
+                let write_deadline = deadline_after(CALL_TIMEOUT);
+                let written = write_json(&mut output, &response);
+                drop(write_deadline);
+                if written.is_err() || shutdown {
+                    log("stdio shutdown");
+                    return;
+                }
+            }
+        })
+        .expect("spawn stdio worker");
+
+    let stdin = std::io::stdin();
+    let mut input = stdin.lock();
+    loop {
+        // The parent owns the other end and may be idle between keystrokes;
+        // a read deadline here would shut down an idle core.
+        let request: Request = match read_json(&mut input) {
+            Ok(request) => request,
+            Err(_) => {
+                log("stdio closed");
+                cancels.cancel_all();
+                break;
+            }
+        };
+        // `Cancel` over stdio is a one-way notification so stdout responses
+        // stay strictly 1:1 with requests while cancellation runs out-of-band.
+        if let Request::Cancel { id } = request {
+            cancels.cancel(id);
+            continue;
+        }
+        let shutdown = matches!(request, Request::Shutdown);
+        if shutdown {
+            cancels.cancel_all();
+        }
+        if tx.send(request).is_err() || shutdown {
+            break;
+        }
+    }
+    drop(tx);
+    let _ = worker.join();
+}
+
+fn handle_guarded(
+    converter: &Arc<Converter>,
+    cancels: &CancelRegistry,
+    request: Request,
+) -> Response {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        handle(converter, cancels, request)
+    }))
+    .unwrap_or_else(|_| Response::Error("the core failed while handling the request".into()))
+}
+
+fn load_converter(dict: Option<PathBuf>) -> Result<Converter, String> {
+    let dictionary = dictionary_paths(dict)
+        .into_iter()
+        .find_map(|path| Dictionary::open(&path).ok())
+        .ok_or_else(|| "no system.dict found".to_string())?;
+    let converter = paths::with_user_data(Converter::new(dictionary));
+    let converter = match load_zenz() {
+        Some(reranker) => converter.with_reranker(Box::new(reranker)),
+        None => converter,
+    };
+    converter.apply_options(&paths::load_options());
+    Ok(converter)
+}
+
+fn dictionary_paths(explicit: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(path) = explicit {
+        paths.push(path);
+    }
+    if let Ok(path) = std::env::var("SWEET_IME_DICT") {
+        paths.push(PathBuf::from(path));
+    }
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(|dir| dir.to_path_buf()))
+    {
+        paths.push(dir.join("system.dict"));
+        paths.push(dir.join("data").join("system.dict"));
+        // macOS app bundle: Sweet IME.app/Contents/MacOS/sweet-core-server -> ../Resources/system.dict
+        if let Some(contents) = dir.parent() {
+            paths.push(contents.join("Resources").join("system.dict"));
+            // Standard Unix prefix: <prefix>/bin/sweet-core-server -> <prefix>/share/sweet-ime/system.dict
+            paths.push(contents.join("share").join("sweet-ime").join("system.dict"));
+        }
+    }
+    if let Some(dir) = paths::data_dir() {
+        paths.push(dir.join("system.dict"));
+    }
+    if let Some(dir) = option_env!("SWEET_IME_DATADIR") {
+        paths.push(PathBuf::from(dir).join("system.dict"));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dirs =
+            std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
+        for d in dirs.split(':').filter(|d| !d.is_empty()) {
+            paths.push(PathBuf::from(d).join("sweet-ime").join("system.dict"));
+        }
+    }
+    paths
+}
+
+fn zenz_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Ok(path) = std::env::var("SWEET_IME_ZENZ") {
+        paths.push(PathBuf::from(path));
+    }
+    if let Some(path) = paths::zenz_file() {
+        paths.push(path);
+    }
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(|dir| dir.to_path_buf()))
+    {
+        paths.push(dir.join("zenz.swz"));
+        paths.push(dir.join("data").join("zenz.swz"));
+        if let Some(contents) = dir.parent() {
+            paths.push(contents.join("Resources").join("zenz.swz"));
+        }
+    }
+    paths
+}
+
+fn load_zenz() -> Option<sweet_zenz::ZenzReranker> {
+    let cache = paths::zenz_cache_dir();
+    zenz_paths().into_iter().find_map(|path| {
+        if let Err(err) = sweet_engine::trust::verify_sidecar(&path) {
+            log(&format!("skipping {}: {err}", path.display()));
+            return None;
+        }
+        match &cache {
+            Some(cache) => sweet_zenz::Zenz::load_cached(&path, cache).ok(),
+            None => sweet_zenz::Zenz::load(&path).ok(),
+        }
+        .map(sweet_zenz::ZenzReranker::new)
+    })
+}
+
+/// Input size limits enforced before touching the lattice or neural reranker
+/// so a hostile or buggy client cannot trigger OOM or multi-second CPU DoS.
+const MAX_TEXT_CHARS: usize = 512;
+const MAX_CONTEXT_CHARS: usize = 512;
+const MAX_CANDIDATES: usize = 200;
+const MAX_BOUNDARIES: usize = 128;
+const MAX_READINGS: usize = 128;
+const MAX_CONVERSION_SEGMENTS: usize = 128;
+
+fn check_text(text: &str, max_chars: usize) -> Result<(), &'static str> {
+    if text.chars().count() > max_chars {
+        Err("input text exceeds safety limit")
+    } else {
+        Ok(())
+    }
+}
+
+fn check_boundaries(text: &str, boundaries: &[usize]) -> Result<(), &'static str> {
+    if boundaries.len() > MAX_BOUNDARIES {
+        return Err("boundaries exceed safety limit");
+    }
+    if boundaries
+        .iter()
+        .any(|&b| b > text.len() || !text.is_char_boundary(b))
+    {
+        return Err("boundary is not a valid UTF-8 offset");
+    }
+    Ok(())
+}
+
+fn sanitize_request(request: Request) -> Result<Request, &'static str> {
+    match request {
+        Request::Convert {
+            text,
+            boundaries,
+            n,
+        } => {
+            check_text(&text, MAX_TEXT_CHARS)?;
+            check_boundaries(&text, &boundaries)?;
+            Ok(Request::Convert {
+                text,
+                boundaries,
+                n: n.min(MAX_CANDIDATES),
+            })
+        }
+        Request::ConvertBest {
+            text,
+            boundaries,
+            left_context,
+            cancel_id,
+        } => {
+            check_text(&text, MAX_TEXT_CHARS)?;
+            check_text(&left_context, MAX_CONTEXT_CHARS)?;
+            check_boundaries(&text, &boundaries)?;
+            Ok(Request::ConvertBest {
+                text,
+                boundaries,
+                left_context,
+                cancel_id,
+            })
+        }
+        Request::Bunsetsu { conversion } => {
+            if conversion.segments.len() > MAX_CONVERSION_SEGMENTS {
+                return Err("conversion exceeds segment limit");
+            }
+            Ok(Request::Bunsetsu { conversion })
+        }
+        Request::SegmentCandidates { reading, n } => {
+            check_text(&reading, MAX_TEXT_CHARS)?;
+            Ok(Request::SegmentCandidates {
+                reading,
+                n: n.min(MAX_CANDIDATES),
+            })
+        }
+        Request::AppendExactCandidates {
+            reading,
+            candidates,
+        } => {
+            check_text(&reading, MAX_TEXT_CHARS)?;
+            if candidates.len() > MAX_CANDIDATES
+                || candidates
+                    .iter()
+                    .any(|c| check_text(c, MAX_TEXT_CHARS).is_err())
+            {
+                return Err("candidate list exceeds safety limit");
+            }
+            Ok(Request::AppendExactCandidates {
+                reading,
+                candidates,
+            })
+        }
+        Request::ConvertWithSpans {
+            text,
+            min_step_cost,
+        } => {
+            check_text(&text, MAX_TEXT_CHARS)?;
+            Ok(Request::ConvertWithSpans {
+                text,
+                min_step_cost,
+            })
+        }
+        Request::PredictWithConversion {
+            text,
+            n,
+            best,
+            min_tail_chars,
+        } => {
+            check_text(&text, MAX_TEXT_CHARS)?;
+            if best
+                .as_ref()
+                .is_some_and(|c| c.segments.len() > MAX_CONVERSION_SEGMENTS)
+            {
+                return Err("conversion exceeds segment limit");
+            }
+            Ok(Request::PredictWithConversion {
+                text,
+                n: n.min(MAX_CANDIDATES),
+                best,
+                min_tail_chars,
+            })
+        }
+        Request::Abbreviations { reading } => {
+            check_text(&reading, MAX_TEXT_CHARS)?;
+            Ok(Request::Abbreviations { reading })
+        }
+        Request::LoanwordFor { word } => {
+            check_text(&word, MAX_TEXT_CHARS)?;
+            Ok(Request::LoanwordFor { word })
+        }
+        Request::NoteTypedWord { reading, word } => {
+            check_text(&reading, MAX_TEXT_CHARS)?;
+            check_text(&word, MAX_TEXT_CHARS)?;
+            Ok(Request::NoteTypedWord { reading, word })
+        }
+        Request::TypoCosts {
+            readings,
+            budget_ms,
+        } => {
+            if readings.len() > MAX_READINGS
+                || readings
+                    .iter()
+                    .any(|r| check_text(r, MAX_TEXT_CHARS).is_err())
+            {
+                return Err("readings list exceeds safety limit");
+            }
+            Ok(Request::TypoCosts {
+                readings,
+                budget_ms: budget_ms.map(|ms| ms.min(500)),
+            })
+        }
+        Request::SuspiciousKanaSpans {
+            text,
+            min_step_cost,
+        } => {
+            check_text(&text, MAX_TEXT_CHARS)?;
+            Ok(Request::SuspiciousKanaSpans {
+                text,
+                min_step_cost,
+            })
+        }
+        Request::Learn { reading, surface } => {
+            check_text(&reading, MAX_TEXT_CHARS)?;
+            check_text(&surface, MAX_TEXT_CHARS)?;
+            Ok(Request::Learn { reading, surface })
+        }
+        other => Ok(other),
+    }
+}
+
+fn handle(converter: &Arc<Converter>, cancels: &CancelRegistry, request: Request) -> Response {
+    let request = match sanitize_request(request) {
+        Ok(request) => request,
+        Err(reason) => return Response::Error(reason.into()),
+    };
+    match request {
+        Request::Hello | Request::Status => Response::Status {
+            reranker: converter.has_reranker(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        },
+        Request::Convert {
+            text,
+            boundaries,
+            n,
+        } => Response::Conversions(converter.convert(&text, &boundaries, n)),
+        Request::ConvertBest {
+            text,
+            boundaries,
+            left_context,
+            cancel_id,
+        } => {
+            if let Some(id) = cancel_id {
+                let flag = cancels.register(id);
+                let _guard = CancelGuard { cancels, id };
+                if flag.load(Ordering::Relaxed) {
+                    return Response::Conversions(Vec::new());
+                }
+                let still_needed = || !flag.load(Ordering::Relaxed);
+                let conversions = sweet_engine::cancel::with_flag(&flag, || {
+                    converter.convert_best_while(&text, &boundaries, &left_context, &still_needed)
+                });
+                Response::Conversions(conversions)
+            } else {
+                Response::Conversions(converter.convert_best(&text, &boundaries, &left_context))
+            }
+        }
+        Request::Cancel { id } => {
+            cancels.cancel(id);
+            Response::Ok
+        }
+        Request::Bunsetsu { conversion } => Response::Segments(converter.bunsetsu(&conversion)),
+        Request::SegmentCandidates { reading, n } => {
+            Response::Strings(converter.segment_candidates(&reading, n))
+        }
+        Request::AppendExactCandidates {
+            reading,
+            mut candidates,
+        } => {
+            converter.append_exact_candidates(&reading, &mut candidates);
+            Response::Strings(candidates)
+        }
+        Request::ConvertWithSpans {
+            text,
+            min_step_cost,
+        } => {
+            let (conversion, spans) = converter.convert_with_suspicious_spans(&text, min_step_cost);
+            Response::ConversionWithSpans(conversion, spans)
+        }
+        Request::PredictWithConversion {
+            text,
+            n,
+            best,
+            min_tail_chars,
+        } => Response::Strings(converter.predict_with_conversion(
+            &text,
+            n,
+            best.as_ref(),
+            min_tail_chars,
+        )),
+        Request::Abbreviations { reading } => Response::Strings(converter.abbreviations(&reading)),
+        Request::EnglishWordsEnabled => Response::Bool(converter.english_words_enabled()),
+        Request::LoanwordFor { word } => Response::OptionalString(converter.loanword_for(&word)),
+        Request::NoteTypedWord { reading, word } => {
+            converter.note_typed_word(&reading, &word);
+            Response::Ok
+        }
+        Request::TypoCosts {
+            readings,
+            budget_ms,
+        } => {
+            let budget = budget_ms
+                .map(|ms| Duration::from_millis(u64::from(ms)))
+                .unwrap_or(Duration::ZERO);
+            Response::Costs(converter.typo_costs_within(&readings, budget))
+        }
+        Request::SuspiciousKanaSpans {
+            text,
+            min_step_cost,
+        } => Response::Spans(converter.suspicious_kana_spans(&text, min_step_cost)),
+        Request::Learn { reading, surface } => {
+            converter.learn(&reading, &surface);
+            Response::Ok
+        }
+        Request::ApplyOptions(options) => {
+            let mut engine_options = Options::default();
+            options.apply_to(&mut engine_options);
+            converter.apply_options(&engine_options);
+            Response::Ok
+        }
+        Request::ReleaseMemory => {
+            converter.release_memory();
+            Response::Ok
+        }
+        Request::Shutdown => Response::Ok,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_registry_handles_active_early_and_cancel_all() {
+        let reg = CancelRegistry::default();
+        let active = reg.register(101);
+        assert!(!active.load(Ordering::Relaxed));
+        reg.cancel(101);
+        assert!(active.load(Ordering::Relaxed));
+        reg.unregister(101);
+
+        // Early cancel arriving before registration pre-cancels the request.
+        reg.cancel(202);
+        let early = reg.register(202);
+        assert!(early.load(Ordering::Relaxed));
+        reg.unregister(202);
+
+        // Second registration of the same ID is fresh once consumed.
+        let fresh = reg.register(202);
+        assert!(!fresh.load(Ordering::Relaxed));
+
+        let other = reg.register(303);
+        reg.cancel_all();
+        assert!(fresh.load(Ordering::Relaxed));
+        assert!(other.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn sanitize_request_rejects_oversized_and_invalid_inputs_and_clamps_n() {
+        assert!(
+            sanitize_request(Request::Convert {
+                text: "あ".repeat(MAX_TEXT_CHARS + 1),
+                boundaries: Vec::new(),
+                n: 5,
+            })
+            .is_err()
+        );
+        // Byte offset 1 splits the 3-byte UTF-8 character 'あ'.
+        assert!(
+            sanitize_request(Request::Convert {
+                text: "あ".into(),
+                boundaries: vec![1],
+                n: 5,
+            })
+            .is_err()
+        );
+        assert!(
+            sanitize_request(Request::TypoCosts {
+                readings: vec!["かな".into(); MAX_READINGS + 1],
+                budget_ms: None,
+            })
+            .is_err()
+        );
+        match sanitize_request(Request::Convert {
+            text: "かな".into(),
+            boundaries: vec![3],
+            n: usize::MAX,
+        })
+        .unwrap()
+        {
+            Request::Convert { n, .. } => assert_eq!(n, MAX_CANDIDATES),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn append_log_line_truncates_oversized_log_in_place() {
+        let path = std::env::temp_dir().join(format!(
+            "sweet-core-server-log-cap-{}.log",
+            std::process::id()
+        ));
+        std::fs::write(&path, vec![b'x'; 600 * 1024]).unwrap();
+        append_log_line(&path, "after-cap");
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            content.len() < 1024,
+            "log was not truncated: {}",
+            content.len()
+        );
+        assert!(content.contains("after-cap"));
+        let _ = std::fs::remove_file(&path);
+    }
+}

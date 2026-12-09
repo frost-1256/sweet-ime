@@ -2,19 +2,22 @@
 //! main thread. Only the shared engine's live conversion runs in the worker.
 
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::json;
+use sweet_core_client::RemoteConverter;
 use sweet_engine::keymap::{Action, Chord, Keymap, ModifierTap};
 use sweet_engine::live::LiveConversionWorker;
 use sweet_engine::simeji;
 use sweet_engine::{
-    CandidateList, Converter, Dictionary, Key, ListKind, Options, Session, SpanAttr, paths,
+    CandidateList, Converter, ConverterApi, Dictionary, Key, ListKind, Options, Session, SpanAttr,
+    paths,
 };
 
-static CONVERTER: OnceLock<Converter> = OnceLock::new();
+static CONVERTER: OnceLock<Box<dyn ConverterApi + Send + Sync>> = OnceLock::new();
 static LIVE: LiveConversionWorker = LiveConversionWorker::new();
 
 struct CachedSettings {
@@ -34,7 +37,7 @@ fn settings_stamp() -> [Option<SystemTime>; 3] {
     ]
 }
 
-fn load_cached_settings(converter: &Converter) -> (Options, Keymap) {
+fn load_cached_settings(converter: &(dyn ConverterApi + Send + Sync)) -> (Options, Keymap) {
     let cache = SETTINGS_CACHE.get_or_init(|| Mutex::new(None));
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
@@ -73,7 +76,7 @@ fn load_cached_settings(converter: &Converter) -> (Options, Keymap) {
 /// Saves the private mode setting and applies it to every context in this
 /// process. Returns whether it was saved; when it was not, private mode still
 /// applies until the input method restarts or the settings change.
-fn save_private_mode(converter: &Converter, on: bool) -> bool {
+fn save_private_mode(converter: &(dyn ConverterApi + Send + Sync), on: bool) -> bool {
     let saved = paths::save_private_mode(on).is_ok();
     let cache = SETTINGS_CACHE.get_or_init(|| Mutex::new(None));
     // Read every setting again, as the next check would.
@@ -104,8 +107,11 @@ fn fire_notify(notify: &Mutex<Option<Notify>>) {
     }
 }
 
+static NEXT_WINDOW_ID: AtomicIsize = AtomicIsize::new(1);
+
 pub struct Context {
-    converter: &'static Converter,
+    window_id: isize,
+    converter: &'static (dyn ConverterApi + Send + Sync),
     session: Session,
     keymap: Keymap,
     modifier_tap: ModifierTap,
@@ -221,7 +227,8 @@ impl Context {
             let notify = Arc::clone(&self.notify);
             let debounce =
                 std::time::Duration::from_millis(self.session.options.live_debounce_ms.into());
-            LIVE.submit_with_debounce(
+            LIVE.submit_for_window(
+                self.window_id,
                 self.converter,
                 reading,
                 left_context,
@@ -321,6 +328,23 @@ fn guard<T>(default: T, f: impl FnOnce() -> T) -> T {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(default)
 }
 
+fn remote_core_server_path() -> Option<std::path::PathBuf> {
+    if let Some(path) = std::env::var_os("SWEET_IME_CORE_SERVER") {
+        let path = std::path::PathBuf::from(path);
+        return path.is_file().then_some(path);
+    }
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("sweet-core-server"));
+    }
+    if let Some(dir) = paths::data_dir() {
+        candidates.push(dir.join("sweet-core-server"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
 /// C entry points are declared in macos/bridge.h. The controller guarantees
 /// valid pointers and takes a copy of each snapshot before calling again.
 #[unsafe(no_mangle)]
@@ -335,7 +359,33 @@ pub unsafe extern "C" fn sweet_macos_load(dictionary: *const c_char) -> bool {
         let Ok(path) = (unsafe { CStr::from_ptr(dictionary) }).to_str() else {
             return false;
         };
-        let Ok(dictionary) = Dictionary::open(path) else {
+        let dict_path = std::path::PathBuf::from(path);
+        let mode = std::env::var("SWEET_IME_CORE")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase());
+        let force_inproc = matches!(mode.as_deref(), Some("inproc" | "local"));
+        let use_shared_socket = matches!(mode.as_deref(), Some("serve" | "socket"));
+        let force_remote = matches!(
+            mode.as_deref(),
+            Some("remote" | "sandbox" | "wai" | "stdio" | "serve" | "socket")
+        );
+        if !force_inproc && let Some(server) = remote_core_server_path() {
+            let remote = if use_shared_socket {
+                RemoteConverter::with_server_and_dict(server, Some(dict_path.clone()))
+            } else {
+                RemoteConverter::with_stdio_server(server, Some(dict_path.clone()))
+            };
+            if remote.is_available() {
+                let _ = CONVERTER.set(Box::new(remote));
+                return true;
+            }
+            if force_remote {
+                return false;
+            }
+        } else if force_remote {
+            return false;
+        }
+        let Ok(dictionary) = Dictionary::open(&dict_path) else {
             return false;
         };
         let converter = paths::with_user_data(Converter::new(dictionary));
@@ -352,7 +402,7 @@ pub unsafe extern "C" fn sweet_macos_load(dictionary: *const c_char) -> bool {
             Some(model) => converter.with_reranker(Box::new(sweet_zenz::ZenzReranker::new(model))),
             None => converter,
         };
-        let _ = CONVERTER.set(converter);
+        let _ = CONVERTER.set(Box::new(converter));
         true
     })
 }
@@ -360,10 +410,11 @@ pub unsafe extern "C" fn sweet_macos_load(dictionary: *const c_char) -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn sweet_macos_new() -> *mut Context {
     guard(std::ptr::null_mut(), || {
-        let Some(converter) = CONVERTER.get() else {
+        let Some(converter) = CONVERTER.get().map(|c| c.as_ref()) else {
             return std::ptr::null_mut();
         };
         let mut context = Context {
+            window_id: NEXT_WINDOW_ID.fetch_add(1, Ordering::Relaxed),
             converter,
             session: Session::new(),
             keymap: Keymap::default(),
@@ -553,6 +604,7 @@ mod tests {
             Dictionary::open(dictionary).unwrap(),
         )));
         let mut context = Context {
+            window_id: NEXT_WINDOW_ID.fetch_add(1, Ordering::Relaxed),
             converter,
             session: Session::new(),
             keymap: Keymap::default(),

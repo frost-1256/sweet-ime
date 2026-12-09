@@ -6,9 +6,9 @@
 //! original's, by more than a per-edit penalty.
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use crate::converter::Converter;
+use crate::converter::ConverterApi;
 use crate::romaji::{self, Composer};
 
 /// Lattice cost charged for one edit (see `Slip::penalty`).
@@ -347,7 +347,12 @@ pub(crate) fn has_unresolved_romaji(reading: &str) -> bool {
 
 /// The best correction of `raw` if it beats the typed text by more than
 /// the edit's penalty (plus `margin`). Stops after `budget`.
-pub fn correct(conv: &Converter, raw: &str, margin: i32, budget: Duration) -> Option<Correction> {
+pub fn correct(
+    conv: &dyn ConverterApi,
+    raw: &str,
+    margin: i32,
+    budget: Duration,
+) -> Option<Correction> {
     correct_with_gain(conv, raw, margin, budget).map(|(fix, _)| fix)
 }
 
@@ -372,7 +377,7 @@ pub(crate) fn has_unnatural_kana(kana: &str) -> bool {
 }
 
 pub(crate) fn correct_with_gain(
-    conv: &Converter,
+    conv: &dyn ConverterApi,
     raw: &str,
     margin: i32,
     budget: Duration,
@@ -381,8 +386,8 @@ pub(crate) fn correct_with_gain(
     correct_with_typed(conv, raw, &typed, None, margin, budget)
 }
 
-pub(crate) fn correct_with_spans(
-    conv: &Converter,
+pub fn correct_with_spans(
+    conv: &dyn ConverterApi,
     raw: &str,
     typed: &str,
     spans: &[(usize, usize)],
@@ -393,17 +398,21 @@ pub(crate) fn correct_with_spans(
 }
 
 fn correct_with_typed(
-    conv: &Converter,
+    conv: &dyn ConverterApi,
     raw: &str,
     typed: &str,
     precomputed_spans: Option<&[(usize, usize)]>,
     margin: i32,
     budget: Duration,
 ) -> Option<(Correction, i64)> {
-    let t = Instant::now();
     if typed.is_empty() {
         return None;
     }
+    let budget = if !budget.is_zero() && crate::system_load::state().is_low_load() {
+        (budget / 2).max(Duration::from_millis(1))
+    } else {
+        budget
+    };
     const RECENT_KEYS: usize = 16;
     let unresolved = has_unresolved_romaji(typed);
     let typed_unnatural = !unresolved && has_unnatural_kana(typed);
@@ -448,33 +457,20 @@ fn correct_with_typed(
         edits_at(&raw_chars, &at)
     };
     variants.sort_by_key(|v| v.2.penalty());
-    let effective_budget = if crate::system_load::state().is_low_load() {
-        budget / 2
-    } else {
-        budget
-    };
-    let (spec, reading, gain) = conv.score_typos(|cost| {
-        let base = cost(typed);
-        let mut best = None;
-        let mut best_gain = i64::MIN;
-        for (spec, kana, slip) in variants {
-            if t.elapsed() > effective_budget {
-                break;
-            }
-            let min_gain = if typed_unnatural && !has_unnatural_kana(&kana) {
+    let readings: Vec<String> = variants.iter().map(|(_, kana, _)| kana.clone()).collect();
+    let penalties: Vec<i32> = variants.iter().map(|(_, _, slip)| slip.penalty()).collect();
+    let min_gains: Vec<i64> = variants
+        .iter()
+        .map(|(_, kana, _)| {
+            if typed_unnatural && !has_unnatural_kana(kana) {
                 i64::from(margin.min(1800))
             } else {
                 i64::from(margin)
-            };
-            // Whole costs: scaling them by length favours fixes that add kana.
-            let gain = i64::from(base) - i64::from(cost(&kana)) - i64::from(slip.penalty());
-            if gain > min_gain && gain > best_gain {
-                best_gain = gain;
-                best = Some((spec, kana, gain));
             }
-        }
-        best
-    })?;
+        })
+        .collect();
+    let (index, gain) = conv.typo_choose(typed, &readings, &penalties, &min_gains, budget)?;
+    let (spec, reading, _) = variants.into_iter().nth(index)?;
     let raw = spec.materialize(&raw_chars);
     let surface = conv.convert(&reading, &[], 1).into_iter().next()?.surface();
     Some((

@@ -115,6 +115,9 @@ try {
         try { Remove-Item $old -ErrorAction Stop } catch { }
     }
     Move-Item $staging $Out
+    # v2.0.0: release builds require a sidecar hash for the model.
+    $hash = Get-Sha256Hex $Out
+    [IO.File]::WriteAllText("$Out.sha256", "$hash`n")
     Write-Host "installed $Out"
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue

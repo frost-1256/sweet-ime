@@ -6,7 +6,7 @@ use super::{
     Composing, KANA_TYPO_MARGIN, Key, MIN_KANA_TYPO_KEYS, Session, explicit_spelling_overrides,
     transliterate,
 };
-use crate::{Conversion, Converter, english, romaji, special, typo, width};
+use crate::{Conversion, ConverterApi, english, romaji, special, typo, width};
 
 const TYPO_CONVERSION_BUDGET: Duration = Duration::from_millis(12);
 
@@ -64,7 +64,7 @@ impl Session {
         false
     }
 
-    pub fn apply_simeji(&mut self, conv: &Converter, response: crate::simeji::Response) -> bool {
+    pub fn apply_simeji(&mut self, conv: &dyn ConverterApi, response: crate::simeji::Response) -> bool {
         let _punctuation = self.punctuation_scope();
         if self.simeji_request != Some(response.id) {
             return false;
@@ -110,7 +110,7 @@ impl Session {
     /// shortcode is a segment of its own with the emoji first, and the text
     /// between them is converted as usual.
     fn shortcode_segments(
-        conv: &Converter,
+        conv: &dyn ConverterApi,
         kana: &str,
         spans: &[(usize, usize, &'static str)],
         mut left: String,
@@ -150,7 +150,7 @@ impl Session {
         segs
     }
 
-    pub(super) fn start_conversion(&mut self, conv: &Converter) {
+    pub(super) fn start_conversion(&mut self, conv: &dyn ConverterApi) {
         let kana = self.comp.kana();
         if self.options.calculator {
             let cands = special::calculator_candidates(&kana);
@@ -326,7 +326,7 @@ impl Session {
         });
     }
 
-    pub(super) fn expand(&mut self, conv: &Converter) {
+    pub(super) fn expand(&mut self, conv: &dyn ConverterApi) {
         let special = {
             let cv = self.conv.as_ref().unwrap();
             self.special_candidates(&cv.segs[cv.focus].reading)
@@ -428,7 +428,7 @@ impl Session {
         out
     }
 
-    pub(super) fn commit_conversion(&mut self, conv: &Converter) {
+    pub(super) fn commit_conversion(&mut self, conv: &dyn ConverterApi) {
         if let Some(cv) = self.conv.take() {
             for s in &cv.segs {
                 let surface = &s.cands[s.selected];
@@ -451,7 +451,7 @@ impl Session {
         self.comp = Composing::default();
     }
 
-    fn resize(&mut self, conv: &Converter, delta: isize) {
+    fn resize(&mut self, conv: &dyn ConverterApi, delta: isize) {
         let cv = self.conv.as_ref().unwrap();
         let focus = cv.focus;
         let kana: String = cv.segs.iter().map(|s| s.reading.as_str()).collect();
@@ -527,7 +527,7 @@ impl Session {
         });
     }
 
-    pub(super) fn handle_converting(&mut self, conv: &Converter, key: Key) -> bool {
+    pub(super) fn handle_converting(&mut self, conv: &dyn ConverterApi, key: Key) -> bool {
         let window = self.conv.as_ref().unwrap().window;
         match key {
             Key::KanaVariant | Key::KanaForm(_) => false,

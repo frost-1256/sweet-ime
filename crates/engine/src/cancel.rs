@@ -5,12 +5,16 @@
 //! is set, for example when the user has already typed the next character.
 
 use std::cell::RefCell;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 thread_local! {
     static CURRENT: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
 }
+
+static SIGNAL_LOCK: Mutex<u64> = Mutex::new(0);
+static SIGNAL_CV: Condvar = Condvar::new();
 
 /// Runs `f` with `flag` as the cancellation flag of the current thread.
 pub fn with_flag<T>(flag: &Arc<AtomicBool>, f: impl FnOnce() -> T) -> T {
@@ -49,6 +53,40 @@ pub fn is_cancelled() -> bool {
     })
 }
 
+/// Marks `flag` as cancelled and immediately wakes any watcher blocked in
+/// [`wait_until`].
+pub fn signal(flag: &AtomicBool) {
+    let mut seq = SIGNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    flag.store(true, Ordering::Release);
+    *seq = seq.wrapping_add(1);
+    SIGNAL_CV.notify_all();
+}
+
+/// Wakes any watcher blocked in [`wait_until`] after a completion flag changes.
+pub fn wake() {
+    let mut seq = SIGNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    *seq = seq.wrapping_add(1);
+    SIGNAL_CV.notify_all();
+}
+
+/// Waits until either `cancel` or `done` becomes `true`.
+/// Returns `true` when `cancel` was observed before `done`.
+pub fn wait_until(cancel: &AtomicBool, done: &AtomicBool) -> bool {
+    let mut seq = SIGNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return !done.load(Ordering::Acquire);
+        }
+        if done.load(Ordering::Acquire) {
+            return false;
+        }
+        let (guard, _) = SIGNAL_CV
+            .wait_timeout(seq, Duration::from_millis(5))
+            .unwrap_or_else(|e| e.into_inner());
+        seq = guard;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -69,5 +107,25 @@ mod tests {
         });
         assert!(current().is_none());
         assert!(!is_cancelled());
+    }
+
+    #[test]
+    fn wait_until_wakes_on_signal_and_on_done() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let c = Arc::clone(&cancel);
+        let d = Arc::clone(&done);
+        let t = std::thread::spawn(move || wait_until(&c, &d));
+        signal(&cancel);
+        assert!(t.join().unwrap());
+
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        let done2 = Arc::new(AtomicBool::new(false));
+        let c2 = Arc::clone(&cancel2);
+        let d2 = Arc::clone(&done2);
+        let t2 = std::thread::spawn(move || wait_until(&c2, &d2));
+        done2.store(true, Ordering::Release);
+        wake();
+        assert!(!t2.join().unwrap());
     }
 }

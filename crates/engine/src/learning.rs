@@ -371,7 +371,7 @@ impl UserHistory {
                 .expect("writing to a String cannot fail");
             }
         }
-        crate::user_file::write(&path, &text)?;
+        crate::user_file::write_protected(&path, &text)?;
         self.mtime = Self::file_mtime(&path);
         Ok(())
     }
@@ -427,7 +427,7 @@ impl UserHistory {
         self.legacy_mtime = None;
         // Explicit clearing can replace an unreadable file.
         if let Some(path) = &self.path {
-            crate::user_file::write(path, "")?;
+            crate::user_file::write_protected(path, "")?;
             self.mtime = Self::file_mtime(path);
         }
         self.entries.clear();
