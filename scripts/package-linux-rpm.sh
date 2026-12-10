@@ -73,7 +73,7 @@ SudachiDict lattice converter and optional on-device zenz neural reranking.
 %install
 rm -rf %{buildroot}
 mkdir -p %{buildroot}/usr
-cp -a "$SWEET_STAGE_ROOT/usr/." %{buildroot}/usr/
+cp -a "\$SWEET_STAGE_ROOT/usr/." %{buildroot}/usr/
 
 %preun
 if [ -x /usr/bin/sweet-core-server ]; then
