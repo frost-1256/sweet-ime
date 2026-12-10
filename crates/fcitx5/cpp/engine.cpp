@@ -171,11 +171,11 @@ class SweetEngine : public fcitx::InputMethodEngineV2 {
 public:
     explicit SweetEngine(fcitx::Instance *instance)
         : instance_(instance),
-          factory_([this](fcitx::InputContext &ic) { return new SweetState(this, ic); }) {
+          factory_(std::in_place, [this](fcitx::InputContext &ic) { return new SweetState(this, ic); }) {
         if (!sweet_init()) {
             SWEET_WARN() << "system.dict not found; Sweet IME will pass keys through";
         }
-        instance_->inputContextManager().registerProperty("sweetimeState", &factory_);
+        instance_->inputContextManager().registerProperty("sweetimeState", &*factory_);
         switchWatcher_ = instance_->watchEvent(
             fcitx::EventType::InputContextSwitchInputMethod, fcitx::EventWatcherPhase::PostInputMethod,
             [this](fcitx::Event &base) {
@@ -224,9 +224,10 @@ public:
     ~SweetEngine() override {
         // fcitx5 is exiting or restarting: send what is pending.
         sweet_feedback_flush();
-        // Unregister the property factory first so every SweetState clears its
-        // live-notify callback before dispatcher_ is detached and destroyed.
-        instance_->inputContextManager().unregisterProperty("sweetimeState");
+        // Destroy the property factory first so every SweetState frees its
+        // context and clears its live-notify callback before dispatcher_ is
+        // detached and destroyed.
+        factory_.reset();
         dispatcher_.detach();
     }
 
@@ -509,7 +510,7 @@ public:
     }
 
 private:
-    SweetState *state(fcitx::InputContext *ic) { return ic->propertyFor(&factory_); }
+    SweetState *state(fcitx::InputContext *ic) { return ic->propertyFor(&*factory_); }
 
     std::vector<fcitx::Action *> menuActions() {
         return {&romanAction_, &directAction_, &privateAction_, &settingsAction_, &aboutAction_};
@@ -713,7 +714,7 @@ private:
 
     fcitx::Instance *instance_;
     fcitx::EventDispatcher dispatcher_;
-    fcitx::FactoryFor<SweetState> factory_;
+    std::optional<fcitx::FactoryFor<SweetState>> factory_;
     SweetConfig config_;
     std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>> switchWatcher_;
     std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>> panelWatcher_;
