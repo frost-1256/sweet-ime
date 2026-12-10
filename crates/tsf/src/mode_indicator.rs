@@ -221,6 +221,55 @@ fn rounded_coverage(x: i32, y: i32, (w, h): (f32, f32), r: f32, inset: f32) -> f
     (0.5 - d).clamp(0.0, 1.0)
 }
 
+/// Composites the rounded badge background, border, and GDI glyph coverage
+/// into a premultiplied 32-bit BGRA bitmap.
+fn paint_badge(
+    px: &mut [u32],
+    width: i32,
+    size: i32,
+    scale: f32,
+    bg: [f32; 3],
+    border: [f32; 3],
+    fg: [f32; 3],
+) {
+    let dims = (width as f32, size as f32);
+    let border_w = scale.max(1.0);
+    let radius = RADIUS_DIP * scale;
+    for y in 0..size {
+        for x in 0..width {
+            let i = (y * width + x) as usize;
+            let p = px[i];
+            // GDI coverage is gamma-boosted, which makes light-on-dark text
+            // look bold; undo some of it.
+            let cov = ((((p >> 16) & 0xFF).max((p >> 8) & 0xFF).max(p & 0xFF)) as f32 / 255.0)
+                .powf(TEXT_GAMMA);
+            let shape = rounded_coverage(x, y, dims, radius, 0.0);
+            if shape <= 0.0 {
+                px[i] = 0;
+                continue;
+            }
+            let inner = rounded_coverage(x, y, dims, radius, border_w);
+            let mut c = [0.0f32; 3];
+            for k in 0..3 {
+                // Algebraically equivalent to
+                // `((bg[k] * inner + border[k] * (shape - inner)) / shape * (1.0 - cov) + fg[k] * cov) * shape`,
+                // without dividing by `shape`. Auto-vectorization converts
+                // `if shape <= 0.0` to a mask, so dividing by `shape` would
+                // still execute `0.0 / 0.0` in masked lanes and raise
+                // STATUS_FLOAT_INVALID_OPERATION in hosts that unmask SSE FP
+                // exceptions.
+                let base = bg[k] * inner + border[k] * (shape - inner);
+                c[k] = (base * (1.0 - cov) + fg[k] * cov * shape).clamp(0.0, 255.0);
+            }
+            let a = (shape * 255.0).round() as u32;
+            px[i] = (a << 24)
+                | ((c[0].round() as u32) << 16)
+                | ((c[1].round() as u32) << 8)
+                | c[2].round() as u32;
+        }
+    }
+}
+
 /// Renders the badge into a premultiplied 32-bit bitmap and puts it on the
 /// layered window at `pos`.
 fn draw(
@@ -315,35 +364,7 @@ fn draw(
         );
         let _ = GdiFlush();
         let px = std::slice::from_raw_parts_mut(bits as *mut u32, (width * size) as usize);
-        let dims = (width as f32, size as f32);
-        let border_w = scale.max(1.0);
-        let radius = RADIUS_DIP * scale;
-        for y in 0..size {
-            for x in 0..width {
-                let i = (y * width + x) as usize;
-                let p = px[i];
-                // GDI coverage is gamma-boosted, which makes light-on-dark text
-                // look bold; undo some of it.
-                let cov = ((((p >> 16) & 0xFF).max((p >> 8) & 0xFF).max(p & 0xFF)) as f32 / 255.0)
-                    .powf(TEXT_GAMMA);
-                let shape = rounded_coverage(x, y, dims, radius, 0.0);
-                if shape <= 0.0 {
-                    px[i] = 0;
-                    continue;
-                }
-                let inner = rounded_coverage(x, y, dims, radius, border_w);
-                let mut c = [0.0f32; 3];
-                for k in 0..3 {
-                    let base = (bg[k] * inner + border[k] * (shape - inner)) / shape;
-                    c[k] = (base * (1.0 - cov) + fg[k] * cov) * shape;
-                }
-                let a = (shape * 255.0).round() as u32;
-                px[i] = (a << 24)
-                    | ((c[0].round() as u32) << 16)
-                    | ((c[1].round() as u32) << 8)
-                    | c[2].round() as u32;
-            }
-        }
+        paint_badge(px, width, size, scale, bg, border, fg);
         if private {
             // A red corner dot marks private mode; the glyph stays readable.
             let dot = (2.6 * scale).max(2.0);
@@ -433,5 +454,29 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::paint_badge;
+
+    #[test]
+    fn badge_corners_are_clear_and_center_is_opaque() {
+        let (w, h) = (32, 32);
+        let mut px = vec![0u32; (w * h) as usize];
+        // Put a white glyph pixel at the center.
+        px[(16 * w + 16) as usize] = 0x00_FF_FF_FF;
+        let bg = [32.0, 32.0, 32.0];
+        let border = [96.0, 96.0, 96.0];
+        let fg = [240.0, 240.0, 240.0];
+
+        crate::pixels::tests::with_unmasked_fp_exceptions(|| {
+            paint_badge(&mut px, w, h, 1.0, bg, border, fg);
+        });
+
+        assert_eq!(px[0], 0, "outside rounded corner stays transparent");
+        assert_eq!(px[(16 * w + 16) as usize], 0xFF_F0_F0_F0);
+        assert_eq!(px[(16 * w + 10) as usize], 0xFF_20_20_20);
     }
 }
