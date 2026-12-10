@@ -184,8 +184,30 @@ pub fn is_lexicon(bytes: &[u8]) -> bool {
     bytes.starts_with(b"SWLEX001")
 }
 
-/// The dictionaries turned off in the settings file: one file name per line.
+fn is_toml_settings(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+}
+
+/// The dictionaries turned off in the settings file (`config.toml` or legacy
+/// `dictionaries.txt`).
 pub fn disabled(settings: &Path) -> HashSet<String> {
+    if is_toml_settings(settings) {
+        let table = if settings
+            .file_name()
+            .is_some_and(|n| n == crate::config_toml::CONFIG_FILE_NAME)
+            && let Some(dir) = settings.parent()
+        {
+            crate::config_toml::load_table_in(dir).0
+        } else {
+            crate::config_toml::read_table_file(settings).unwrap_or_default()
+        };
+        return table
+            .get("dictionaries")
+            .and_then(toml::Value::as_table)
+            .map(crate::config_toml::disabled_dictionaries_from_table)
+            .unwrap_or_default();
+    }
     crate::user_file::read(settings)
         .map(|text| {
             text.lines()
@@ -199,6 +221,37 @@ pub fn disabled(settings: &Path) -> HashSet<String> {
 
 /// Turns the dictionary `name` on or off in the settings file.
 pub fn set_enabled(settings: &Path, name: &str, on: bool) -> io::Result<()> {
+    if is_toml_settings(settings) {
+        let update = |t: &mut toml::Table| {
+            let mut off = t
+                .get("dictionaries")
+                .and_then(toml::Value::as_table)
+                .map(crate::config_toml::disabled_dictionaries_from_table)
+                .unwrap_or_default();
+            if on {
+                off.remove(name);
+            } else {
+                off.insert(name.to_owned());
+            }
+            if off.is_empty() {
+                t.remove("dictionaries");
+            } else {
+                t.insert(
+                    "dictionaries".into(),
+                    toml::Value::Table(crate::config_toml::disabled_dictionaries_to_table(&off)),
+                );
+            }
+        };
+        return if settings
+            .file_name()
+            .is_some_and(|n| n == crate::config_toml::CONFIG_FILE_NAME)
+            && let Some(dir) = settings.parent()
+        {
+            crate::config_toml::update_in(dir, update)
+        } else {
+            crate::config_toml::update_file(settings, update)
+        };
+    }
     let mut off = disabled(settings);
     if on {
         off.remove(name);
@@ -372,6 +425,23 @@ mod tests {
         set_enabled(&settings, "a.dict", true).unwrap();
         assert_eq!(disabled(&settings), HashSet::from(["b.dict".to_owned()]));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn toml_settings_turn_dictionaries_off_and_preserve_other_sections() {
+        let dir =
+            std::env::temp_dir().join(format!("sweet-ime-lexicon-toml-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("config.toml");
+        std::fs::write(&settings, "[options]\nlive_conversion = false\n").unwrap();
+        set_enabled(&settings, "a.dict", false).unwrap();
+        set_enabled(&settings, "b.dict", false).unwrap();
+        set_enabled(&settings, "a.dict", true).unwrap();
+        assert_eq!(disabled(&settings), HashSet::from(["b.dict".to_owned()]));
+        let text = std::fs::read_to_string(&settings).unwrap();
+        assert!(text.contains("live_conversion = false"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

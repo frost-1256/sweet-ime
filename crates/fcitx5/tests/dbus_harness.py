@@ -215,9 +215,18 @@ key_event("Alt_R", ALT, released=True)
 check("right Alt tap switched the IME on", key("a"), True)
 
 key("Escape")
-settings = Path(os.environ["XDG_CONFIG_HOME"]) / "sweet-ime" / "config.txt"
+settings = Path(os.environ["XDG_CONFIG_HOME"]) / "sweet-ime" / "config.toml"
+# Preserve the [keymap] section migrated from keymap.txt when rewriting [options].
+base_config = settings.read_text(encoding="utf-8") if settings.exists() else ""
+
+
+def write_options(body: str):
+    prefix = f"{base_config.rstrip()}\n\n" if base_config.strip() else ""
+    settings.write_text(f"{prefix}[options]\n{body}\n", encoding="utf-8")
+
+
 for enabled in (True, False, True):
-    settings.write_text(f"mode_indicator = {'on' if enabled else 'off'}\n", encoding="utf-8")
+    write_options(f"mode_indicator = {'true' if enabled else 'false'}")
     pump(0.6)  # The addon checks for settings changes at most twice per second.
     for method in ("keyboard-us", "sweetime"):
         state["mode_tip"] = ""
@@ -280,11 +289,11 @@ if list(menu) == MENU_LABELS:
     check("menu turns the IME on", key("a"), True)
     key("Escape")
     trigger("プライベートモード")
-    check("menu saves private mode", "private_mode = on" in settings.read_text(encoding="utf-8"),
+    check("menu saves private mode", "private_mode = true" in settings.read_text(encoding="utf-8"),
           True)
     trigger("プライベートモード")
     check("menu turns private mode off",
-          "private_mode = off" in settings.read_text(encoding="utf-8"), True)
+          "private_mode = false" in settings.read_text(encoding="utf-8"), True)
 
 # The on-screen keyboard service (io.github.sweetime.Keyboard1).
 keyboard = dbus.Interface(bus.get_object("org.fcitx.Fcitx5", "/sweetime/keyboard"),
@@ -315,7 +324,7 @@ def set_surrounding(text):
 
 
 # Keep the reading as typed, so the checks do not depend on conversion.
-settings.write_text("live_conversion = off\nsuggestions = off\n", encoding="utf-8")
+write_options("live_conversion = false\nsuggestions = false")
 pump(0.6)
 controller.SetCurrentIM("sweetime")
 capabilities = PREEDIT | FORMATTED_PREEDIT | CLIENT_SIDE_INPUT_PANEL | SURROUNDING_TEXT
@@ -338,9 +347,9 @@ set_surrounding("あいう" + committed)
 ic.SetCapability(dbus.UInt64(capabilities | PASSWORD))
 check("undo refuses a newly private field", bool(keyboard.Undo()), False)
 ic.SetCapability(dbus.UInt64(capabilities))
-settings.write_text("live_conversion = off\nsuggestions = off\nundo_commit = off\n", encoding="utf-8")
+write_options("live_conversion = false\nsuggestions = false\nundo_commit = false")
 check("undo honors the changed setting without a key event", bool(keyboard.Undo()), False)
-settings.write_text("live_conversion = off\nsuggestions = off\n", encoding="utf-8")
+write_options("live_conversion = false\nsuggestions = false")
 check("undo handled", bool(keyboard.Undo()), True)
 pump()
 check("undo deletes the commit", deleted[-1:], [(-len(committed), len(committed))])

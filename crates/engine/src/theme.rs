@@ -275,7 +275,7 @@ pub enum AcrylicBlur {
 }
 
 impl AcrylicBlur {
-    fn id(self) -> &'static str {
+    pub(crate) fn id(self) -> &'static str {
         match self {
             Self::Fine => "fine",
             Self::Standard => "standard",
@@ -450,11 +450,11 @@ impl UserTheme {
     }
 }
 
-fn fmt_hex(c: [u8; 3]) -> String {
+pub(crate) fn fmt_hex(c: [u8; 3]) -> String {
     format!("{:02x}{:02x}{:02x}", c[0], c[1], c[2])
 }
 
-/// A named user-theme preset persisted in `user_themes.txt`.
+/// A named user-theme preset persisted in `[[user_themes]]` of `config.toml`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SavedUserTheme {
     pub name: String,
@@ -524,7 +524,7 @@ pub fn format_saved_user_themes(themes: &[SavedUserTheme]) -> String {
     out
 }
 
-fn parse_hex(s: &str) -> Option<[u8; 3]> {
+pub(crate) fn parse_hex(s: &str) -> Option<[u8; 3]> {
     let s = s.trim().trim_start_matches('#');
     if s.len() != 6 || !s.is_ascii() {
         return None;

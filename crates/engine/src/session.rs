@@ -10,7 +10,7 @@ use crate::width;
 
 mod conversion;
 mod live;
-mod options;
+pub(crate) mod options;
 mod url;
 
 use conversion::{Converting, SegState};

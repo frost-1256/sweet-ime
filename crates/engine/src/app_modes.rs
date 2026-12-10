@@ -34,7 +34,7 @@ impl AppMode {
         }
     }
 
-    fn from_id(s: &str) -> Option<Self> {
+    pub(crate) fn from_id(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|m| m.id().eq_ignore_ascii_case(s.trim()))
     }
 }

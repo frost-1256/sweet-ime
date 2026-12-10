@@ -317,7 +317,7 @@ impl Chord {
         s + &key_label(self.vk)
     }
 
-    fn to_text(self) -> String {
+    pub(crate) fn to_text(self) -> String {
         let mut s = String::new();
         for (on, m) in [(self.ctrl, "Ctrl+"), (self.alt, "Alt+"), (self.shift, "Shift+")] {
             if on {
@@ -330,7 +330,7 @@ impl Chord {
         }
     }
 
-    fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         let mut c = Chord::key(0);
         let mut parts: Vec<&str> = text.split('+').collect();
         let key = parts.pop()?.trim();
@@ -497,7 +497,7 @@ impl Keymap {
 
     /// Adds default bindings introduced after file `version`, unless the
     /// user already uses the chord.
-    fn upgrade(&mut self, version: u32) {
+    pub(crate) fn upgrade(&mut self, version: u32) {
         if version < 4 {
             for binding in &mut self.bindings {
                 if binding.chord == Chord::key(0xF0)

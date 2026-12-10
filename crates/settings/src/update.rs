@@ -1248,10 +1248,6 @@ pub fn notify(r: &Release) -> Option<NotifyChoice> {
 
 // --- Remembered state (last check, skipped version) ---
 
-fn state_file() -> Option<PathBuf> {
-    paths::config_dir().map(|d| d.join("update.txt"))
-}
-
 #[derive(Default)]
 pub struct Remembered {
     pub last_check: u64,
@@ -1337,32 +1333,21 @@ fn create_staging_dir(dir: &std::path::Path) -> std::io::Result<()> {
 
 impl Remembered {
     pub fn load() -> Self {
-        let mut r = Self::default();
-        let text = state_file()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .unwrap_or_default();
-        for line in text.lines() {
-            match line.split_once('=').map(|(k, v)| (k.trim(), v.trim())) {
-                Some(("last_check", v)) => r.last_check = v.parse().unwrap_or(0),
-                Some(("skip", v)) => r.skip = v.to_string(),
-                Some(("channel", v)) => r.channel = Channel::parse(v),
-                _ => {}
-            }
+        let state = paths::load_update_state();
+        Self {
+            last_check: state.last_check,
+            skip: state.skip,
+            channel: state.channel.as_deref().and_then(Channel::parse),
         }
-        r
     }
 
     fn save(&self) {
-        if let Some(p) = state_file() {
-            if let Some(d) = p.parent() {
-                let _ = std::fs::create_dir_all(d);
-            }
-            let mut text = format!("last_check = {}\nskip = {}\n", self.last_check, self.skip);
-            if let Some(channel) = self.channel {
-                text.push_str(&format!("channel = {}\n", channel.key()));
-            }
-            let _ = sweet_engine::user_file::write(&p, &text);
-        }
+        let state = sweet_engine::config_toml::UpdateState {
+            last_check: self.last_check,
+            skip: self.skip.clone(),
+            channel: self.channel.map(|c| c.key().to_owned()),
+        };
+        let _ = paths::save_update_state(&state);
     }
 
     /// Whether a background check is due (at most about once a day).

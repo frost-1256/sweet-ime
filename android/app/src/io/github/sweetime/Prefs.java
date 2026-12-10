@@ -5,16 +5,12 @@ import android.content.SharedPreferences;
 
 import java.io.File;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.NoSuchFileException;
-import java.nio.file.StandardCopyOption;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
  * Settings: the keyboard's own (SharedPreferences) and the engine's
- * (config.txt under the app's files, the same format as on the desktop).
+ * (config.toml under the app's files, the same format as on the desktop).
  */
 final class Prefs {
     static final String HAPTIC = "haptic";
@@ -107,7 +103,7 @@ final class Prefs {
         private Map<String, String> resolved;
 
         Engine(Context c) {
-            file = new File(new File(c.getFilesDir(), "sweet-ime"), "config.txt");
+            file = new File(new File(c.getFilesDir(), "sweet-ime"), "config.toml");
             resolved = settings(Native.resolveEngineOptions(file.getPath()));
         }
 
@@ -117,14 +113,6 @@ final class Prefs {
 
         String value(String key) {
             return resolved.get(key);
-        }
-
-        private String readConfig() throws IOException {
-            try {
-                return new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
-            } catch (NoSuchFileException e) {
-                return "";
-            }
         }
 
         private static Map<String, String> settings(String text) {
@@ -145,20 +133,8 @@ final class Prefs {
         }
 
         void save(String key, String value) throws IOException {
-            // Keep unknown keys and settings changed since this page was opened.
-            Map<String, String> values = settings(readConfig());
-            values.put(key, value);
-            StringBuilder sb = new StringBuilder("# Sweet IME settings\n");
-            values.forEach((k, v) -> sb.append(k).append(" = ").append(v).append('\n'));
-            File dir = file.getParentFile();
-            Files.createDirectories(dir.toPath());
-            File temporary = File.createTempFile("config-", ".txt", dir);
-            try {
-                Files.write(temporary.toPath(), sb.toString().getBytes(StandardCharsets.UTF_8));
-                Files.move(temporary.toPath(), file.toPath(),
-                        StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            } finally {
-                Files.deleteIfExists(temporary.toPath());
+            if (!Native.setEngineOption(file.getPath(), key, value)) {
+                throw new IOException("Could not save " + file.getName());
             }
             resolved = settings(Native.resolveEngineOptions(file.getPath()));
         }
