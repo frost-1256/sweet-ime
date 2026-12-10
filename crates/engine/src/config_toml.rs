@@ -354,7 +354,7 @@ pub fn options_from_table(t: &Table) -> Options {
             }
             "candidate_row_gap" => {
                 if let Some(x) = parse_f64(v) {
-                    o.candidate_row_gap = (x * 10.0).round().clamp(0.0, 120.0) as u16;
+                    o.candidate_row_gap = (x * 10.0).round().clamp(0.0, 160.0) as u16;
                 }
             }
             "candidate_separator" => {
@@ -1006,9 +1006,12 @@ pub fn load_table_in(dir: &Path) -> (Table, bool) {
     }
 
     let _guard = config_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let mut table = read_table_file(&config_path).unwrap_or_default();
+    let (mut table, config_unreadable) = match read_table_file(&config_path) {
+        Ok(t) => (t, false),
+        Err(_) => (Table::new(), true),
+    };
     let found = merge_legacy_files_into(dir, &mut table);
-    if found.is_empty() {
+    if found.is_empty() || config_unreadable {
         return (table, false);
     }
     // Persist config.toml and archive legacy files if `dir` is writable.
@@ -1130,7 +1133,7 @@ mod tests {
             gaming_mode: true,
             candidate_corner_radius: 12,
             candidate_selection_corner_radius: 123,
-            candidate_row_gap: 45,
+            candidate_row_gap: 145,
             candidate_separator: true,
             candidate_number_label_style: CandidateNumberLabelStyle::Bracket,
             candidate_font_weight: CandidateFontWeight::Bold,

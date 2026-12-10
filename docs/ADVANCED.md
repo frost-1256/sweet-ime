@@ -125,7 +125,7 @@ curl -s -X POST -d '{"hiragana":"かんじ","num_candidates":5}' http://127.0.0.
 
 ## 設定ファイル一覧・`config.toml` リファレンス
 
-ユーザー設定は単一の `config.toml` に統合されています。旧バージョンの `.txt` 設定ファイル（`config.txt`、`keymap.txt`、`apps.txt`、`candidate-font.txt`、`user_theme.txt`、`user_themes.txt`、`dictionaries.txt`、`alpha-feedback-consent.txt`、`settings-app.txt`、`update.txt`）が存在する場合は初回読み込み・保存時に自動で `config.toml` へ移行され、元のファイルは `legacy/` サブフォルダに退避されます。
+ユーザー設定は単一の `config.toml` に統合されています。旧バージョンの `.txt` 設定ファイル（`config.txt`、`keymap.txt`、`apps.txt`、`candidate-font.txt`、`user_theme.txt`、`user_themes.txt`、`dictionaries.txt`、`alpha-feedback-consent.txt`、`settings-app.txt`、`update.txt`）が存在する場合は初回読み込み・保存時に自動で `config.toml` へ移行され、元のファイルは `legacy/` サブフォルダに退避されます。設定アプリや IME から設定を保存すると `config.toml` が再整形されるため、手動で追記した `#` コメントは保存時に取り除かれます（未知のキーやセクションは保持されます）。
 
 | ファイル | Windows (`%APPDATA%\SweetIME\`) | Linux (`$XDG_CONFIG_HOME/sweet-ime/`) | macOS (`~/Library/Application Support/SweetIME/`) |
 |---|---|---|---|

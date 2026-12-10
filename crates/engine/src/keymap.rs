@@ -147,11 +147,7 @@ pub const ACTIONS: &[(&str, &str, Action)] = &[
     ("ime_on", "IME オン", Action::ImeOn),
     ("ime_off", "IME オフ", Action::ImeOff),
     ("convert", "変換 / 次の候補", Action::Key(Key::Space)),
-    (
-        "half_space",
-        "半角スペースを入力",
-        Action::Key(Key::HalfSpace),
-    ),
+    ("half_space", "半角スペースを入力", Action::Key(Key::HalfSpace)),
     ("commit", "確定", Action::Key(Key::Enter)),
     ("cancel", "取り消し", Action::Key(Key::Escape)),
     ("backspace", "前の文字を削除", Action::Key(Key::Backspace)),
@@ -167,37 +163,13 @@ pub const ACTIONS: &[(&str, &str, Action)] = &[
     ("shrink", "文節を縮める", Action::Key(Key::ShrinkSegment)),
     ("extend", "文節を伸ばす", Action::Key(Key::ExtendSegment)),
     ("hiragana", "ひらがなに変換", Action::Key(Key::ToHiragana)),
-    (
-        "katakana",
-        "全角カタカナに変換",
-        Action::Key(Key::ToKatakana),
-    ),
-    (
-        "half_katakana",
-        "半角カタカナに変換",
-        Action::Key(Key::ToHalfKatakana),
-    ),
-    (
-        "full_ascii",
-        "全角英数に変換",
-        Action::Key(Key::ToFullAscii),
-    ),
-    (
-        "half_ascii",
-        "半角英数に変換",
-        Action::Key(Key::ToHalfAscii),
-    ),
+    ("katakana", "全角カタカナに変換", Action::Key(Key::ToKatakana)),
+    ("half_katakana", "半角カタカナに変換", Action::Key(Key::ToHalfKatakana)),
+    ("full_ascii", "全角英数に変換", Action::Key(Key::ToFullAscii)),
+    ("half_ascii", "半角英数に変換", Action::Key(Key::ToHalfAscii)),
     ("suggest", "予測候補を選ぶ", Action::Key(Key::Tab)),
-    (
-        "undo_commit",
-        "確定を取り消す",
-        Action::Key(Key::UndoCommit),
-    ),
-    (
-        "report_commit",
-        "直前の変換を報告",
-        Action::Key(Key::ReportCommit),
-    ),
+    ("undo_commit", "確定を取り消す", Action::Key(Key::UndoCommit)),
+    ("report_commit", "直前の変換を報告", Action::Key(Key::ReportCommit)),
 ];
 
 pub const WHENS: &[(&str, &str, When)] = &[
@@ -222,10 +194,7 @@ pub fn normalize_vk(vk: u16) -> u16 {
 /// Alt+`. With no binding of its own, such a chord uses the key's
 /// unmodified binding.
 pub fn is_ime_key(vk: u16) -> bool {
-    matches!(
-        normalize_vk(vk),
-        0x19 | 0x16 | 0x1A | 0x1C | 0x1D | 0xF0 | 0xF2
-    )
+    matches!(normalize_vk(vk), 0x19 | 0x16 | 0x1A | 0x1C | 0x1D | 0xF0 | 0xF2)
 }
 
 /// Whether the key types a character (letters, digits, punctuation).
@@ -277,9 +246,7 @@ pub fn key_name(vk: u16) -> Option<&'static str> {
 }
 
 pub fn key_label(vk: u16) -> String {
-    KEYS.iter()
-        .find(|k| k.2 == vk)
-        .map_or_else(|| format!("0x{vk:02X}"), |k| k.1.to_string())
+    KEYS.iter().find(|k| k.2 == vk).map_or_else(|| format!("0x{vk:02X}"), |k| k.1.to_string())
 }
 
 pub fn action_label(a: Action) -> &'static str {
@@ -296,18 +263,10 @@ pub fn preserved_toggles(map: &Keymap) -> Vec<(Chord, Action)> {
             continue;
         }
         let mut add = |c: Chord| {
-            if map
-                .bindings
-                .iter()
-                .any(|x| x.chord == c && x.action != b.action)
-            {
+            if map.bindings.iter().any(|x| x.chord == c && x.action != b.action) {
                 return;
             }
-            let keys: &[u16] = if c.vk == 0x19 {
-                &[0x19, 0xF3, 0xF4]
-            } else {
-                &[c.vk]
-            };
+            let keys: &[u16] = if c.vk == 0x19 { &[0x19, 0xF3, 0xF4] } else { &[c.vk] };
             for &vk in keys {
                 let raw = Chord { vk, ..c };
                 if !out.iter().any(|(x, _)| *x == raw) {
@@ -320,10 +279,7 @@ pub fn preserved_toggles(map: &Keymap) -> Vec<(Chord, Action)> {
         }
         if b.chord == Chord::key(0x19) {
             // kbd101 sends 半角/全角 for Alt+`.
-            add(Chord {
-                alt: true,
-                ..b.chord
-            });
+            add(Chord { alt: true, ..b.chord });
         }
     }
     out
@@ -335,49 +291,25 @@ pub fn when_label(w: When) -> &'static str {
 
 impl Chord {
     pub const fn key(vk: u16) -> Self {
-        Self {
-            vk,
-            ctrl: false,
-            shift: false,
-            alt: false,
-        }
+        Self { vk, ctrl: false, shift: false, alt: false }
     }
 
     pub const fn shift(vk: u16) -> Self {
-        Self {
-            vk,
-            ctrl: false,
-            shift: true,
-            alt: false,
-        }
+        Self { vk, ctrl: false, shift: true, alt: false }
     }
 
     pub const fn ctrl(vk: u16) -> Self {
-        Self {
-            vk,
-            ctrl: true,
-            shift: false,
-            alt: false,
-        }
+        Self { vk, ctrl: true, shift: false, alt: false }
     }
 
     pub const fn ctrl_shift(vk: u16) -> Self {
-        Self {
-            vk,
-            ctrl: true,
-            shift: true,
-            alt: false,
-        }
+        Self { vk, ctrl: true, shift: true, alt: false }
     }
 
     /// "Ctrl+Shift+変換"
     pub fn label(&self) -> String {
         let mut s = String::new();
-        for (on, m) in [
-            (self.ctrl, "Ctrl+"),
-            (self.alt, "Alt+"),
-            (self.shift, "Shift+"),
-        ] {
+        for (on, m) in [(self.ctrl, "Ctrl+"), (self.alt, "Alt+"), (self.shift, "Shift+")] {
             if on {
                 s.push_str(m);
             }
@@ -387,11 +319,7 @@ impl Chord {
 
     pub(crate) fn to_text(self) -> String {
         let mut s = String::new();
-        for (on, m) in [
-            (self.ctrl, "Ctrl+"),
-            (self.alt, "Alt+"),
-            (self.shift, "Shift+"),
-        ] {
+        for (on, m) in [(self.ctrl, "Ctrl+"), (self.alt, "Alt+"), (self.shift, "Shift+")] {
             if on {
                 s.push_str(m);
             }
@@ -416,11 +344,7 @@ impl Chord {
         }
         c.vk = match KEYS.iter().find(|k| k.0.eq_ignore_ascii_case(key)) {
             Some(k) => k.2,
-            None => u16::from_str_radix(
-                key.strip_prefix("0x").or_else(|| key.strip_prefix("0X"))?,
-                16,
-            )
-            .ok()?,
+            None => u16::from_str_radix(key.strip_prefix("0x").or_else(|| key.strip_prefix("0X"))?, 16).ok()?,
         };
         c.vk = normalize_vk(c.vk);
         (!is_modifier_key(c.vk) || c == Chord::key(c.vk)).then_some(c)
@@ -436,25 +360,13 @@ impl Default for Keymap {
     /// The built-in layout (MS-IME like).
     fn default() -> Self {
         use Action::*;
-        let b = |chord, action| Binding {
-            chord,
-            action,
-            when: When::Always,
-        };
+        let b = |chord, action| Binding { chord, action, when: When::Always };
         let k = Chord::key;
         Self {
             bindings: vec![
                 b(k(0x19), ImeToggle),
                 // Alt+` (US keyboards), as in Microsoft IME.
-                b(
-                    Chord {
-                        vk: 0xC0,
-                        ctrl: false,
-                        shift: false,
-                        alt: true,
-                    },
-                    ImeToggle,
-                ),
+                b(Chord { vk: 0xC0, ctrl: false, shift: false, alt: true }, ImeToggle),
                 b(k(0x16), ImeOn),
                 b(k(0x1C), ImeOn),
                 b(k(0xF2), ImeOn),
@@ -485,34 +397,16 @@ impl Default for Keymap {
                 b(k(0x79), Key(super::Key::ToHalfAscii)),
                 // F10 without reaching for the function row. Applications
                 // keep the chord while nothing is being typed.
-                b(
-                    Chord {
-                        vk: 0x41,
-                        ctrl: true,
-                        shift: true,
-                        alt: false,
-                    },
-                    Key(super::Key::ToHalfAscii),
-                ),
+                b(Chord { vk: 0x41, ctrl: true, shift: true, alt: false }, Key(super::Key::ToHalfAscii)),
                 // Right after committing: back to the reading.
                 Binding {
-                    chord: Chord {
-                        vk: 0x08,
-                        ctrl: true,
-                        shift: false,
-                        alt: false,
-                    },
+                    chord: Chord { vk: 0x08, ctrl: true, shift: false, alt: false },
                     action: Key(super::Key::UndoCommit),
                     when: When::Idle,
                 },
                 // Right after committing: report the conversion.
                 Binding {
-                    chord: Chord {
-                        vk: 0x7B,
-                        ctrl: true,
-                        shift: false,
-                        alt: false,
-                    },
+                    chord: Chord { vk: 0x7B, ctrl: true, shift: false, alt: false },
                     action: Key(super::Key::ReportCommit),
                     when: When::Idle,
                 },
@@ -524,10 +418,7 @@ impl Default for Keymap {
 impl Keymap {
     /// Returns the built-in template matching this keymap, or `None` if customized.
     pub fn matching_preset(&self) -> Option<KeymapPreset> {
-        KeymapPreset::ALL
-            .iter()
-            .copied()
-            .find(|p| p.keymap() == *self)
+        KeymapPreset::ALL.iter().copied().find(|p| p.keymap() == *self)
     }
 
     /// The action for `chord`, or `None` to type the key's character.
@@ -545,10 +436,7 @@ impl Keymap {
     /// of a non-character key with no binding of its own uses the unshifted
     /// binding.
     pub fn lookup_in(&self, chord: Chord, composing: bool, converting: bool) -> Option<Action> {
-        let chord = Chord {
-            vk: normalize_vk(chord.vk),
-            ..chord
-        };
+        let chord = Chord { vk: normalize_vk(chord.vk), ..chord };
         let active = composing || converting;
         let find = |c: Chord| {
             let rank = |w: When| -> Option<u8> {
@@ -572,19 +460,10 @@ impl Keymap {
         find(chord)
             .or_else(|| {
                 (chord.shift && !chord.ctrl && !chord.alt && !is_character_key(chord.vk))
-                    .then(|| {
-                        find(Chord {
-                            shift: false,
-                            ..chord
-                        })
-                    })
+                    .then(|| find(Chord { shift: false, ..chord }))
                     .flatten()
             })
-            .or_else(|| {
-                is_ime_key(chord.vk)
-                    .then(|| find(Chord::key(chord.vk)))
-                    .flatten()
-            })
+            .or_else(|| is_ime_key(chord.vk).then(|| find(Chord::key(chord.vk))).flatten())
     }
 
     /// Parses the file format; bad lines are skipped. Files written by an
@@ -599,15 +478,9 @@ impl Keymap {
             }
             let line = line.split('#').next().unwrap_or("").trim();
             let mut f = line.split_whitespace();
-            let (Some(chord), Some(action)) = (f.next(), f.next()) else {
-                continue;
-            };
-            let Some(chord) = Chord::parse(chord) else {
-                continue;
-            };
-            let Some(action) = ACTIONS.iter().find(|a| a.0 == action).map(|a| a.2) else {
-                continue;
-            };
+            let (Some(chord), Some(action)) = (f.next(), f.next()) else { continue };
+            let Some(chord) = Chord::parse(chord) else { continue };
+            let Some(action) = ACTIONS.iter().find(|a| a.0 == action).map(|a| a.2) else { continue };
             let when = match f.next() {
                 None => When::Always,
                 Some(w) => match WHENS.iter().find(|x| x.0 == w) {
@@ -615,11 +488,7 @@ impl Keymap {
                     None => continue,
                 },
             };
-            bindings.push(Binding {
-                chord,
-                action,
-                when,
-            });
+            bindings.push(Binding { chord, action, when });
         }
         let mut map = Self { bindings };
         map.upgrade(version);
@@ -640,35 +509,17 @@ impl Keymap {
             }
         }
         let added = [
-            (
-                2,
-                Chord {
-                    vk: 0xC0,
-                    ctrl: false,
-                    shift: false,
-                    alt: true,
-                },
-                Action::ImeToggle,
-            ),
+            (2, Chord { vk: 0xC0, ctrl: false, shift: false, alt: true }, Action::ImeToggle),
             (3, Chord::shift(0x20), Action::Key(Key::HalfSpace)),
             (
                 5,
-                Chord {
-                    vk: 0x41,
-                    ctrl: true,
-                    shift: true,
-                    alt: false,
-                },
+                Chord { vk: 0x41, ctrl: true, shift: true, alt: false },
                 Action::Key(Key::ToHalfAscii),
             ),
         ];
         for (since, chord, action) in added {
             if version < since && !self.bindings.iter().any(|b| b.chord == chord) {
-                self.bindings.push(Binding {
-                    chord,
-                    action,
-                    when: When::Always,
-                });
+                self.bindings.push(Binding { chord, action, when: When::Always });
             }
         }
     }
@@ -678,16 +529,10 @@ impl Keymap {
             "#! version {KEYMAP_VERSION}\n# Sweet IME key bindings: <key> <action> [always|composing|converting|idle]\n"
         );
         for b in &self.bindings {
-            let action = ACTIONS
-                .iter()
-                .find(|a| a.2 == b.action)
-                .map_or("?", |a| a.0);
+            let action = ACTIONS.iter().find(|a| a.2 == b.action).map_or("?", |a| a.0);
             let mut line = format!("{:<18} {action}", b.chord.to_text());
             if b.when != When::Always {
-                let w = WHENS
-                    .iter()
-                    .find(|x| x.2 == b.when)
-                    .map_or("always", |x| x.0);
+                let w = WHENS.iter().find(|x| x.2 == b.when).map_or("always", |x| x.0);
                 line = format!("{line:<40} {w}");
             }
             s.push_str(line.trim_end());
@@ -705,114 +550,45 @@ mod tests {
     fn round_trip() {
         let mut m = Keymap::default();
         m.bindings.push(Binding {
-            chord: Chord {
-                vk: 0x20,
-                ctrl: true,
-                shift: false,
-                alt: false,
-            },
+            chord: Chord { vk: 0x20, ctrl: true, shift: false, alt: false },
             action: Action::ImeToggle,
             when: When::Always,
         });
-        m.bindings.push(Binding {
-            chord: Chord::key(0x1C),
-            action: Action::Key(Key::Space),
-            when: When::Composing,
-        });
+        m.bindings.push(Binding { chord: Chord::key(0x1C), action: Action::Key(Key::Space), when: When::Composing });
         assert_eq!(Keymap::parse(&m.to_text()), m);
     }
 
     #[test]
     fn lookup_rules() {
         let mut m = Keymap::default();
-        m.bindings.push(Binding {
-            chord: Chord::key(0x1C),
-            action: Action::Key(Key::Space),
-            when: When::Composing,
-        });
+        m.bindings.push(Binding { chord: Chord::key(0x1C), action: Action::Key(Key::Space), when: When::Composing });
         // State-specific binding wins while composing.
-        assert_eq!(
-            m.lookup(Chord::key(0x1C), true),
-            Some(Action::Key(Key::Space))
-        );
+        assert_eq!(m.lookup(Chord::key(0x1C), true), Some(Action::Key(Key::Space)));
         assert_eq!(m.lookup(Chord::key(0x1C), false), Some(Action::ImeOn));
         // 半角/全角 codes are normalized.
         assert_eq!(m.lookup(Chord::key(0xF3), false), Some(Action::ImeToggle));
-        assert_eq!(
-            m.lookup(Chord::shift(0x20), true),
-            Some(Action::Key(Key::HalfSpace))
-        );
-        assert_eq!(
-            m.lookup(Chord::shift(0x25), true),
-            Some(Action::Key(Key::ShrinkSegment))
-        );
+        assert_eq!(m.lookup(Chord::shift(0x20), true), Some(Action::Key(Key::HalfSpace)));
+        assert_eq!(m.lookup(Chord::shift(0x25), true), Some(Action::Key(Key::ShrinkSegment)));
         // Letters are typed, Shift+letter too.
         assert_eq!(m.lookup(Chord::key(0x41), true), None);
         assert_eq!(m.lookup(Chord::shift(0x41), true), None);
         // Alt+` toggles.
-        assert_eq!(
-            m.lookup(
-                Chord {
-                    alt: true,
-                    ..Chord::key(0xC0)
-                },
-                false
-            ),
-            Some(Action::ImeToggle)
-        );
+        assert_eq!(m.lookup(Chord { alt: true, ..Chord::key(0xC0) }, false), Some(Action::ImeToggle));
         // kbd101: Alt+` arrives as Alt+半角/全角.
-        assert_eq!(
-            m.lookup(
-                Chord {
-                    alt: true,
-                    ..Chord::key(0x19)
-                },
-                false
-            ),
-            Some(Action::ImeToggle)
-        );
-        assert_eq!(
-            m.lookup(
-                Chord {
-                    alt: true,
-                    ..Chord::key(0x1D)
-                },
-                true
-            ),
-            Some(Action::ImeOff)
-        );
+        assert_eq!(m.lookup(Chord { alt: true, ..Chord::key(0x19) }, false), Some(Action::ImeToggle));
+        assert_eq!(m.lookup(Chord { alt: true, ..Chord::key(0x1D) }, true), Some(Action::ImeOff));
         // Ctrl chords are not bound by default.
-        assert_eq!(
-            m.lookup(
-                Chord {
-                    ctrl: true,
-                    ..Chord::key(0x20)
-                },
-                false
-            ),
-            None
-        );
+        assert_eq!(m.lookup(Chord { ctrl: true, ..Chord::key(0x20) }, false), None);
     }
 
     #[test]
     fn old_files_get_new_defaults() {
-        let alt_grave = Chord {
-            vk: 0xC0,
-            ctrl: false,
-            shift: false,
-            alt: true,
-        };
+        let alt_grave = Chord { vk: 0xC0, ctrl: false, shift: false, alt: true };
         let old = Keymap::parse("Kanji ime_toggle\n");
         assert!(old.bindings.iter().any(|b| b.chord == alt_grave));
-        assert_eq!(
-            old.lookup(Chord::shift(0x20), false),
-            Some(Action::Key(Key::HalfSpace))
-        );
+        assert_eq!(old.lookup(Chord::shift(0x20), false), Some(Action::Key(Key::HalfSpace)));
         let custom = Keymap::parse("#! version 2\nShift+Space convert\n");
-        assert_eq!(
-            custom.lookup(Chord::shift(0x20), true),
-            Some(Action::Key(Key::Space))
-        );
+        assert_eq!(custom.lookup(Chord::shift(0x20), true), Some(Action::Key(Key::Space)));
         // A current file keeps the user's choice (Alt+` removed).
         let mut m = Keymap::default();
         m.bindings.retain(|b| b.chord != alt_grave);
@@ -821,35 +597,19 @@ mod tests {
 
     #[test]
     fn ctrl_shift_a_converts_to_half_width_ascii() {
-        let ctrl_shift_a = Chord {
-            vk: 0x41,
-            ctrl: true,
-            shift: true,
-            alt: false,
-        };
+        let ctrl_shift_a = Chord { vk: 0x41, ctrl: true, shift: true, alt: false };
         let half = Some(Action::Key(Key::ToHalfAscii));
         assert_eq!(Keymap::default().lookup(ctrl_shift_a, true), half);
         // Files from version 4 get it, unless they already use the chord.
-        let old = Keymap::parse(
-            "#! version 4
+        let old = Keymap::parse("#! version 4
 Kanji ime_toggle
-",
-        );
+");
         assert_eq!(old.lookup(ctrl_shift_a, true), half);
-        let taken = Keymap::parse(
-            "#! version 4
+        let taken = Keymap::parse("#! version 4
 Ctrl+Shift+A ime_toggle
-",
-        );
+");
         assert_eq!(taken.lookup(ctrl_shift_a, true), Some(Action::ImeToggle));
-        assert_eq!(
-            taken
-                .bindings
-                .iter()
-                .filter(|b| b.chord == ctrl_shift_a)
-                .count(),
-            1
-        );
+        assert_eq!(taken.bindings.iter().filter(|b| b.chord == ctrl_shift_a).count(), 1);
     }
 
     #[test]
@@ -870,21 +630,9 @@ Ctrl+Shift+A ime_toggle
         let keys = super::preserved_toggles(&map);
         for vk in [0x19, 0xF3, 0xF4] {
             assert!(keys.contains(&(Chord::key(vk), Action::ImeToggle)));
-            assert!(keys.contains(&(
-                Chord {
-                    alt: true,
-                    ..Chord::key(vk)
-                },
-                Action::ImeToggle
-            )));
+            assert!(keys.contains(&(Chord { alt: true, ..Chord::key(vk) }, Action::ImeToggle)));
         }
-        assert!(keys.contains(&(
-            Chord {
-                alt: true,
-                ..Chord::key(0xC0)
-            },
-            Action::ImeToggle
-        )));
+        assert!(keys.contains(&(Chord { alt: true, ..Chord::key(0xC0) }, Action::ImeToggle)));
         assert!(keys.contains(&(Chord::key(0xF0), Action::ImeToggle)));
         assert!(!keys.iter().any(|(chord, _)| chord.vk == 0x1C));
     }
@@ -943,12 +691,7 @@ Ctrl+Shift+A ime_toggle
         assert_eq!(KeymapPreset::SweetDefault.keymap(), Keymap::default());
         for &preset in KeymapPreset::ALL {
             let map = preset.keymap();
-            assert_eq!(
-                Keymap::parse(&map.to_text()),
-                map,
-                "round-trip failed for {:?}",
-                preset
-            );
+            assert_eq!(Keymap::parse(&map.to_text()), map, "round-trip failed for {:?}", preset);
             assert_eq!(map.matching_preset(), Some(preset));
             for (i, a) in map.bindings.iter().enumerate() {
                 for b in &map.bindings[i + 1..] {
@@ -982,93 +725,30 @@ Ctrl+Shift+A ime_toggle
     #[test]
     fn converting_specificity_and_preset_differences() {
         let google = KeymapPreset::Google.keymap();
-        assert_eq!(
-            google.lookup_in(Chord::shift(0x20), false, false),
-            Some(Action::Key(Key::HalfSpace))
-        );
-        assert_eq!(
-            google.lookup_in(Chord::shift(0x20), true, false),
-            Some(Action::Key(Key::HalfSpace))
-        );
-        assert_eq!(
-            google.lookup_in(Chord::shift(0x20), true, true),
-            Some(Action::Key(Key::Up))
-        );
-        assert_eq!(
-            google.lookup_in(Chord::key(0x1D), false, false),
-            Some(Action::ImeOff)
-        );
-        assert_eq!(
-            google.lookup_in(Chord::key(0x1D), true, false),
-            Some(Action::Key(Key::ToHiragana))
-        );
+        assert_eq!(google.lookup_in(Chord::shift(0x20), false, false), Some(Action::Key(Key::HalfSpace)));
+        assert_eq!(google.lookup_in(Chord::shift(0x20), true, false), Some(Action::Key(Key::HalfSpace)));
+        assert_eq!(google.lookup_in(Chord::shift(0x20), true, true), Some(Action::Key(Key::Up)));
+        assert_eq!(google.lookup_in(Chord::key(0x1D), false, false), Some(Action::ImeOff));
+        assert_eq!(google.lookup_in(Chord::key(0x1D), true, false), Some(Action::Key(Key::ToHiragana)));
 
         let ms = KeymapPreset::MsIme.keymap();
-        assert_eq!(
-            ms.lookup_in(Chord::shift(0x20), false, false),
-            Some(Action::Key(Key::HalfSpace))
-        );
-        assert_eq!(
-            ms.lookup_in(Chord::shift(0x20), true, false),
-            Some(Action::Key(Key::Space))
-        );
-        assert_eq!(
-            ms.lookup_in(Chord::shift(0x20), true, true),
-            Some(Action::Key(Key::Up))
-        );
-        assert_eq!(
-            ms.lookup_in(Chord::key(0x1D), true, false),
-            Some(Action::Key(Key::ToKatakana))
-        );
-        assert_eq!(
-            ms.lookup_in(Chord::ctrl(0x4B), true, false),
-            Some(Action::Key(Key::Left))
-        );
-        assert_eq!(
-            ms.lookup_in(Chord::ctrl(0x4B), true, true),
-            Some(Action::Key(Key::ShrinkSegment))
-        );
+        assert_eq!(ms.lookup_in(Chord::shift(0x20), false, false), Some(Action::Key(Key::HalfSpace)));
+        assert_eq!(ms.lookup_in(Chord::shift(0x20), true, false), Some(Action::Key(Key::Space)));
+        assert_eq!(ms.lookup_in(Chord::shift(0x20), true, true), Some(Action::Key(Key::Up)));
+        assert_eq!(ms.lookup_in(Chord::key(0x1D), true, false), Some(Action::Key(Key::ToKatakana)));
+        assert_eq!(ms.lookup_in(Chord::ctrl(0x4B), true, false), Some(Action::Key(Key::Left)));
+        assert_eq!(ms.lookup_in(Chord::ctrl(0x4B), true, true), Some(Action::Key(Key::ShrinkSegment)));
 
         let atok = KeymapPreset::Atok.keymap();
-        assert_eq!(
-            atok.lookup_in(Chord::key(0x25), true, false),
-            Some(Action::Key(Key::Left))
-        );
-        assert_eq!(
-            atok.lookup_in(Chord::key(0x25), true, true),
-            Some(Action::Key(Key::ShrinkSegment))
-        );
-        assert_eq!(
-            atok.lookup_in(Chord::shift(0x25), true, true),
-            Some(Action::Key(Key::Left))
-        );
-        assert_eq!(
-            atok.lookup_in(Chord::key(0x27), true, true),
-            Some(Action::Key(Key::ExtendSegment))
-        );
-        assert_eq!(
-            atok.lookup_in(Chord::shift(0x27), true, true),
-            Some(Action::Key(Key::Right))
-        );
-        assert_eq!(
-            atok.lookup_in(Chord::key(0x1C), false, false),
-            Some(Action::ImeOn)
-        );
-        assert_eq!(
-            atok.lookup_in(Chord::key(0x1C), true, false),
-            Some(Action::Key(Key::Space))
-        );
-        assert_eq!(
-            atok.lookup_in(Chord::key(0x1C), true, true),
-            Some(Action::Key(Key::PageDown))
-        );
-        assert_eq!(
-            atok.lookup_in(Chord::shift(0x1C), true, true),
-            Some(Action::Key(Key::PageUp))
-        );
-        assert_eq!(
-            atok.lookup_in(Chord::key(0x2D), true, true),
-            Some(Action::Key(Key::Escape))
-        );
+        assert_eq!(atok.lookup_in(Chord::key(0x25), true, false), Some(Action::Key(Key::Left)));
+        assert_eq!(atok.lookup_in(Chord::key(0x25), true, true), Some(Action::Key(Key::ShrinkSegment)));
+        assert_eq!(atok.lookup_in(Chord::shift(0x25), true, true), Some(Action::Key(Key::Left)));
+        assert_eq!(atok.lookup_in(Chord::key(0x27), true, true), Some(Action::Key(Key::ExtendSegment)));
+        assert_eq!(atok.lookup_in(Chord::shift(0x27), true, true), Some(Action::Key(Key::Right)));
+        assert_eq!(atok.lookup_in(Chord::key(0x1C), false, false), Some(Action::ImeOn));
+        assert_eq!(atok.lookup_in(Chord::key(0x1C), true, false), Some(Action::Key(Key::Space)));
+        assert_eq!(atok.lookup_in(Chord::key(0x1C), true, true), Some(Action::Key(Key::PageDown)));
+        assert_eq!(atok.lookup_in(Chord::shift(0x1C), true, true), Some(Action::Key(Key::PageUp)));
+        assert_eq!(atok.lookup_in(Chord::key(0x2D), true, true), Some(Action::Key(Key::Escape)));
     }
 }
