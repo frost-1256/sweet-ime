@@ -132,20 +132,35 @@ fn in_app_container() -> bool {
     })
 }
 
-fn settings_read_path(name: &str) -> Option<PathBuf> {
+fn settings_read_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     if in_app_container() {
         return Some(
             PathBuf::from(std::env::var_os("USERPROFILE")?)
-                .join(r"AppData\Local\SweetIME\app-container-settings")
-                .join(name),
+                .join(r"AppData\Local\SweetIME\app-container-settings"),
         );
     }
-    config_dir().map(|dir| dir.join(name))
+    config_dir()
 }
 
-/// The size limit for the small settings files.
-const MAX_SETTING_BYTES: u64 = 256 * 1024;
+fn settings_read_path(name: &str) -> Option<PathBuf> {
+    settings_read_dir().map(|dir| dir.join(name))
+}
+
+fn load_config_table() -> toml::Table {
+    let Some(dir) = settings_read_dir() else {
+        return toml::Table::new();
+    };
+    #[cfg(windows)]
+    if in_app_container() {
+        return crate::config_toml::load_table_readonly(&dir);
+    }
+    let (table, migrated) = crate::config_toml::load_table_in(&dir);
+    if migrated {
+        let _ = settings_saved();
+    }
+    table
+}
 
 /// Reads a regular file without ever holding more than `limit` bytes.
 fn read_limited(path: &std::path::Path, limit: u64) -> std::io::Result<Vec<u8>> {
@@ -168,12 +183,6 @@ fn read_limited(path: &std::path::Path, limit: u64) -> std::io::Result<Vec<u8>> 
     Ok(bytes)
 }
 
-/// Reads a settings file with a size limit. Settings are small; anything
-/// larger is treated as unreadable so a planted file cannot exhaust memory.
-fn read_setting(path: &std::path::Path) -> std::io::Result<String> {
-    read_setting_text(path, MAX_SETTING_BYTES)
-}
-
 fn read_setting_text(path: &std::path::Path, limit: u64) -> std::io::Result<String> {
     let bytes = read_limited(path, limit)?;
     String::from_utf8(bytes)
@@ -181,17 +190,10 @@ fn read_setting_text(path: &std::path::Path, limit: u64) -> std::io::Result<Stri
 }
 
 #[cfg(windows)]
-const SHARED_SETTINGS: [&str; 6] = [
-    "config.txt",
-    "keymap.txt",
-    "apps.txt",
-    "candidate-font.txt",
-    "user_theme.txt",
-    "romaji.tsv",
-];
+const SHARED_SETTINGS: [&str; 2] = [crate::config_toml::CONFIG_FILE_NAME, "romaji.tsv"];
 
 #[cfg(windows)]
-pub fn windows_settings_stamp() -> [Option<std::time::SystemTime>; 6] {
+pub fn windows_settings_stamp() -> [Option<std::time::SystemTime>; 2] {
     SHARED_SETTINGS.map(|name| modified(settings_read_path(name)))
 }
 
@@ -205,6 +207,7 @@ pub fn sync_app_container_settings() -> std::io::Result<()> {
     static PREPARED: Mutex<bool> = Mutex::new(false);
     let mut prepared = PREPARED.lock().unwrap_or_else(|e| e.into_inner());
     let source = config_dir().ok_or_else(|| Error::other("no settings directory"))?;
+    let _ = crate::config_toml::load_table_in(&source);
     let shared = data_dir()
         .ok_or_else(|| Error::other("no local data directory"))?
         .join("app-container-settings");
@@ -224,11 +227,10 @@ pub fn sync_app_container_settings() -> std::io::Result<()> {
 
     for name in SHARED_SETTINGS {
         let dest = shared.join(name);
-        // A romaji table may grow to 1 MiB; the other settings stop at 256 KiB.
         let limit = if name == "romaji.tsv" {
             1024 * 1024
         } else {
-            MAX_SETTING_BYTES
+            crate::config_toml::MAX_CONFIG_BYTES
         };
         match read_limited(&source.join(name), limit) {
             Ok(bytes) => {
@@ -275,29 +277,33 @@ pub const TSF_DEBUG_FLAG: &str = "tsf-debug";
 /// The diagnostic log in [`tsf_debug_dir`].
 pub const TSF_DEBUG_LOG: &str = "tsf-debug.log";
 
-/// Settings file (`key = value` lines, see `Options`).
+/// Unified TOML settings file (`config.toml`).
 pub fn config_file() -> Option<PathBuf> {
-    config_dir().map(|d| d.join("config.txt"))
+    config_dir().map(|d| d.join(crate::config_toml::CONFIG_FILE_NAME))
 }
 
-/// User-defined theme colors and opacity (`user_theme.txt`).
+/// User-defined theme colors and opacity (stored in `[user_theme]` of `config.toml`).
 pub fn user_theme_file() -> Option<PathBuf> {
-    config_dir().map(|d| d.join("user_theme.txt"))
+    config_file()
 }
 
 pub fn load_user_theme() -> crate::UserTheme {
-    settings_read_path("user_theme.txt")
-        .and_then(|p| read_setting(&p).ok())
-        .map(|t| crate::UserTheme::parse(&t))
+    let table = load_config_table();
+    table
+        .get("user_theme")
+        .and_then(toml::Value::as_table)
+        .map(crate::config_toml::user_theme_from_table)
         .unwrap_or_default()
 }
 
 pub fn save_user_theme(theme: &crate::UserTheme) -> std::io::Result<()> {
-    let p = user_theme_file().ok_or_else(|| std::io::Error::other("no settings directory"))?;
-    if let Some(d) = p.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    crate::user_file::write(&p, &theme.to_text())?;
+    let dir = config_dir().ok_or_else(|| std::io::Error::other("no settings directory"))?;
+    crate::config_toml::update_in(&dir, |t| {
+        t.insert(
+            "user_theme".into(),
+            toml::Value::Table(crate::config_toml::user_theme_to_table(theme)),
+        );
+    })?;
     // The local file is the source of truth. A failed shared-copy sync must
     // not make the caller treat the color change as failed and skip saving
     // the selected theme.
@@ -305,52 +311,68 @@ pub fn save_user_theme(theme: &crate::UserTheme) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Named user-theme presets (`user_themes.txt`).
+/// Named user-theme presets (stored in `[[user_themes]]` of `config.toml`).
 pub fn saved_user_themes_file() -> Option<PathBuf> {
-    config_dir().map(|d| d.join("user_themes.txt"))
+    config_file()
 }
 
 pub fn load_saved_user_themes() -> std::io::Result<Vec<crate::theme::SavedUserTheme>> {
-    let Some(p) = saved_user_themes_file() else {
+    let Some(dir) = config_dir() else {
         return Ok(Vec::new());
     };
-    // Match the 8 MiB write limit in user_file, so a saved preset file is
-    // always readable again.
-    match read_setting_text(&p, 8 * 1024 * 1024) {
-        Ok(text) => Ok(crate::theme::parse_saved_user_themes(&text)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(e),
+    let (table, migrated) = crate::config_toml::load_table_in(&dir);
+    if migrated {
+        let _ = settings_saved();
     }
+    Ok(table
+        .get("user_themes")
+        .map(crate::config_toml::saved_user_themes_from_value)
+        .unwrap_or_default())
 }
 
 pub fn save_saved_user_themes(themes: &[crate::theme::SavedUserTheme]) -> std::io::Result<()> {
-    let p =
-        saved_user_themes_file().ok_or_else(|| std::io::Error::other("no settings directory"))?;
-    crate::user_file::write(&p, &crate::theme::format_saved_user_themes(themes))
+    let dir = config_dir().ok_or_else(|| std::io::Error::other("no settings directory"))?;
+    crate::config_toml::update_in(&dir, |t| {
+        let val = crate::config_toml::saved_user_themes_to_value(themes);
+        if val.as_array().is_some_and(Vec::is_empty) {
+            t.remove("user_themes");
+        } else {
+            t.insert("user_themes".into(), val);
+        }
+    })
 }
 
-/// The Windows candidate window's font family, one name per file.
+/// The Windows candidate window's font family (stored in `[candidate]` of `config.toml`).
 #[cfg(windows)]
 pub fn candidate_font_file() -> Option<PathBuf> {
-    config_dir().map(|d| d.join("candidate-font.txt"))
+    config_file()
 }
 
 #[cfg(windows)]
 pub fn load_candidate_font() -> String {
-    settings_read_path("candidate-font.txt")
-        .and_then(|p| read_setting(&p).ok())
-        .and_then(|text| text.lines().next().map(str::trim).map(str::to_owned))
+    let table = load_config_table();
+    table
+        .get("candidate")
+        .and_then(toml::Value::as_table)
+        .and_then(|c| c.get("font"))
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .map(str::to_owned)
         .unwrap_or_default()
 }
 
 #[cfg(windows)]
 pub fn save_candidate_font(family: &str) -> std::io::Result<()> {
-    let path =
-        candidate_font_file().ok_or_else(|| std::io::Error::other("no settings directory"))?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    crate::user_file::write(&path, family)?;
+    let dir = config_dir().ok_or_else(|| std::io::Error::other("no settings directory"))?;
+    let trimmed = family.trim().to_owned();
+    crate::config_toml::update_in(&dir, |t| {
+        let cand = t
+            .entry("candidate".to_owned())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let Some(c) = cand.as_table_mut() {
+            c.insert("font".into(), toml::Value::String(trimmed));
+        }
+    })?;
     settings_saved()
 }
 
@@ -390,9 +412,9 @@ pub fn external_dict_dir() -> Option<PathBuf> {
     data_dir().map(|d| d.join("dictionaries"))
 }
 
-/// External dictionaries that are turned off (`dictionaries.txt`).
+/// External dictionaries that are turned off (stored in `[dictionaries]` of `config.toml`).
 pub fn external_dict_settings_file() -> Option<PathBuf> {
-    config_dir().map(|d| d.join("dictionaries.txt"))
+    config_file()
 }
 
 /// Turns the user files that v1.0.0-beta.8 encrypted back into plain text
@@ -463,23 +485,45 @@ pub fn zenz_file() -> Option<PathBuf> {
 
 /// Reads the settings file; defaults when missing or unreadable.
 pub fn load_options() -> crate::Options {
-    settings_read_path("config.txt")
-        .and_then(|p| read_options(&p).ok())
+    let table = load_config_table();
+    table
+        .get("options")
+        .and_then(toml::Value::as_table)
+        .map(crate::config_toml::options_from_table)
         .unwrap_or_default()
 }
 
-/// Reads engine options from an explicit settings file.
+/// Reads engine options from an explicit settings file (TOML or legacy `.txt`).
 pub fn read_options(path: &std::path::Path) -> std::io::Result<crate::Options> {
-    read_setting(path).map(|text| crate::Options::parse(&text))
+    let text = read_setting_text(path, crate::config_toml::MAX_CONFIG_BYTES)?;
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+    {
+        let table = crate::config_toml::parse_table(&text)?;
+        return Ok(table
+            .get("options")
+            .and_then(toml::Value::as_table)
+            .map(crate::config_toml::options_from_table)
+            .unwrap_or_default());
+    }
+    if let Ok(table) = crate::config_toml::parse_table(&text)
+        && let Some(opts) = table.get("options").and_then(toml::Value::as_table)
+    {
+        return Ok(crate::config_toml::options_from_table(opts));
+    }
+    Ok(crate::Options::parse(&text))
 }
 
 /// Writes the settings file.
 pub fn save_options(o: &crate::Options) -> std::io::Result<()> {
-    let p = config_file().ok_or_else(|| std::io::Error::other("no settings directory"))?;
-    if let Some(d) = p.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    crate::user_file::write_bytes_synced(&p, o.to_text().as_bytes())?;
+    let dir = config_dir().ok_or_else(|| std::io::Error::other("no settings directory"))?;
+    crate::config_toml::update_in(&dir, |t| {
+        t.insert(
+            "options".into(),
+            toml::Value::Table(crate::config_toml::options_to_table(o)),
+        );
+    })?;
     settings_saved()
 }
 
@@ -487,14 +531,66 @@ pub fn save_options(o: &crate::Options) -> std::io::Result<()> {
 /// settings as they are on disk. A settings file that exists but cannot be
 /// read is left as it is rather than replaced with the defaults.
 pub fn save_private_mode(on: bool) -> std::io::Result<()> {
-    let path = config_file().ok_or_else(|| std::io::Error::other("no settings directory"))?;
-    let mut options = match read_setting(&path) {
-        Ok(text) => crate::Options::parse(&text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => crate::Options::default(),
-        Err(e) => return Err(e),
-    };
-    options.private_mode = on;
-    save_options(&options)
+    let dir = config_dir().ok_or_else(|| std::io::Error::other("no settings directory"))?;
+    crate::config_toml::update_in(&dir, |t| {
+        let mut options = t
+            .get("options")
+            .and_then(toml::Value::as_table)
+            .map(crate::config_toml::options_from_table)
+            .unwrap_or_default();
+        options.private_mode = on;
+        t.insert(
+            "options".into(),
+            toml::Value::Table(crate::config_toml::options_to_table(&options)),
+        );
+    })?;
+    settings_saved()
+}
+
+/// Whether the settings app's sidebar was last left compact (`[settings_app]`).
+pub fn load_sidebar_compact() -> bool {
+    let table = load_config_table();
+    table
+        .get("settings_app")
+        .and_then(toml::Value::as_table)
+        .is_some_and(crate::config_toml::sidebar_compact_from_table)
+}
+
+/// Saves the settings app's sidebar compact state (`[settings_app]`).
+pub fn save_sidebar_compact(compact: bool) -> std::io::Result<()> {
+    let dir = config_dir().ok_or_else(|| std::io::Error::other("no settings directory"))?;
+    crate::config_toml::update_in(&dir, |t| {
+        let sa = t
+            .entry("settings_app".to_owned())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let Some(tbl) = sa.as_table_mut() {
+            tbl.insert(
+                "sidebar".into(),
+                toml::Value::String(if compact { "compact" } else { "full" }.into()),
+            );
+        }
+    })
+}
+
+/// Loads remembered auto-update state (`[update]`).
+pub fn load_update_state() -> crate::config_toml::UpdateState {
+    let table = load_config_table();
+    table
+        .get("update")
+        .and_then(toml::Value::as_table)
+        .map(crate::config_toml::update_state_from_table)
+        .unwrap_or_default()
+}
+
+/// Saves remembered auto-update state (`[update]`).
+pub fn save_update_state(state: &crate::config_toml::UpdateState) -> std::io::Result<()> {
+    let dir = config_dir().ok_or_else(|| std::io::Error::other("no settings directory"))?;
+    crate::config_toml::update_in(&dir, |t| {
+        t.insert(
+            "update".into(),
+            toml::Value::Table(crate::config_toml::update_state_to_table(state)),
+        );
+    })
 }
 
 /// Asks the settings app to open `page` (for example `about`), whether it
@@ -508,9 +604,9 @@ pub fn request_settings_page(page: &str) -> std::io::Result<()> {
     crate::user_file::write(&path, page)
 }
 
-/// Per-application modes (see [`crate::app_modes`]).
+/// Per-application modes (stored in `[apps]` of `config.toml`).
 pub fn apps_file() -> Option<PathBuf> {
-    config_dir().map(|d| d.join("apps.txt"))
+    config_file()
 }
 
 /// A settings page the IME asks the next settings launch to open (for example
@@ -519,44 +615,54 @@ pub fn settings_page_file() -> Option<PathBuf> {
     config_dir().map(|d| d.join("settings-page.txt"))
 }
 
-/// Reads the per-application modes; none when the file is missing.
+/// Reads the per-application modes; none when the section is missing.
 pub fn load_app_modes() -> crate::app_modes::AppModes {
-    settings_read_path("apps.txt")
-        .and_then(|p| read_setting(&p).ok())
-        .map(|t| crate::app_modes::AppModes::parse(&t))
+    let table = load_config_table();
+    table
+        .get("apps")
+        .and_then(toml::Value::as_table)
+        .map(crate::config_toml::app_modes_from_table)
         .unwrap_or_default()
 }
 
 /// Writes the per-application modes.
 pub fn save_app_modes(m: &crate::app_modes::AppModes) -> std::io::Result<()> {
-    let p = apps_file().ok_or_else(|| std::io::Error::other("no settings directory"))?;
-    if let Some(d) = p.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    crate::user_file::write(&p, &m.to_text())?;
+    let dir = config_dir().ok_or_else(|| std::io::Error::other("no settings directory"))?;
+    crate::config_toml::update_in(&dir, |t| {
+        let tbl = crate::config_toml::app_modes_to_table(m);
+        if tbl.is_empty() {
+            t.remove("apps");
+        } else {
+            t.insert("apps".into(), toml::Value::Table(tbl));
+        }
+    })?;
     settings_saved()
 }
 
-/// Key bindings (see [`crate::keymap`]).
+/// Key bindings (stored in `[keymap]` of `config.toml`).
 pub fn keymap_file() -> Option<PathBuf> {
-    config_dir().map(|d| d.join("keymap.txt"))
+    config_file()
 }
 
-/// Reads the key bindings; the built-in layout when the file is missing.
+/// Reads the key bindings; the built-in layout when the section is missing.
 pub fn load_keymap() -> crate::Keymap {
-    settings_read_path("keymap.txt")
-        .and_then(|p| read_setting(&p).ok())
-        .map(|t| crate::Keymap::parse(&t))
+    let table = load_config_table();
+    table
+        .get("keymap")
+        .and_then(toml::Value::as_table)
+        .map(crate::config_toml::keymap_from_table)
         .unwrap_or_default()
 }
 
 /// Writes the key bindings.
 pub fn save_keymap(k: &crate::Keymap) -> std::io::Result<()> {
-    let p = keymap_file().ok_or_else(|| std::io::Error::other("no settings directory"))?;
-    if let Some(d) = p.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    crate::user_file::write(&p, &k.to_text())?;
+    let dir = config_dir().ok_or_else(|| std::io::Error::other("no settings directory"))?;
+    crate::config_toml::update_in(&dir, |t| {
+        t.insert(
+            "keymap".into(),
+            toml::Value::Table(crate::config_toml::keymap_to_table(k)),
+        );
+    })?;
     settings_saved()
 }
 
@@ -638,57 +744,60 @@ pub fn reset_romaji_rules() -> std::io::Result<()> {
     }
 }
 
-/// Removes the key bindings file (back to the built-in layout).
+/// Removes the custom key bindings (back to the built-in layout).
 pub fn reset_keymap() -> std::io::Result<()> {
-    match keymap_file().map(std::fs::remove_file) {
-        Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => settings_saved(),
-    }
-}
-
-/// Reads a settings file for export. A missing file counts as defaults; any
-/// other read error is returned, so an export never silently drops settings.
-fn read_setting_or_default<T: Default>(
-    name: &str,
-    parse: impl Fn(&str) -> T,
-) -> std::io::Result<T> {
-    match settings_read_path(name) {
-        Some(path) => match read_setting(&path) {
-            Ok(text) => Ok(parse(&text)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
-            Err(e) => Err(e),
-        },
-        None => Ok(T::default()),
-    }
+    let Some(dir) = config_dir() else {
+        return Ok(());
+    };
+    crate::config_toml::update_in(&dir, |t| {
+        t.remove("keymap");
+    })?;
+    settings_saved()
 }
 
 /// Writes the current theme (display settings, user theme and saved presets)
-/// to `path` as a theme bundle.
+/// to `path` as a theme bundle (`theme.toml`).
 pub fn export_theme(
     path: &std::path::Path,
     selection: crate::theme_bundle::Selection,
 ) -> std::io::Result<()> {
-    // Read only the parts that are selected, so an unreadable part the user
-    // left out cannot block the export.
+    let table = if let Some(dir) = config_dir() {
+        let (t, migrated) = crate::config_toml::load_table_in(&dir);
+        if migrated {
+            let _ = settings_saved();
+        }
+        t
+    } else {
+        toml::Table::new()
+    };
     let bundle = crate::theme_bundle::ThemeBundle {
         display: if selection.appearance {
-            Some(read_setting_or_default(
-                "config.txt",
-                crate::Options::parse,
-            )?)
+            Some(
+                table
+                    .get("options")
+                    .and_then(toml::Value::as_table)
+                    .map(crate::config_toml::options_from_table)
+                    .unwrap_or_default(),
+            )
         } else {
             None
         },
         user_theme: if selection.appearance {
-            Some(read_setting_or_default(
-                "user_theme.txt",
-                crate::UserTheme::parse,
-            )?)
+            Some(
+                table
+                    .get("user_theme")
+                    .and_then(toml::Value::as_table)
+                    .map(crate::config_toml::user_theme_from_table)
+                    .unwrap_or_default(),
+            )
         } else {
             None
         },
         presets: if selection.presets {
-            load_saved_user_themes()?
+            table
+                .get("user_themes")
+                .map(crate::config_toml::saved_user_themes_from_value)
+                .unwrap_or_default()
         } else {
             Vec::new()
         },
@@ -700,9 +809,10 @@ pub fn export_theme(
     crate::user_file::write(path, &text)
 }
 
-/// Reads a theme bundle from `path` and applies it. The display settings and
-/// user theme in the bundle replace the current ones, and its presets are
-/// added to the saved list. Settings that are not part of a theme are kept.
+/// Reads a theme bundle (`theme.toml` or legacy `theme.txt`) from `path` and
+/// applies it. The display settings and user theme in the bundle replace the
+/// current ones, and its presets are added to the saved list. Settings that
+/// are not part of a theme are kept.
 pub fn import_theme(
     path: &std::path::Path,
     selection: crate::theme_bundle::Selection,
@@ -714,32 +824,36 @@ pub fn import_theme(
     let mut summary = crate::theme_bundle::ImportSummary::default();
 
     if let Some(display) = bundle.display {
-        let mut options = match settings_read_path("config.txt") {
-            Some(p) => match read_setting(&p) {
-                Ok(text) => crate::Options::parse(&text),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => crate::Options::default(),
-                Err(e) => return Err(e),
-            },
-            None => crate::Options::default(),
-        };
-        options.theme = display.theme;
-        options.window_fade = display.window_fade;
-        options.animation_speed = display.animation_speed;
-        options.gaming_mode = display.gaming_mode;
-        options.candidate_corner_radius = display.candidate_corner_radius;
-        options.candidate_selection_corner_radius = display.candidate_selection_corner_radius;
-        options.candidate_row_gap = display.candidate_row_gap;
-        options.candidate_separator = display.candidate_separator;
-        options.candidate_number_label_style = display.candidate_number_label_style;
-        options.candidate_font_weight = display.candidate_font_weight;
-        options.candidate_accent_bar = display.candidate_accent_bar;
-        options.candidate_accent_bar_width = display.candidate_accent_bar_width;
-        options.candidate_reading_size = display.candidate_reading_size;
-        options.candidate_reading_color = display.candidate_reading_color;
-        options.candidate_border_width = display.candidate_border_width;
-        options.candidate_shadow = display.candidate_shadow;
-        options.candidate_gaming_border_width = display.candidate_gaming_border_width;
-        save_options(&options)?;
+        let dir = config_dir().ok_or_else(|| std::io::Error::other("no settings directory"))?;
+        crate::config_toml::update_in(&dir, |t| {
+            let mut options = t
+                .get("options")
+                .and_then(toml::Value::as_table)
+                .map(crate::config_toml::options_from_table)
+                .unwrap_or_default();
+            options.theme = display.theme;
+            options.window_fade = display.window_fade;
+            options.animation_speed = display.animation_speed;
+            options.gaming_mode = display.gaming_mode;
+            options.candidate_corner_radius = display.candidate_corner_radius;
+            options.candidate_selection_corner_radius = display.candidate_selection_corner_radius;
+            options.candidate_row_gap = display.candidate_row_gap;
+            options.candidate_separator = display.candidate_separator;
+            options.candidate_number_label_style = display.candidate_number_label_style;
+            options.candidate_font_weight = display.candidate_font_weight;
+            options.candidate_accent_bar = display.candidate_accent_bar;
+            options.candidate_accent_bar_width = display.candidate_accent_bar_width;
+            options.candidate_reading_size = display.candidate_reading_size;
+            options.candidate_reading_color = display.candidate_reading_color;
+            options.candidate_border_width = display.candidate_border_width;
+            options.candidate_shadow = display.candidate_shadow;
+            options.candidate_gaming_border_width = display.candidate_gaming_border_width;
+            t.insert(
+                "options".into(),
+                toml::Value::Table(crate::config_toml::options_to_table(&options)),
+            );
+        })?;
+        settings_saved()?;
     }
     if let Some(user_theme) = bundle.user_theme {
         save_user_theme(&user_theme)?;

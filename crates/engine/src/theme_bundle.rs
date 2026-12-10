@@ -102,80 +102,68 @@ impl ThemeBundle {
     }
 }
 
-fn on_off(value: bool) -> &'static str {
-    if value { "on" } else { "off" }
-}
-
-/// The display settings that belong to a theme. Everything else in
-/// `config.txt` (input, dictionary, updates, and so on) is not part of a bundle.
-fn display_text(o: &Options) -> String {
-    format!(
-        "theme = {}\n\
-         window_fade = {}\n\
-         animation_speed = {}\n\
-         gaming_mode = {}\n\
-         candidate_corner_radius = {}\n\
-         candidate_selection_corner_radius = {}\n\
-         candidate_row_gap = {}\n\
-         candidate_separator = {}\n\
-         candidate_number_label_style = {}\n\
-         candidate_font_weight = {}\n\
-         candidate_accent_bar = {}\n\
-         candidate_accent_bar_width = {}\n\
-         candidate_reading_size = {}\n\
-         candidate_reading_color = {}\n\
-         candidate_border_width = {}\n\
-         candidate_shadow = {}\n\
-         candidate_gaming_border_width = {}\n",
-        o.theme.id(),
-        on_off(o.window_fade),
-        o.animation_speed.id(),
-        on_off(o.gaming_mode),
-        o.candidate_corner_radius,
-        o.candidate_selection_corner_radius as f32 / 10.0,
-        o.candidate_row_gap as f32 / 10.0,
-        on_off(o.candidate_separator),
-        o.candidate_number_label_style.id(),
-        o.candidate_font_weight.id(),
-        on_off(o.candidate_accent_bar),
-        o.candidate_accent_bar_width as f32 / 10.0,
-        o.candidate_reading_size as f32 / 100.0,
-        o.candidate_reading_color.id(),
-        o.candidate_border_width as f32 / 10.0,
-        o.candidate_shadow as f32 / 100.0,
-        o.candidate_gaming_border_width as f32 / 10.0,
-    )
-}
-
-/// Writes a bundle as text. Presets with an empty name are skipped.
+/// Writes a bundle as TOML (`theme.toml`). Presets with an empty name are skipped.
 pub fn export_text(bundle: &ThemeBundle) -> String {
-    let mut out = format!("format_version = {FORMAT_VERSION}\n");
+    let mut root = toml::Table::new();
+    root.insert(
+        "format_version".into(),
+        toml::Value::Integer(i64::from(FORMAT_VERSION)),
+    );
     if let Some(display) = &bundle.display {
-        out.push_str("\n[display]\n");
-        out.push_str(&display_text(display));
+        root.insert(
+            "display".into(),
+            toml::Value::Table(crate::config_toml::display_to_table(display)),
+        );
     }
     if let Some(user_theme) = &bundle.user_theme {
-        out.push_str("\n[user_theme]\n");
-        out.push_str(&user_theme.to_text());
+        root.insert(
+            "user_theme".into(),
+            toml::Value::Table(crate::config_toml::user_theme_to_table(user_theme)),
+        );
     }
-    for preset in &bundle.presets {
-        let name = sanitize_theme_name(&preset.name);
-        if name.is_empty() {
-            continue;
-        }
-        out.push_str(&format!("\n[preset:{name}]\n"));
-        out.push_str(&preset.theme.to_text());
+    let presets = crate::config_toml::saved_user_themes_to_value(&bundle.presets);
+    if presets.as_array().is_some_and(|a| !a.is_empty()) {
+        root.insert("presets".into(), presets);
     }
-    out
+    toml::to_string_pretty(&root).unwrap_or_else(|_| format!("format_version = {FORMAT_VERSION}\n"))
 }
 
-/// Reads a bundle. Fails only when the file is too large or its version is
-/// missing or unsupported; all other problems are handled by ignoring them.
+/// Reads a bundle (`theme.toml` or legacy `theme.txt`). Fails only when the
+/// file is too large or its version is missing or unsupported; all other
+/// problems are handled by ignoring them.
 pub fn parse(text: &str) -> Result<ThemeBundle, BundleError> {
     if text.len() > MAX_BUNDLE_BYTES {
         return Err(BundleError::TooLarge);
     }
+    if let Ok(table) = toml::from_str::<toml::Table>(text) {
+        return parse_toml_bundle(&table);
+    }
+    parse_legacy_bundle(text)
+}
 
+fn parse_toml_bundle(table: &toml::Table) -> Result<ThemeBundle, BundleError> {
+    let version = table
+        .get("format_version")
+        .and_then(toml::Value::as_integer)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or(BundleError::MissingVersion)?;
+    if version != FORMAT_VERSION {
+        return Err(BundleError::UnsupportedVersion(version));
+    }
+    let mut bundle = ThemeBundle::default();
+    if let Some(display) = table.get("display").and_then(toml::Value::as_table) {
+        bundle.display = Some(crate::config_toml::options_from_table(display));
+    }
+    if let Some(user_theme) = table.get("user_theme").and_then(toml::Value::as_table) {
+        bundle.user_theme = Some(crate::config_toml::user_theme_from_table(user_theme));
+    }
+    if let Some(presets) = table.get("presets") {
+        bundle.presets = crate::config_toml::saved_user_themes_from_value(presets);
+    }
+    Ok(bundle)
+}
+
+fn parse_legacy_bundle(text: &str) -> Result<ThemeBundle, BundleError> {
     let mut version = None;
     let mut sections: Vec<(String, String)> = Vec::new();
     let mut current: Option<(String, String)> = None;
@@ -414,5 +402,25 @@ mod tests {
         assert_eq!(merged.len(), 1);
         assert_eq!(summary.presets_added, 1);
         assert_eq!(summary.presets_skipped, 1);
+    }
+
+    #[test]
+    fn exports_toml_and_imports_legacy_theme_txt() {
+        let bundle = ThemeBundle {
+            display: Some(sample_display()),
+            user_theme: Some(UserTheme::default()),
+            presets: vec![preset("Legacy", UserTheme::default())],
+        };
+        let toml_text = export_text(&bundle);
+        assert!(toml::from_str::<toml::Table>(&toml_text).is_ok());
+        assert_eq!(parse(&toml_text).unwrap(), bundle);
+
+        let legacy = "format_version = 1\n\n[display]\ntheme = sakura\nwindow_fade = off\n\n[user_theme]\nbg = 112233\n\n[preset:OldPreset]\nbg = 445566\n";
+        let parsed = parse(legacy).unwrap();
+        assert_eq!(parsed.display.unwrap().theme, crate::Theme::Sakura);
+        assert_eq!(parsed.user_theme.unwrap().bg, [0x11, 0x22, 0x33]);
+        assert_eq!(parsed.presets.len(), 1);
+        assert_eq!(parsed.presets[0].name, "OldPreset");
+        assert_eq!(parsed.presets[0].theme.bg, [0x44, 0x55, 0x66]);
     }
 }

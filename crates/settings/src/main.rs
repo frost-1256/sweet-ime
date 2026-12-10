@@ -1629,22 +1629,22 @@ impl App {
     }
 }
 
-/// The save dialog for an exported theme, starting with `theme.txt`.
+/// The save dialog for an exported theme, starting with `theme.toml`.
 #[cfg(not(target_os = "macos"))]
 fn theme_file_save_dialog() -> Option<std::path::PathBuf> {
     rfd::FileDialog::new()
         .set_title("テーマを書き出す")
-        .set_file_name("theme.txt")
-        .add_filter("Sweet IME のテーマ", &["txt"])
+        .set_file_name("theme.toml")
+        .add_filter("Sweet IME のテーマ", &["toml"])
         .save_file()
 }
 
-/// The open dialog for a theme file to import.
+/// The open dialog for a theme file to import (`theme.toml` or legacy `theme.txt`).
 #[cfg(not(target_os = "macos"))]
 fn theme_file_open_dialog() -> Option<std::path::PathBuf> {
     rfd::FileDialog::new()
         .set_title("テーマを読み込む")
-        .add_filter("Sweet IME のテーマ", &["txt"])
+        .add_filter("Sweet IME のテーマ", &["toml", "txt"])
         .pick_file()
 }
 
@@ -1663,11 +1663,11 @@ fn import_message(summary: sweet_engine::theme_bundle::ImportSummary) -> String 
     }
 }
 
-/// The default theme file path: `theme.txt` in the settings folder.
+/// The default theme file path: `theme.toml` in the settings folder.
 #[cfg(not(target_os = "macos"))]
 fn default_theme_file() -> String {
     sweet_engine::paths::config_file()
-        .and_then(|p| p.parent().map(|dir| dir.join("theme.txt")))
+        .and_then(|p| p.parent().map(|dir| dir.join("theme.toml")))
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default()
 }

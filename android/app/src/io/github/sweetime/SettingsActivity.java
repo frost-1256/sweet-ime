@@ -984,9 +984,9 @@ public final class SettingsActivity extends Activity {
 
     // ---- Conversion data feedback ----
 
-    /** Read by the engine as config_dir()/alpha-feedback-consent.txt. */
+    /** Read by the engine as `[feedback] consent` in config_dir()/config.toml. */
     private String feedbackConsentFile() {
-        return new File(new File(getFilesDir(), "sweet-ime"), "alpha-feedback-consent.txt").getAbsolutePath();
+        return new File(new File(getFilesDir(), "sweet-ime"), "config.toml").getAbsolutePath();
     }
 
     /** Opt-in sending of confirmed conversions; only builds with a destination show it. */

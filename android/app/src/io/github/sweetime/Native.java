@@ -41,8 +41,11 @@ final class Native {
     /** Loads the dictionary; per-user files go under filesDir. */
     static native boolean init(String dictPath, String filesDir);
 
-    /** Resolves config.txt values using the engine defaults. */
+    /** Resolves config.toml values using the engine defaults (migrating legacy config.txt). */
     static native String resolveEngineOptions(String path);
+
+    /** Updates one engine option in config.toml. */
+    static native boolean setEngineOption(String path, String key, String value);
 
     static native long create();
 

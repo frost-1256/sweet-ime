@@ -756,7 +756,7 @@ fn main() -> Result<()> {
     }
     options.gaming_mode = std::env::var_os("SWEET_HARNESS_GAMING_MODE").is_some();
     options.show_typed_input = std::env::var_os("SWEET_HARNESS_TYPED_INPUT").is_some();
-    sweet_engine::paths::save_options(&options).expect("write config.txt");
+    sweet_engine::paths::save_options(&options).expect("write config.toml");
     // Custom key bindings: Ctrl+Space toggles, 変換 converts while composing.
     let preserved = {
         use sweet_engine::keymap::{Action, Binding, Chord, When};
@@ -786,8 +786,7 @@ fn main() -> Result<()> {
             action: Action::ImeOn,
             when: When::Always,
         });
-        std::fs::create_dir_all(appdata.join("SweetIME")).unwrap();
-        std::fs::write(appdata.join("SweetIME").join("keymap.txt"), km.to_text()).unwrap();
+        sweet_engine::paths::save_keymap(&km).expect("write keymap to config.toml");
         sweet_engine::keymap::preserved_toggles(&km)
     };
     unsafe {
@@ -2065,18 +2064,17 @@ fn main() -> Result<()> {
         let exe = std::env::current_exe()
             .ok()
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
-        let apps = appdata.join("SweetIME").join("apps.txt");
         let a = MapVirtualKeyW(u32::from(b'A'), MAPVK_VK_TO_VSC);
         let key_a = (
             windows::Win32::Foundation::WPARAM(usize::from(b'A')),
             windows::Win32::Foundation::LPARAM(((a as isize) << 16) | 1),
         );
         for (mode, want_open) in [("english", false), ("off", false), ("normal", true)] {
-            std::fs::write(
-                &apps,
-                format!("{} = {mode}\n", exe.as_deref().unwrap_or("harness.exe")),
-            )
-            .unwrap();
+            let modes = sweet_engine::app_modes::AppModes::parse(&format!(
+                "{} = {mode}\n",
+                exe.as_deref().unwrap_or("harness.exe")
+            ));
+            sweet_engine::paths::save_app_modes(&modes).expect("write app modes");
             let t: ITfTextInputProcessor = factory.CreateInstance(None)?;
             t.Activate(&tm, tip_tid)?;
             pump();
@@ -2103,7 +2101,7 @@ fn main() -> Result<()> {
             );
             t.Deactivate()?;
         }
-        let _ = std::fs::remove_file(&apps);
+        let _ = sweet_engine::paths::save_app_modes(&sweet_engine::app_modes::AppModes::default());
 
         hot_swap(&tm, tip_tid, &orig_dll, &appdata, &mut fails)?;
         tm.Deactivate()?;

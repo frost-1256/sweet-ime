@@ -75,13 +75,40 @@ pub extern "system" fn Java_io_github_sweetime_Native_resolveEngineOptions(
 ) -> jstring {
     let path = to_string(&mut env, &path);
     let resolved = guard(None, || {
-        Some(
-            sweet_engine::paths::read_options(Path::new(&path))
+        let p = Path::new(&path);
+        let opts = if p
+            .file_name()
+            .is_some_and(|n| n == sweet_engine::config_toml::CONFIG_FILE_NAME)
+            && let Some(dir) = p.parent()
+        {
+            let (table, _) = sweet_engine::config_toml::load_table_in(dir);
+            table
+                .get("options")
+                .and_then(|v| v.as_table())
+                .map(sweet_engine::config_toml::options_from_table)
                 .unwrap_or_default()
-                .to_text(),
-        )
+        } else {
+            sweet_engine::paths::read_options(p).unwrap_or_default()
+        };
+        Some(opts.to_text())
     });
     to_java(&mut env, resolved)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_sweetime_Native_setEngineOption(
+    mut env: JNIEnv,
+    _: JClass,
+    path: JString,
+    key: JString,
+    value: JString,
+) -> jboolean {
+    let path = to_string(&mut env, &path);
+    let key = to_string(&mut env, &key);
+    let value = to_string(&mut env, &value);
+    guard(false, || {
+        sweet_engine::config_toml::set_option_in_file(Path::new(&path), &key, &value).is_ok()
+    }) as jboolean
 }
 
 #[unsafe(no_mangle)]

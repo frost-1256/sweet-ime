@@ -53,7 +53,12 @@ fn feedback_endpoint(url: &str) -> Option<&str> {
 }
 
 fn consent_path() -> Option<PathBuf> {
-    Some(crate::paths::config_dir()?.join("alpha-feedback-consent.txt"))
+    crate::paths::config_file()
+}
+
+fn is_toml_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
 }
 
 /// The first line of a consent receipt for the current policy.
@@ -109,12 +114,32 @@ fn fresh_consent() -> Option<Consent> {
 }
 
 /// The consent stored in `path`, for frontends whose settings screen does not
-/// share the input method's settings directory.
+/// share the input method's settings directory. Supports both `config.toml`
+/// (`[feedback] consent`) and legacy plain-text receipt files.
 pub fn consent_at(path: &Path) -> Option<Consent> {
     let endpoint = endpoint()?;
-    let file = crate::user_file::open_regular(path).ok()?;
-    let mut receipt = String::new();
-    file.take(513).read_to_string(&mut receipt).ok()?;
+    let receipt = if is_toml_path(path) {
+        let table = if path
+            .file_name()
+            .is_some_and(|n| n == crate::config_toml::CONFIG_FILE_NAME)
+            && let Some(dir) = path.parent()
+        {
+            crate::config_toml::load_table_in(dir).0
+        } else {
+            crate::config_toml::read_table_file(path).ok()?
+        };
+        table
+            .get("feedback")
+            .and_then(toml::Value::as_table)
+            .and_then(|f| f.get("consent"))
+            .and_then(toml::Value::as_str)?
+            .to_owned()
+    } else {
+        let file = crate::user_file::open_regular(path).ok()?;
+        let mut receipt = String::new();
+        file.take(513).read_to_string(&mut receipt).ok()?;
+        receipt
+    };
     valid_receipt(&receipt, endpoint).then_some(Consent(receipt))
 }
 
@@ -145,13 +170,31 @@ pub fn enable_at(path: &Path) -> io::Result<()> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let res = crate::user_file::write(
-        path,
-        &format!("{}\n{url}\n{}", policy_line(), stamp.as_nanos()),
-    );
+    let receipt = format!("{}\n{url}\n{}", policy_line(), stamp.as_nanos());
+    let res = if is_toml_path(path) {
+        let update = |t: &mut toml::Table| {
+            let fb = t
+                .entry("feedback".to_owned())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            if let Some(tbl) = fb.as_table_mut() {
+                tbl.insert("consent".into(), toml::Value::String(receipt));
+            }
+        };
+        if path
+            .file_name()
+            .is_some_and(|n| n == crate::config_toml::CONFIG_FILE_NAME)
+            && let Some(dir) = path.parent()
+        {
+            crate::config_toml::update_in(dir, update)
+        } else {
+            crate::config_toml::update_file(path, update)
+        }
+    } else {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        crate::user_file::write(path, &receipt)
+    };
     invalidate_consent_cache();
     res
 }
@@ -164,9 +207,29 @@ pub fn disable() -> io::Result<()> {
 }
 
 pub fn disable_at(path: &Path) -> io::Result<()> {
-    let res = match std::fs::remove_file(path) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
+    let res = if is_toml_path(path) {
+        let remove = |t: &mut toml::Table| {
+            if let Some(fb) = t.get_mut("feedback").and_then(toml::Value::as_table_mut) {
+                fb.remove("consent");
+                if fb.is_empty() {
+                    t.remove("feedback");
+                }
+            }
+        };
+        if path
+            .file_name()
+            .is_some_and(|n| n == crate::config_toml::CONFIG_FILE_NAME)
+            && let Some(dir) = path.parent()
+        {
+            crate::config_toml::update_in(dir, remove)
+        } else {
+            crate::config_toml::update_file(path, remove)
+        }
+    } else {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
     };
     invalidate_consent_cache();
     res

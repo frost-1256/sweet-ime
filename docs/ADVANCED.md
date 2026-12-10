@@ -123,52 +123,50 @@ curl -s -X POST -d '{"hiragana":"かんじ","num_candidates":5}' http://127.0.0.
 
 リクエストのヘッダーと本文は、受信待ちを開始してから合計 10 秒までに読み取ります。変換を処理する同時接続は 16 本までです。超過した接続には同時に最大 16 本まで 503 を返し、それを超える分は接続を閉じます。
 
-## 設定ファイル一覧・`config.txt` リファレンス
+## 設定ファイル一覧・`config.toml` リファレンス
+
+ユーザー設定は単一の `config.toml` に統合されています。旧バージョンの `.txt` 設定ファイル（`config.txt`、`keymap.txt`、`apps.txt`、`candidate-font.txt`、`user_theme.txt`、`user_themes.txt`、`dictionaries.txt`、`alpha-feedback-consent.txt`、`settings-app.txt`、`update.txt`）が存在する場合は初回読み込み・保存時に自動で `config.toml` へ移行され、元のファイルは `legacy/` サブフォルダに退避されます。
 
 | ファイル | Windows (`%APPDATA%\SweetIME\`) | Linux (`$XDG_CONFIG_HOME/sweet-ime/`) | macOS (`~/Library/Application Support/SweetIME/`) |
 |---|---|---|---|
-| `config.txt` | 一般設定 | 一般設定 | 一般設定 |
-| `keymap.txt` | キー割り当て | キー割り当て | キー割り当て |
+| `config.toml` | 全設定（`[options]`・`[keymap]`・`[apps]`・`[candidate]`・`[user_theme]`・`[[user_themes]]`・`[dictionaries]`・`[feedback]`・`[settings_app]`・`[update]`） | 同じ（`[apps]`・`[candidate]` を除く） | 同じ（`[apps]`・`[candidate]`・ユーザーテーマを除く） |
 | `romaji.tsv` | ローマ字テーブル（Mozc 形式） | ローマ字テーブル | ローマ字テーブル |
-| `user_theme.txt` | 現在のユーザーテーマ | 現在のユーザーテーマ | — |
-| `user_themes.txt` | 名前付き保存ユーザーテーマ | 名前付き保存ユーザーテーマ | — |
-| `settings-app.txt` | 設定アプリのサイドバーの幅（`sidebar = compact` でアイコンだけ、`full` で広い表示） | 同じ | 同じ |
 | `history.tsv` | 学習履歴 | 学習履歴 | 学習履歴 |
 | `user_dict.tsv` | ユーザー辞書（Mozc / MS IME 形式インポート対応） | ユーザー辞書 | ユーザー辞書 |
 | `reports.tsv` | 誤変換レポート | 誤変換レポート | 誤変換レポート |
-| `apps.txt` | アプリ別初期モード | — | — |
-| `dictionaries.txt` | オフにした外部辞書 | オフにした外部辞書 | オフにした外部辞書 |
+| `legacy/` | 旧 `.txt` 設定ファイルの自動退避先 | 同じ | 同じ |
 | `dictionaries\*.dict` | 外部辞書（`%LOCALAPPDATA%\SweetIME\dictionaries\`） | 外部辞書（`$XDG_DATA_HOME/sweet-ime/dictionaries/`） | 外部辞書（`~/Library/Application Support/SweetIME/dictionaries/`） |
 | `zenz.swz` | `%LOCALAPPDATA%\SweetIME\` | `$XDG_DATA_HOME/sweet-ime/` | `~/Library/Application Support/SweetIME/` |
 
-`config.txt` の例:
+`config.toml` の `[options]` の例:
 
-```ini
-live_conversion = on          # ライブ変換
-live_debounce_ms = 0          # バックグラウンド AI ライブ変換の待機時間 (ms, 0〜500)
-suggestions = on              # 予測変換
-halfwidth_space = off         # 未入力時の Space で半角スペースを入力 (Android は既定 on)
-punctuation_style = japanese  # 句読点: japanese (、。), fullwidth (，．), japanese_comma (、．), japanese_period (，。)
-always_show_suggestions = off # 1 文字入力時などにも予測候補を表示
-google_cloud = off            # Space 変換に Google CGI API の変換候補を追加 (プライベート時は無効)
-simeji_cloud = off            # Space 変換に Simeji 顔文字候補を追加 (プライベート時は無効)
-show_typed_input = off        # 打ったローマ字を近くに表示 (Windows / Linux)
-neural = on                   # zenz モデルによる並べ替え
-learning = on                 # 選んだ候補の学習
-private_mode = off            # 学習・ユーザー辞書・外部辞書を使わず、入力内容を保存しない
-mode_indicator = on           # 入力モード切替時にカーソル付近へ「あ」/「A」を表示
-theme = default               # default, light, dark, sakura, matcha, midnight, lavender, dracula, adwaita, custom
-window_fade = on              # 候補ウィンドウのフェードと設定画面のアニメーション
-animation_speed = fast        # fast, normal, slow
-gaming_mode = off             # 虹色アニメーション枠線 (Windows / Linux)
-update_check = on             # GitHub Releases の更新確認
-dates = on                    # きょう / いま -> 日付・時刻候補
-emoji = on                    # えがお -> 😊, かお -> 顔文字, :smile: -> 😄
-calculator = on               # 1+2*3= -> 7
-undo_commit = on              # 確定直後の Ctrl+Backspace で読みに戻す
-private_fields = on           # パスワード欄・シークレットウィンドウで学習しない
-english_words = on            # 文中の英単語変換
-english_katakana = on         # カタカナ語を優先表示 (best -> ベスト)
-shift_one_word = on           # Shift 英字入力を 1 単語で日本語へ戻す
-auto_low_load = on            # システム高負荷時に CPU・メモリ使用量を自動で抑える
+```toml
+[options]
+live_conversion = true          # ライブ変換
+live_debounce_ms = 0            # バックグラウンド AI ライブ変換の待機時間 (ms, 0〜500)
+suggestions = true              # 予測変換
+halfwidth_space = false         # 未入力時の Space で半角スペースを入力 (Android は既定 true)
+punctuation_style = "japanese"  # 句読点: "japanese" (、。), "fullwidth" (，．), "japanese_comma" (、．), "japanese_period" (，。)
+always_show_suggestions = false # 1 文字入力時などにも予測候補を表示
+google_cloud = false            # Space 変換に Google CGI API の変換候補を追加 (プライベート時は無効)
+simeji_cloud = false            # Space 変換に Simeji 顔文字候補を追加 (プライベート時は無効)
+show_typed_input = false        # 打ったローマ字を近くに表示 (Windows / Linux)
+neural = true                   # zenz モデルによる並べ替え
+learning = true                 # 選んだ候補の学習
+private_mode = false            # 学習・ユーザー辞書・外部辞書を使わず、入力内容を保存しない
+mode_indicator = true           # 入力モード切替時にカーソル付近へ「あ」/「A」を表示
+theme = "default"               # "default", "light", "dark", "sakura", "matcha", "midnight", "lavender", "dracula", "adwaita", "custom"
+window_fade = true              # 候補ウィンドウのフェードと設定画面のアニメーション
+animation_speed = "fast"        # "fast", "normal", "slow"
+gaming_mode = false             # 虹色アニメーション枠線 (Windows / Linux)
+update_check = true             # GitHub Releases の更新確認
+dates = true                    # きょう / いま -> 日付・時刻候補
+emoji = true                    # えがお -> 😊, かお -> 顔文字, :smile: -> 😄
+calculator = true               # 1+2*3= -> 7
+undo_commit = true              # 確定直後の Ctrl+Backspace で読みに戻す
+private_fields = true           # パスワード欄・シークレットウィンドウで学習しない
+english_words = true            # 文中の英単語変換
+english_katakana = true         # カタカナ語を優先表示 (best -> ベスト)
+shift_one_word = true           # Shift 英字入力を 1 単語で日本語へ戻す
+auto_low_load = true            # システム高負荷時に CPU・メモリ使用量を自動で抑える
 ```
