@@ -1,5 +1,8 @@
 //! "ローマ字" page: edits the romaji table in `romaji.tsv`.
 
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
 use eframe::egui::{self, Align, Layout, RichText, Vec2};
 use sweet_engine::paths;
 use sweet_engine::romaji::{self, Rule};
@@ -15,6 +18,8 @@ pub struct RomajiPage {
     load_error: Option<String>,
     /// Measured height of one row, for the virtualized list.
     row_h: f32,
+    dirty: bool,
+    last_edit: Option<Instant>,
 }
 
 impl RomajiPage {
@@ -30,6 +35,29 @@ impl RomajiPage {
             confirm_reset: false,
             load_error,
             row_h: 40.0,
+            dirty: false,
+            last_edit: None,
+        }
+    }
+
+    fn flush_pending(
+        &mut self,
+        status: &mut Option<(String, bool)>,
+        force: bool,
+        ctx: &egui::Context,
+    ) {
+        if !self.dirty {
+            return;
+        }
+        let elapsed = self
+            .last_edit
+            .is_some_and(|t| t.elapsed() >= Duration::from_millis(300));
+        if force || elapsed {
+            self.dirty = false;
+            self.last_edit = None;
+            *status = Some(self.save());
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
 
@@ -82,6 +110,8 @@ impl RomajiPage {
         }
         ui.add_space(4.0);
         let mut changed = false;
+        let mut cell_edited = false;
+        let mut cell_lost_focus = false;
         ui.horizontal(|ui| {
             if ui.add(sweet_ui::primary_button(ui, "行を追加")).clicked() {
                 self.rules.insert(0, Rule::default());
@@ -90,6 +120,8 @@ impl RomajiPage {
             if self.confirm_reset {
                 ui.label("表を初期設定に戻しますか?");
                 if ui.button("戻す").clicked() {
+                    self.dirty = false;
+                    self.last_edit = None;
                     *status = Some(match paths::reset_romaji_rules() {
                         Ok(()) => {
                             self.rules = romaji::default_rules();
@@ -120,12 +152,19 @@ impl RomajiPage {
         ui.add_space(4.0);
 
         let filter = self.filter.trim().to_lowercase();
+        let mut input_counts: HashMap<String, usize> = HashMap::with_capacity(self.rules.len());
+        for r in &self.rules {
+            let key = r.input.to_ascii_lowercase();
+            if !key.is_empty() {
+                *input_counts.entry(key).or_default() += 1;
+            }
+        }
         let rows: Vec<usize> = (0..self.rules.len())
             .filter(|&i| {
                 let r = &self.rules[i];
                 filter.is_empty()
                     || r.input.to_lowercase().contains(&filter)
-                    || r.output.contains(&filter)
+                    || r.output.to_lowercase().contains(&filter)
                     || r.next.to_lowercase().contains(&filter)
             })
             .collect();
@@ -169,13 +208,7 @@ impl RomajiPage {
                     for &i in &rows[range] {
                         let duplicate = {
                             let key = self.rules[i].input.to_ascii_lowercase();
-                            !key.is_empty()
-                                && self
-                                    .rules
-                                    .iter()
-                                    .filter(|r| r.input.to_ascii_lowercase() == key)
-                                    .count()
-                                    > 1
+                            !key.is_empty() && input_counts.get(&key).copied().unwrap_or(0) > 1
                         };
                         let r = &mut self.rules[i];
                         let row = ui.horizontal(|ui| {
@@ -187,7 +220,9 @@ impl RomajiPage {
                                 let edit = egui::TextEdit::singleline(text)
                                     .hint_text(hint)
                                     .desired_width(width);
-                                changed |= ui.add(edit).changed();
+                                let resp = ui.add(edit);
+                                cell_edited |= resp.changed();
+                                cell_lost_focus |= resp.lost_focus();
                             }
                             if let Some(reason) = romaji::validate_rule(r) {
                                 let label = ui.label(
@@ -227,8 +262,16 @@ impl RomajiPage {
             self.rules.remove(i);
             changed = true;
         }
+        if cell_edited {
+            self.dirty = true;
+            self.last_edit = Some(Instant::now());
+        }
         if changed {
+            self.dirty = false;
+            self.last_edit = None;
             *status = Some(self.save());
+        } else {
+            self.flush_pending(status, cell_lost_focus, ui.ctx());
         }
 
         card_frame(ui).show(ui, |ui| {
@@ -259,6 +302,8 @@ impl RomajiPage {
                                 self.rules = rules;
                                 self.filter.clear();
                                 self.load_error = None;
+                                self.dirty = false;
+                                self.last_edit = None;
                                 let mut message = format!("{n} 行を読み込みました。");
                                 if skipped > 0 {
                                     message.push_str(&format!(
@@ -278,12 +323,25 @@ impl RomajiPage {
                         .iter()
                         .filter(|r| romaji::validate_rule(r).is_none())
                         .count();
-                    *status = Some(match std::fs::write(&path, romaji::format_rules(&self.rules)) {
-                        Ok(()) => (format!("{valid_count} 行を書き出しました。"), true),
-                        Err(e) => (format!("書き出せませんでした: {e}"), false),
-                    });
+                    *status = Some(
+                        match sweet_engine::user_file::write(
+                            std::path::Path::new(&path),
+                            &romaji::format_rules(&self.rules),
+                        ) {
+                            Ok(()) => (format!("{valid_count} 行を書き出しました。"), true),
+                            Err(e) => (format!("書き出せませんでした: {e}"), false),
+                        },
+                    );
                 }
             });
         });
+    }
+}
+
+impl Drop for RomajiPage {
+    fn drop(&mut self) {
+        if self.dirty {
+            let _ = self.save();
+        }
     }
 }

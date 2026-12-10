@@ -5,7 +5,7 @@ use std::cell::Cell;
 use windows::Win32::Foundation::{E_INVALIDARG, S_FALSE};
 use windows::Win32::UI::TextServices::{
     IEnumTfDisplayAttributeInfo, IEnumTfDisplayAttributeInfo_Impl, ITfDisplayAttributeInfo,
-    ITfDisplayAttributeInfo_Impl, TF_ATTR_INPUT, TF_ATTR_TARGET_CONVERTED, TF_ATTR_CONVERTED,
+    ITfDisplayAttributeInfo_Impl, TF_ATTR_CONVERTED, TF_ATTR_INPUT, TF_ATTR_TARGET_CONVERTED,
     TF_DISPLAYATTRIBUTE, TF_LS_DOT, TF_LS_SOLID,
 };
 use windows_core::{BOOL, BSTR, GUID, Result, implement};
@@ -40,24 +40,26 @@ pub struct AttributeInfo {
 
 impl ITfDisplayAttributeInfo_Impl for AttributeInfo_Impl {
     fn GetGUID(&self) -> Result<GUID> {
-        Ok(self.guid)
+        crate::guard(|| Ok(self.guid))
     }
     fn GetDescription(&self) -> Result<BSTR> {
-        Ok(BSTR::from(attribute(&self.guid).map(|a| a.1).unwrap_or("")))
+        crate::guard(|| Ok(BSTR::from(attribute(&self.guid).map(|a| a.1).unwrap_or(""))))
     }
     fn GetAttributeInfo(&self, pda: *mut TF_DISPLAYATTRIBUTE) -> Result<()> {
-        if pda.is_null() {
-            return Err(E_INVALIDARG.into());
-        }
-        let (a, _) = attribute(&self.guid).ok_or(windows_core::Error::from(E_INVALIDARG))?;
-        unsafe { *pda = a };
-        Ok(())
+        crate::guard(|| {
+            if pda.is_null() {
+                return Err(E_INVALIDARG.into());
+            }
+            let (a, _) = attribute(&self.guid).ok_or(windows_core::Error::from(E_INVALIDARG))?;
+            unsafe { *pda = a };
+            Ok(())
+        })
     }
     fn SetAttributeInfo(&self, _pda: *const TF_DISPLAYATTRIBUTE) -> Result<()> {
-        Ok(())
+        crate::guard(|| Ok(()))
     }
     fn Reset(&self) -> Result<()> {
-        Ok(())
+        crate::guard(|| Ok(()))
     }
 }
 
@@ -74,6 +76,7 @@ pub struct EnumInfo {
 }
 
 impl EnumInfo {
+    #[allow(clippy::new_ret_no_self)]
     pub fn new() -> IEnumTfDisplayAttributeInfo {
         EnumInfo { pos: Cell::new(0) }.into()
     }
@@ -81,30 +84,54 @@ impl EnumInfo {
 
 impl IEnumTfDisplayAttributeInfo_Impl for EnumInfo_Impl {
     fn Clone(&self) -> Result<IEnumTfDisplayAttributeInfo> {
-        Ok(EnumInfo { pos: Cell::new(self.pos.get()) }.into())
+        crate::guard(|| {
+            Ok(EnumInfo {
+                pos: Cell::new(self.pos.get()),
+            }
+            .into())
+        })
     }
-    fn Next(&self, count: u32, out: *mut Option<ITfDisplayAttributeInfo>, fetched: *mut u32) -> Result<()> {
-        if out.is_null() && count > 0 {
-            return Err(E_INVALIDARG.into());
-        }
-        let mut n = 0u32;
-        while n < count && self.pos.get() < ALL.len() {
-            unsafe { out.add(n as usize).write(Some(info(&ALL[self.pos.get()])?)) };
-            self.pos.set(self.pos.get() + 1);
-            n += 1;
-        }
-        if !fetched.is_null() {
-            unsafe { *fetched = n };
-        }
-        if n == count { Ok(()) } else { Err(S_FALSE.into()) }
+    fn Next(
+        &self,
+        count: u32,
+        out: *mut Option<ITfDisplayAttributeInfo>,
+        fetched: *mut u32,
+    ) -> Result<()> {
+        crate::guard(|| {
+            if out.is_null() && count > 0 {
+                return Err(E_INVALIDARG.into());
+            }
+            let mut n = 0u32;
+            while n < count && self.pos.get() < ALL.len() {
+                unsafe { out.add(n as usize).write(Some(info(&ALL[self.pos.get()])?)) };
+                self.pos.set(self.pos.get() + 1);
+                n += 1;
+            }
+            if !fetched.is_null() {
+                unsafe { *fetched = n };
+            }
+            if n == count {
+                Ok(())
+            } else {
+                Err(S_FALSE.into())
+            }
+        })
     }
     fn Reset(&self) -> Result<()> {
-        self.pos.set(0);
-        Ok(())
+        crate::guard(|| {
+            self.pos.set(0);
+            Ok(())
+        })
     }
     fn Skip(&self, count: u32) -> Result<()> {
-        let p = self.pos.get().saturating_add(count as usize);
-        self.pos.set(p.min(ALL.len()));
-        if p <= ALL.len() { Ok(()) } else { Err(S_FALSE.into()) }
+        crate::guard(|| {
+            let p = self.pos.get().saturating_add(count as usize);
+            self.pos.set(p.min(ALL.len()));
+            if p <= ALL.len() {
+                Ok(())
+            } else {
+                Err(S_FALSE.into())
+            }
+        })
     }
 }

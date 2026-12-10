@@ -1,7 +1,7 @@
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use wayland_backend::client::{Backend, ObjectId};
 use wayland_client::{
-    Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop,
     globals::{GlobalListContents, registry_queue_init},
     protocol::{
         wl_compositor::WlCompositor, wl_region::WlRegion, wl_registry::WlRegistry,
@@ -36,6 +36,7 @@ struct BlurBinding {
     compositor: WlCompositor,
     effect: ExtBackgroundEffectSurfaceV1,
     queue: QueueHandle<BlurBinding>,
+    _events: EventQueue<BlurBinding>,
     enabled: bool,
 }
 
@@ -69,6 +70,7 @@ impl BlurBinding {
             compositor,
             effect,
             queue,
+            _events: events,
             enabled: false,
         })
     }
@@ -95,6 +97,7 @@ impl BlurBinding {
 impl Drop for BlurBinding {
     fn drop(&mut self) {
         self.effect.destroy();
+        let _ = self.connection.flush();
     }
 }
 

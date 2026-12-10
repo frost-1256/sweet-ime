@@ -79,6 +79,50 @@ pub fn unlock_self() {
     }
 }
 
+#[cfg(windows)]
+fn handle_final_path(file: &std::fs::File) -> io::Result<PathBuf> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW};
+
+    let handle = HANDLE(file.as_raw_handle());
+    let mut buf = vec![0u16; 512];
+    loop {
+        let len = unsafe { GetFinalPathNameByHandleW(handle, &mut buf, FILE_NAME_NORMALIZED) };
+        if len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let len = len as usize;
+        if len < buf.len() {
+            let raw = String::from_utf16(&buf[..len])
+                .map_err(|_| invalid("installer path is not valid UTF-16"))?;
+            let normalized = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+                format!(r"\\{unc}")
+            } else {
+                raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
+            };
+            return Ok(PathBuf::from(normalized));
+        }
+        buf.resize(len + 1, 0);
+    }
+}
+
+/// Returns the canonical filesystem path resolved from the locked self handle
+/// so re-launching elevated cannot follow a swapped junction or symlink.
+pub fn locked_self_path() -> io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        match SELF.get() {
+            Some(_) => with_self(|f| handle_final_path(f)),
+            None => std::env::current_exe(),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::current_exe()
+    }
+}
+
 /// Runs `f` on this program's file, positioned at the start. Falls back to a
 /// fresh open when `lock_self` was not called (tests and tools).
 fn with_self<T>(f: impl FnOnce(&mut std::fs::File) -> io::Result<T>) -> io::Result<T> {
@@ -205,10 +249,15 @@ fn locate_bytes(bytes: &[u8]) -> io::Result<Option<(usize, usize)>> {
         return Ok(None);
     }
     let plen = u64::from_le_bytes(tail[..8].try_into().unwrap());
-    let start = (len as u64)
-        .checked_sub(16 + plen)
+    let total = 16u64
+        .checked_add(plen)
         .ok_or_else(|| invalid("payload length"))?;
-    Ok(Some((start as usize, plen as usize)))
+    let start = (len as u64)
+        .checked_sub(total)
+        .ok_or_else(|| invalid("payload length"))?;
+    let start = usize::try_from(start).map_err(|_| invalid("payload offset too large"))?;
+    let plen = usize::try_from(plen).map_err(|_| invalid("payload length too large"))?;
+    Ok(Some((start, plen)))
 }
 
 /// This exe's bytes without any payload.
@@ -275,8 +324,14 @@ pub fn read() -> io::Result<Vec<Entry>> {
             let nlen = u16::from_le_bytes(take(p, &mut pos, 2)?.try_into().unwrap()) as usize;
             let name = String::from_utf8(take(p, &mut pos, nlen)?.to_vec())
                 .map_err(|_| invalid("name"))?;
-            let size = u64::from_le_bytes(take(p, &mut pos, 8)?.try_into().unwrap()) as usize;
-            let clen = u64::from_le_bytes(take(p, &mut pos, 8)?.try_into().unwrap()) as usize;
+            let size = usize::try_from(u64::from_le_bytes(
+                take(p, &mut pos, 8)?.try_into().unwrap(),
+            ))
+            .map_err(|_| invalid("payload entry too large"))?;
+            let clen = usize::try_from(u64::from_le_bytes(
+                take(p, &mut pos, 8)?.try_into().unwrap(),
+            ))
+            .map_err(|_| invalid("payload entry too large"))?;
             let data =
                 miniz_oxide::inflate::decompress_to_vec_with_limit(take(p, &mut pos, clen)?, size)
                     .map_err(|_| invalid("corrupt file data"))?;
@@ -318,8 +373,19 @@ mod tests {
     fn locks_this_exe_for_reading() {
         lock_self().unwrap();
         assert!(!plain_exe().unwrap().is_empty());
+        let path = locked_self_path().unwrap();
+        assert!(path.is_file());
+        assert!(!path.to_string_lossy().starts_with(r"\\?\"));
         // The test binary has no payload, but the read goes through the same
         // locked handle.
         assert!(read().is_err());
+    }
+
+    #[test]
+    fn locate_bytes_rejects_overflowing_length() {
+        let mut bad = vec![0u8; 32];
+        bad[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+        bad[24..32].copy_from_slice(FOOTER_MAGIC);
+        assert!(locate_bytes(&bad).is_err());
     }
 }

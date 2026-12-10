@@ -33,6 +33,15 @@ pub struct Options {
     pub model: bool,
     pub remove_data: bool,
     pub log: Option<PathBuf>,
+    pub ready_event: Option<String>,
+}
+
+fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.iter()
+        .position(|a| a.eq_ignore_ascii_case(flag))
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str)
+        .filter(|p| !p.is_empty() && !p.starts_with("--"))
 }
 
 impl Options {
@@ -48,12 +57,8 @@ impl Options {
             Ui::Interactive
         };
         let uninstall = has("--uninstall");
-        let log = args
-            .iter()
-            .position(|a| a.eq_ignore_ascii_case("--log"))
-            .and_then(|i| args.get(i + 1))
-            .filter(|p| !p.is_empty() && !p.starts_with("--"))
-            .map(PathBuf::from);
+        let log = flag_value(args, "--log").map(PathBuf::from);
+        let ready_event = flag_value(args, "--ready-event").map(str::to_string);
         Self {
             ui,
             uninstall,
@@ -64,20 +69,22 @@ impl Options {
             model: has("--model"),
             remove_data: has("--remove-data"),
             log,
+            ready_event,
         }
     }
 }
 
-/// The arguments for the elevated run. `--log <path>` is dropped: the path
-/// was chosen before the administrator prompt, and an elevated write must not
-/// follow it. The unelevated process keeps its own log.
+/// The arguments for the elevated run. `--log <path>` and
+/// `--ready-event <name>` are dropped: both refer to pre-elevation handles
+/// or paths chosen before the administrator prompt. The unelevated process
+/// keeps its own log and signals readiness before elevating.
 pub fn elevated_args(args: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
     let mut i = 0;
     while i < args.len() {
-        if args[i].eq_ignore_ascii_case("--log") {
-            // Only a value that `Options::parse` accepts as the log path is
-            // dropped. A bare `--log --silent` keeps `--silent`.
+        if args[i].eq_ignore_ascii_case("--log") || args[i].eq_ignore_ascii_case("--ready-event") {
+            // Only a value that `Options::parse` accepts as the option value
+            // is dropped. A bare `--log --silent` keeps `--silent`.
             let has_path = args
                 .get(i + 1)
                 .is_some_and(|p| !p.is_empty() && !p.starts_with("--"));
@@ -136,6 +143,7 @@ mod tests {
         assert!(!o.uninstall && !o.update && !o.preview && !o.model && !o.remove_data);
         assert!(!o.no_keyboard && !o.no_shortcut);
         assert_eq!(o.log, None);
+        assert_eq!(o.ready_event, None);
     }
 
     #[test]
@@ -182,6 +190,20 @@ mod tests {
         assert_eq!(
             elevated_args(&args(&["--log", "--silent"])),
             args(&["--silent"])
+        );
+        assert_eq!(
+            elevated_args(&args(&[
+                "--ready-event",
+                "Local\\SweetSetupReady",
+                "--update",
+            ])),
+            args(&["--update"])
+        );
+        assert_eq!(
+            Options::parse(&args(&["--ready-event", "Local\\SweetSetupReady"]))
+                .ready_event
+                .as_deref(),
+            Some("Local\\SweetSetupReady")
         );
     }
 

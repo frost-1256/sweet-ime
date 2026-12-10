@@ -38,20 +38,29 @@ impl WheelEase {
                 } else {
                     page
                 };
-                // Reversing direction drops what is left of the old notches.
-                if self.remaining.y * delta.y < 0.0 || self.remaining.x * delta.x < 0.0 {
-                    self.remaining = Vec2::ZERO;
+                if delta.x.is_finite() && delta.y.is_finite() && scale.is_finite() {
+                    // Reversing direction drops what is left of the old notches.
+                    if self.remaining.y * delta.y < 0.0 || self.remaining.x * delta.x < 0.0 {
+                        self.remaining = Vec2::ZERO;
+                    }
+                    let added = *delta * scale;
+                    if added.x.is_finite() && added.y.is_finite() {
+                        self.remaining += added;
+                    }
+                    self.modifiers = *modifiers;
+                    self.source = Some(*source);
                 }
-                self.remaining += *delta * scale;
-                self.modifiers = *modifiers;
-                self.source = Some(*source);
                 false
             }
             _ => true,
         });
 
         let now = raw.time.unwrap_or(0.0);
-        if self.remaining == Vec2::ZERO {
+        if !self.remaining.x.is_finite()
+            || !self.remaining.y.is_finite()
+            || self.remaining == Vec2::ZERO
+        {
+            self.remaining = Vec2::ZERO;
             self.last_time = None;
             return;
         }
@@ -68,7 +77,7 @@ impl WheelEase {
         }
         self.remaining -= step;
 
-        let pieces = (step.length() / MAX_STEP).ceil().max(1.0);
+        let pieces = (step.length() / MAX_STEP).ceil().clamp(1.0, 64.0);
         let piece = step / pieces;
         for _ in 0..pieces as usize {
             raw.events.push(Event::MouseWheel {
@@ -134,7 +143,7 @@ mod tests {
             t += 1.0 / 60.0;
             moved += frame(&mut ease, &ctx, t, None);
         }
-        assert!(moved <= -95.0 && moved >= -100.0, "moved {moved}");
+        assert!((-100.0..=-95.0).contains(&moved), "moved {moved}");
         for _ in 0..10 {
             t += 1.0 / 60.0;
             moved += frame(&mut ease, &ctx, t, None);
@@ -163,5 +172,39 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    #[test]
+    fn ignores_non_finite_and_bounds_huge_wheel_deltas() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.input_options.line_scroll_speed = 100.0);
+        let mut ease = WheelEase::default();
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut raw = egui::RawInput::default();
+            raw.events.push(Event::MouseWheel {
+                unit: MouseWheelUnit::Line,
+                delta: Vec2::new(0.0, bad),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: Default::default(),
+            });
+            ease.process(&ctx, &mut raw);
+            assert!(!ease.pending());
+            assert!(raw.events.is_empty());
+        }
+
+        let mut raw = egui::RawInput {
+            time: Some(0.0),
+            ..Default::default()
+        };
+        raw.events.push(Event::MouseWheel {
+            unit: MouseWheelUnit::Line,
+            delta: Vec2::new(0.0, 10_000.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Default::default(),
+        });
+        ease.process(&ctx, &mut raw);
+        assert!(raw.events.len() <= 64);
     }
 }

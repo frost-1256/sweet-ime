@@ -69,9 +69,16 @@ fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     #[cfg(not(target_os = "macos"))]
     if let Some(i) = args.iter().position(|a| a == "--write-fcitx-themes") {
-        let dir = args.get(i + 1).expect("--write-fcitx-themes <dir>");
-        fcitx_theme::write_themes(std::path::Path::new(dir), &fcitx_theme::all_themes())
-            .expect("cannot write the fcitx5 themes");
+        let Some(dir) = args.get(i + 1) else {
+            eprintln!("usage: sweet-settings --write-fcitx-themes <dir>");
+            std::process::exit(2);
+        };
+        if let Err(e) =
+            fcitx_theme::write_themes(std::path::Path::new(dir), &fcitx_theme::all_themes())
+        {
+            eprintln!("cannot write the fcitx5 themes: {e}");
+            std::process::exit(1);
+        }
         return Ok(());
     }
     let requested = requested_page();
@@ -405,26 +412,51 @@ impl App {
             Err(e) => (format!("保存できませんでした: {e}"), false),
         });
     }
+
+    fn reload_options(&mut self) {
+        let Some(path) = paths::config_file() else {
+            return;
+        };
+        match paths::read_options(&path) {
+            Ok(opts) => self.opts = opts,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                self.status = Some((format!("設定を読み込めませんでした: {e}"), false));
+            }
+        }
+    }
 }
 
 /// Opens a folder in the file manager.
 fn open_folder(dir: &std::path::Path) {
+    if !dir.is_dir() {
+        return;
+    }
     #[cfg(windows)]
-    let opener = std::env::var_os("SystemRoot")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
-        .join("explorer.exe");
+    let mut cmd = std::process::Command::new(crate::system::windows_dir_exe("explorer.exe"));
     #[cfg(target_os = "macos")]
-    let opener = std::path::PathBuf::from("/usr/bin/open");
+    let mut cmd = {
+        let mut c = std::process::Command::new("/usr/bin/open");
+        c.arg("--");
+        c
+    };
     #[cfg(not(any(windows, target_os = "macos")))]
-    let opener = ["/usr/bin/xdg-open", "/bin/xdg-open"]
-        .into_iter()
-        .map(std::path::PathBuf::from)
-        .find(|path| path.exists())
-        // NixOS keeps xdg-open outside /usr/bin (the package wrapper puts it
-        // on PATH), so fall back to the PATH entry when no system copy exists.
-        .unwrap_or_else(|| std::path::PathBuf::from("xdg-open"));
-    let _ = std::process::Command::new(opener).arg(dir).spawn();
+    let mut cmd = crate::system::command("xdg-open");
+    if let Ok(child) = cmd
+        .arg(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        #[cfg(not(windows))]
+        std::thread::spawn(move || {
+            let mut child = child;
+            let _ = child.wait();
+        });
+        #[cfg(windows)]
+        drop(child);
+    }
 }
 
 impl eframe::App for App {
@@ -441,7 +473,7 @@ impl eframe::App for App {
         // while this window is open. Take the file when the window is focused.
         let focused = ui.input(|i| i.viewport().focused).unwrap_or(false);
         if focused && !self.focused {
-            self.opts = paths::load_options();
+            self.reload_options();
             // macOS activates a running Settings app without new arguments,
             // so the input menu leaves its page request in a file.
             #[cfg(target_os = "macos")]
@@ -454,7 +486,7 @@ impl eframe::App for App {
         if self.activation.take_activation() {
             // The IME's taskbar menu can change options (private mode) while
             // this window is open; the file is the truth before the next save.
-            self.opts = paths::load_options();
+            self.reload_options();
         }
         #[cfg(windows)]
         if let Some(page) = self.activation.take_page() {
@@ -469,7 +501,7 @@ impl eframe::App for App {
             // Let the installer replace this program.
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        self.poll_download();
+        self.poll_download(ui.ctx());
 
         #[cfg(windows)]
         let active_backdrop = {
@@ -580,583 +612,83 @@ impl eframe::App for App {
                 top: sweet_ui::metrics::L as i8,
                 bottom: sweet_ui::metrics::L as i8,
             });
-        egui::CentralPanel::default().frame(content_frame).show(ui, |ui| {
-            // As much room between the page and the scroll bar as between the
-            // scroll bar and the window edge.
-            let bar_inner_margin = ui.spacing().scroll.bar_inner_margin;
-            ui.spacing_mut().scroll.bar_inner_margin = SCROLL_GAP;
-            let bar_width = ui.spacing().scroll.allocated_width();
-            let outer_width = ui.available_width();
-            // One scroll state per page, so a page never starts out with
-            // another page's scroll bar.
-            let scroll = egui::ScrollArea::vertical()
-                .id_salt(("page_scroll", self.page.label()))
-                .auto_shrink(false)
-                .show(ui, |ui| {
-                ui.spacing_mut().scroll.bar_inner_margin = bar_inner_margin;
-                // Always leave the scroll bar's room, so the page keeps its
-                // width while egui slides the bar in and on pages that fit.
-                centered_column(ui, outer_width - bar_width, MAX_PAGE_WIDTH, |ui| {
-                ui.horizontal(|ui| {
-                    sweet_ui::title(ui, self.page.label());
-                    if self.opts.private_mode {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            sweet_ui::private_status_pill(ui);
-                        });
-                    }
-                });
-                ui.add_space(4.0);
-                if self.page != Page::About {
-                    update_ui::banner(ui, &mut self.updater);
-                }
-                match self.page {
-                    Page::Input => self.input_page(ui),
-                    Page::Keys => self.keys.ui(ui, &mut self.status),
-                    Page::Romaji => self.romaji.ui(ui, &mut self.status),
-                    Page::Apps => self.apps.ui(ui, &mut self.status),
-                    #[cfg(not(target_os = "macos"))]
-                    Page::Theme => {
-                        section_header(ui, "候補ウィンドウの表示");
-                        let mut display_changed = false;
-                        card_group(ui, |ui| {
-                            self.font_picker
-                                .get_or_insert_with(font_picker::FontPicker::new)
-                                .ui(ui, &mut self.status);
-                            setting_divider(ui);
-                            setting_row(
-                                ui,
-                                "ウィンドウのフェード",
-                                "候補ウィンドウが表示される時と消える時にフェードアニメーションを行います。",
-                                |ui| {
-                                    display_changed |=
-                                        toggle(ui, &mut self.opts.window_fade).changed();
-                                },
-                            );
-                            if self.opts.window_fade {
-                                setting_divider(ui);
-                                setting_row(
-                                    ui,
-                                    "アニメーションの速度",
-                                    "この設定画面でボタンなどが動く速さを選びます。",
-                                    |ui| {
-                                        use sweet_engine::AnimationSpeed;
-                                        let options = AnimationSpeed::ALL.map(|s| {
-                                            let label = match s {
-                                                AnimationSpeed::Fast => "速い",
-                                                AnimationSpeed::Normal => "標準",
-                                                AnimationSpeed::Slow => "ゆっくり",
-                                            };
-                                            (s, label)
-                                        });
-                                        display_changed |= sweet_ui::segmented(
-                                            ui,
-                                            &mut self.opts.animation_speed,
-                                            &options,
-                                        )
-                                        .changed();
-                                    },
-                                );
-                            }
-                            setting_divider(ui);
-                            setting_row(
-                                ui,
-                                "ゲーミングモード",
-                                "候補ウィンドウの縁を流れる虹色で光らせます。",
-                                |ui| {
-                                    display_changed |=
-                                        toggle(ui, &mut self.opts.gaming_mode).changed();
-                                },
-                            );
-                            setting_divider(ui);
-                            #[cfg(windows)]
-                            let details =
-                                "候補の行間、区切り線、文字の太さ、アクセントバーを調整します。";
-                            #[cfg(target_os = "linux")]
-                            let details =
-                                "候補の行間、区切り線、文字の太さ、アクセントバー、角丸、枠線、影を調整します。";
-                            #[cfg(not(any(windows, target_os = "linux")))]
-                            let details = "候補の行間、区切り線、角丸、枠線、影を調整します。";
-                            sweet_ui::disclosure_row(ui, "candidate_window_details", "詳細設定", details, |ui| {
-                                setting_row(
-                                    ui,
-                                    "候補の行間",
-                                    "候補ウィンドウの行と行の間隔です（0〜16px）。",
-                                    |ui| {
-                                        let mut gap =
-                                            self.opts.candidate_row_gap as f32 / 10.0;
-                                        if sweet_ui::slider(ui, egui::Slider::new(&mut gap, 0.0..=16.0).step_by(0.1).suffix("px")).changed() {
-                                            self.opts.candidate_row_gap = (gap * 10.0).round() as u16;
-                                            display_changed = true;
-                                        }
-                                    },
-                                );
-                                setting_divider(ui);
-                                #[cfg(any(windows, target_os = "linux"))]
-                                {
-                                    let note = if cfg!(windows) {
-                                        "候補ウィンドウの文字の太さです。候補の行のフォントは「候補のフォント」、番号・フッター・入力プレビューは Segoe UI Variable Text を使います。"
-                                    } else {
-                                        "候補ウィンドウの文字の太さです。フォント自体の指定は fcitx5 の設定に従います。"
-                                    };
-                                    setting_row(ui, "文字の太さ", note, |ui| {
-                                        use sweet_engine::CandidateFontWeight;
-                                        let options = CandidateFontWeight::ALL.map(|s| {
-                                            let label = match s {
-                                                CandidateFontWeight::Current => "フォントに従う",
-                                                CandidateFontWeight::Light => "細い",
-                                                CandidateFontWeight::Normal => "標準",
-                                                CandidateFontWeight::Medium => "中",
-                                                CandidateFontWeight::Semibold => "やや太い",
-                                                CandidateFontWeight::Bold => "太い",
-                                            };
-                                            (s, label)
-                                        });
-                                        let before = self.opts.candidate_font_weight;
-                                        let selected = options
-                                            .iter()
-                                            .find(|(s, _)| *s == before)
-                                            .map_or("", |(_, label)| *label);
-                                        sweet_ui::dropdown(ui, "candidate_font_weight", selected)
-                                            .show_ui(ui, |ui| {
-                                                for (s, label) in options {
-                                                    ui.selectable_value(
-                                                        &mut self.opts.candidate_font_weight,
-                                                        s,
-                                                        label,
-                                                    );
-                                                }
-                                            });
-                                        display_changed |=
-                                            self.opts.candidate_font_weight != before;
-                                    });
-                                }
-                                #[cfg(any(windows, target_os = "linux"))]
-                                setting_divider(ui);
-                                #[cfg(any(windows, target_os = "linux"))]
-                                {
-                                    let note = if cfg!(windows) {
-                                        "選択中の候補の左にアクセント色のバーを表示します。色はテーマのアクセント色です。"
-                                    } else {
-                                        "選択中の候補の左（横並びでは下）にアクセント色のバーを表示します。色はテーマのアクセント色です。"
-                                    };
-                                    setting_row(ui, "選択行のアクセントバー", note, |ui| {
-                                        display_changed |=
-                                            toggle(ui, &mut self.opts.candidate_accent_bar).changed();
-                                    });
-                                }
-                                #[cfg(any(windows, target_os = "linux"))]
-                                if self.opts.candidate_accent_bar {
-                                    setting_divider(ui);
-                                    setting_row(
-                                        ui,
-                                        "アクセントバーの太さ",
-                                        "アクセントバーの太さです（1.0〜8.0px）。",
+        egui::CentralPanel::default()
+            .frame(content_frame)
+            .show(ui, |ui| {
+                // As much room between the page and the scroll bar as between the
+                // scroll bar and the window edge.
+                let bar_inner_margin = ui.spacing().scroll.bar_inner_margin;
+                ui.spacing_mut().scroll.bar_inner_margin = SCROLL_GAP;
+                let bar_width = ui.spacing().scroll.allocated_width();
+                let outer_width = ui.available_width();
+                // One scroll state per page, so a page never starts out with
+                // another page's scroll bar.
+                let scroll = egui::ScrollArea::vertical()
+                    .id_salt(("page_scroll", self.page.label()))
+                    .auto_shrink(false)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().scroll.bar_inner_margin = bar_inner_margin;
+                        // Always leave the scroll bar's room, so the page keeps its
+                        // width while egui slides the bar in and on pages that fit.
+                        centered_column(ui, outer_width - bar_width, MAX_PAGE_WIDTH, |ui| {
+                            ui.horizontal(|ui| {
+                                sweet_ui::title(ui, self.page.label());
+                                if self.opts.private_mode {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            let mut width =
-                                                self.opts.candidate_accent_bar_width as f32 / 10.0;
-                                            if sweet_ui::slider(ui, egui::Slider::new(&mut width, 1.0..=8.0).step_by(0.1).suffix("px")).changed() {
-                                                self.opts.candidate_accent_bar_width = (width * 10.0).round() as u16;
-                                                display_changed = true;
-                                            }
-                                        },
-                                    );
-                                }
-                                #[cfg(any(windows, target_os = "linux"))]
-                                setting_divider(ui);
-                                #[cfg(target_os = "linux")]
-                                setting_row(
-                                    ui,
-                                    "読みの文字の大きさ",
-                                    "候補ウィンドウに出る読み（変換前の文字列）の文字の大きさです（0.5〜2.0倍）。",
-                                    |ui| {
-                                        let mut scale =
-                                            self.opts.candidate_reading_size as f32 / 100.0;
-                                        if sweet_ui::slider(ui, egui::Slider::new(&mut scale, 0.5..=2.0).step_by(0.05).suffix("倍")).changed() {
-                                            self.opts.candidate_reading_size = (scale * 100.0).round() as u16;
-                                            display_changed = true;
-                                        }
-                                    },
-                                );
-                                #[cfg(target_os = "linux")]
-                                setting_divider(ui);
-                                #[cfg(target_os = "linux")]
-                                setting_row(
-                                    ui,
-                                    "読みの色",
-                                    "読みの文字の色を、テーマの色から選びます。",
-                                    |ui| {
-                                        use sweet_engine::ReadingColor;
-                                        let options = ReadingColor::ALL.map(|s| {
-                                            let label = match s {
-                                                ReadingColor::Text => "文字色",
-                                                ReadingColor::Sub => "補足色",
-                                                ReadingColor::Accent => "アクセント色",
-                                            };
-                                            (s, label)
-                                        });
-                                        display_changed |= sweet_ui::segmented(
-                                            ui,
-                                            &mut self.opts.candidate_reading_color,
-                                            &options,
-                                        )
-                                        .changed();
-                                    },
-                                );
-                                #[cfg(target_os = "linux")]
-                                setting_divider(ui);
-                                #[cfg(target_os = "linux")]
-                                setting_row(
-                                    ui,
-                                    "候補の番号ラベル",
-                                    "候補の前にある番号の表示形式です（縦並びのみ）。",
-                                    |ui| {
-                                        use sweet_engine::CandidateNumberLabelStyle;
-                                        let options = CandidateNumberLabelStyle::ALL.map(|s| {
-                                            let label = match s {
-                                                CandidateNumberLabelStyle::Current => "1.（標準）",
-                                                CandidateNumberLabelStyle::Bracket => "[1]",
-                                                CandidateNumberLabelStyle::Circled => "\u{2460}",
-                                                CandidateNumberLabelStyle::Hidden => "表示しない",
-                                            };
-                                            (s, label)
-                                        });
-                                        display_changed |= sweet_ui::segmented(
-                                            ui,
-                                            &mut self.opts.candidate_number_label_style,
-                                            &options,
-                                        )
-                                        .changed();
-                                    },
-                                );
-                                #[cfg(target_os = "linux")]
-                                setting_divider(ui);
-                                setting_row(
-                                    ui,
-                                    "候補どうしの区切り線",
-                                    "候補と候補の間に線を表示します。行間が 0 のときは線が候補に接します。",
-                                    |ui| {
-                                        display_changed |=
-                                            toggle(ui, &mut self.opts.candidate_separator).changed();
-                                    },
-                                );
-                                #[cfg(not(windows))]
-                                {
-                                    setting_divider(ui);
-                                    setting_row(
-                                        ui,
-                                        "候補ウィンドウの角丸",
-                                        "候補ウィンドウの四隅の丸みです（0〜16px）。",
-                                        |ui| {
-                                            let mut radius = self.opts.candidate_corner_radius;
-                                            if sweet_ui::slider(ui, egui::Slider::new(&mut radius, 0..=16).suffix("px")).changed() {
-                                                self.opts.candidate_corner_radius = radius;
-                                                display_changed = true;
-                                            }
-                                        },
-                                    );
-                                    setting_divider(ui);
-                                    setting_row(
-                                        ui,
-                                        "選択行の角丸",
-                                        "選択行（ハイライト）の四隅の丸みです（0〜16px）。",
-                                        |ui| {
-                                            let mut radius =
-                                                self.opts.candidate_selection_corner_radius as f32 / 10.0;
-                                            if sweet_ui::slider(ui, egui::Slider::new(&mut radius, 0.0..=16.0).step_by(0.1).suffix("px")).changed() {
-                                                self.opts.candidate_selection_corner_radius = (radius * 10.0).round() as u16;
-                                                display_changed = true;
-                                            }
-                                        },
-                                    );
-                                    setting_divider(ui);
-                                    setting_row(
-                                        ui,
-                                        "枠線の太さ",
-                                        "候補ウィンドウの枠線の太さです（0.5〜3.0px）。",
-                                        |ui| {
-                                            let mut width = self.opts.candidate_border_width as f32 / 10.0;
-                                            if sweet_ui::slider(ui, egui::Slider::new(&mut width, 0.5..=3.0).step_by(0.1).suffix("px")).changed() {
-                                                self.opts.candidate_border_width = (width * 10.0).round() as u16;
-                                                display_changed = true;
-                                            }
-                                        },
-                                    );
-                                    setting_divider(ui);
-                                    setting_row(
-                                        ui,
-                                        "影の濃さ",
-                                        "候補ウィンドウの影の濃さです。0%で影を消します。",
-                                        |ui| {
-                                            let mut shadow = self.opts.candidate_shadow;
-                                            if sweet_ui::slider(ui, egui::Slider::new(&mut shadow, 0..=200).suffix("%")).changed() {
-                                                self.opts.candidate_shadow = shadow;
-                                                display_changed = true;
-                                            }
-                                        },
-                                    );
-                                    setting_divider(ui);
-                                    setting_row(
-                                        ui,
-                                        "ゲーミングモードの枠線の太さ",
-                                        "ゲーミングモードの虹色の枠線の太さです（0.5〜3.0px）。",
-                                        |ui| {
-                                            let mut width =
-                                                self.opts.candidate_gaming_border_width as f32 / 10.0;
-                                            if sweet_ui::slider(ui, egui::Slider::new(&mut width, 0.5..=3.0).step_by(0.1).suffix("px"))
-                                                .changed()
-                                            {
-                                                self.opts.candidate_gaming_border_width =
-                                                    (width * 10.0).round() as u16;
-                                                display_changed = true;
-                                            }
+                                            sweet_ui::private_status_pill(ui);
                                         },
                                     );
                                 }
                             });
-                        });
-                        if display_changed {
-                            self.save();
-                            #[cfg(not(windows))]
-                            if self.status.as_ref().is_none_or(|(_, ok)| *ok) {
-                                fcitx_theme::reload_sweetui();
-                            }
-                        }
-
-                        section_header(ui, "カラーテーマ");
-                        let theme_change = theme_page::ui(
-                            ui,
-                            &mut self.opts.theme,
-                            &mut self.user_theme,
-                            &mut self.saved_user_themes,
-                            self.saved_user_themes_error.as_deref(),
-                            &mut self.user_theme_name,
-                        );
-                        #[cfg(not(target_os = "macos"))]
-                        {
-                            section_header(ui, "テーマファイル");
-                            card_frame(ui).show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                // The candidate window's shape settings only draw on Linux.
-                                #[cfg(windows)]
-                                let (about, appearance_label) = (
-                                    "テーマ、ユーザーテーマ、保存したテーマを1つのファイルに書き出し、読み込みます。",
-                                    "外観（テーマとユーザーテーマ）",
-                                );
-                                #[cfg(not(windows))]
-                                let (about, appearance_label) = (
-                                    "候補ウィンドウの形、ユーザーテーマ、保存したテーマを1つのファイルに書き出し、読み込みます。",
-                                    "外観（候補ウィンドウの形とユーザーテーマ）",
-                                );
-                                ui.label(RichText::new(about).small().weak());
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.theme_file)
-                                        .hint_text("ファイルのパス")
-                                        .desired_width(f32::INFINITY),
-                                );
-                                let path = self.theme_file.trim().trim_matches('"').to_string();
-                                let mut export_typed = false;
-                                let mut export_dialog = false;
-                                let mut import_typed = false;
-                                let mut import_dialog = false;
-                                ui.horizontal_wrapped(|ui| {
-                                    sweet_ui::checkbox(ui, &mut self.theme_file_appearance, appearance_label);
-                                    sweet_ui::checkbox(ui, &mut self.theme_file_presets, "保存したテーマ");
-                                });
-                                let selection = sweet_engine::theme_bundle::Selection {
-                                    appearance: self.theme_file_appearance,
-                                    presets: self.theme_file_presets,
-                                };
-                                let nothing_selected = !selection.appearance && !selection.presets;
-                                ui.horizontal_wrapped(|ui| {
-                                    egui::ComboBox::from_id_salt("theme_file_export")
-                                        .selected_text("エクスポート")
-                                        .show_ui(ui, |ui| {
-                                            export_typed =
-                                                ui.selectable_label(false, "このファイルに上書き保存").clicked();
-                                            export_dialog =
-                                                ui.selectable_label(false, "場所を選択して保存").clicked();
-                                        });
-                                    egui::ComboBox::from_id_salt("theme_file_import")
-                                        .selected_text("インポート")
-                                        .show_ui(ui, |ui| {
-                                            import_typed =
-                                                ui.selectable_label(false, "このファイルから読み込み").clicked();
-                                            import_dialog =
-                                                ui.selectable_label(false, "場所を選択して読み込み").clicked();
-                                        });
-                                });
-                                // The file for the option chosen this frame; `None` when the dialog was cancelled.
-                                let request = if export_typed {
-                                    Some((true, Some(std::path::PathBuf::from(&path))))
-                                } else if export_dialog {
-                                    Some((true, theme_file_save_dialog()))
-                                } else if import_typed {
-                                    Some((false, Some(std::path::PathBuf::from(&path))))
-                                } else if import_dialog {
-                                    Some((false, theme_file_open_dialog()))
-                                } else {
-                                    None
-                                };
-                                if let Some((export, file)) = request {
-                                    match file {
-                                        Some(_) if nothing_selected => {
-                                            self.theme_file_message = Some((
-                                                "書き出す・読み込む項目を選んでください。".to_string(),
-                                                false,
-                                            ));
-                                        }
-                                        Some(file) if !file.as_os_str().is_empty() => {
-                                            if export {
-                                                self.theme_file_message =
-                                                    Some(match paths::export_theme(&file, selection) {
-                                                        Ok(()) => (
-                                                            format!(
-                                                                "テーマを書き出しました: {}",
-                                                                file.display()
-                                                            ),
-                                                            true,
-                                                        ),
-                                                        Err(e) => {
-                                                            (format!("書き出せませんでした: {e}"), false)
-                                                        }
-                                                    });
-                                            } else {
-                                                // Reload even when the import failed part way, so that the window never
-                                                // writes back the values it had before.
-                                                let result = paths::import_theme(&file, selection);
-                                                self.opts = paths::load_options();
-                                                self.user_theme = paths::load_user_theme();
-                                                match paths::load_saved_user_themes() {
-                                                    Ok(themes) => {
-                                                        self.saved_user_themes = themes;
-                                                        self.saved_user_themes_error = None;
-                                                    }
-                                                    Err(e) => {
-                                                        self.saved_user_themes_error = Some(e.to_string());
-                                                    }
-                                                }
-                                                #[cfg(not(windows))]
-                                                fcitx_theme::reload_sweetui();
-                                                self.theme_file_message = Some(match result {
-                                                    // The input method reads the saved theme when an
-                                                    // app gets focus, as after a theme change here.
-                                                    #[cfg(windows)]
-                                                    Ok(summary) if selection.appearance => (
-                                                        format!(
-                                                            "{} アプリを切り替えると反映されます。",
-                                                            import_message(summary)
-                                                        ),
-                                                        true,
-                                                    ),
-                                                    #[cfg(not(windows))]
-                                                    Ok(summary) if selection.appearance => {
-                                                        // Apply the look to fcitx5 the same way the color theme gallery does,
-                                                        // so that classicui changes too.
-                                                        match fcitx_theme::apply(self.opts.theme, &self.user_theme) {
-                                                            Ok(()) => (format!("{} fcitx5 に反映しました。", import_message(summary)), true),
-                                                            Err(e) => (format!("読み込みましたが、fcitx5 に反映できませんでした: {e}"), false),
-                                                        }
-                                                    }
-                                                    Ok(summary) => (import_message(summary), true),
-                                                    Err(e) => (format!("読み込めませんでした: {e}"), false),
-                                                });
-                                            }
-                                        }
-                                        Some(_) => {
-                                            self.theme_file_message = Some((
-                                                "ファイルのパスを入力してください。".to_string(),
-                                                false,
-                                            ));
-                                        }
-                                        None => {}
-                                    }
-                                }
-                                if let Some((msg, ok)) = &self.theme_file_message {
-                                    let color = if *ok {
-                                        ui.visuals().weak_text_color()
-                                    } else {
-                                        ui.visuals().error_fg_color
-                                    };
-                                    ui.label(RichText::new(msg).small().color(color));
-                                }
-                            });
-                        }
-
-                        let mut save_ok = true;
-                        if theme_change.saved_themes_changed
-                            && self.saved_user_themes_error.is_none()
-                        {
-                            if let Err(e) = paths::save_saved_user_themes(&self.saved_user_themes) {
-                                self.status = Some((format!("保存できませんでした: {e}"), false));
-                                save_ok = false;
-                            } else if !theme_change.any() {
-                                self.status =
-                                    Some(("ユーザーテーマを保存しました。".into(), true));
-                            }
-                        }
-                        if save_ok && theme_change.user_theme_edited {
-                            if let Err(e) = paths::save_user_theme(&self.user_theme) {
-                                self.status = Some((format!("保存できませんでした: {e}"), false));
-                                save_ok = false;
-                            } else if !theme_change.theme_selected {
-                                self.status = Some((
-                                    "保存しました。アプリを切り替えると反映されます。".into(),
-                                    true,
-                                ));
-                            }
-                        }
-                        if save_ok && theme_change.theme_selected {
-                            self.save();
-                            save_ok = self.status.as_ref().is_none_or(|(_, ok)| *ok);
-                        }
-                        if save_ok && theme_change.any() {
-                            #[cfg(not(windows))]
-                            {
-                                self.status = Some(
-                                    match fcitx_theme::apply(self.opts.theme, &self.user_theme) {
-                                        Ok(()) => ("fcitx5 のテーマに設定しました。".into(), true),
-                                        Err(e) => (e, false),
-                                    },
-                                );
-                            }
-                        }
-                        #[cfg(not(windows))]
-                        {
                             ui.add_space(4.0);
-                            if ui.button("fcitx5 の標準テーマに戻す").clicked() {
-                                self.status = Some(match fcitx_theme::restore() {
-                                    Ok(()) => ("fcitx5 の標準テーマに戻しました。".into(), true),
-                                    Err(e) => (e, false),
-                                });
+                            if self.page != Page::About {
+                                update_ui::banner(ui, &mut self.updater);
                             }
-                        }
+                            match self.page {
+                                Page::Input => self.input_page(ui),
+                                Page::Keys => self.keys.ui(ui, &mut self.status),
+                                Page::Romaji => self.romaji.ui(ui, &mut self.status),
+                                Page::Apps => self.apps.ui(ui, &mut self.status),
+                                #[cfg(not(target_os = "macos"))]
+                                Page::Theme => self.theme_page(ui),
+                                Page::Neural => self.neural_page(ui),
+                                Page::Learning => self.learning_page(ui),
+                                Page::Dictionary => {
+                                    self.dict.ui(ui, &mut self.status, self.opts.private_mode)
+                                }
+                                Page::About => self.about_page(ui),
+                            }
+                            if let Some((msg, ok)) = &self.status {
+                                ui.add_space(8.0);
+                                let color = if *ok {
+                                    ui.visuals().weak_text_color()
+                                } else {
+                                    ui.visuals().error_fg_color
+                                };
+                                ui.label(RichText::new(msg).small().color(color));
+                            }
+                        });
+                    });
+                close_popups_on_scroll(ui.ctx(), scroll.id, scroll.state.clamped_offset());
+                // egui slides the scroll bar in when a scroll area first finds
+                // its content too tall. On a page's first frame, show the bar as
+                // it ends up, and draw the frame again with it.
+                let shown = scroll.id.with("sweet_shown");
+                if !ui
+                    .ctx()
+                    .data(|d| d.get_temp::<bool>(shown).unwrap_or(false))
+                {
+                    ui.ctx().data_mut(|d| d.insert_temp(shown, true));
+                    let overflows = scroll.content_size.y > scroll.inner_rect.height();
+                    ui.ctx()
+                        .animate_bool_with_time(scroll.id.with("v"), overflows, 0.0);
+                    if overflows {
+                        ui.ctx().request_discard("page scroll bar shown");
                     }
-                    Page::Neural => self.neural_page(ui),
-                    Page::Learning => self.learning_page(ui),
-                    Page::Dictionary => self.dict.ui(ui, &mut self.status, self.opts.private_mode),
-                    Page::About => self.about_page(ui),
                 }
-                if let Some((msg, ok)) = &self.status {
-                    ui.add_space(8.0);
-                    let color = if *ok { ui.visuals().weak_text_color() } else { ui.visuals().error_fg_color };
-                    ui.label(RichText::new(msg).small().color(color));
-                }
-                });
             });
-            close_popups_on_scroll(ui.ctx(), scroll.id, scroll.state.clamped_offset());
-            // egui slides the scroll bar in when a scroll area first finds
-            // its content too tall. On a page's first frame, show the bar as
-            // it ends up, and draw the frame again with it.
-            let shown = scroll.id.with("sweet_shown");
-            if !ui.ctx().data(|d| d.get_temp::<bool>(shown).unwrap_or(false)) {
-                ui.ctx().data_mut(|d| d.insert_temp(shown, true));
-                let overflows = scroll.content_size.y > scroll.inner_rect.height();
-                ui.ctx().animate_bool_with_time(scroll.id.with("v"), overflows, 0.0);
-                if overflows {
-                    ui.ctx().request_discard("page scroll bar shown");
-                }
-            }
-        });
         let nav_rect = nav_resp.response.rect;
         ui.painter().vline(
             nav_rect.right(),
@@ -1405,23 +937,30 @@ impl App {
 /// folder, and the files they create there inherit this permission.
 #[cfg(windows)]
 fn prepare_debug_dir(dir: &std::path::Path) -> std::io::Result<()> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if matches!(std::fs::symlink_metadata(dir), Ok(m) if m.file_type().is_symlink()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "diagnostic log folder must not be a symlink",
+        ));
+    }
     std::fs::create_dir_all(dir)?;
+    let meta = std::fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "diagnostic log folder is not a regular directory",
+        ));
+    }
     // S-1-15-2-1 is ALL APPLICATION PACKAGES; W grants write and append but
     // not delete, so an app container cannot rewrite or remove the log.
     // Opening a file also needs read-attributes (which CreateFileW always
     // asks for) and read-control (part of the generic write access an append
     // asks for); without them the switch file looks absent and the log
     // cannot be opened. Read-data stays denied, so the log is not readable.
-    let icacls = std::env::var_os("SystemRoot")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
-        .join(r"System32\icacls.exe");
-    let status = std::process::Command::new(icacls)
+    let icacls = crate::system::windows_system_exe("icacls.exe");
+    let status = crate::system::hidden_command(icacls)
         .arg(dir)
-        .args(["/grant", "*S-1-15-2-1:(OI)(CI)(W,RA,RC)", "/Q"])
-        .creation_flags(CREATE_NO_WINDOW)
+        .args(["/grant", "*S-1-15-2-1:(OI)(CI)(W,RA,RC)", "/L", "/Q"])
         .status()?;
     if status.success() {
         Ok(())
@@ -1433,7 +972,7 @@ fn prepare_debug_dir(dir: &std::path::Path) -> std::io::Result<()> {
 /// The switch for the text service's diagnostic log, which records where
 /// the candidate window is placed in each app (never the typed text).
 #[cfg(windows)]
-fn diagnostic_log_card(ui: &mut egui::Ui) {
+fn diagnostic_log_card(ui: &mut egui::Ui, status: &mut Option<(String, bool)>) {
     let Some(dir) = paths::tsf_debug_dir() else {
         return;
     };
@@ -1452,7 +991,7 @@ fn diagnostic_log_card(ui: &mut egui::Ui) {
                     std::fs::remove_file(&flag)
                 };
                 if let Err(e) = result {
-                    eprintln!("diagnostic log switch: {e}");
+                    *status = Some((format!("診断ログを設定できませんでした: {e}"), false));
                 }
             }
         },
@@ -1467,7 +1006,570 @@ fn diagnostic_log_card(ui: &mut egui::Ui) {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+fn commit_slider(resp: &egui::Response) -> bool {
+    resp.drag_stopped() || (resp.changed() && !resp.dragged())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn fixed_point_slider(
+    ui: &mut egui::Ui,
+    raw: &mut u16,
+    scale: f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f64,
+    suffix: &str,
+) -> bool {
+    let mut value = *raw as f32 / scale;
+    let resp = sweet_ui::slider(
+        ui,
+        egui::Slider::new(&mut value, range)
+            .step_by(step)
+            .suffix(suffix),
+    );
+    if resp.changed() {
+        *raw = (value * scale).round() as u16;
+    }
+    commit_slider(&resp)
+}
+
 impl App {
+    #[cfg(not(target_os = "macos"))]
+    fn theme_page(&mut self, ui: &mut egui::Ui) {
+        section_header(ui, "候補ウィンドウの表示");
+        let mut display_changed = false;
+        card_group(ui, |ui| {
+            self.font_picker
+                .get_or_insert_with(font_picker::FontPicker::new)
+                .ui(ui, &mut self.status);
+            setting_divider(ui);
+            setting_row(
+                ui,
+                "ウィンドウのフェード",
+                "候補ウィンドウが表示される時と消える時にフェードアニメーションを行います。",
+                |ui| {
+                    display_changed |= toggle(ui, &mut self.opts.window_fade).changed();
+                },
+            );
+            if self.opts.window_fade {
+                setting_divider(ui);
+                setting_row(
+                    ui,
+                    "アニメーションの速度",
+                    "この設定画面でボタンなどが動く速さを選びます。",
+                    |ui| {
+                        use sweet_engine::AnimationSpeed;
+                        let options = AnimationSpeed::ALL.map(|s| {
+                            let label = match s {
+                                AnimationSpeed::Fast => "速い",
+                                AnimationSpeed::Normal => "標準",
+                                AnimationSpeed::Slow => "ゆっくり",
+                            };
+                            (s, label)
+                        });
+                        display_changed |=
+                            sweet_ui::segmented(ui, &mut self.opts.animation_speed, &options)
+                                .changed();
+                    },
+                );
+            }
+            setting_divider(ui);
+            setting_row(
+                ui,
+                "ゲーミングモード",
+                "候補ウィンドウの縁を流れる虹色で光らせます。",
+                |ui| {
+                    display_changed |= toggle(ui, &mut self.opts.gaming_mode).changed();
+                },
+            );
+            setting_divider(ui);
+            #[cfg(windows)]
+            let details = "候補の行間、区切り線、文字の太さ、アクセントバーを調整します。";
+            #[cfg(target_os = "linux")]
+            let details =
+                "候補の行間、区切り線、文字の太さ、アクセントバー、角丸、枠線、影を調整します。";
+            #[cfg(not(any(windows, target_os = "linux")))]
+            let details = "候補の行間、区切り線、角丸、枠線、影を調整します。";
+            sweet_ui::disclosure_row(
+                ui,
+                "candidate_window_details",
+                "詳細設定",
+                details,
+                |ui| {
+                    setting_row(
+                        ui,
+                        "候補の行間",
+                        "候補ウィンドウの行と行の間隔です（0〜16px）。",
+                        |ui| {
+                            display_changed |= fixed_point_slider(
+                                ui,
+                                &mut self.opts.candidate_row_gap,
+                                10.0,
+                                0.0..=16.0,
+                                0.1,
+                                "px",
+                            );
+                        },
+                    );
+                    setting_divider(ui);
+                    #[cfg(any(windows, target_os = "linux"))]
+                    {
+                        let note = if cfg!(windows) {
+                            "候補ウィンドウの文字の太さです。候補の行のフォントは「候補のフォント」、番号・フッター・入力プレビューは Segoe UI Variable Text を使います。"
+                        } else {
+                            "候補ウィンドウの文字の太さです。フォント自体の指定は fcitx5 の設定に従います。"
+                        };
+                        setting_row(ui, "文字の太さ", note, |ui| {
+                            use sweet_engine::CandidateFontWeight;
+                            let options = CandidateFontWeight::ALL.map(|s| {
+                                let label = match s {
+                                    CandidateFontWeight::Current => "フォントに従う",
+                                    CandidateFontWeight::Light => "細い",
+                                    CandidateFontWeight::Normal => "標準",
+                                    CandidateFontWeight::Medium => "中",
+                                    CandidateFontWeight::Semibold => "やや太い",
+                                    CandidateFontWeight::Bold => "太い",
+                                };
+                                (s, label)
+                            });
+                            let before = self.opts.candidate_font_weight;
+                            let selected = options
+                                .iter()
+                                .find(|(s, _)| *s == before)
+                                .map_or("", |(_, label)| *label);
+                            sweet_ui::dropdown(ui, "candidate_font_weight", selected).show_ui(
+                                ui,
+                                |ui| {
+                                    for (s, label) in options {
+                                        ui.selectable_value(
+                                            &mut self.opts.candidate_font_weight,
+                                            s,
+                                            label,
+                                        );
+                                    }
+                                },
+                            );
+                            display_changed |= self.opts.candidate_font_weight != before;
+                        });
+                    }
+                    #[cfg(any(windows, target_os = "linux"))]
+                    setting_divider(ui);
+                    #[cfg(any(windows, target_os = "linux"))]
+                    {
+                        let note = if cfg!(windows) {
+                            "選択中の候補の左にアクセント色のバーを表示します。色はテーマのアクセント色です。"
+                        } else {
+                            "選択中の候補の左（横並びでは下）にアクセント色のバーを表示します。色はテーマのアクセント色です。"
+                        };
+                        setting_row(ui, "選択行のアクセントバー", note, |ui| {
+                            display_changed |=
+                                toggle(ui, &mut self.opts.candidate_accent_bar).changed();
+                        });
+                    }
+                    #[cfg(any(windows, target_os = "linux"))]
+                    if self.opts.candidate_accent_bar {
+                        setting_divider(ui);
+                        setting_row(
+                            ui,
+                            "アクセントバーの太さ",
+                            "アクセントバーの太さです（1.0〜8.0px）。",
+                            |ui| {
+                                display_changed |= fixed_point_slider(
+                                    ui,
+                                    &mut self.opts.candidate_accent_bar_width,
+                                    10.0,
+                                    1.0..=8.0,
+                                    0.1,
+                                    "px",
+                                );
+                            },
+                        );
+                    }
+                    #[cfg(any(windows, target_os = "linux"))]
+                    setting_divider(ui);
+                    #[cfg(target_os = "linux")]
+                    setting_row(
+                        ui,
+                        "読みの文字の大きさ",
+                        "候補ウィンドウに出る読み（変換前の文字列）の文字の大きさです（0.5〜2.0倍）。",
+                        |ui| {
+                            display_changed |= fixed_point_slider(
+                                ui,
+                                &mut self.opts.candidate_reading_size,
+                                100.0,
+                                0.5..=2.0,
+                                0.05,
+                                "倍",
+                            );
+                        },
+                    );
+                    #[cfg(target_os = "linux")]
+                    setting_divider(ui);
+                    #[cfg(target_os = "linux")]
+                    setting_row(
+                        ui,
+                        "読みの色",
+                        "読みの文字の色を、テーマの色から選びます。",
+                        |ui| {
+                            use sweet_engine::ReadingColor;
+                            let options = ReadingColor::ALL.map(|s| {
+                                let label = match s {
+                                    ReadingColor::Text => "文字色",
+                                    ReadingColor::Sub => "補足色",
+                                    ReadingColor::Accent => "アクセント色",
+                                };
+                                (s, label)
+                            });
+                            display_changed |= sweet_ui::segmented(
+                                ui,
+                                &mut self.opts.candidate_reading_color,
+                                &options,
+                            )
+                            .changed();
+                        },
+                    );
+                    #[cfg(target_os = "linux")]
+                    setting_divider(ui);
+                    #[cfg(target_os = "linux")]
+                    setting_row(
+                        ui,
+                        "候補の番号ラベル",
+                        "候補の前にある番号の表示形式です（縦並びのみ）。",
+                        |ui| {
+                            use sweet_engine::CandidateNumberLabelStyle;
+                            let options = CandidateNumberLabelStyle::ALL.map(|s| {
+                                let label = match s {
+                                    CandidateNumberLabelStyle::Current => "1.（標準）",
+                                    CandidateNumberLabelStyle::Bracket => "[1]",
+                                    CandidateNumberLabelStyle::Circled => "\u{2460}",
+                                    CandidateNumberLabelStyle::Hidden => "表示しない",
+                                };
+                                (s, label)
+                            });
+                            display_changed |= sweet_ui::segmented(
+                                ui,
+                                &mut self.opts.candidate_number_label_style,
+                                &options,
+                            )
+                            .changed();
+                        },
+                    );
+                    #[cfg(target_os = "linux")]
+                    setting_divider(ui);
+                    setting_row(
+                        ui,
+                        "候補どうしの区切り線",
+                        "候補と候補の間に線を表示します。行間が 0 のときは線が候補に接します。",
+                        |ui| {
+                            display_changed |=
+                                toggle(ui, &mut self.opts.candidate_separator).changed();
+                        },
+                    );
+                    #[cfg(not(windows))]
+                    {
+                        setting_divider(ui);
+                        setting_row(
+                            ui,
+                            "候補ウィンドウの角丸",
+                            "候補ウィンドウの四隅の丸みです（0〜16px）。",
+                            |ui| {
+                                let resp = sweet_ui::slider(
+                                    ui,
+                                    egui::Slider::new(
+                                        &mut self.opts.candidate_corner_radius,
+                                        0..=16,
+                                    )
+                                    .suffix("px"),
+                                );
+                                display_changed |= commit_slider(&resp);
+                            },
+                        );
+                        setting_divider(ui);
+                        setting_row(
+                            ui,
+                            "選択行の角丸",
+                            "選択行（ハイライト）の四隅の丸みです（0〜16px）。",
+                            |ui| {
+                                display_changed |= fixed_point_slider(
+                                    ui,
+                                    &mut self.opts.candidate_selection_corner_radius,
+                                    10.0,
+                                    0.0..=16.0,
+                                    0.1,
+                                    "px",
+                                );
+                            },
+                        );
+                        setting_divider(ui);
+                        setting_row(
+                            ui,
+                            "枠線の太さ",
+                            "候補ウィンドウの枠線の太さです（0.5〜3.0px）。",
+                            |ui| {
+                                display_changed |= fixed_point_slider(
+                                    ui,
+                                    &mut self.opts.candidate_border_width,
+                                    10.0,
+                                    0.5..=3.0,
+                                    0.1,
+                                    "px",
+                                );
+                            },
+                        );
+                        setting_divider(ui);
+                        setting_row(
+                            ui,
+                            "影の濃さ",
+                            "候補ウィンドウの影の濃さです。0%で影を消します。",
+                            |ui| {
+                                let resp = sweet_ui::slider(
+                                    ui,
+                                    egui::Slider::new(&mut self.opts.candidate_shadow, 0..=200)
+                                        .suffix("%"),
+                                );
+                                display_changed |= commit_slider(&resp);
+                            },
+                        );
+                        setting_divider(ui);
+                        setting_row(
+                            ui,
+                            "ゲーミングモードの枠線の太さ",
+                            "ゲーミングモードの虹色の枠線の太さです（0.5〜3.0px）。",
+                            |ui| {
+                                display_changed |= fixed_point_slider(
+                                    ui,
+                                    &mut self.opts.candidate_gaming_border_width,
+                                    10.0,
+                                    0.5..=3.0,
+                                    0.1,
+                                    "px",
+                                );
+                            },
+                        );
+                    }
+                },
+            );
+        });
+        if display_changed {
+            self.save();
+            #[cfg(not(windows))]
+            if self.status.as_ref().is_none_or(|(_, ok)| *ok) {
+                fcitx_theme::reload_sweetui();
+            }
+        }
+
+        section_header(ui, "カラーテーマ");
+        let theme_change = theme_page::ui(
+            ui,
+            &mut self.opts.theme,
+            &mut self.user_theme,
+            &mut self.saved_user_themes,
+            self.saved_user_themes_error.as_deref(),
+            &mut self.user_theme_name,
+        );
+        section_header(ui, "テーマファイル");
+        card_frame(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // The candidate window's shape settings only draw on Linux.
+            #[cfg(windows)]
+            let (about, appearance_label) = (
+                "テーマ、ユーザーテーマ、保存したテーマを1つのファイルに書き出し、読み込みます。",
+                "外観（テーマとユーザーテーマ）",
+            );
+            #[cfg(not(windows))]
+            let (about, appearance_label) = (
+                "候補ウィンドウの形、ユーザーテーマ、保存したテーマを1つのファイルに書き出し、読み込みます。",
+                "外観（候補ウィンドウの形とユーザーテーマ）",
+            );
+            ui.label(RichText::new(about).small().weak());
+            ui.add(
+                egui::TextEdit::singleline(&mut self.theme_file)
+                    .hint_text("ファイルのパス")
+                    .desired_width(f32::INFINITY),
+            );
+            let path = self.theme_file.trim().trim_matches('"').to_string();
+            let mut export_typed = false;
+            let mut export_dialog = false;
+            let mut import_typed = false;
+            let mut import_dialog = false;
+            ui.horizontal_wrapped(|ui| {
+                sweet_ui::checkbox(ui, &mut self.theme_file_appearance, appearance_label);
+                sweet_ui::checkbox(ui, &mut self.theme_file_presets, "保存したテーマ");
+            });
+            let selection = sweet_engine::theme_bundle::Selection {
+                appearance: self.theme_file_appearance,
+                presets: self.theme_file_presets,
+            };
+            let nothing_selected = !selection.appearance && !selection.presets;
+            ui.horizontal_wrapped(|ui| {
+                egui::ComboBox::from_id_salt("theme_file_export")
+                    .selected_text("エクスポート")
+                    .show_ui(ui, |ui| {
+                        export_typed =
+                            ui.selectable_label(false, "このファイルに上書き保存").clicked();
+                        export_dialog =
+                            ui.selectable_label(false, "場所を選択して保存").clicked();
+                    });
+                egui::ComboBox::from_id_salt("theme_file_import")
+                    .selected_text("インポート")
+                    .show_ui(ui, |ui| {
+                        import_typed =
+                            ui.selectable_label(false, "このファイルから読み込み").clicked();
+                        import_dialog =
+                            ui.selectable_label(false, "場所を選択して読み込み").clicked();
+                    });
+            });
+            if (export_typed || export_dialog || import_typed || import_dialog) && nothing_selected
+            {
+                self.theme_file_message = Some((
+                    "書き出す・読み込む項目を選んでください。".to_string(),
+                    false,
+                ));
+            } else {
+                // The file for the option chosen this frame; `None` when the dialog was cancelled.
+                let request = if export_typed {
+                    Some((true, Some(std::path::PathBuf::from(&path))))
+                } else if export_dialog {
+                    Some((true, theme_file_save_dialog()))
+                } else if import_typed {
+                    Some((false, Some(std::path::PathBuf::from(&path))))
+                } else if import_dialog {
+                    Some((false, theme_file_open_dialog()))
+                } else {
+                    None
+                };
+                if let Some((export, file)) = request {
+                    match file {
+                        Some(file) if !file.as_os_str().is_empty() => {
+                            if export {
+                                self.theme_file_message =
+                                    Some(match paths::export_theme(&file, selection) {
+                                        Ok(()) => (
+                                            format!("テーマを書き出しました: {}", file.display()),
+                                            true,
+                                        ),
+                                        Err(e) => (format!("書き出せませんでした: {e}"), false),
+                                    });
+                            } else {
+                                // Reload even when the import failed part way, so that the window never
+                                // writes back the values it had before.
+                                let result = paths::import_theme(&file, selection);
+                                self.reload_options();
+                                self.user_theme = paths::load_user_theme();
+                                match paths::load_saved_user_themes() {
+                                    Ok(themes) => {
+                                        self.saved_user_themes = themes;
+                                        self.saved_user_themes_error = None;
+                                    }
+                                    Err(e) => {
+                                        self.saved_user_themes_error = Some(e.to_string());
+                                    }
+                                }
+                                #[cfg(not(windows))]
+                                fcitx_theme::reload_sweetui();
+                                self.theme_file_message = Some(match result {
+                                    // The input method reads the saved theme when an
+                                    // app gets focus, as after a theme change here.
+                                    #[cfg(windows)]
+                                    Ok(summary) if selection.appearance => (
+                                        format!(
+                                            "{} アプリを切り替えると反映されます。",
+                                            import_message(summary)
+                                        ),
+                                        true,
+                                    ),
+                                    #[cfg(not(windows))]
+                                    Ok(summary) if selection.appearance => {
+                                        // Apply the look to fcitx5 the same way the color theme gallery does,
+                                        // so that classicui changes too.
+                                        match fcitx_theme::apply(self.opts.theme, &self.user_theme) {
+                                            Ok(()) => (
+                                                format!(
+                                                    "{} fcitx5 に反映しました。",
+                                                    import_message(summary)
+                                                ),
+                                                true,
+                                            ),
+                                            Err(e) => (
+                                                format!(
+                                                    "読み込みましたが、fcitx5 に反映できませんでした: {e}"
+                                                ),
+                                                false,
+                                            ),
+                                        }
+                                    }
+                                    Ok(summary) => (import_message(summary), true),
+                                    Err(e) => (format!("読み込めませんでした: {e}"), false),
+                                });
+                            }
+                        }
+                        Some(_) => {
+                            self.theme_file_message = Some((
+                                "ファイルのパスを入力してください。".to_string(),
+                                false,
+                            ));
+                        }
+                        None => {}
+                    }
+                }
+            }
+            if let Some((msg, ok)) = &self.theme_file_message {
+                let color = if *ok {
+                    ui.visuals().weak_text_color()
+                } else {
+                    ui.visuals().error_fg_color
+                };
+                ui.label(RichText::new(msg).small().color(color));
+            }
+        });
+
+        let mut save_ok = true;
+        if theme_change.saved_themes_changed && self.saved_user_themes_error.is_none() {
+            if let Err(e) = paths::save_saved_user_themes(&self.saved_user_themes) {
+                self.status = Some((format!("保存できませんでした: {e}"), false));
+                save_ok = false;
+            } else if !theme_change.any() {
+                self.status = Some(("ユーザーテーマを保存しました。".into(), true));
+            }
+        }
+        if save_ok && theme_change.user_theme_edited {
+            if let Err(e) = paths::save_user_theme(&self.user_theme) {
+                self.status = Some((format!("保存できませんでした: {e}"), false));
+                save_ok = false;
+            } else if !theme_change.theme_selected {
+                self.status = Some((
+                    "保存しました。アプリを切り替えると反映されます。".into(),
+                    true,
+                ));
+            }
+        }
+        if save_ok && theme_change.theme_selected {
+            self.save();
+            save_ok = self.status.as_ref().is_none_or(|(_, ok)| *ok);
+        }
+        if save_ok && theme_change.any() {
+            #[cfg(not(windows))]
+            {
+                self.status = Some(
+                    match fcitx_theme::apply(self.opts.theme, &self.user_theme) {
+                        Ok(()) => ("fcitx5 のテーマに設定しました。".into(), true),
+                        Err(e) => (e, false),
+                    },
+                );
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            ui.add_space(4.0);
+            if ui.button("fcitx5 の標準テーマに戻す").clicked() {
+                self.status = Some(match fcitx_theme::restore() {
+                    Ok(()) => ("fcitx5 の標準テーマに戻しました。".into(), true),
+                    Err(e) => (e, false),
+                });
+            }
+        }
+    }
+
     fn about_page(&mut self, ui: &mut egui::Ui) {
         card(
             ui,
@@ -1515,7 +1617,7 @@ impl App {
         }
     });
         #[cfg(windows)]
-        diagnostic_log_card(ui);
+        diagnostic_log_card(ui, &mut self.status);
         if let Some(dir) = paths::config_dir() {
             card(ui, "設定フォルダー", &dir.to_string_lossy(), |ui| {
                 if ui.button("開く").clicked() {

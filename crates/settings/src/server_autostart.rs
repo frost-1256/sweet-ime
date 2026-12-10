@@ -3,6 +3,7 @@
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,7 @@ pub struct ServerAutostart {
     error: Option<String>,
     /// When the last check started; it runs on its own thread.
     probed_at: Option<Instant>,
+    probing: Arc<AtomicBool>,
     probe: Arc<Mutex<Probe>>,
 }
 
@@ -72,14 +74,31 @@ impl ServerAutostart {
     /// Whether the server answers on its address, checked every few
     /// seconds while the page is open.
     fn status(&mut self, ctx: &egui::Context) -> Option<String> {
+        struct ProbeGuard(Arc<AtomicBool>);
+        impl Drop for ProbeGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+
         let now = Instant::now();
-        if self
-            .probed_at
-            .is_none_or(|at| now.duration_since(at) >= PROBE_INTERVAL)
+        if !self.probing.load(Ordering::Acquire)
+            && self
+                .probed_at
+                .is_none_or(|at| now.duration_since(at) >= PROBE_INTERVAL)
+            && self
+                .probing
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
         {
             self.probed_at = Some(now);
-            let (result, ctx) = (Arc::clone(&self.probe), ctx.clone());
+            let (result, probing, ctx) = (
+                Arc::clone(&self.probe),
+                Arc::clone(&self.probing),
+                ctx.clone(),
+            );
             std::thread::spawn(move || {
+                let _guard = ProbeGuard(probing);
                 let probe = probe(SocketAddr::from(ADDRESS));
                 *result.lock().unwrap_or_else(|e| e.into_inner()) = probe;
                 ctx.request_repaint();
@@ -118,8 +137,20 @@ fn probe(address: SocketAddr) -> Probe {
     let request = b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     let mut answer = Vec::new();
     if stream.write_all(request).is_ok() {
-        // A timeout keeps what was read.
-        let _ = stream.take(4096).read_to_end(&mut answer);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut buf = [0u8; 512];
+        while answer.len() < 4096 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(remaining.min(Duration::from_secs(1))));
+            let limit = (4096 - answer.len()).min(buf.len());
+            match stream.read(&mut buf[..limit]) {
+                Ok(0) => break,
+                Ok(n) => answer.extend_from_slice(&buf[..n]),
+                Err(_) => break,
+            }
+        }
     }
     if String::from_utf8_lossy(&answer).contains(r#""server":"sweet-server""#) {
         Probe::Running
@@ -263,15 +294,25 @@ fn registration(server: &Path) -> io::Result<String> {
     ))
 }
 
+#[cfg(any(test, target_os = "linux"))]
+fn per_user_profile_dir(user: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let name = user?;
+    let mut comps = Path::new(&name).components();
+    if !matches!(comps.next(), Some(std::path::Component::Normal(_))) || comps.next().is_some() {
+        return None;
+    }
+    Some(
+        PathBuf::from("/etc/profiles/per-user")
+            .join(name)
+            .join("bin"),
+    )
+}
+
 #[cfg(target_os = "linux")]
 fn profile_path(server: &Path) -> Option<PathBuf> {
     let expected = server.canonicalize().ok()?;
     let system = std::iter::once(PathBuf::from("/run/current-system/sw/bin"));
-    let user = std::env::var_os("USER").map(|name| {
-        PathBuf::from("/etc/profiles/per-user")
-            .join(name)
-            .join("bin")
-    });
+    let user = per_user_profile_dir(std::env::var_os("USER"));
     let home = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".nix-profile/bin"));
     system
         .chain(user)
@@ -343,5 +384,18 @@ mod tests {
             .local_addr()
             .unwrap();
         assert!(probe(closed) == Probe::Stopped);
+    }
+
+    #[test]
+    fn per_user_profile_dir_rejects_traversal() {
+        use std::ffi::OsString;
+        assert_eq!(
+            per_user_profile_dir(Some(OsString::from("alice"))),
+            Some(PathBuf::from("/etc/profiles/per-user/alice/bin"))
+        );
+        assert_eq!(per_user_profile_dir(Some(OsString::from("../etc"))), None);
+        assert_eq!(per_user_profile_dir(Some(OsString::from("/tmp/x"))), None);
+        assert_eq!(per_user_profile_dir(Some(OsString::from("a/b"))), None);
+        assert_eq!(per_user_profile_dir(Some(OsString::from(""))), None);
     }
 }

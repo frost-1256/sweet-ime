@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 use windows::Foundation::{IPropertyValue, PropertyValue};
 use windows::Graphics::Effects::{
@@ -24,14 +24,18 @@ use windows_core::{GUID, HSTRING, Interface, PCWSTR, Result, implement};
 use windows_numerics::Vector2;
 
 thread_local! {
-    static OWNED_QUEUE: RefCell<Weak<BlurQueue>> = const { RefCell::new(Weak::new()) };
+    // Keep one thread-owned queue alive for the thread's lifetime so rapid
+    // reopen never acquires a queue mid-shutdown and thread teardown does not
+    // shut down WinRT queues under the OS loader lock.
+    static OWNED_QUEUE: std::mem::ManuallyDrop<RefCell<Option<Rc<BlurQueue>>>> =
+        const { std::mem::ManuallyDrop::new(RefCell::new(None)) };
 }
 
-pub(super) struct BlurQueue(DispatcherQueueController);
+pub(super) struct BlurQueue(#[allow(dead_code)] DispatcherQueueController);
 
 impl BlurQueue {
     pub(super) fn acquire() -> Result<Option<Rc<Self>>> {
-        if let Some(queue) = OWNED_QUEUE.with(|queue| queue.borrow().upgrade()) {
+        if let Some(queue) = OWNED_QUEUE.with(|queue| queue.borrow().clone()) {
             return Ok(Some(queue));
         }
         if DispatcherQueue::GetForCurrentThread().is_ok() {
@@ -46,15 +50,8 @@ impl BlurQueue {
             })?
         };
         let queue = Rc::new(Self(controller));
-        OWNED_QUEUE.with(|owned| owned.replace(Rc::downgrade(&queue)));
+        OWNED_QUEUE.with(|owned| owned.replace(Some(queue.clone())));
         Ok(Some(queue))
-    }
-}
-
-impl Drop for BlurQueue {
-    fn drop(&mut self) {
-        // The host message loop drains the queue. It must never be blocked here.
-        let _ = self.0.ShutdownQueueAsync();
     }
 }
 

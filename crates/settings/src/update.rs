@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use sha2::{Digest, Sha256};
 use sweet_engine::paths;
 use sweet_ui::eframe::egui;
 
@@ -21,6 +20,8 @@ const MANIFEST: &str = "SHA256SUMS";
 const MANIFEST_SIG: &str = "SHA256SUMS.sig";
 const MANIFEST_P384: &str = "SHA256SUMS.p384";
 const MANIFEST_MLDSA: &str = "SHA256SUMS.mldsa";
+/// The largest GitHub Releases JSON payload the updater reads.
+const MAX_API_BYTES: u64 = 8 * 1024 * 1024;
 /// The largest installer or archive the updater downloads.
 const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
 /// The release asset that updates this platform.
@@ -32,18 +33,28 @@ pub fn installer() -> String {
     #[cfg(not(any(windows, target_os = "macos")))]
     format!("SweetIME-Linux-{}.tar.gz", std::env::consts::ARCH)
 }
-/// The running version. Debug and pre-release builds can pretend to be
+/// The running version. Debug and Linux pre-release builds can pretend to be
 /// another one with `SWEET_UPDATE_CURRENT` to try the update flow.
 pub fn current() -> String {
-    if (cfg!(debug_assertions) || is_prerelease_build())
-        && let Ok(v) = std::env::var("SWEET_UPDATE_CURRENT")
-    {
-        return v;
-    }
-    env!("CARGO_PKG_VERSION").to_string()
+    current_from(
+        env!("CARGO_PKG_VERSION"),
+        cfg!(debug_assertions),
+        cfg!(target_os = "linux"),
+        std::env::var("SWEET_UPDATE_CURRENT").ok().as_deref(),
+    )
 }
 
-/// Whether this is a pre-release build, which shows debugging tools.
+fn current_from(pkg: &str, debug: bool, linux: bool, override_ver: Option<&str>) -> String {
+    if (debug || (linux && is_prerelease(pkg)))
+        && let Some(v) = override_ver.map(str::trim).filter(|v| valid_tag(v))
+    {
+        return v.trim_start_matches('v').to_string();
+    }
+    pkg.to_string()
+}
+
+/// Whether this is a pre-release build, which shows debugging tools on Linux.
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn is_prerelease_build() -> bool {
     is_prerelease(env!("CARGO_PKG_VERSION"))
 }
@@ -180,16 +191,7 @@ fn is_prerelease(version: &str) -> bool {
 
 fn curl() -> std::process::Command {
     #[cfg(windows)]
-    let mut command = {
-        use std::os::windows::process::CommandExt;
-        // The system copy, not whatever is first on the PATH.
-        let root = std::env::var_os("SystemRoot")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| r"C:\Windows".into());
-        let mut c = std::process::Command::new(root.join(r"System32\curl.exe"));
-        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        c
-    };
+    let mut command = crate::system::hidden_command(crate::system::windows_system_exe("curl.exe"));
     #[cfg(target_os = "macos")]
     let mut command = std::process::Command::new("/usr/bin/curl");
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -198,22 +200,57 @@ fn curl() -> std::process::Command {
     command
 }
 
+fn drain_stderr(stderr: std::process::ChildStderr) -> String {
+    use std::io::Read;
+    const MAX_STDERR_BYTES: u64 = 8 * 1024;
+    let mut buf = Vec::new();
+    let _ = stderr.take(MAX_STDERR_BYTES).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).trim().to_string()
+}
+
 fn run(c: &mut std::process::Command) -> Result<Vec<u8>, String> {
-    let out = c
-        .output()
+    use std::io::Read;
+
+    let mut child = c
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .map_err(|e| format!("curl を実行できません: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("通信に失敗しました: {}", err.trim()));
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let err_handle = std::thread::spawn(move || drain_stderr(stderr));
+    let mut out = Vec::new();
+    let read_res = stdout.take(MAX_API_BYTES + 1).read_to_end(&mut out);
+    if out.len() as u64 > MAX_API_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = err_handle.join();
+        return Err("応答が大きすぎます".into());
     }
-    Ok(out.stdout)
+    let status = child
+        .wait()
+        .map_err(|e| format!("curl を実行できません: {e}"))?;
+    let err = err_handle.join().unwrap_or_default();
+    read_res.map_err(|e| format!("応答を読めません: {e}"))?;
+    if !status.success() {
+        return Err(format!("通信に失敗しました: {err}"));
+    }
+    Ok(out)
 }
 
 /// Parses the `releases/latest` API response.
 fn parse_release(json: &[u8]) -> Result<Release, String> {
     let v: serde_json::Value =
         serde_json::from_slice(json).map_err(|e| format!("応答を読めません: {e}"))?;
-    release_from(&v)
+    if v["draft"].as_bool().unwrap_or(false) || v["prerelease"].as_bool().unwrap_or(false) {
+        return Err("正式版が見つかりませんでした".into());
+    }
+    let release = release_from(&v)?;
+    if !Channel::Stable.offers(&release.version) {
+        return Err("正式版が見つかりませんでした".into());
+    }
+    Ok(release)
 }
 
 /// The newest published release on `channel` in a `releases` API response,
@@ -269,7 +306,7 @@ fn release_from(v: &serde_json::Value) -> Result<Release, String> {
         tag: tag.to_string(),
         version: tag.trim_start_matches('v').to_string(),
         notes: v["body"].as_str().unwrap_or("").trim().to_string(),
-        page: v["html_url"].as_str().unwrap_or("").to_string(),
+        page: format!("https://github.com/{REPO}/releases/tag/{tag}"),
         installer,
     })
 }
@@ -324,19 +361,26 @@ fn get(url: &str) -> Result<Vec<u8>, String> {
         "=https",
         "--proto-redir",
         "=https",
+        "--connect-timeout",
+        "15",
         "--max-time",
         "20",
+        "--max-redirs",
+        "5",
         "--max-filesize",
         "8388608",
         "-H",
         "Accept: application/vnd.github+json",
         "-H",
         "User-Agent: sweet-ime-updater",
+        "--",
         url,
     ]))
 }
 
+#[cfg(windows)]
 fn sha256_reader(mut r: impl std::io::Read) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     let mut buf = vec![0; 1 << 16];
     loop {
@@ -350,7 +394,7 @@ fn sha256_reader(mut r: impl std::io::Read) -> std::io::Result<String> {
 }
 
 fn sha256_file(path: &Path) -> std::io::Result<String> {
-    sha256_reader(std::fs::File::open(path)?)
+    sweet_engine::trust::sha256_file(path)
 }
 
 /// The signed list of release asset hashes (`sha256sum` format).
@@ -509,9 +553,10 @@ fn expected_hash(asset: &Asset, manifest: Option<&Manifest>) -> Result<String, S
     } else if manifest_keys_configured() {
         Err("このリリースには署名マニフェストがないため検証できません".into())
     } else {
-        asset.sha256.clone().ok_or_else(|| {
-            "このリリースはハッシュが公開されていないため検証できません".to_string()
-        })
+        asset
+            .sha256
+            .clone()
+            .ok_or_else(|| "このリリースはハッシュが公開されていないため検証できません".to_string())
     }
 }
 
@@ -567,6 +612,8 @@ fn verify_and_lock_windows_asset(
 
 /// Downloads the installer into the temporary directory and checks it.
 fn download(asset: &Asset, dest: &Path, manifest: Option<&Manifest>) -> Result<PathBuf, String> {
+    use std::io::{Read, Write};
+
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("更新用フォルダーを作れません: {e}"))?;
@@ -577,7 +624,12 @@ fn download(asset: &Asset, dest: &Path, manifest: Option<&Manifest>) -> Result<P
     } else {
         asset.size.min(MAX_INSTALLER_BYTES)
     };
-    run(curl()
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .map_err(|e| format!("更新ファイルを作れません: {e}"))?;
+    let mut child = curl()
         .args([
             "-q",
             "-fsSL",
@@ -585,14 +637,58 @@ fn download(asset: &Asset, dest: &Path, manifest: Option<&Manifest>) -> Result<P
             "=https",
             "--proto-redir",
             "=https",
+            "--connect-timeout",
+            "15",
             "--max-time",
             "900",
+            "--max-redirs",
+            "5",
             "--max-filesize",
         ])
         .arg(max.to_string())
-        .arg("-o")
-        .arg(dest)
-        .arg(&asset.url))?;
+        .args(["--", &asset.url])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("curl を実行できません: {e}"))?;
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let err_handle = std::thread::spawn(move || drain_stderr(stderr));
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut written: u64 = 0;
+    let stream_err = loop {
+        match stdout.read(&mut buf) {
+            Ok(0) => break None,
+            Ok(n) => {
+                written = written.saturating_add(n as u64);
+                if written > max {
+                    break Some("ダウンロードしたファイルが大きすぎます".to_string());
+                }
+                if let Err(e) = file.write_all(&buf[..n]) {
+                    break Some(format!("ダウンロードファイルを保存できません: {e}"));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => break Some(format!("ダウンロードに失敗しました: {e}")),
+        }
+    };
+    drop(file);
+    if let Some(err_msg) = stream_err {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = err_handle.join();
+        let _ = std::fs::remove_file(dest);
+        return Err(err_msg);
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("curl を実行できません: {e}"))?;
+    let stderr_msg = err_handle.join().unwrap_or_default();
+    if !status.success() {
+        let _ = std::fs::remove_file(dest);
+        return Err(format!("通信に失敗しました: {stderr_msg}"));
+    }
     if let Err(e) = verify_asset(asset, dest, manifest) {
         let _ = std::fs::remove_file(dest);
         return Err(e);
@@ -600,60 +696,109 @@ fn download(asset: &Asset, dest: &Path, manifest: Option<&Manifest>) -> Result<P
     Ok(dest.to_path_buf())
 }
 
-/// Starts the downloaded installer in update mode. It asks for administrator
-/// rights itself. The read-only lock stays held until the setup exits: the
-/// elevated run reads the file after the prompt, so a process that can write
-/// the folder must not replace it between verification and that read.
+#[cfg(windows)]
+fn create_ready_event() -> Result<(windows::Win32::Foundation::HANDLE, String), String> {
+    use std::hash::{BuildHasher, Hasher};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+    use windows::Win32::System::Threading::CreateEventW;
+    use windows::core::HSTRING;
+
+    for _ in 0..8 {
+        let random = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
+        let name = format!(
+            "Local\\SweetImeUpdateReady-{}-{random:016x}",
+            std::process::id()
+        );
+        let wide = HSTRING::from(&name);
+        let handle = unsafe { CreateEventW(None, true, false, &wide) }
+            .map_err(|e| format!("インストーラーを起動できません: {e}"))?;
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            continue;
+        }
+        return Ok((handle, name));
+    }
+    Err("インストーラーの準備イベントを作成できません".into())
+}
+
+/// Starts the downloaded installer in update mode. Keeps `lock` (`FILE_SHARE_READ`
+/// only) held until the child signals `--ready-event` after locking itself and
+/// verifying its own payload, preventing any TOCTOU swap before elevation.
 #[cfg(windows)]
 fn launch(installer: &Path, lock: std::fs::File, expected: &str) -> Result<(), String> {
+    use std::time::Instant;
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::WaitForSingleObject;
+
+    struct EventHandle(windows::Win32::Foundation::HANDLE);
+    impl Drop for EventHandle {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    let (event, event_name) = create_ready_event()?;
+    let event = EventHandle(event);
     let mut child = std::process::Command::new(installer)
         .arg("--update")
         .arg("--expected-sha256")
         .arg(expected)
+        .arg("--ready-event")
+        .arg(&event_name)
         .spawn()
         .map_err(|e| format!("インストーラーを起動できません: {e}"))?;
-    std::thread::Builder::new()
-        .name("sweet-ime-update-lock".into())
-        .spawn(move || {
-            let _lock = lock;
-            let _ = child.wait();
-        })
-        .map_err(|e| format!("インストーラーを起動できません: {e}"))?;
-    Ok(())
-}
 
-/// Creates the private folder that receives a downloaded archive. The
-/// download itself is checked against the manifest or the API digest.
-#[cfg(not(windows))]
-fn prepare_work_dir(archive: &Path) -> Result<(), String> {
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(archive.parent().unwrap())
-        .map_err(|e| format!("更新用フォルダーを作れません: {e}"))
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if unsafe { WaitForSingleObject(event.0, 50) } == WAIT_OBJECT_0 {
+            drop(lock);
+            return Ok(());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Err(format!("インストーラーが準備前に終了しました ({status})"));
+            }
+            Ok(None) if Instant::now() >= deadline => {
+                if unsafe { WaitForSingleObject(event.0, 0) } == WAIT_OBJECT_0 {
+                    drop(lock);
+                    return Ok(());
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("インストーラーの起動がタイムアウトしました".into());
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("インストーラーの状態を確認できません: {e}"));
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
 fn install_macos(asset: &Asset, archive: &Path, manifest: Option<&Manifest>) -> Result<(), String> {
-    prepare_work_dir(archive)?;
-    let work = archive.parent().unwrap();
-    let result = download(asset, archive, manifest).and_then(|archive| {
-        let output = std::process::Command::new("/bin/bash")
-            .arg("-c")
-            .arg(include_str!("../../../macos/install.sh"))
-            .args(["sweet-ime-install", "--archive"])
-            .arg(archive)
-            .output()
-            .map_err(|e| format!("インストーラーを起動できません: {e}"))?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            let message = String::from_utf8_lossy(&output.stderr);
-            Err(format!("アップデートに失敗しました: {}", message.trim()))
-        }
-    });
-    let _ = std::fs::remove_dir_all(work);
-    result
+    let archive = download(asset, archive, manifest)?;
+    let output = std::process::Command::new("/bin/bash")
+        .arg("-c")
+        .arg(include_str!("../../../macos/install.sh"))
+        .args(["sweet-ime-install", "--archive"])
+        .arg(archive)
+        .output()
+        .map_err(|e| format!("インストーラーを起動できません: {e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let message = String::from_utf8_lossy(&output.stderr);
+        Err(format!("アップデートに失敗しました: {}", message.trim()))
+    }
 }
 
 /// Where a Linux install from the release archive lives, so an update can
@@ -693,22 +838,38 @@ pub fn linux_install() -> Result<LinuxInstall, String> {
     linux_install_from(&exe, record.as_deref(), nix_build)
 }
 
-/// Reads the small install record through a nonblocking, regular-file handle
-/// and accepts only a root-controlled file. A user-writable record must not
-/// choose the addon destination for a privileged update.
+/// Reads the small install record through a nonblocking, no-follow, regular-file
+/// handle in a root-controlled directory. A user-writable record or symlink
+/// must not choose the addon destination for a privileged update.
 #[cfg(not(any(windows, target_os = "macos")))]
 fn read_install_record(path: &Path) -> std::io::Result<String> {
     use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-    // Linux and Android both use this value.
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    // Linux and Android both use this value for O_NONBLOCK.
     const O_NONBLOCK: i32 = 0o4000;
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+    const O_NOFOLLOW: i32 = 0o100000;
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+    const O_NOFOLLOW: i32 = 0o400000;
     const MAX_RECORD_BYTES: u64 = 4096;
+
+    if !path.parent().is_some_and(root_controlled) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the install record directory is not root-controlled",
+        ));
+    }
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the install record is not a regular file",
+        ));
+    }
     let file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(O_NONBLOCK)
+        .custom_flags(O_NONBLOCK | O_NOFOLLOW)
         .open(path)?;
     let meta = file.metadata()?;
-    use std::os::unix::fs::MetadataExt;
     if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -731,16 +892,30 @@ fn read_install_record(path: &Path) -> std::io::Result<String> {
     })
 }
 
-/// Whether `path` and every existing ancestor are root-owned directories that
-/// other users cannot modify. Missing components are allowed: their nearest
-/// existing parent is checked instead.
+/// Whether `path` and every existing ancestor are non-symlink, root-owned
+/// directories that other users cannot modify. Missing components are allowed:
+/// their nearest existing parent is checked instead, while `.`/`..` components
+/// are always rejected.
 #[cfg(not(any(windows, target_os = "macos")))]
 fn root_controlled(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
+    if !path.is_absolute()
+        || path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        })
+    {
+        return false;
+    }
     for ancestor in path.ancestors() {
-        match std::fs::metadata(ancestor) {
+        match std::fs::symlink_metadata(ancestor) {
             Ok(meta) => {
-                if !meta.is_dir() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+                if !meta.is_dir()
+                    || meta.uid() != 0
+                    || (meta.mode() & 0o022 != 0 && meta.mode() & 0o1002 != 0o1000)
+                {
                     return false;
                 }
             }
@@ -770,7 +945,7 @@ fn linux_install_from(
     // install.sh records the locations it used. Older archives installed
     // to /usr/local without a record.
     let Some(record) = record else {
-        return if prefix == Path::new("/usr/local") {
+        return if prefix == Path::new("/usr/local") && root_controlled(prefix) {
             Ok(LinuxInstall { args: Vec::new() })
         } else {
             Err(MANUAL.into())
@@ -784,7 +959,15 @@ fn linux_install_from(
             continue;
         };
         let value = value.trim();
-        if !value.starts_with('/') {
+        let raw_path = Path::new(value);
+        if !value.starts_with('/')
+            || raw_path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir | std::path::Component::CurDir
+                )
+            })
+        {
             return Err(MANUAL.into());
         }
         match key.trim() {
@@ -843,13 +1026,8 @@ fn install_linux(asset: &Asset, archive: &Path, manifest: Option<&Manifest>) -> 
 /// `install.sh --help` instead of installing and leaves fcitx5 running.
 #[cfg(not(any(windows, target_os = "macos")))]
 pub fn rehearse_linux_install(asset: &Asset, tag: &str) -> Result<(), String> {
-    let archive = std::env::temp_dir()
-        .join(format!(
-            "sweet-ime-rehearsal-{}-{}",
-            std::process::id(),
-            now()
-        ))
-        .join(installer());
+    let staging = StagingDir::create().map_err(|e| format!("更新用フォルダーを作れません: {e}"))?;
+    let archive = staging.path().join(installer());
     let manifest = fetch_manifest(tag);
     run_linux_install(asset, &archive, true, manifest.as_ref())
 }
@@ -866,66 +1044,60 @@ fn run_linux_install(
     } else {
         linux_install()?.args
     };
-    prepare_work_dir(archive)?;
     // Take the expected hash from the signed manifest or the API digest, not
     // from the downloaded file, so a file swapped after verification cannot
     // change what the root helper accepts.
     let expected = expected_hash(asset, manifest)?;
-    let result = download(asset, archive, manifest).and_then(|archive| {
-        // Copy, verify, and unpack the archive again as root. The downloaded
-        // copy is in a directory this user can write to, so the privileged
-        // step must not trust anything unpacked there.
-        let helper = linux_update_helper();
-        let output = crate::system::command("pkexec")
-            .args(["/bin/sh", "-c", helper.as_str(), "sweet-ime-update"])
-            .arg(&archive)
-            .arg(&expected)
-            .args(&args)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|e| format!("pkexec を実行できません(polkit が必要です): {e}"))?;
-        match output.status.code() {
-            Some(0) => {}
-            // pkexec: the dialog was dismissed or authorization failed.
-            Some(126 | 127) => {
-                return Err("管理者の認証ができなかったため、更新を中止しました".into());
-            }
-            _ => {
-                let message = String::from_utf8_lossy(&output.stderr);
-                return Err(format!("アップデートに失敗しました: {}", message.trim()));
-            }
+    download(asset, archive, manifest)?;
+    // Copy, verify, and unpack the archive again as root. The downloaded
+    // copy is in a directory this user can write to, so the privileged
+    // step must not trust anything unpacked there.
+    let helper = linux_update_helper();
+    let output = crate::system::command("pkexec")
+        .args(["/bin/sh", "-c", helper.as_str(), "sweet-ime-update"])
+        .arg(archive)
+        .arg(&expected)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("pkexec を実行できません(polkit が必要です): {e}"))?;
+    match output.status.code() {
+        Some(0) => {}
+        // pkexec: the dialog was dismissed or authorization failed.
+        Some(126 | 127) => {
+            return Err("管理者の認証ができなかったため、更新を中止しました".into());
         }
-        if rehearse {
-            return Ok(());
+        _ => {
+            let message = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("アップデートに失敗しました: {}", message.trim()));
         }
-        // Reload fcitx5 if it is already running. IBus users reload at sign-in.
-        let fcitx_running = crate::system::command("dbus-send")
-            .args([
-                "--session",
-                "--print-reply=literal",
-                "--dest=org.freedesktop.DBus",
-                "/org/freedesktop/DBus",
-                "org.freedesktop.DBus.NameHasOwner",
-                "string:org.fcitx.Fcitx5",
-            ])
-            .output()
-            .is_ok_and(|output| {
-                output.status.success() && output.stdout.trim_ascii() == b"boolean true"
-            });
-        if fcitx_running {
-            let _ = crate::system::command("fcitx5")
-                .args(["-r", "-d"])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-        }
-        Ok(())
-    });
-    if let Some(dir) = archive.parent() {
-        let _ = std::fs::remove_dir_all(dir);
     }
-    result
+    if rehearse {
+        return Ok(());
+    }
+    // Reload fcitx5 if it is already running. IBus users reload at sign-in.
+    let fcitx_running = crate::system::command("dbus-send")
+        .args([
+            "--session",
+            "--print-reply=literal",
+            "--dest=org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus.NameHasOwner",
+            "string:org.fcitx.Fcitx5",
+        ])
+        .output()
+        .is_ok_and(|output| {
+            output.status.success() && output.stdout.trim_ascii() == b"boolean true"
+        });
+    if fcitx_running {
+        let _ = crate::system::command("fcitx5")
+            .args(["-r", "-d"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    Ok(())
 }
 
 /// The root-side half of a Linux update. It re-checks the archive hash,
@@ -934,20 +1106,26 @@ fn run_linux_install(
 fn linux_update_helper() -> String {
     format!(
         r#"set -eu
+PATH=/usr/bin:/bin
 archive=$1
 want=$2
 shift 2
-dir=$(/usr/bin/mktemp -d) || exit 1
-trap '/bin/rm -rf "$dir"' EXIT
-/bin/cp -- "$archive" "$dir/update.tar.gz" || exit 1
-got=$(/usr/bin/sha256sum "$dir/update.tar.gz" | /usr/bin/cut -d' ' -f1)
+[ ! -L "$archive" ] && [ -f "$archive" ] || {{ echo "invalid update archive" >&2; exit 1; }}
+dir=$(mktemp -d) || exit 1
+trap 'rm -rf "$dir"' EXIT
+head -c {limit} < "$archive" > "$dir/update.tar.gz" || exit 1
+bytes=$(wc -c < "$dir/update.tar.gz")
+[ "$bytes" -le {max_bytes} ] || {{ echo "update archive too large" >&2; exit 1; }}
+got=$(sha256sum "$dir/update.tar.gz" | cut -d' ' -f1)
 [ "$got" = "$want" ] || {{ echo "update archive hash mismatch" >&2; exit 1; }}
-/usr/bin/tar --no-same-owner -xzf "$dir/update.tar.gz" -C "$dir" || exit 1
+tar --no-same-owner --no-same-permissions -xzf "$dir/update.tar.gz" -C "$dir" || exit 1
 script="$dir/sweet-ime-linux-{arch}/install.sh"
-[ -f "$script" ] || {{ echo "update archive has no install.sh" >&2; exit 1; }}
+[ ! -L "$script" ] && [ -f "$script" ] || {{ echo "update archive has no install.sh" >&2; exit 1; }}
 /bin/bash "$script" "$@"
 "#,
-        arch = std::env::consts::ARCH
+        arch = std::env::consts::ARCH,
+        limit = MAX_INSTALLER_BYTES + 1,
+        max_bytes = MAX_INSTALLER_BYTES,
     )
 }
 
@@ -997,19 +1175,12 @@ pub fn linux_diagnostics() -> Vec<(&'static str, Result<String, String>)> {
             format!("tar.gz 版(install.sh {})", install.args.join(" "))
         }
     });
-    let work =
-        std::env::temp_dir().join(format!("sweet-ime-check-{}-{}", std::process::id(), now()));
-    let temp = {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&work)
-            .map(|()| {
-                let _ = std::fs::remove_dir(&work);
-                work.parent().unwrap_or(&work).display().to_string()
-            })
-            .map_err(|e| format!("作れません: {e}"))
-    };
+    let temp = StagingDir::create()
+        .map(|staging| {
+            let dir = staging.path();
+            dir.parent().unwrap_or(dir).display().to_string()
+        })
+        .map_err(|e| format!("作れません: {e}"));
     vec![
         ("自動更新", install),
         ("アセット", Ok(installer())),
@@ -1101,10 +1272,51 @@ fn now() -> u64 {
 /// could otherwise pre-create it and redirect the download.
 fn staging_dir() -> std::path::PathBuf {
     use std::hash::{BuildHasher, Hasher};
-    let random = std::collections::hash_map::RandomState::new()
+    let r1 = std::collections::hash_map::RandomState::new()
         .build_hasher()
         .finish();
-    std::env::temp_dir().join(format!("sweet-ime-update-{random:016x}"))
+    let r2 = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    std::env::temp_dir().join(format!("sweet-ime-update-{r1:016x}{r2:016x}"))
+}
+
+struct StagingDir {
+    path: Option<PathBuf>,
+}
+
+impl StagingDir {
+    fn create() -> std::io::Result<Self> {
+        for _ in 0..8 {
+            let dir = staging_dir();
+            match create_staging_dir(&dir) {
+                Ok(()) => return Ok(Self { path: Some(dir) }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate a fresh staging folder",
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().expect("staging dir already kept")
+    }
+
+    #[cfg(windows)]
+    fn keep(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        if let Some(dir) = self.path.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 }
 
 /// Creates the staging folder, failing if anything already exists at the
@@ -1149,7 +1361,7 @@ impl Remembered {
             if let Some(channel) = self.channel {
                 text.push_str(&format!("channel = {}\n", channel.key()));
             }
-            let _ = std::fs::write(p, text);
+            let _ = sweet_engine::user_file::write(&p, &text);
         }
     }
 
@@ -1217,7 +1429,7 @@ pub enum State {
 enum Event {
     Checked(Result<Release, String>),
     #[cfg(windows)]
-    Downloaded(Result<(PathBuf, Option<Manifest>), String>),
+    Launched(Result<(), String>),
     #[cfg(not(windows))]
     Installed(Result<(), String>),
 }
@@ -1263,6 +1475,9 @@ impl Updater {
     }
 
     pub fn select_channel(&mut self, channel: Channel, ctx: &egui::Context) {
+        if matches!(self.state, State::Downloading(_)) {
+            return;
+        }
         self.channel = channel;
         Remembered::load().set_channel(channel);
         // Replacing the receiver discards any result from the old channel.
@@ -1292,21 +1507,35 @@ impl Updater {
         };
         let r = r.clone();
         let tag = r.tag.clone();
-        let dir = staging_dir();
-        if let Err(e) = create_staging_dir(&dir) {
-            self.state = State::Failed(format!("更新用フォルダーを作れません: {e}"));
-            return;
-        }
-        let dest = dir.join(installer());
+        let staging = match StagingDir::create() {
+            Ok(dir) => dir,
+            Err(e) => {
+                self.state = State::Failed(format!("更新用フォルダーを作れません: {e}"));
+                return;
+            }
+        };
+        let dest = staging.path().join(installer());
         self.download_path = Some((dest.clone(), asset.size));
         let (tx, rx) = channel();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
+            #[cfg(windows)]
+            let mut staging = staging;
+            #[cfg(not(windows))]
+            let _staging = staging;
             let manifest = fetch_manifest(&tag);
             #[cfg(windows)]
-            let _ = tx.send(Event::Downloaded(
-                download(&asset, &dest, manifest.as_ref()).map(|path| (path, manifest)),
-            ));
+            {
+                let res = download(&asset, &dest, manifest.as_ref()).and_then(|path| {
+                    let want = expected_hash(&asset, manifest.as_ref())?;
+                    let lock = verify_and_lock_windows_asset(&asset, &path, manifest.as_ref())?;
+                    launch(&path, lock, &want)
+                });
+                if res.is_ok() {
+                    staging.keep();
+                }
+                let _ = tx.send(Event::Launched(res));
+            }
             #[cfg(target_os = "macos")]
             let _ = tx.send(Event::Installed(install_macos(
                 &asset,
@@ -1361,32 +1590,9 @@ impl Updater {
             }
             Event::Checked(Err(e)) => State::Failed(e),
             #[cfg(windows)]
-            Event::Downloaded(Err(e)) => State::Failed(e),
+            Event::Launched(Ok(())) => State::Launched,
             #[cfg(windows)]
-            Event::Downloaded(Ok((path, manifest))) => {
-                // The hash comes from the signed release manifest. The
-                // installer checks it again after the prompt, through the
-                // handle opened at its start, so a process that can still
-                // write the file cannot change what gets installed. The lock
-                // stays held until the setup exits.
-                let result = match &self.state {
-                    State::Downloading(r) => r
-                        .installer
-                        .as_ref()
-                        .ok_or_else(|| "このリリースにはインストーラーがありません".to_string())
-                        .and_then(|asset| {
-                            let want = expected_hash(asset, manifest.as_ref())?;
-                            let lock =
-                                verify_and_lock_windows_asset(asset, &path, manifest.as_ref())?;
-                            launch(&path, lock, &want)
-                        }),
-                    _ => Err("ダウンロード状態が不正です".into()),
-                };
-                match result {
-                    Ok(()) => State::Launched,
-                    Err(e) => State::Failed(e),
-                }
-            }
+            Event::Launched(Err(e)) => State::Failed(e),
             #[cfg(not(windows))]
             Event::Installed(Ok(())) => State::Installed,
             #[cfg(not(windows))]
@@ -1803,5 +2009,65 @@ mod tests {
         drop(lock);
         std::fs::remove_file(&path).unwrap();
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn pins_release_page_url_and_rejects_stable_prereleases() {
+        let json = r#"{
+            "tag_name": "v1.2.3",
+            "html_url": "file:///C:/Windows/System32/calc.exe",
+            "body": "notes",
+            "assets": []
+        }"#;
+        let release = parse_release(json.as_bytes()).unwrap();
+        assert_eq!(
+            release.page,
+            format!("https://github.com/{REPO}/releases/tag/v1.2.3")
+        );
+
+        let pre_tag = r#"{"tag_name": "v1.2.3-rc.1", "assets": []}"#;
+        assert!(parse_release(pre_tag.as_bytes()).is_err());
+
+        let pre_flag = r#"{"tag_name": "v1.2.3", "prerelease": true, "assets": []}"#;
+        assert!(parse_release(pre_flag.as_bytes()).is_err());
+
+        let draft_flag = r#"{"tag_name": "v1.2.3", "draft": true, "assets": []}"#;
+        assert!(parse_release(draft_flag.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn current_from_scopes_and_validates_override() {
+        assert_eq!(current_from("1.6.1", false, true, Some("0.0.0")), "1.6.1");
+        assert_eq!(
+            current_from("2.0.0-alpha.1", false, false, Some("0.0.0")),
+            "2.0.0-alpha.1"
+        );
+        assert_eq!(
+            current_from("2.0.0-alpha.1", false, true, Some("0.0.0")),
+            "0.0.0"
+        );
+        assert_eq!(current_from("1.6.1", true, false, Some("foo")), "1.6.1");
+        assert_eq!(current_from("1.6.1", true, false, Some("v0.1.0")), "0.1.0");
+    }
+
+    #[test]
+    fn select_channel_ignored_while_downloading() {
+        let release = Release {
+            tag: "v9.9.9".into(),
+            version: "9.9.9".into(),
+            notes: String::new(),
+            page: String::new(),
+            installer: None,
+        };
+        let mut updater = Updater {
+            state: State::Downloading(release),
+            channel: Channel::Stable,
+            rx: None,
+            download_path: None,
+        };
+        let ctx = egui::Context::default();
+        updater.select_channel(Channel::Alpha, &ctx);
+        assert_eq!(updater.channel, Channel::Stable);
+        assert!(matches!(updater.state, State::Downloading(_)));
     }
 }

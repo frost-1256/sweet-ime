@@ -196,14 +196,15 @@ pub fn ui(
                         let mut bg_pct =
                             (user_theme.bg_alpha.clamp(MIN_BG_ALPHA, 1.0) * 100.0).round() as u32;
                         ui.label("背景の不透明度");
-                        if sweet_ui::slider(
+                        let bg_resp = sweet_ui::slider(
                             ui,
                             egui::Slider::new(&mut bg_pct, (MIN_BG_ALPHA * 100.0) as u32..=100)
                                 .suffix("%"),
-                        )
-                        .changed()
-                        {
+                        );
+                        if bg_resp.changed() {
                             user_theme.bg_alpha = (bg_pct as f32 / 100.0).clamp(MIN_BG_ALPHA, 1.0);
+                        }
+                        if bg_resp.drag_stopped() || (bg_resp.changed() && !bg_resp.dragged()) {
                             edited = true;
                         }
                         ui.end_row();
@@ -211,10 +212,14 @@ pub fn ui(
                         let mut hover_pct =
                             (user_theme.hover_alpha.clamp(0.0, 0.5) * 100.0).round() as u32;
                         ui.label("選択行の不透明度");
-                        if sweet_ui::slider(ui, egui::Slider::new(&mut hover_pct, 0..=50).suffix("%"))
-                            .changed()
-                        {
+                        let hover_resp =
+                            sweet_ui::slider(ui, egui::Slider::new(&mut hover_pct, 0..=50).suffix("%"));
+                        if hover_resp.changed() {
                             user_theme.hover_alpha = (hover_pct as f32 / 100.0).clamp(0.0, 0.5);
+                        }
+                        if hover_resp.drag_stopped()
+                            || (hover_resp.changed() && !hover_resp.dragged())
+                        {
                             edited = true;
                         }
                         ui.end_row();
@@ -225,14 +230,17 @@ pub fn ui(
                                 .panel_padding
                                 .clamp(MIN_PANEL_PADDING, MAX_PANEL_PADDING);
                             ui.label("パネルの余白");
-                            if sweet_ui::slider(
+                            let pad_resp = sweet_ui::slider(
                                 ui,
                                 egui::Slider::new(&mut pad, MIN_PANEL_PADDING..=MAX_PANEL_PADDING)
                                     .suffix("px"),
-                            )
-                            .changed()
-                            {
+                            );
+                            if pad_resp.changed() {
                                 user_theme.panel_padding = pad;
+                            }
+                            if pad_resp.drag_stopped()
+                                || (pad_resp.changed() && !pad_resp.dragged())
+                            {
                                 edited = true;
                             }
                             ui.end_row();
@@ -240,20 +248,35 @@ pub fn ui(
                     });
 
                 ui.add_space(XS);
+                let mut color_changed = false;
                 egui::Grid::new("user_theme_colors")
                     .num_columns(2)
                     .spacing(vec2(24.0, 8.0))
                     .show(ui, |ui| {
-                        edited |= color_field(ui, "背景", &mut user_theme.bg);
-                        edited |= color_field(ui, "文字", &mut user_theme.text);
+                        color_changed |= color_field(ui, "背景", &mut user_theme.bg);
+                        color_changed |= color_field(ui, "文字", &mut user_theme.text);
                         ui.end_row();
-                        edited |= color_field(ui, "補助文字", &mut user_theme.sub);
-                        edited |= color_field(ui, "アクセント", &mut user_theme.accent);
+                        color_changed |= color_field(ui, "補助文字", &mut user_theme.sub);
+                        color_changed |= color_field(ui, "アクセント", &mut user_theme.accent);
                         ui.end_row();
-                        edited |= color_field(ui, "枠線", &mut user_theme.border);
-                        edited |= color_field(ui, "選択行", &mut user_theme.hover);
+                        color_changed |= color_field(ui, "枠線", &mut user_theme.border);
+                        color_changed |= color_field(ui, "選択行", &mut user_theme.hover);
                         ui.end_row();
                     });
+                let color_dirty_id = egui::Id::unique("sweet_user_theme_color_dirty");
+                let mut color_dirty = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<bool>(color_dirty_id).unwrap_or(false));
+                if color_changed {
+                    color_dirty = true;
+                }
+                let pointer_down = ui.input(|i| i.pointer.any_down());
+                if color_dirty && !pointer_down {
+                    edited = true;
+                    color_dirty = false;
+                }
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(color_dirty_id, color_dirty));
 
                 ui.add_space(4.0);
                 if let Some(err) = saved_themes_error {
@@ -318,8 +341,7 @@ pub fn ui(
                         let i = row * columns + j;
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing = vec2(XS, XS);
-                            let is_active = *current == Theme::Custom
-                                && saved.theme.colors() == user_theme.colors();
+                            let is_active = *current == Theme::Custom && saved.theme == *user_theme;
                             if tile(
                                 ui,
                                 tile_w,
@@ -467,12 +489,13 @@ fn tile(
     if bg_alpha < 0.99 {
         // Subtle checkerboard behind translucent previews so opacity is visible.
         let cell = 10.0;
+        let radius = RADIUS_CONTROL as f32;
         let light_sq = Color32::from_gray(165);
         let dark_sq = Color32::from_gray(120);
         let cols = (win.width() / cell).ceil() as usize;
         let rows = (win.height() / cell).ceil() as usize;
-        // Keep the squares inside the window's rounded corners.
-        let outline = rounded_outline(win, RADIUS_CONTROL as f32);
+        // Clip only squares that touch a rounded corner; paint interior ones directly.
+        let mut outline = None;
         for row in 0..rows {
             for col in 0..cols {
                 let min = pos2(
@@ -483,18 +506,22 @@ fn tile(
                     (min.x + cell).min(win.right()),
                     (min.y + cell).min(win.bottom()),
                 );
-                let square = [min, pos2(max.x, min.y), max, pos2(min.x, max.y)];
-                let clipped = clip_convex(&square, &outline);
-                if clipped.len() >= 3 {
-                    painter.add(egui::Shape::convex_polygon(
-                        clipped,
-                        if (row + col) % 2 == 0 {
-                            light_sq
-                        } else {
-                            dark_sq
-                        },
-                        Stroke::NONE,
-                    ));
+                let sq_color = if (row + col) % 2 == 0 {
+                    light_sq
+                } else {
+                    dark_sq
+                };
+                let near_x = min.x < win.left() + radius || max.x > win.right() - radius;
+                let near_y = min.y < win.top() + radius || max.y > win.bottom() - radius;
+                if near_x && near_y {
+                    let clip = outline.get_or_insert_with(|| rounded_outline(win, radius));
+                    let square = [min, pos2(max.x, min.y), max, pos2(min.x, max.y)];
+                    let clipped = clip_convex(&square, clip);
+                    if clipped.len() >= 3 {
+                        painter.add(egui::Shape::convex_polygon(clipped, sq_color, Stroke::NONE));
+                    }
+                } else {
+                    painter.rect_filled(egui::Rect::from_min_max(min, max), 0.0, sq_color);
                 }
             }
         }

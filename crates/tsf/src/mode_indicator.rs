@@ -9,20 +9,24 @@ use std::cell::RefCell;
 use std::sync::Once;
 use std::time::Instant;
 
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, E_FAIL, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
-    ANTIALIASED_QUALITY, AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-    CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS,
-    DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FW_NORMAL, GdiFlush, GetMonitorInfoW,
-    HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, OUT_DEFAULT_PRECIS, SelectObject,
-    SetBkMode, SetTextColor, TRANSPARENT,
+    AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
+    BLENDFUNCTION, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
+    DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject,
+    DrawTextW, FW_NORMAL, GdiFlush, GetMonitorInfoW, HGDIOBJ, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromPoint, OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor,
+    TRANSPARENT,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, KillTimer, MA_NOACTIVATE,
-    RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetTimer, SetWindowPos,
-    ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_MOUSEACTIVATE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, IsWindow, KillTimer,
+    MA_NOACTIVATE, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetTimer,
+    SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_MOUSEACTIVATE, WM_NCDESTROY,
+    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_core::{PCWSTR, Result, w};
 
@@ -46,7 +50,6 @@ pub struct ModeIndicator {
     hwnd: HWND,
     /// The window the badge was created for, if any.
     owner: Option<HWND>,
-    visible: std::cell::Cell<bool>,
 }
 
 fn register_class() {
@@ -109,16 +112,20 @@ impl ModeIndicator {
             }
             Err(e) => return Err(e),
         };
-        Ok(Self {
-            hwnd,
-            owner,
-            visible: std::cell::Cell::new(false),
-        })
+        Ok(Self { hwnd, owner })
     }
 
     /// The window the badge was created for.
     pub fn owner(&self) -> Option<HWND> {
         self.owner
+    }
+
+    pub fn is_alive(&self) -> bool {
+        unsafe { IsWindow(Some(self.hwnd)).as_bool() }
+    }
+
+    pub fn raw(&self) -> HWND {
+        self.hwnd
     }
 
     /// Shows `text` in the badge below `caret` (screen coordinates) for a
@@ -127,20 +134,45 @@ impl ModeIndicator {
         let hwnd = self.hwnd;
         unsafe {
             // Move first so the DPI is the one of the caret's monitor.
-            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), caret.left, caret.bottom, 1, 1, SWP_NOACTIVATE);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                caret.left,
+                caret.bottom,
+                1,
+                1,
+                SWP_NOACTIVATE,
+            );
             let dpi = GetDpiForWindow(hwnd);
             let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
             let size = (SIZE_DIP * scale).round() as i32;
             // One character fits the square; longer notices widen it.
             let chars = text.chars().count() as f32;
-            let width = if chars <= 1.0 { size } else { (size as f32 * (0.56 * chars + 0.6)).round() as i32 };
+            let width = if chars <= 1.0 {
+                size
+            } else {
+                (size as f32 * (0.56 * chars + 0.6)).round() as i32
+            };
             let gap = (GAP_DIP * scale).round() as i32;
-            let pt = POINT { x: caret.left, y: caret.bottom };
-            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-            let work = if GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+            let pt = POINT {
+                x: caret.left,
+                y: caret.bottom,
+            };
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let work = if GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut mi)
+                .as_bool()
+            {
                 mi.rcWork
             } else {
-                RECT { left: i32::MIN / 2, top: i32::MIN / 2, right: i32::MAX / 2, bottom: i32::MAX / 2 }
+                RECT {
+                    left: i32::MIN / 2,
+                    top: i32::MIN / 2,
+                    right: i32::MAX / 2,
+                    bottom: i32::MAX / 2,
+                }
             };
             let x = caret.left.min(work.right - width).max(work.left);
             let mut y = caret.bottom + gap;
@@ -153,20 +185,18 @@ impl ModeIndicator {
             }
             crate::debug_log!("mode badge: shown at ({x}, {y}) {width}x{size}");
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            self.visible.set(true);
             let _ = KillTimer(Some(hwnd), TIMER_FADE);
             SetTimer(Some(hwnd), TIMER_HOLD, HOLD_MS, None);
         }
     }
+}
 
-    pub fn hide(&self) {
-        if !self.visible.replace(false) {
-            return;
-        }
-        unsafe {
-            let _ = KillTimer(Some(self.hwnd), TIMER_HOLD);
-            let _ = KillTimer(Some(self.hwnd), TIMER_FADE);
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
+pub(crate) fn hide_hwnd(hwnd: HWND) {
+    unsafe {
+        if IsWindow(Some(hwnd)).as_bool() {
+            let _ = KillTimer(Some(hwnd), TIMER_HOLD);
+            let _ = KillTimer(Some(hwnd), TIMER_FADE);
+            let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
 }
@@ -217,6 +247,9 @@ fn draw(
     let fg = f(c.text);
     unsafe {
         let dc = CreateCompatibleDC(None);
+        if dc.is_invalid() {
+            return Err(E_FAIL.into());
+        }
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -237,18 +270,49 @@ fn draw(
                 return Err(e);
             }
         };
+        if bits.is_null() {
+            let _ = DeleteObject(HGDIOBJ(bmp.0));
+            let _ = DeleteDC(dc);
+            return Err(E_FAIL.into());
+        }
         let old_bmp = SelectObject(dc, HGDIOBJ(bmp.0));
         // Text coverage: white on black (GDI has no alpha).
         let font = CreateFontW(
-            -((size as f32 * 0.56).round() as i32), 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, 0, w!("Yu Gothic UI Semilight"),
+            -((size as f32 * 0.56).round() as i32),
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY,
+            0,
+            w!("Yu Gothic UI Semilight"),
         );
-        let old_font = SelectObject(dc, HGDIOBJ(font.0));
+        let old_font = if !font.is_invalid() {
+            SelectObject(dc, HGDIOBJ(font.0))
+        } else {
+            HGDIOBJ::default()
+        };
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, COLORREF(0xFF_FF_FF));
-        let mut rc = RECT { left: 0, top: 0, right: width, bottom: size };
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: size,
+        };
         let mut wtext: Vec<u16> = text.encode_utf16().collect();
-        DrawTextW(dc, &mut wtext, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(
+            dc,
+            &mut wtext,
+            &mut rc,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
         let _ = GdiFlush();
         let px = std::slice::from_raw_parts_mut(bits as *mut u32, (width * size) as usize);
         let dims = (width as f32, size as f32);
@@ -260,7 +324,8 @@ fn draw(
                 let p = px[i];
                 // GDI coverage is gamma-boosted, which makes light-on-dark text
                 // look bold; undo some of it.
-                let cov = ((((p >> 16) & 0xFF).max((p >> 8) & 0xFF).max(p & 0xFF)) as f32 / 255.0).powf(TEXT_GAMMA);
+                let cov = ((((p >> 16) & 0xFF).max((p >> 8) & 0xFF).max(p & 0xFF)) as f32 / 255.0)
+                    .powf(TEXT_GAMMA);
                 let shape = rounded_coverage(x, y, dims, radius, 0.0);
                 if shape <= 0.0 {
                     px[i] = 0;
@@ -273,7 +338,10 @@ fn draw(
                     c[k] = (base * (1.0 - cov) + fg[k] * cov) * shape;
                 }
                 let a = (shape * 255.0).round() as u32;
-                px[i] = (a << 24) | ((c[0].round() as u32) << 16) | ((c[1].round() as u32) << 8) | c[2].round() as u32;
+                px[i] = (a << 24)
+                    | ((c[0].round() as u32) << 16)
+                    | ((c[1].round() as u32) << 8)
+                    | c[2].round() as u32;
             }
         }
         if private {
@@ -287,16 +355,21 @@ fn draw(
             hwnd,
             None,
             Some(&pos),
-            Some(&SIZE { cx: width, cy: size }),
+            Some(&SIZE {
+                cx: width,
+                cy: size,
+            }),
             Some(dc),
             Some(&POINT { x: 0, y: 0 }),
             COLORREF(0),
             Some(&blend(255)),
             ULW_ALPHA,
         );
-        SelectObject(dc, old_font);
+        if !font.is_invalid() {
+            SelectObject(dc, old_font);
+            let _ = DeleteObject(HGDIOBJ(font.0));
+        }
         SelectObject(dc, old_bmp);
-        let _ = DeleteObject(HGDIOBJ(font.0));
         let _ = DeleteObject(HGDIOBJ(bmp.0));
         let _ = DeleteDC(dc);
         r
@@ -305,12 +378,21 @@ fn draw(
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // A panic must not unwind into the host application (that aborts it).
-    std::panic::catch_unwind(|| unsafe { wndproc_inner(hwnd, msg, wparam, lparam) }).unwrap_or(LRESULT(0))
+    std::panic::catch_unwind(|| unsafe { wndproc_inner(hwnd, msg, wparam, lparam) })
+        .unwrap_or(LRESULT(0))
 }
 
 unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            WM_NCDESTROY => {
+                FADES.with(|f| {
+                    if let Ok(mut f) = f.try_borrow_mut() {
+                        f.retain(|(h, _)| *h != hwnd.0 as isize);
+                    }
+                });
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_TIMER if wparam.0 == TIMER_HOLD => {
                 let _ = KillTimer(Some(hwnd), TIMER_HOLD);
@@ -323,14 +405,29 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 LRESULT(0)
             }
             WM_TIMER if wparam.0 == TIMER_FADE => {
-                let start = FADES.with(|f| f.borrow().iter().find(|(h, _)| *h == hwnd.0 as isize).map(|x| x.1));
+                let start = FADES.with(|f| {
+                    f.borrow()
+                        .iter()
+                        .find(|(h, _)| *h == hwnd.0 as isize)
+                        .map(|x| x.1)
+                });
                 let t = start.map_or(1.0, |s| s.elapsed().as_secs_f32() * 1000.0 / FADE_MS);
                 if t >= 1.0 {
                     let _ = KillTimer(Some(hwnd), TIMER_FADE);
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 } else {
                     let a = ((1.0 - t) * 255.0) as u8;
-                    let _ = UpdateLayeredWindow(hwnd, None, None, None, None, None, COLORREF(0), Some(&blend(a)), ULW_ALPHA);
+                    let _ = UpdateLayeredWindow(
+                        hwnd,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        COLORREF(0),
+                        Some(&blend(a)),
+                        ULW_ALPHA,
+                    );
                 }
                 LRESULT(0)
             }
@@ -338,4 +435,3 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         }
     }
 }
-

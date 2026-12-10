@@ -17,8 +17,9 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, UIA_IsPasswordPropertyId};
 use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
 
@@ -26,9 +27,11 @@ use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
 const PENDING_TTL: Duration = Duration::from_millis(250);
 /// How long a finished answer is reused before asking again.
 const ANSWER_TTL: Duration = Duration::from_millis(1500);
+const MAX_CACHED_THREADS: usize = 16;
 
 #[derive(Clone, Copy)]
 struct Request {
+    thread_id: u32,
     generation: u64,
     hwnd: isize,
 }
@@ -47,9 +50,46 @@ struct Cache {
     at: Instant,
 }
 
+impl Cache {
+    fn unknown() -> Self {
+        Self {
+            generation: 0,
+            hwnd: 0,
+            state: State::Unknown,
+            at: Instant::now(),
+        }
+    }
+}
+
 struct Shared {
-    cache: Mutex<Cache>,
+    entries: Mutex<Vec<(u32, Cache)>>,
     ready: Condvar,
+}
+
+impl Shared {
+    fn entry_mut(entries: &mut Vec<(u32, Cache)>, thread_id: u32) -> &mut Cache {
+        if let Some(pos) = entries.iter().position(|(tid, _)| *tid == thread_id) {
+            return &mut entries[pos].1;
+        }
+        if entries.len() >= MAX_CACHED_THREADS
+            && let Some((oldest, _)) = entries.iter().enumerate().min_by_key(|(_, (_, c))| c.at)
+        {
+            entries.swap_remove(oldest);
+        }
+        entries.push((thread_id, Cache::unknown()));
+        let last = entries.len() - 1;
+        &mut entries[last].1
+    }
+}
+
+struct ComGuard(bool);
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
 }
 
 struct Probe {
@@ -64,12 +104,7 @@ fn probe() -> Option<&'static Probe> {
         .get_or_init(|| {
             let (tx, rx) = sync_channel(8);
             let shared = Arc::new(Shared {
-                cache: Mutex::new(Cache {
-                    generation: 0,
-                    hwnd: 0,
-                    state: State::Unknown,
-                    at: Instant::now(),
-                }),
+                entries: Mutex::new(Vec::new()),
                 ready: Condvar::new(),
             });
             let worker = shared.clone();
@@ -90,24 +125,30 @@ fn probe() -> Option<&'static Probe> {
 }
 
 fn run(rx: Receiver<Request>, shared: Arc<Shared>) {
-    unsafe {
+    let _com = {
         // MTA: UIA must not run on the TSF apartment thread.
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
-    let automation = unsafe {
-        CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
-    }
-    .inspect_err(|e| {
-        crate::debug_log!("uia: CoCreateInstance: {e}");
-    })
-    .ok();
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr.is_err() && hr != windows::Win32::Foundation::RPC_E_CHANGED_MODE {
+            crate::debug_log!("uia: CoInitializeEx: {hr:?}");
+            crate::lock_module(false);
+            return;
+        }
+        ComGuard(hr.is_ok())
+    };
+    let automation =
+        unsafe { CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
+            .inspect_err(|e| {
+                crate::debug_log!("uia: CoCreateInstance: {e}");
+            })
+            .ok();
     let Some(automation) = automation else {
         crate::lock_module(false);
         return;
     };
     for request in rx {
         let value = unsafe { focused_is_password(&automation) };
-        let mut cache = shared.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = shared.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = Shared::entry_mut(&mut entries, request.thread_id);
         // A result for an old focus generation is stale and must not be
         // applied to the field that has focus now.
         if request.generation >= cache.generation {
@@ -119,7 +160,7 @@ fn run(rx: Receiver<Request>, shared: Arc<Shared>) {
             };
             cache.at = Instant::now();
         }
-        drop(cache);
+        drop(entries);
         shared.ready.notify_all();
     }
     crate::lock_module(false);
@@ -146,19 +187,45 @@ unsafe fn focused_is_password(automation: &IUIAutomation) -> Option<bool> {
 /// Starts an asynchronous probe for the focused field `generation`.
 pub fn prefetch(generation: u64, hwnd: HWND) {
     let Some(probe) = probe() else { return };
-    let mut cache = probe.shared.cache.lock().unwrap_or_else(|e| e.into_inner());
-    if cache.generation == generation && cache.state != State::Unknown {
+    let thread_id = unsafe { GetCurrentThreadId() };
+    let mut entries = probe
+        .shared
+        .entries
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let cache = Shared::entry_mut(&mut entries, thread_id);
+    if cache.generation == generation
+        && cache.hwnd == hwnd.0 as isize
+        && cache.state != State::Unknown
+    {
         return;
     }
     cache.generation = generation;
     cache.hwnd = hwnd.0 as isize;
     cache.state = State::Pending;
     cache.at = Instant::now();
-    drop(cache);
-    let _ = probe.tx.try_send(Request {
-        generation,
-        hwnd: hwnd.0 as isize,
-    });
+    drop(entries);
+    if probe
+        .tx
+        .try_send(Request {
+            thread_id,
+            generation,
+            hwnd: hwnd.0 as isize,
+        })
+        .is_err()
+    {
+        let mut entries = probe
+            .shared
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cache = Shared::entry_mut(&mut entries, thread_id);
+        if cache.generation == generation && cache.hwnd == hwnd.0 as isize {
+            cache.state = State::Unknown;
+        }
+        drop(entries);
+        probe.shared.ready.notify_all();
+    }
 }
 
 /// Whether a cached result belongs to the field being asked about.
@@ -170,9 +237,15 @@ fn same_field(cached_generation: u64, cached_hwnd: isize, generation: u64, hwnd:
 /// `None` means "not known"; callers must not treat it as a password.
 pub fn is_password(generation: u64, hwnd: HWND, wait: Duration) -> Option<bool> {
     let probe = probe()?;
+    let thread_id = unsafe { GetCurrentThreadId() };
     let deadline = Instant::now() + wait;
-    let mut cache = probe.shared.cache.lock().unwrap_or_else(|e| e.into_inner());
+    let mut entries = probe
+        .shared
+        .entries
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     loop {
+        let (_, cache) = entries.iter_mut().find(|(tid, _)| *tid == thread_id)?;
         if !same_field(cache.generation, cache.hwnd, generation, hwnd.0 as isize) {
             return None;
         }
@@ -190,11 +263,14 @@ pub fn is_password(generation: u64, hwnd: HWND, wait: Duration) -> Option<bool> 
                 if probe
                     .tx
                     .try_send(Request {
+                        thread_id,
                         generation,
                         hwnd: hwnd.0 as isize,
                     })
                     .is_err()
                 {
+                    cache.state = State::Unknown;
+                    probe.shared.ready.notify_all();
                     return None;
                 }
             }
@@ -210,9 +286,9 @@ pub fn is_password(generation: u64, hwnd: HWND, wait: Duration) -> Option<bool> 
         let (guard, _) = probe
             .shared
             .ready
-            .wait_timeout(cache, deadline - now)
+            .wait_timeout(entries, deadline - now)
             .unwrap_or_else(|e| e.into_inner());
-        cache = guard;
+        entries = guard;
     }
 }
 
@@ -224,7 +300,7 @@ pub fn chromium_window(hwnd: HWND) -> bool {
     if hwnd.is_invalid() {
         return false;
     }
-    let mut buffer = [0u16; 64];
+    let mut buffer = [0u16; 256];
     let len = unsafe { GetClassNameW(hwnd, &mut buffer) };
     if len <= 0 {
         return false;

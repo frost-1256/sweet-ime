@@ -27,7 +27,11 @@ pub fn parse(text: &str) -> Vec<Block> {
     let mut blocks = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim_start();
-        let indent = line.len() - trimmed.len();
+        let spaces = line[..line.len() - trimmed.len()]
+            .chars()
+            .filter(|c| *c == ' ' || *c == '\t')
+            .count();
+        let depth = (spaces / 2).min(6);
         let trimmed = trimmed.trim_end();
         if trimmed.is_empty() {
             if !matches!(blocks.last(), None | Some(Block::Gap)) {
@@ -41,9 +45,9 @@ pub fn parse(text: &str) -> Vec<Block> {
             .iter()
             .find_map(|marker| trimmed.strip_prefix(marker))
         {
-            blocks.push(Block::Item(indent / 2, "•".into(), inline(rest)));
+            blocks.push(Block::Item(depth, "•".into(), inline(rest)));
         } else if let Some((number, rest)) = numbered(trimmed) {
-            blocks.push(Block::Item(indent / 2, format!("{number}."), inline(rest)));
+            blocks.push(Block::Item(depth, format!("{number}."), inline(rest)));
         } else if trimmed.chars().all(|c| matches!(c, '-' | '*' | '_')) && trimmed.len() >= 3 {
             // A horizontal rule.
             if !matches!(blocks.last(), None | Some(Block::Gap)) {
@@ -137,12 +141,17 @@ pub fn inline(line: &str) -> Vec<Span> {
                 .unwrap_or(rest.len());
             // Leave closing punctuation to the sentence.
             let url = rest[..end].trim_end_matches(['.', ',', ')', '、', '。']);
-            spans.push(Span {
-                bold,
-                url: Some(url.into()),
-                ..plain(&short_url(url))
-            });
-            rest = &rest[url.len()..];
+            if safe_url(url) {
+                spans.push(Span {
+                    bold,
+                    url: Some(url.into()),
+                    ..plain(&short_url(url))
+                });
+                rest = &rest[url.len()..];
+            } else {
+                text.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
         } else {
             text.push(c);
             rest = &rest[c.len_utf8()..];
@@ -152,6 +161,24 @@ pub fn inline(line: &str) -> Vec<Span> {
     spans
 }
 
+fn safe_url(url: &str) -> bool {
+    let Some(after_scheme) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    if url.contains(char::is_whitespace) || url.chars().any(char::is_control) || url.contains('\\')
+    {
+        return false;
+    }
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    !authority.is_empty()
+}
+
 /// `[label](url)` at the start of `s`: the label, the URL, and what follows.
 fn link(s: &str) -> Option<(&str, &str, &str)> {
     let close = s.find("](")?;
@@ -159,7 +186,7 @@ fn link(s: &str) -> Option<(&str, &str, &str)> {
     let after_label = &s[close + 2..];
     let end = after_label.find(')')?;
     let url = &after_label[..end];
-    if label.contains('[') || url.contains(char::is_whitespace) {
+    if label.contains('[') || !safe_url(url) {
         return None;
     }
     Some((label, url, &after_label[end + 1..]))
@@ -303,5 +330,39 @@ mod tests {
         let joined: String = spans.iter().map(|s| s.text.as_str()).collect();
         assert_eq!(joined, "a ` b [c] (d) https://example.com/x).");
         assert_eq!(spans.last().unwrap().text, ").");
+    }
+
+    #[test]
+    fn rejects_unsafe_link_schemes_and_clamps_depth() {
+        for bad in [
+            "[x](file:///etc/passwd)",
+            "[x](javascript:alert(1))",
+            r"[x](\\evil\share\a.exe)",
+            "[x]()",
+            "[x](https:///no-host)",
+            "[x](https://example.com/a\x07b)",
+        ] {
+            let spans = inline(bad);
+            assert!(
+                spans.iter().all(|s| s.url.is_none()),
+                "expected no link for {bad}, got {spans:?}"
+            );
+        }
+        assert!(
+            inline("[ok](https://example.com/path?a=1#h)")
+                .iter()
+                .any(|s| s.url.as_deref() == Some("https://example.com/path?a=1#h"))
+        );
+
+        let deep_spaces = " ".repeat(40) + "- nested";
+        let deep_ideographic = "\u{3000}".repeat(20) + "- nested";
+        assert!(matches!(
+            parse(&deep_spaces).as_slice(),
+            [Block::Item(6, _, _)]
+        ));
+        assert!(matches!(
+            parse(&deep_ideographic).as_slice(),
+            [Block::Item(0, _, _)]
+        ));
     }
 }

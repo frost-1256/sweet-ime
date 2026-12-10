@@ -18,8 +18,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardState, MAPVK_VK_TO_VSC, MapVirtualKeyW, SetKeyboardState, VK_CAPITAL, VK_SHIFT,
 };
 use windows::Win32::UI::TextServices::*;
-use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage};
-use windows_core::{BOOL, GUID, HRESULT, HSTRING, IUnknown, Interface, PCWSTR, PWSTR, Ref, Result, implement, s};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+};
+use windows_core::{
+    BOOL, GUID, HRESULT, HSTRING, IUnknown, Interface, PCWSTR, PWSTR, Ref, Result, implement, s,
+};
 
 const CLSID_SWEET_IME: GUID = GUID::from_u128(0x7e1d3c2a_5b8f_4c1e_9a3d_2f6b8c4e1a01);
 
@@ -55,7 +59,11 @@ impl ITextStoreACP_Impl for TextStore_Impl {
         if self.reject_sync.get() && flags & TS_LF_SYNC != 0 {
             return Ok(TS_E_SYNCHRONOUS);
         }
-        let sink = self.sink.borrow().clone().ok_or(windows_core::Error::from(E_INVALIDARG))?;
+        let sink = self
+            .sink
+            .borrow()
+            .clone()
+            .ok_or(windows_core::Error::from(E_INVALIDARG))?;
         unsafe { sink.OnLockGranted(TEXT_STORE_LOCK_FLAGS(flags & !TS_LF_SYNC))? };
         Ok(S_OK)
     }
@@ -69,7 +77,13 @@ impl ITextStoreACP_Impl for TextStore_Impl {
         }
         Ok(())
     }
-    fn GetSelection(&self, _idx: u32, count: u32, out: *mut TS_SELECTION_ACP, fetched: *mut u32) -> Result<()> {
+    fn GetSelection(
+        &self,
+        _idx: u32,
+        count: u32,
+        out: *mut TS_SELECTION_ACP,
+        fetched: *mut u32,
+    ) -> Result<()> {
         if count == 0 {
             return Ok(());
         }
@@ -78,7 +92,10 @@ impl ITextStoreACP_Impl for TextStore_Impl {
             *out = TS_SELECTION_ACP {
                 acpStart: s,
                 acpEnd: e,
-                style: TS_SELECTIONSTYLE { ase: TS_AE_END, fInterimChar: BOOL(0) },
+                style: TS_SELECTIONSTYLE {
+                    ase: TS_AE_END,
+                    fInterimChar: BOOL(0),
+                },
             };
             *fetched = 1;
         }
@@ -92,11 +109,23 @@ impl ITextStoreACP_Impl for TextStore_Impl {
         Ok(())
     }
     fn GetText(
-        &self, start: i32, end: i32, pch: PWSTR, cchreq: u32, cchret: *mut u32,
-        runs: *mut TS_RUNINFO, runreq: u32, runret: *mut u32, next: *mut i32,
+        &self,
+        start: i32,
+        end: i32,
+        pch: PWSTR,
+        cchreq: u32,
+        cchret: *mut u32,
+        runs: *mut TS_RUNINFO,
+        runreq: u32,
+        runret: *mut u32,
+        next: *mut i32,
     ) -> Result<()> {
         let t = self.text.borrow();
-        let end = if end < 0 { t.len() as i32 } else { end.min(t.len() as i32) };
+        let end = if end < 0 {
+            t.len() as i32
+        } else {
+            end.min(t.len() as i32)
+        };
         let n = ((end - start).max(0) as u32).min(cchreq);
         unsafe {
             if n > 0 && !pch.is_null() {
@@ -104,7 +133,10 @@ impl ITextStoreACP_Impl for TextStore_Impl {
             }
             *cchret = n;
             if runreq > 0 && !runs.is_null() {
-                *runs = TS_RUNINFO { uCount: n, r#type: TS_RT_PLAIN };
+                *runs = TS_RUNINFO {
+                    uCount: n,
+                    r#type: TS_RT_PLAIN,
+                };
                 *runret = 1;
             } else if !runret.is_null() {
                 *runret = 0;
@@ -113,12 +145,29 @@ impl ITextStoreACP_Impl for TextStore_Impl {
         }
         Ok(())
     }
-    fn SetText(&self, _flags: u32, start: i32, end: i32, pch: &PCWSTR, cch: u32) -> Result<TS_TEXTCHANGE> {
-        let new: &[u16] = if cch == 0 { &[] } else { unsafe { std::slice::from_raw_parts(pch.0, cch as usize) } };
-        self.text.borrow_mut().splice(start as usize..end as usize, new.iter().copied());
+    fn SetText(
+        &self,
+        _flags: u32,
+        start: i32,
+        end: i32,
+        pch: &PCWSTR,
+        cch: u32,
+    ) -> Result<TS_TEXTCHANGE> {
+        let new: &[u16] = if cch == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(pch.0, cch as usize) }
+        };
+        self.text
+            .borrow_mut()
+            .splice(start as usize..end as usize, new.iter().copied());
         let ne = start + cch as i32;
         self.sel.set((ne, ne));
-        Ok(TS_TEXTCHANGE { acpStart: start, acpOldEnd: end, acpNewEnd: ne })
+        Ok(TS_TEXTCHANGE {
+            acpStart: start,
+            acpOldEnd: end,
+            acpNewEnd: ne,
+        })
     }
     fn GetFormattedText(&self, _s: i32, _e: i32) -> Result<IDataObject> {
         Err(E_NOTIMPL.into())
@@ -129,11 +178,23 @@ impl ITextStoreACP_Impl for TextStore_Impl {
     fn QueryInsertEmbedded(&self, _g: *const GUID, _f: *const FORMATETC) -> Result<BOOL> {
         Ok(BOOL(0))
     }
-    fn InsertEmbedded(&self, _f: u32, _s: i32, _e: i32, _d: Ref<IDataObject>) -> Result<TS_TEXTCHANGE> {
+    fn InsertEmbedded(
+        &self,
+        _f: u32,
+        _s: i32,
+        _e: i32,
+        _d: Ref<IDataObject>,
+    ) -> Result<TS_TEXTCHANGE> {
         Err(E_NOTIMPL.into())
     }
     fn InsertTextAtSelection(
-        &self, flags: u32, pch: &PCWSTR, cch: u32, ps: *mut i32, pe: *mut i32, change: *mut TS_TEXTCHANGE,
+        &self,
+        flags: u32,
+        pch: &PCWSTR,
+        cch: u32,
+        ps: *mut i32,
+        pe: *mut i32,
+        change: *mut TS_TEXTCHANGE,
     ) -> Result<()> {
         let (s, e) = self.sel.get();
         if flags & TS_IAS_QUERYONLY != 0 {
@@ -155,7 +216,14 @@ impl ITextStoreACP_Impl for TextStore_Impl {
         }
         Ok(())
     }
-    fn InsertEmbeddedAtSelection(&self, _f: u32, _d: Ref<IDataObject>, _s: *mut i32, _e: *mut i32, _c: *mut TS_TEXTCHANGE) -> Result<()> {
+    fn InsertEmbeddedAtSelection(
+        &self,
+        _f: u32,
+        _d: Ref<IDataObject>,
+        _s: *mut i32,
+        _e: *mut i32,
+        _c: *mut TS_TEXTCHANGE,
+    ) -> Result<()> {
         Err(E_NOTIMPL.into())
     }
     fn RequestSupportedAttrs(&self, _flags: u32, count: u32, attrs: *const GUID) -> Result<()> {
@@ -166,14 +234,34 @@ impl ITextStoreACP_Impl for TextStore_Impl {
         );
         Ok(())
     }
-    fn RequestAttrsAtPosition(&self, _p: i32, count: u32, attrs: *const GUID, flags: u32) -> Result<()> {
+    fn RequestAttrsAtPosition(
+        &self,
+        _p: i32,
+        count: u32,
+        attrs: *const GUID,
+        flags: u32,
+    ) -> Result<()> {
         self.RequestSupportedAttrs(flags, count, attrs)
     }
-    fn RequestAttrsTransitioningAtPosition(&self, _p: i32, _c: u32, _a: *const GUID, _f: u32) -> Result<()> {
+    fn RequestAttrsTransitioningAtPosition(
+        &self,
+        _p: i32,
+        _c: u32,
+        _a: *const GUID,
+        _f: u32,
+    ) -> Result<()> {
         Ok(())
     }
     fn FindNextAttrTransition(
-        &self, _s: i32, halt: i32, _c: u32, _a: *const GUID, _f: u32, next: *mut i32, found: *mut BOOL, off: *mut i32,
+        &self,
+        _s: i32,
+        halt: i32,
+        _c: u32,
+        _a: *const GUID,
+        _f: u32,
+        next: *mut i32,
+        found: *mut BOOL,
+        off: *mut i32,
     ) -> Result<()> {
         unsafe {
             *next = halt;
@@ -182,7 +270,12 @@ impl ITextStoreACP_Impl for TextStore_Impl {
         }
         Ok(())
     }
-    fn RetrieveRequestedAttrs(&self, count: u32, values: *mut TS_ATTRVAL, fetched: *mut u32) -> Result<()> {
+    fn RetrieveRequestedAttrs(
+        &self,
+        count: u32,
+        values: *mut TS_ATTRVAL,
+        fetched: *mut u32,
+    ) -> Result<()> {
         unsafe {
             *fetched = 0;
             if count > 0 && self.scope_requested.replace(false) {
@@ -213,13 +306,23 @@ impl ITextStoreACP_Impl for TextStore_Impl {
             return Err(windows_core::Error::from(TS_E_NOLAYOUT));
         }
         unsafe {
-            *rc = RECT { left: 200 + s * 16, top: 200, right: 200 + e * 16, bottom: 224 };
+            *rc = RECT {
+                left: 200 + s * 16,
+                top: 200,
+                right: 200 + e * 16,
+                bottom: 224,
+            };
             *clipped = BOOL(0);
         }
         Ok(())
     }
     fn GetScreenExt(&self, _v: u32) -> Result<RECT> {
-        Ok(RECT { left: 0, top: 0, right: 800, bottom: 600 })
+        Ok(RECT {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 600,
+        })
     }
     fn GetWnd(&self, _v: u32) -> Result<HWND> {
         Ok(self.hwnd)
@@ -262,7 +365,8 @@ impl ITfInputScope_Impl for HarnessInputScope_Impl {
     }
 }
 
-type GetClassObject = unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
+type GetClassObject =
+    unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
 
 fn pump() {
     unsafe {
@@ -297,8 +401,17 @@ impl Harness {
             let scan = MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC);
             let lp = windows::Win32::Foundation::LPARAM(((scan as isize) << 16) | 1);
             let wp = windows::Win32::Foundation::WPARAM(vk as usize);
-            let test = self.sink.OnTestKeyDown(&self.ctx, wp, lp).map(|b| b.as_bool()).unwrap_or(false);
-            let eaten = test && self.sink.OnKeyDown(&self.ctx, wp, lp).map(|b| b.as_bool()).unwrap_or(false);
+            let test = self
+                .sink
+                .OnTestKeyDown(&self.ctx, wp, lp)
+                .map(|b| b.as_bool())
+                .unwrap_or(false);
+            let eaten = test
+                && self
+                    .sink
+                    .OnKeyDown(&self.ctx, wp, lp)
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false);
             pump();
             eaten
         }
@@ -343,18 +456,38 @@ fn screenshot_of(hwnd: Option<HWND>, path: &str) {
         let mem = CreateCompatibleDC(Some(screen));
         let bmp = CreateCompatibleBitmap(screen, w, hgt);
         let old = SelectObject(mem, bmp.into());
-        let _ = BitBlt(mem, 0, 0, w, hgt, Some(screen), rc.left - m, rc.top - m, SRCCOPY);
-        let mut bi = BITMAPINFO::default();
-        bi.bmiHeader = BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            biHeight: hgt,
-            biPlanes: 1,
-            biBitCount: 32,
+        let _ = BitBlt(
+            mem,
+            0,
+            0,
+            w,
+            hgt,
+            Some(screen),
+            rc.left - m,
+            rc.top - m,
+            SRCCOPY,
+        );
+        let mut bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: hgt,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mut px = vec![0u8; (w * hgt * 4) as usize];
-        GetDIBits(mem, bmp, 0, hgt as u32, Some(px.as_mut_ptr() as *mut _), &mut bi, DIB_RGB_COLORS);
+        GetDIBits(
+            mem,
+            bmp,
+            0,
+            hgt as u32,
+            Some(px.as_mut_ptr() as *mut _),
+            &mut bi,
+            DIB_RGB_COLORS,
+        );
         SelectObject(mem, old);
         let _ = DeleteObject(bmp.into());
         let _ = DeleteDC(mem);
@@ -418,16 +551,42 @@ fn set_context_compartment(ctx: &ITfContext, tid: u32, guid: &GUID, value: i32) 
     let mgr: ITfCompartmentMgr = ctx
         .cast()
         .inspect_err(|e| eprintln!("compartment manager: {e:?}"))?;
-    let compartment = unsafe { mgr.GetCompartment(guid) }
-        .inspect_err(|e| eprintln!("GetCompartment: {e:?}"))?;
+    let compartment =
+        unsafe { mgr.GetCompartment(guid) }.inspect_err(|e| eprintln!("GetCompartment: {e:?}"))?;
     let value = VARIANT::from(value);
-    unsafe { compartment.SetValue(tid, &value) }
-        .inspect_err(|e| eprintln!("SetValue: {e:?}"))
+    unsafe { compartment.SetValue(tid, &value) }.inspect_err(|e| eprintln!("SetValue: {e:?}"))
+}
+
+fn link_or_copy(src: &std::path::Path, dst: &std::path::Path) {
+    if std::fs::hard_link(src, dst).is_err() {
+        std::fs::copy(src, dst).unwrap_or_else(|e| {
+            panic!(
+                "failed to stage {} -> {}: {e}",
+                src.display(),
+                dst.display()
+            )
+        });
+    }
+}
+
+fn stage_with_sidecar(src: &std::path::Path, dst: &std::path::Path) {
+    link_or_copy(src, dst);
+    let src_sidecar = sweet_engine::trust::sidecar_path(src);
+    if src_sidecar.is_file() {
+        let dst_sidecar = sweet_engine::trust::sidecar_path(dst);
+        link_or_copy(&src_sidecar, &dst_sidecar);
+    }
 }
 
 /// The entry point DLL (`sweet_tsf.dll`) switches a running text service
 /// to the core that `core.txt` names when the thread gets focus again.
-unsafe fn hot_swap(tm: &ITfThreadMgr, tid: u32, core: &str, appdata: &std::path::Path, fails: &mut u32) -> Result<()> {
+unsafe fn hot_swap(
+    tm: &ITfThreadMgr,
+    tid: u32,
+    core: &str,
+    appdata: &std::path::Path,
+    fails: &mut u32,
+) -> Result<()> {
     use windows::Win32::UI::TextServices::{ITfFunction, ITfThreadFocusSink};
     let core = std::path::Path::new(core);
     let dir = core.parent().unwrap();
@@ -436,28 +595,49 @@ unsafe fn hot_swap(tm: &ITfThreadMgr, tid: u32, core: &str, appdata: &std::path:
         println!("skip hot swap ({} not built)", shim.display());
         return Ok(());
     }
-    // The copies don't sit next to the dictionary: point them at it.
-    if std::env::var_os("SWEET_IME_DICT").is_none() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let dict = [dir.join("system.dict"), dir.join("../system.dict"), dir.join("data/system.dict"), root.join("data/system.dict")]
+    // The copies don't sit next to the dictionary: point them at it, and also
+    // stage a copy beside the swapped cores for elevated runners where
+    // SWEET_IME_DICT is ignored.
+    let dict = std::env::var_os("SWEET_IME_DICT")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            [
+                dir.join("system.dict"),
+                dir.join("../system.dict"),
+                dir.join("data/system.dict"),
+                root.join("data/system.dict"),
+            ]
             .into_iter()
-            .find(|p| p.exists());
-        if let Some(d) = dict {
-            unsafe { std::env::set_var("SWEET_IME_DICT", d) };
-        }
+            .find(|p| p.exists())
+        });
+    if std::env::var_os("SWEET_IME_DICT").is_none()
+        && let Some(d) = dict.as_ref()
+    {
+        unsafe { std::env::set_var("SWEET_IME_DICT", d) };
     }
     let td = appdata.join("swap");
     std::fs::create_dir_all(&td).unwrap();
+    if let Some(d) = dict.as_deref() {
+        stage_with_sidecar(d, &td.join("system.dict"));
+    }
     std::fs::copy(&shim, td.join("sweet_tsf.dll")).unwrap();
-    for name in ["sweet_tsf_core-a.dll", "sweet_tsf_core-b.dll", "sweet_tsf_core-c.dll"] {
+    for name in [
+        "sweet_tsf_core-a.dll",
+        "sweet_tsf_core-b.dll",
+        "sweet_tsf_core-c.dll",
+    ] {
         std::fs::copy(core, td.join(name)).unwrap();
     }
     std::fs::write(td.join("core.txt"), "sweet_tsf_core-a.dll\n").unwrap();
     type CoreName = unsafe extern "system" fn(*mut u16, u32) -> u32;
     unsafe {
         let module = LoadLibraryW(&HSTRING::from(td.join("sweet_tsf.dll").as_os_str()))?;
-        let get: GetClassObject = std::mem::transmute(GetProcAddress(module, s!("DllGetClassObject")).unwrap());
-        let core_name: CoreName = std::mem::transmute(GetProcAddress(module, s!("SweetShimCoreName")).unwrap());
+        let get: GetClassObject =
+            std::mem::transmute(GetProcAddress(module, s!("DllGetClassObject")).unwrap());
+        let core_name: CoreName =
+            std::mem::transmute(GetProcAddress(module, s!("SweetShimCoreName")).unwrap());
         let name = || {
             let mut buf = [0u16; 128];
             let n = core_name(buf.as_mut_ptr(), 128) as usize;
@@ -469,8 +649,18 @@ unsafe fn hot_swap(tm: &ITfThreadMgr, tid: u32, core: &str, appdata: &std::path:
         let tip: ITfTextInputProcessor = factory.CreateInstance(None)?;
         tip.Activate(tm, tid)?;
         pump();
-        check("shim loads the named core", name(), "sweet_tsf_core-a.dll", fails);
-        check("shim forwards settings name", tip.cast::<ITfFunction>()?.GetDisplayName()?.to_string(), "Sweet IME の設定", fails);
+        check(
+            "shim loads the named core",
+            name(),
+            "sweet_tsf_core-a.dll",
+            fails,
+        );
+        check(
+            "shim forwards settings name",
+            tip.cast::<ITfFunction>()?.GetDisplayName()?.to_string(),
+            "Sweet IME の設定",
+            fails,
+        );
         // An update installs core b; focus returns to the application.
         std::fs::write(td.join("core.txt"), "sweet_tsf_core-b.dll\n").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(2100));
@@ -480,26 +670,50 @@ unsafe fn hot_swap(tm: &ITfThreadMgr, tid: u32, core: &str, appdata: &std::path:
             std::thread::sleep(std::time::Duration::from_millis(10));
             pump();
         }
-        check("focus switches to the new core", name(), "sweet_tsf_core-b.dll", fails);
-        check("new core answers", tip.cast::<ITfFunction>()?.GetDisplayName()?.to_string(), "Sweet IME の設定", fails);
+        check(
+            "focus switches to the new core",
+            name(),
+            "sweet_tsf_core-b.dll",
+            fails,
+        );
+        check(
+            "new core answers",
+            tip.cast::<ITfFunction>()?.GetDisplayName()?.to_string(),
+            "Sweet IME の設定",
+            fails,
+        );
         std::fs::write(td.join("core.txt"), "sweet_tsf_core-c.dll\n").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(2100));
         tip.cast::<ITfThreadFocusSink>()?.OnSetThreadFocus()?;
         std::thread::sleep(std::time::Duration::from_millis(100));
         pump();
-        check("third core waits for host restart", name(), "sweet_tsf_core-b.dll", fails);
+        check(
+            "third core waits for host restart",
+            name(),
+            "sweet_tsf_core-b.dll",
+            fails,
+        );
         tip.Deactivate()?;
         let next_tip: ITfTextInputProcessor = factory.CreateInstance(None)?;
         next_tip.Activate(tm, tid)?;
-        check("new service reuses a loaded core", name(), "sweet_tsf_core-b.dll", fails);
+        check(
+            "new service reuses a loaded core",
+            name(),
+            "sweet_tsf_core-b.dll",
+            fails,
+        );
         next_tip.Deactivate()?;
     }
     Ok(())
 }
 
 fn main() -> Result<()> {
-    let dll = std::env::args().nth(1).unwrap_or_else(|| {
-        concat!(env!("CARGO_MANIFEST_DIR"), "\\..\\..\\target\\release\\sweet_tsf_core.dll").to_string()
+    let orig_dll = std::env::args().nth(1).unwrap_or_else(|| {
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "\\..\\..\\target\\release\\sweet_tsf_core.dll"
+        )
+        .to_string()
     });
     // Keep learning history and the AppContainer settings copy out of the real profile.
     let appdata = std::env::temp_dir().join(format!("sweet-ime-harness-{}", std::process::id()));
@@ -507,6 +721,34 @@ fn main() -> Result<()> {
         std::env::set_var("APPDATA", &appdata);
         std::env::set_var("LOCALAPPDATA", &appdata);
     }
+    // Elevated CI runners (such as runneradmin) ignore SWEET_IME_DICT and
+    // SWEET_IME_ZENZ in production TSF cores. Stage the harness DLL beside
+    // the requested test dictionary/model so elevated harness runs exercise
+    // the same production trust boundary without weakening it.
+    let dll_to_load = if sweet_core_client::is_elevated()
+        && (std::env::var_os("SWEET_IME_DICT").is_some()
+            || std::env::var_os("SWEET_IME_ZENZ").is_some())
+    {
+        let staged = appdata.join("bin");
+        std::fs::create_dir_all(&staged).unwrap();
+        let staged_dll = staged.join("sweet_tsf_core.dll");
+        std::fs::copy(&orig_dll, &staged_dll).unwrap_or_else(|e| {
+            panic!("failed to copy {orig_dll} to {}: {e}", staged_dll.display())
+        });
+        if let Some(dict) = std::env::var_os("SWEET_IME_DICT").map(std::path::PathBuf::from)
+            && dict.is_file()
+        {
+            stage_with_sidecar(&dict, &staged.join("system.dict"));
+        }
+        if let Some(zenz) = std::env::var_os("SWEET_IME_ZENZ").map(std::path::PathBuf::from)
+            && zenz.is_file()
+        {
+            stage_with_sidecar(&zenz, &staged.join("zenz.swz"));
+        }
+        staged_dll.to_string_lossy().into_owned()
+    } else {
+        orig_dll.clone()
+    };
     // Optional appearance for screenshots.
     let mut options = sweet_engine::Options::default();
     if let Ok(theme) = std::env::var("SWEET_HARNESS_THEME") {
@@ -520,7 +762,12 @@ fn main() -> Result<()> {
         use sweet_engine::keymap::{Action, Binding, Chord, When};
         let mut km = sweet_engine::Keymap::default();
         km.bindings.push(Binding {
-            chord: Chord { vk: 0x20, ctrl: true, shift: false, alt: false },
+            chord: Chord {
+                vk: 0x20,
+                ctrl: true,
+                shift: false,
+                alt: false,
+            },
             action: Action::ImeToggle,
             when: When::Always,
         });
@@ -567,7 +814,7 @@ fn main() -> Result<()> {
             }
             let _ = SetKeyboardState(&keyboard);
         }
-        let module = LoadLibraryW(&HSTRING::from(dll.as_str()))?;
+        let module = LoadLibraryW(&HSTRING::from(dll_to_load.as_str()))?;
         TESTED_MODULE.store(module.0 as isize, std::sync::atomic::Ordering::Relaxed);
         let proc = GetProcAddress(module, s!("DllGetClassObject")).expect("DllGetClassObject");
         let get: GetClassObject = std::mem::transmute(proc);
@@ -586,7 +833,14 @@ fn main() -> Result<()> {
             windows_core::w!("STATIC"),
             windows_core::w!("harness app"),
             windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW,
-            0, 0, 800, 600, None, None, None, None,
+            0,
+            0,
+            800,
+            600,
+            None,
+            None,
+            None,
+            None,
         )?;
         let store = windows_core::ComObject::new(TextStore {
             text: RefCell::new(Vec::new()),
@@ -622,7 +876,11 @@ fn main() -> Result<()> {
         if std::env::var_os("SWEET_TEST_CONFIGURE").is_some() {
             configure.Show(HWND::default(), 0x0411, &GUID::zeroed())?;
         }
-        let h = Harness { sink: tip.cast()?, ctx: ctx.clone(), store };
+        let h = Harness {
+            sink: tip.cast()?,
+            ctx: ctx.clone(),
+            store,
+        };
         let mut fails = 0;
         check("configure name", name, "Sweet IME の設定", &mut fails);
 
@@ -662,9 +920,8 @@ fn main() -> Result<()> {
         {
             use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
 
-            let visible = || {
-                own_candidate_window().is_some_and(|hwnd| IsWindowVisible(hwnd).as_bool())
-            };
+            let visible =
+                || own_candidate_window().is_some_and(|hwnd| IsWindowVisible(hwnd).as_bool());
             let wait_hidden = || {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
                 while visible() && std::time::Instant::now() < deadline {
@@ -683,11 +940,26 @@ fn main() -> Result<()> {
             );
             h.key(0x08);
             wait_hidden();
-            check("typed input hidden when cleared", visible().to_string(), "false", &mut fails);
+            check(
+                "typed input hidden when cleared",
+                visible().to_string(),
+                "false",
+                &mut fails,
+            );
             if options.show_typed_input {
                 h.type_str("konnnitiha");
-                check("typed input stays outside the document", h.text(), "こんにちは", &mut fails);
-                check("typed input visible while composing", visible().to_string(), "true", &mut fails);
+                check(
+                    "typed input stays outside the document",
+                    h.text(),
+                    "こんにちは",
+                    &mut fails,
+                );
+                check(
+                    "typed input visible while composing",
+                    visible().to_string(),
+                    "true",
+                    &mut fails,
+                );
                 if let Ok(path) = std::env::var("SWEET_SHOT_TYPED_INPUT") {
                     std::thread::sleep(std::time::Duration::from_millis(120));
                     pump();
@@ -695,8 +967,18 @@ fn main() -> Result<()> {
                 }
                 h.key(0x0D);
                 wait_hidden();
-                check("typed input hidden after commit", visible().to_string(), "false", &mut fails);
-                check("typed input is not committed", h.text(), "こんにちは", &mut fails);
+                check(
+                    "typed input hidden after commit",
+                    visible().to_string(),
+                    "false",
+                    &mut fails,
+                );
+                check(
+                    "typed input is not committed",
+                    h.text(),
+                    "こんにちは",
+                    &mut fails,
+                );
                 h.clear();
                 wait_hidden();
             } else {
@@ -738,7 +1020,12 @@ fn main() -> Result<()> {
                 );
                 h.key(0x1B);
                 h.type_str("k");
-                check("typed input enabled for new composition", visible().to_string(), "true", &mut fails);
+                check(
+                    "typed input enabled for new composition",
+                    visible().to_string(),
+                    "true",
+                    &mut fails,
+                );
                 h.key(0x1B);
                 save(&options);
                 focus.OnSetThreadFocus()?;
@@ -812,7 +1099,12 @@ fn main() -> Result<()> {
                 "false",
                 &mut fails,
             );
-            check("disabled context composes nothing", h.text(), "", &mut fails);
+            check(
+                "disabled context composes nothing",
+                h.text(),
+                "",
+                &mut fails,
+            );
             check(
                 "disabled context shows no candidates",
                 visible().to_string(),
@@ -838,7 +1130,12 @@ fn main() -> Result<()> {
                 pump();
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            check("disabled context ends the composition", h.text(), "", &mut fails);
+            check(
+                "disabled context ends the composition",
+                h.text(),
+                "",
+                &mut fails,
+            );
             let eaten = h.key(0x4B);
             check(
                 "disabled context passes through after composing",
@@ -879,19 +1176,37 @@ fn main() -> Result<()> {
                 break;
             }
         }
-        println!("     typed in {typed:.2?}; lattice {lattice}; refined after {:.2?}: {refined}", t.elapsed());
-        check("live refined", refined.clone(), "昨日の会議の資料", &mut fails);
+        println!(
+            "     typed in {typed:.2?}; lattice {lattice}; refined after {:.2?}: {refined}",
+            t.elapsed()
+        );
+        check(
+            "live refined",
+            refined.clone(),
+            "昨日の会議の資料",
+            &mut fails,
+        );
         let t = std::time::Instant::now();
         h.key(0x20);
         println!("     space after refinement {:.2?}", t.elapsed());
-        check("space keeps refined", h.text(), "昨日の会議の資料", &mut fails);
+        check(
+            "space keeps refined",
+            h.text(),
+            "昨日の会議の資料",
+            &mut fails,
+        );
         h.key(0x0D);
 
         // 1b. Esc during live conversion reveals the reading
         h.clear();
         h.type_str("kyouhaiitenkidesune");
         h.key(0x1B);
-        check("reading after esc", h.text(), "きょうはいいてんきですね", &mut fails);
+        check(
+            "reading after esc",
+            h.text(),
+            "きょうはいいてんきですね",
+            &mut fails,
+        );
         h.key(0x1B);
         check("cancel after 2nd esc", h.text(), "", &mut fails);
 
@@ -948,7 +1263,10 @@ fn main() -> Result<()> {
         check("candidate", h.text(), &shown, &mut fails);
 
         // 2b. left context steers conversion (needs zenz.swz next to the DLL)
-        for (ctx, input, want) in [("明日は音楽の", "kouenn", "公演"), ("近所の", "kouenn", "公園")] {
+        for (ctx, input, want) in [
+            ("明日は音楽の", "kouenn", "公演"),
+            ("近所の", "kouenn", "公園"),
+        ] {
             h.clear();
             let pre: Vec<u16> = ctx.encode_utf16().collect();
             *h.store.text.borrow_mut() = pre.clone();
@@ -956,7 +1274,12 @@ fn main() -> Result<()> {
             h.type_str(input);
             h.key(0x20);
             h.key(0x0D);
-            check(&format!("context {ctx}"), h.text(), &format!("{ctx}{want}"), &mut fails);
+            check(
+                &format!("context {ctx}"),
+                h.text(),
+                &format!("{ctx}{want}"),
+                &mut fails,
+            );
         }
 
         // 2b'. mouse click on the third candidate commits it
@@ -968,17 +1291,35 @@ fn main() -> Result<()> {
         {
             use windows::Win32::UI::HiDpi::GetDpiForWindow;
             use windows::Win32::UI::WindowsAndMessaging::{
-                GWL_EXSTYLE, GetLayeredWindowAttributes, GetWindowLongPtrW, IsWindowVisible, SendMessageW, WM_LBUTTONUP,
-                WS_EX_LAYERED,
+                GWL_EXSTYLE, GetLayeredWindowAttributes, GetWindowLongPtrW, IsWindowVisible,
+                SendMessageW, WM_LBUTTONUP, WS_EX_LAYERED,
             };
             let hwnd = own_candidate_window().expect("candidate window in this process");
-            let owner = windows::Win32::UI::WindowsAndMessaging::GetWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::GW_OWNER)
-                .unwrap_or_default();
-            check("candidate window owner", format!("{:?}", owner.0), &format!("{:?}", app_hwnd.0), &mut fails);
+            let owner = windows::Win32::UI::WindowsAndMessaging::GetWindow(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GW_OWNER,
+            )
+            .unwrap_or_default();
+            check(
+                "candidate window owner",
+                format!("{:?}", owner.0),
+                &format!("{:?}", app_hwnd.0),
+                &mut fails,
+            );
             if std::env::var_os("SWEET_TEST_SEARCH_HOST").is_some() {
                 let styles = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-                check("Search candidate window visible", IsWindowVisible(hwnd).as_bool().to_string(), "true", &mut fails);
-                check("Search candidate window is layered", (styles & WS_EX_LAYERED.0 != 0).to_string(), "true", &mut fails);
+                check(
+                    "Search candidate window visible",
+                    IsWindowVisible(hwnd).as_bool().to_string(),
+                    "true",
+                    &mut fails,
+                );
+                check(
+                    "Search candidate window is layered",
+                    (styles & WS_EX_LAYERED.0 != 0).to_string(),
+                    "true",
+                    &mut fails,
+                );
                 check(
                     "Search candidate window uses bitmap presentation",
                     GetLayeredWindowAttributes(hwnd, None, None, None)
@@ -995,14 +1336,22 @@ fn main() -> Result<()> {
             let y = ((padding + input + 2.5 * 32.0) * scale) as isize;
             let x = (40.0 * scale) as isize;
             let before = h.text();
-            SendMessageW(hwnd, WM_LBUTTONUP, Some(windows::Win32::Foundation::WPARAM(0)),
-                Some(windows::Win32::Foundation::LPARAM((y << 16) | x)));
+            SendMessageW(
+                hwnd,
+                WM_LBUTTONUP,
+                Some(windows::Win32::Foundation::WPARAM(0)),
+                Some(windows::Win32::Foundation::LPARAM((y << 16) | x)),
+            );
             pump();
             let after = h.text();
             // After a commit the TIP no longer wants Backspace.
             let composing = h
                 .sink
-                .OnTestKeyDown(&h.ctx, windows::Win32::Foundation::WPARAM(0x08), windows::Win32::Foundation::LPARAM(1))
+                .OnTestKeyDown(
+                    &h.ctx,
+                    windows::Win32::Foundation::WPARAM(0x08),
+                    windows::Win32::Foundation::LPARAM(1),
+                )
                 .map(|b| b.as_bool())
                 .unwrap_or(true);
             if after == before || composing {
@@ -1032,7 +1381,12 @@ fn main() -> Result<()> {
         pump();
         let hwnd = own_candidate_window().expect("candidate window in this process");
         use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindowVisible};
-        check("candidate hidden until layout", IsWindowVisible(hwnd).as_bool().to_string(), "false", &mut fails);
+        check(
+            "candidate hidden until layout",
+            IsWindowVisible(hwnd).as_bool().to_string(),
+            "false",
+            &mut fails,
+        );
         h.store.layout_missing.set(false);
         let sink = h.store.sink.borrow().clone().unwrap();
         sink.OnLayoutChange(TS_LC_CHANGE, 1)?;
@@ -1041,7 +1395,12 @@ fn main() -> Result<()> {
         GetWindowRect(hwnd, &mut rect)?;
         // Two converted characters: the left edge sits at the caret after them.
         let placed = IsWindowVisible(hwnd).as_bool() && rect.left == 232 && rect.top == 228;
-        check("candidate follows delayed layout", placed.to_string(), "true", &mut fails);
+        check(
+            "candidate follows delayed layout",
+            placed.to_string(),
+            "true",
+            &mut fails,
+        );
         h.key(0x0D);
 
         // Others lay out later without telling: the list looks again.
@@ -1059,7 +1418,12 @@ fn main() -> Result<()> {
         GetWindowRect(hwnd, &mut rect)?;
         // Two converted characters: the left edge sits at the caret after them.
         let placed = IsWindowVisible(hwnd).as_bool() && rect.left == 232 && rect.top == 228;
-        check("candidate shows after a silent layout", placed.to_string(), "true", &mut fails);
+        check(
+            "candidate shows after a silent layout",
+            placed.to_string(),
+            "true",
+            &mut fails,
+        );
         h.key(0x0D);
 
         // 2c. suggestions while typing; Tab enters the list
@@ -1111,7 +1475,12 @@ fn main() -> Result<()> {
                 let mut rc = RECT::default();
                 let _ = GetWindowRect(b, &mut rc);
                 // The caret is at (200, 224) bottom in the fake text store.
-                check("mode badge below caret", format!("{}", rc.top >= 224 && rc.top < 240), "true", &mut fails);
+                check(
+                    "mode badge below caret",
+                    format!("{}", rc.top >= 224 && rc.top < 240),
+                    "true",
+                    &mut fails,
+                );
                 if let Ok(dir) = std::env::var("SWEET_SHOT_DIR") {
                     screenshot_of(Some(b), &format!("{dir}\\badge-off.bmp"));
                 }
@@ -1120,15 +1489,24 @@ fn main() -> Result<()> {
         h.key(0xF3);
         pump();
         if let Ok(dir) = std::env::var("SWEET_SHOT_DIR") {
-            screenshot_of(own_window(windows_core::w!("SweetImeModeIndicator")), &format!("{dir}\\badge-on.bmp"));
+            screenshot_of(
+                own_window(windows_core::w!("SweetImeModeIndicator")),
+                &format!("{dir}\\badge-on.bmp"),
+            );
         }
         let eaten = h.key(0x41);
         check("on again", format!("{eaten}"), "true", &mut fails);
         // Typing hides the badge.
         {
-            let visible = own_window(windows_core::w!("SweetImeModeIndicator"))
-                .is_some_and(|b| windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(b).as_bool());
-            check("mode badge hidden while typing", format!("{visible}"), "false", &mut fails);
+            let visible = own_window(windows_core::w!("SweetImeModeIndicator")).is_some_and(|b| {
+                windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(b).as_bool()
+            });
+            check(
+                "mode badge hidden while typing",
+                format!("{visible}"),
+                "false",
+                &mut fails,
+            );
         }
         h.key(0x1B);
         h.key(0x1B);
@@ -1137,8 +1515,13 @@ fn main() -> Result<()> {
         h.clear();
         h.type_str("kinou");
         h.key(0x1C); // 変換 -> convert while composing
-        let converted = h.store.text.borrow().len() > 0 && h.text() != "きのう";
-        check("keymap henkan converts", format!("{converted}"), "true", &mut fails);
+        let converted = !h.store.text.borrow().is_empty() && h.text() != "きのう";
+        check(
+            "keymap henkan converts",
+            format!("{converted}"),
+            "true",
+            &mut fails,
+        );
         h.key(0x1B);
         h.key(0x1B);
         h.key(0x1B);
@@ -1153,14 +1536,29 @@ fn main() -> Result<()> {
         with_ctrl(true);
         let eaten = h.key(0x20);
         with_ctrl(false);
-        check("keymap ctrl+space eaten", format!("{eaten}"), "true", &mut fails);
+        check(
+            "keymap ctrl+space eaten",
+            format!("{eaten}"),
+            "true",
+            &mut fails,
+        );
         let eaten = h.key(0x41);
-        check("keymap ctrl+space turned off", format!("{eaten}"), "false", &mut fails);
+        check(
+            "keymap ctrl+space turned off",
+            format!("{eaten}"),
+            "false",
+            &mut fails,
+        );
         with_ctrl(true);
         h.key(0x20);
         with_ctrl(false);
         let eaten = h.key(0x41);
-        check("keymap ctrl+space turned on", format!("{eaten}"), "true", &mut fails);
+        check(
+            "keymap ctrl+space turned on",
+            format!("{eaten}"),
+            "true",
+            &mut fails,
+        );
         h.key(0x1B);
         h.key(0x1B);
 
@@ -1174,16 +1572,31 @@ fn main() -> Result<()> {
         let eaten = h.key(0x08);
         with_ctrl(false);
         check("undo commit eaten", format!("{eaten}"), "true", &mut fails);
-        check("undo commit restores the reading", h.text(), "きょう", &mut fails);
+        check(
+            "undo commit restores the reading",
+            h.text(),
+            "きょう",
+            &mut fails,
+        );
         h.key(0x20);
         h.key(0x0D);
-        check("undo commit converts again", h.text(), &committed, &mut fails);
+        check(
+            "undo commit converts again",
+            h.text(),
+            &committed,
+            &mut fails,
+        );
         // The caret moved away: the document is left alone.
         h.store.sel.set((0, 0));
         with_ctrl(true);
         h.key(0x08);
         with_ctrl(false);
-        check("undo commit checks the text", h.text(), &committed, &mut fails);
+        check(
+            "undo commit checks the text",
+            h.text(),
+            &committed,
+            &mut fails,
+        );
         h.key(0x1B);
         h.key(0x1B);
         h.clear();
@@ -1191,7 +1604,12 @@ fn main() -> Result<()> {
         with_ctrl(true);
         let eaten = h.key(0x08);
         with_ctrl(false);
-        check("ctrl+backspace without a commit", format!("{eaten}"), "false", &mut fails);
+        check(
+            "ctrl+backspace without a commit",
+            format!("{eaten}"),
+            "false",
+            &mut fails,
+        );
         // Backspace right after committing a reading with letters left in
         // it (トークン typed as to-kn) edits the reading again.
         h.clear();
@@ -1199,8 +1617,18 @@ fn main() -> Result<()> {
         h.key(0x0D);
         check("typo commit", h.text(), "とーkん", &mut fails);
         let eaten = h.key(0x08);
-        check("backspace reopens a typo commit eaten", format!("{eaten}"), "true", &mut fails);
-        check("backspace reopens a typo commit", h.text(), "とーk", &mut fails);
+        check(
+            "backspace reopens a typo commit eaten",
+            format!("{eaten}"),
+            "true",
+            &mut fails,
+        );
+        check(
+            "backspace reopens a typo commit",
+            h.text(),
+            "とーk",
+            &mut fails,
+        );
         h.type_str("u");
         check("reopened romaji completes", h.text(), "トーク", &mut fails);
         h.key(0x1B);
@@ -1211,21 +1639,41 @@ fn main() -> Result<()> {
         h.key(0x0D);
         h.store.sel.set((3, 3));
         let eaten = h.key(0x08);
-        check("backspace after the caret moved", format!("{eaten}"), "false", &mut fails);
-        check("backspace after the caret moved keeps the text", h.text(), "とーkん", &mut fails);
+        check(
+            "backspace after the caret moved",
+            format!("{eaten}"),
+            "false",
+            &mut fails,
+        );
+        check(
+            "backspace after the caret moved keeps the text",
+            h.text(),
+            "とーkん",
+            &mut fails,
+        );
         h.clear();
         // Text is selected: Backspace deletes the selection in the application.
         h.type_str("to-kn");
         h.key(0x0D);
         h.store.sel.set((2, 4));
         let eaten = h.key(0x08);
-        check("backspace with a selection", format!("{eaten}"), "false", &mut fails);
+        check(
+            "backspace with a selection",
+            format!("{eaten}"),
+            "false",
+            &mut fails,
+        );
         h.clear();
         // After an ordinary commit, the application gets Backspace.
         h.type_str("kyou");
         h.key(0x0D);
         let eaten = h.key(0x08);
-        check("backspace after an ordinary commit", format!("{eaten}"), "false", &mut fails);
+        check(
+            "backspace after an ordinary commit",
+            format!("{eaten}"),
+            "false",
+            &mut fails,
+        );
 
         // 6c. Ctrl+F12 right after a commit reports it; the text stays.
         h.clear();
@@ -1236,13 +1684,31 @@ fn main() -> Result<()> {
         with_ctrl(true);
         let eaten = h.key(0x7B);
         with_ctrl(false);
-        check("report commit eaten", format!("{eaten}"), "true", &mut fails);
-        check("report commit keeps the text", h.text(), &committed, &mut fails);
+        check(
+            "report commit eaten",
+            format!("{eaten}"),
+            "true",
+            &mut fails,
+        );
+        check(
+            "report commit keeps the text",
+            h.text(),
+            &committed,
+            &mut fails,
+        );
         let reports = sweet_engine::paths::reports_file()
             .map(|p| sweet_engine::reports::load(&p).unwrap_or_default())
             .unwrap_or_default();
-        let last = reports.last().map(|r| format!("{} -> {}", r.reading, r.text)).unwrap_or_default();
-        check("report commit saved", last, &format!("きょう -> {committed}"), &mut fails);
+        let last = reports
+            .last()
+            .map(|r| format!("{} -> {}", r.reading, r.text))
+            .unwrap_or_default();
+        check(
+            "report commit saved",
+            last,
+            &format!("きょう -> {committed}"),
+            &mut fails,
+        );
         // Typing again ends the chance to report.
         h.type_str("a");
         h.key(0x1B);
@@ -1252,7 +1718,12 @@ fn main() -> Result<()> {
         with_ctrl(true);
         let eaten = h.key(0x7B);
         with_ctrl(false);
-        check("ctrl+f12 without a commit", format!("{eaten}"), "false", &mut fails);
+        check(
+            "ctrl+f12 without a commit",
+            format!("{eaten}"),
+            "false",
+            &mut fails,
+        );
 
         h.type_str("tesuto");
         // Some hosts change the input scope without changing the TSF context.
@@ -1262,7 +1733,12 @@ fn main() -> Result<()> {
         with_ctrl(true);
         let eaten = h.key(0x7B);
         with_ctrl(false);
-        check("PIN commit cannot later be reported", eaten.to_string(), "false", &mut fails);
+        check(
+            "PIN commit cannot later be reported",
+            eaten.to_string(),
+            "false",
+            &mut fails,
+        );
 
         // 7. Hotkeys delivered as preserved keys.
         h.clear();
@@ -1315,17 +1791,42 @@ fn main() -> Result<()> {
         h.key(0x1B);
 
         let key_guid = |wanted| {
-            let index = preserved.iter().position(|(chord, _)| *chord == wanted).unwrap();
+            let index = preserved
+                .iter()
+                .position(|(chord, _)| *chord == wanted)
+                .unwrap();
             GUID::from_u128(0x7e1d3c2a_5b8f_4c1e_9a3d_2f6b8c4e1b00 + index as u128)
         };
         use sweet_engine::keymap::Chord;
-        let alt_grave = key_guid(Chord { alt: true, ..Chord::key(0xC0) });
-        let eaten = h.sink.OnPreservedKey(&h.ctx, &alt_grave).map(|b| b.as_bool()).unwrap_or(false);
+        let alt_grave = key_guid(Chord {
+            alt: true,
+            ..Chord::key(0xC0)
+        });
+        let eaten = h
+            .sink
+            .OnPreservedKey(&h.ctx, &alt_grave)
+            .map(|b| b.as_bool())
+            .unwrap_or(false);
         pump();
-        check("alt+` preserved key eaten", format!("{eaten}"), "true", &mut fails);
-        check("alt+` turned off", format!("{}", h.key(0x41)), "false", &mut fails);
+        check(
+            "alt+` preserved key eaten",
+            format!("{eaten}"),
+            "true",
+            &mut fails,
+        );
+        check(
+            "alt+` turned off",
+            format!("{}", h.key(0x41)),
+            "false",
+            &mut fails,
+        );
         let _ = h.sink.OnPreservedKey(&h.ctx, &alt_grave);
-        check("alt+` turned on", format!("{}", h.key(0x41)), "true", &mut fails);
+        check(
+            "alt+` turned on",
+            format!("{}", h.key(0x41)),
+            "true",
+            &mut fails,
+        );
         h.key(0x1B);
         h.key(0x1B);
 
@@ -1338,16 +1839,44 @@ fn main() -> Result<()> {
         let eaten = h.sink.OnPreservedKey(None::<&ITfContext>, &eisu)?.as_bool();
         pump();
         h.store.reject_sync.set(false);
-        check("英数 preserved without context", eaten.to_string(), "true", &mut fails);
-        check("英数 turns off during composition", h.key(0x41).to_string(), "false", &mut fails);
+        check(
+            "英数 preserved without context",
+            eaten.to_string(),
+            "true",
+            &mut fails,
+        );
+        check(
+            "英数 turns off during composition",
+            h.key(0x41).to_string(),
+            "false",
+            &mut fails,
+        );
         check("英数 keeps composed text", h.text(), &composed, &mut fails);
         let compositions = h.ctx.cast::<ITfContextComposition>()?.EnumCompositions()?;
         let mut fetched = 0;
         compositions.Next(&mut [None], &mut fetched)?;
-        check("英数 ends the composition", fetched.to_string(), "0", &mut fails);
-        let eaten = h.sink.OnPreservedKey(None::<&ITfContext>, &hankaku)?.as_bool();
-        check("半角/全角 alias turns on", eaten.to_string(), "true", &mut fails);
-        check("on types Japanese again", h.key(0x41).to_string(), "true", &mut fails);
+        check(
+            "英数 ends the composition",
+            fetched.to_string(),
+            "0",
+            &mut fails,
+        );
+        let eaten = h
+            .sink
+            .OnPreservedKey(None::<&ITfContext>, &hankaku)?
+            .as_bool();
+        check(
+            "半角/全角 alias turns on",
+            eaten.to_string(),
+            "true",
+            &mut fails,
+        );
+        check(
+            "on types Japanese again",
+            h.key(0x41).to_string(),
+            "true",
+            &mut fails,
+        );
         h.key(0x1B);
         h.key(0x1B);
 
@@ -1395,7 +1924,9 @@ fn main() -> Result<()> {
         SetKeyboardState(&original)?;
         // The taskbar mode indicator can only be added for a registered TIP.
         {
-            use windows::Win32::UI::TextServices::{ITfLangBarItemButton, ITfLangBarItemMgr, TF_LANGBARITEMINFO};
+            use windows::Win32::UI::TextServices::{
+                ITfLangBarItemButton, ITfLangBarItemMgr, TF_LANGBARITEMINFO,
+            };
             let mgr = tm.cast::<ITfLangBarItemMgr>()?;
             let en = mgr.EnumItems()?;
             let mut found = None;
@@ -1440,8 +1971,18 @@ fn main() -> Result<()> {
             focus.OnKillThreadFocus()?;
             focus.OnSetThreadFocus()?;
             check("romaji table row", reading("camera"), "かめら", &mut fails);
-            check("romaji table next input", reading("cqa"), "ちや", &mut fails);
-            check("romaji table keeps built-in rows", reading("kyouha"), "きょうは", &mut fails);
+            check(
+                "romaji table next input",
+                reading("cqa"),
+                "ちや",
+                &mut fails,
+            );
+            check(
+                "romaji table keeps built-in rows",
+                reading("kyouha"),
+                "きょうは",
+                &mut fails,
+            );
             // A UTF-16 table (Google Japanese Input exports) copied into place.
             let path = sweet_engine::paths::romaji_table_file().expect("romaji.tsv path");
             let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
@@ -1460,7 +2001,11 @@ fn main() -> Result<()> {
             check("romaji table in UTF-16", reading("ca"), "こ", &mut fails);
             // A table over the size limit is not read; the current one stays.
             let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
-            std::fs::write(&path, "ca\tか\n".repeat(sweet_engine::romaji::MAX_TABLE_BYTES as usize / 4)).unwrap();
+            std::fs::write(
+                &path,
+                "ca\tか\n".repeat(sweet_engine::romaji::MAX_TABLE_BYTES as usize / 4),
+            )
+            .unwrap();
             std::fs::OpenOptions::new()
                 .write(true)
                 .open(&path)
@@ -1470,13 +2015,20 @@ fn main() -> Result<()> {
             let meta = std::fs::metadata(&path).unwrap();
             check(
                 "oversized romaji table is in place",
-                (meta.len() > sweet_engine::romaji::MAX_TABLE_BYTES && meta.modified().unwrap() != modified).to_string(),
+                (meta.len() > sweet_engine::romaji::MAX_TABLE_BYTES
+                    && meta.modified().unwrap() != modified)
+                    .to_string(),
                 "true",
                 &mut fails,
             );
             focus.OnKillThreadFocus()?;
             focus.OnSetThreadFocus()?;
-            check("oversized romaji table keeps the current one", reading("ca"), "こ", &mut fails);
+            check(
+                "oversized romaji table keeps the current one",
+                reading("ca"),
+                "こ",
+                &mut fails,
+            );
             // The same rows under the limit do load, so the reload above ran
             // and only the size kept them out.
             let modified = meta.modified().unwrap();
@@ -1489,41 +2041,71 @@ fn main() -> Result<()> {
                 .expect("set romaji.tsv timestamp");
             focus.OnKillThreadFocus()?;
             focus.OnSetThreadFocus()?;
-            check("romaji table under the limit loads", reading("ca"), "か", &mut fails);
+            check(
+                "romaji table under the limit loads",
+                reading("ca"),
+                "か",
+                &mut fails,
+            );
             sweet_engine::paths::reset_romaji_rules().expect("remove romaji.tsv");
             focus.OnKillThreadFocus()?;
             focus.OnSetThreadFocus()?;
-            check("romaji table reset", reading("camera"), "cあめら", &mut fails);
+            check(
+                "romaji table reset",
+                reading("camera"),
+                "cあめら",
+                &mut fails,
+            );
             h.clear();
         }
 
         tip.Deactivate()?;
 
         // Per-application modes: this process is harness.exe.
-        let exe = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+        let exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
         let apps = appdata.join("SweetIME").join("apps.txt");
         let a = MapVirtualKeyW(u32::from(b'A'), MAPVK_VK_TO_VSC);
-        let key_a = (windows::Win32::Foundation::WPARAM(usize::from(b'A')), windows::Win32::Foundation::LPARAM(((a as isize) << 16) | 1));
+        let key_a = (
+            windows::Win32::Foundation::WPARAM(usize::from(b'A')),
+            windows::Win32::Foundation::LPARAM(((a as isize) << 16) | 1),
+        );
         for (mode, want_open) in [("english", false), ("off", false), ("normal", true)] {
-            std::fs::write(&apps, format!("{} = {mode}\n", exe.as_deref().unwrap_or("harness.exe"))).unwrap();
+            std::fs::write(
+                &apps,
+                format!("{} = {mode}\n", exe.as_deref().unwrap_or("harness.exe")),
+            )
+            .unwrap();
             let t: ITfTextInputProcessor = factory.CreateInstance(None)?;
             t.Activate(&tm, tip_tid)?;
             pump();
             let sink: ITfKeyEventSink = t.cast()?;
             let wants = sink.OnTestKeyDown(&h.ctx, key_a.0, key_a.1)?.as_bool();
-            check(&format!("app mode {mode}: typing converts"), wants.to_string(), &want_open.to_string(), &mut fails);
+            check(
+                &format!("app mode {mode}: typing converts"),
+                wants.to_string(),
+                &want_open.to_string(),
+                &mut fails,
+            );
             // 半角/全角 (VK_KANJI, VK_OEM_AUTO / VK_OEM_ENLW) toggles the IME,
             // except where the IME is off for the application.
             let toggle = [0x19usize, 0xF3, 0xF4].iter().any(|&vk| {
                 let wp = windows::Win32::Foundation::WPARAM(vk);
-                sink.OnTestKeyDown(&h.ctx, wp, windows::Win32::Foundation::LPARAM(1)).is_ok_and(|b| b.as_bool())
+                sink.OnTestKeyDown(&h.ctx, wp, windows::Win32::Foundation::LPARAM(1))
+                    .is_ok_and(|b| b.as_bool())
             });
-            check(&format!("app mode {mode}: 半角/全角 toggles"), toggle.to_string(), &(mode != "off").to_string(), &mut fails);
+            check(
+                &format!("app mode {mode}: 半角/全角 toggles"),
+                toggle.to_string(),
+                &(mode != "off").to_string(),
+                &mut fails,
+            );
             t.Deactivate()?;
         }
         let _ = std::fs::remove_file(&apps);
 
-        hot_swap(&tm, tip_tid, &dll, &appdata, &mut fails)?;
+        hot_swap(&tm, tip_tid, &orig_dll, &appdata, &mut fails)?;
         tm.Deactivate()?;
         let _ = std::fs::remove_dir_all(&appdata);
         println!("{}", if fails == 0 { "ALL PASSED" } else { "FAILURES" });

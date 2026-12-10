@@ -16,7 +16,7 @@ mod shim;
 
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{
     CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_POINTER, E_UNEXPECTED, HINSTANCE, HMODULE,
@@ -33,7 +33,7 @@ pub const DISPLAY_NAME: &str = "Sweet IME";
 pub const LANGID_JAPANESE: u16 = 0x0411;
 
 static DLL_INSTANCE: AtomicIsize = AtomicIsize::new(0);
-static LOCKS: AtomicI32 = AtomicI32::new(0);
+static LOCKS: AtomicU32 = AtomicU32::new(0);
 
 /// The full path of this DLL, or `None` when Windows cannot report it
 /// completely. Callers must never fall back to a relative path: the host
@@ -90,8 +90,13 @@ extern "system" fn DllMain(hinst: HINSTANCE, reason: u32, _reserved: *mut c_void
 struct ClassFactory;
 
 impl IClassFactory_Impl for ClassFactory_Impl {
-    fn CreateInstance(&self, outer: Ref<IUnknown>, riid: *const GUID, ppv: *mut *mut c_void) -> Result<()> {
-        if ppv.is_null() {
+    fn CreateInstance(
+        &self,
+        outer: Ref<IUnknown>,
+        riid: *const GUID,
+        ppv: *mut *mut c_void,
+    ) -> Result<()> {
+        if ppv.is_null() || riid.is_null() {
             return Err(E_POINTER.into());
         }
         crate::guard(|| {
@@ -111,8 +116,12 @@ impl IClassFactory_Impl for ClassFactory_Impl {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "system" fn DllGetClassObject(rclsid: *const GUID, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
-    if ppv.is_null() || rclsid.is_null() {
+unsafe extern "system" fn DllGetClassObject(
+    rclsid: *const GUID,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() || rclsid.is_null() || riid.is_null() {
         return E_POINTER;
     }
     guard_hr(
@@ -167,10 +176,13 @@ extern "system" fn DllUnregisterServer() -> HRESULT {
 /// (UTF-16, `len` units) and returns its length. For the test harness.
 #[unsafe(no_mangle)]
 unsafe extern "system" fn SweetShimCoreName(buf: *mut u16, len: u32) -> u32 {
-    let name: Vec<u16> = shim::latest_core_name().encode_utf16().collect();
-    if !buf.is_null() {
-        let n = name.len().min(len as usize);
-        unsafe { std::ptr::copy_nonoverlapping(name.as_ptr(), buf, n) };
-    }
-    name.len() as u32
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let name: Vec<u16> = shim::latest_core_name().encode_utf16().collect();
+        if !buf.is_null() {
+            let n = name.len().min(len as usize);
+            unsafe { std::ptr::copy_nonoverlapping(name.as_ptr(), buf, n) };
+        }
+        name.len() as u32
+    }))
+    .unwrap_or(0)
 }

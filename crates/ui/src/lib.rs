@@ -32,7 +32,14 @@ use metrics::{L, M, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL, RADIUS_SMALL, S, X
 
 /// Margin of `x` on the left and right and `y` on the top and bottom.
 pub fn margin(x: f32, y: f32) -> Margin {
-    Margin::symmetric(x as i8, y as i8)
+    let clamp = |v: f32| {
+        if v.is_finite() {
+            v.round().clamp(i8::MIN as f32, i8::MAX as f32) as i8
+        } else {
+            0
+        }
+    };
+    Margin::symmetric(clamp(x), clamp(y))
 }
 
 /// Applies the shared corner radii to `visuals`.
@@ -80,12 +87,16 @@ fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     // Keep the Japanese UI fonts first for consistent text metrics.
     let mut loaded = Vec::new();
-    let mut font_files = std::collections::HashMap::new();
+    let mut font_files: std::collections::HashMap<String, Option<egui::FontData>> =
+        std::collections::HashMap::new();
+    let mut load_font = |path: &str| {
+        font_files
+            .entry(path.to_owned())
+            .or_insert_with_key(|path| std::fs::read(path).ok().map(egui::FontData::from_owned))
+            .clone()
+    };
     for (name, path, index, weight) in system_fonts() {
-        let data = font_files
-            .entry(path)
-            .or_insert_with_key(|path| std::fs::read(path).ok().map(egui::FontData::from_owned));
-        if let Some(data) = data.clone() {
+        if let Some(data) = load_font(&path) {
             let data = prepare_face(data, &name, index, weight);
             fonts
                 .font_data
@@ -103,8 +114,8 @@ fn install_fonts(ctx: &egui::Context) {
     // Without a bold face the family falls back to regular text.
     let mut bold = Vec::new();
     for (name, path, index, weight) in bold_fonts() {
-        if let Ok(bytes) = std::fs::read(&path) {
-            let data = prepare_face(egui::FontData::from_owned(bytes), &name, index, weight);
+        if let Some(data) = load_font(&path) {
+            let data = prepare_face(data, &name, index, weight);
             fonts
                 .font_data
                 .insert(name.clone(), std::sync::Arc::new(data));
@@ -136,7 +147,7 @@ fn prepare_face(
     if let Some(axis) = data
         .variation_axes()
         .into_iter()
-        .find(|axis| axis.tag.to_string() == "wght")
+        .find(|axis| axis.tag.to_be_bytes() == *b"wght")
     {
         let wght = weight
             .unwrap_or(400.0)
@@ -195,10 +206,55 @@ fn bold_fonts() -> Vec<FontSpec> {
     )]
 }
 
+#[cfg(not(any(windows, target_os = "macos")))]
+fn trusted_font_tool(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let root_file = |m: &std::fs::Metadata| m.uid() == 0 && m.mode() & 0o022 == 0;
+    let root_dir = |m: &std::fs::Metadata| {
+        m.is_dir() && m.uid() == 0 && (m.mode() & 0o022 == 0 || m.mode() & 0o1002 == 0o1000)
+    };
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || !root_file(&meta) {
+        return false;
+    }
+    parent
+        .ancestors()
+        .all(|ancestor| std::fs::symlink_metadata(ancestor).is_ok_and(|m| root_dir(&m)))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn trusted_fc_match() -> std::process::Command {
+    let blocked = || std::process::Command::new("/nonexistent/sweet-ime-fc-match");
+    for dir in ["/usr/bin", "/bin"] {
+        let candidate = std::path::Path::new(dir).join("fc-match");
+        match std::fs::canonicalize(&candidate) {
+            Ok(real) if trusted_font_tool(&real) => return std::process::Command::new(real),
+            Ok(_) => return blocked(),
+            Err(_) => {}
+        }
+    }
+    if let Some(real) = std::env::var_os("PATH").and_then(|dirs| {
+        std::env::split_paths(&dirs).find_map(|dir| {
+            std::fs::canonicalize(dir.join("fc-match"))
+                .ok()
+                .filter(|path| trusted_font_tool(path))
+        })
+    }) {
+        return std::process::Command::new(real);
+    }
+    blocked()
+}
+
 /// fontconfig's bold Japanese match.
 #[cfg(not(any(windows, target_os = "macos")))]
 fn bold_fonts() -> Vec<FontSpec> {
-    let out = std::process::Command::new("fc-match")
+    let out = trusted_fc_match()
         .args([
             "-f",
             "%{file}\t%{index}\t%{weight}",
@@ -250,6 +306,9 @@ fn fontconfig_weight(text: &str) -> Option<f32> {
         (215.0, 1000.0),
     ];
     let fc: f32 = text.trim().parse().ok()?;
+    if !fc.is_finite() {
+        return None;
+    }
     let fc = fc.clamp(0.0, 215.0);
     MAP.windows(2).find_map(|pair| {
         let ((a, oa), (b, ob)) = (pair[0], pair[1]);
@@ -338,7 +397,7 @@ fn system_fonts() -> Vec<FontSpec> {
 /// Use fontconfig's ordered fallback chain, prioritizing its Japanese match.
 #[cfg(not(any(windows, target_os = "macos")))]
 fn system_fonts() -> Vec<FontSpec> {
-    let out = std::process::Command::new("fc-match")
+    let out = trusted_fc_match()
         .args([
             "-s",
             "-f",
@@ -440,6 +499,8 @@ pub fn toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     };
     painter.circle_filled(egui::pos2(x, rect.center().y), knob_r, knob);
     response
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, ui.is_enabled(), *on, ""));
+    response
 }
 
 /// Height of a slider row. egui sizes a slider's knob from the slider's
@@ -479,8 +540,10 @@ pub fn checkbox(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response
     if response.hovered() {
         off_stroke = ui.visuals().text_color();
     }
-    let box_rect =
-        egui::Rect::from_min_size(egui::pos2(rect.left(), rect.center().y - BOX / 2.0), Vec2::splat(BOX));
+    let box_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.left(), rect.center().y - BOX / 2.0),
+        Vec2::splat(BOX),
+    );
     let painter = ui.painter();
     let radius = CornerRadius::same(RADIUS_SMALL);
     if t > 0.0 {
@@ -504,7 +567,10 @@ pub fn checkbox(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response
         ];
         painter.add(egui::Shape::line(points, Stroke::new(1.8, ink)));
     }
-    let text_pos = egui::pos2(box_rect.right() + gap, rect.center().y - galley.size().y / 2.0);
+    let text_pos = egui::pos2(
+        box_rect.right() + gap,
+        rect.center().y - galley.size().y / 2.0,
+    );
     painter.galley(text_pos, galley, ui.visuals().text_color());
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *on, label)
@@ -623,12 +689,17 @@ pub fn segmented<T: PartialEq + Copy>(
         x += width + GAP;
     }
     let mut hovered = None;
-    for (i, ((option, _), segment)) in options.iter().zip(&segments).enumerate() {
+    let enabled = ui.is_enabled();
+    for (i, ((option, label), segment)) in options.iter().zip(&segments).enumerate() {
         let r = ui.interact(*segment, response.id.with(i), egui::Sense::click());
         if r.clicked() && *value != *option {
             *value = *option;
             response.mark_changed();
         }
+        let selected = *value == *option;
+        r.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, selected, *label)
+        });
         if r.hovered() {
             hovered = Some(i);
         }
@@ -641,10 +712,21 @@ pub fn segmented<T: PartialEq + Copy>(
     if let Some(i) = chosen {
         let time = animation_time(ui, response.id);
         let ctx = ui.ctx();
-        let left = ctx.animate_value_with_time(response.id.with("left"), segments[i].left(), time);
-        let right =
-            ctx.animate_value_with_time(response.id.with("right"), segments[i].right(), time);
-        let thumb = egui::Rect::from_x_y_ranges(left..=right, segments[i].y_range());
+        let origin_x = rect.left();
+        let left = ctx.animate_value_with_time(
+            response.id.with("left"),
+            segments[i].left() - origin_x,
+            time,
+        );
+        let right = ctx.animate_value_with_time(
+            response.id.with("right"),
+            segments[i].right() - origin_x,
+            time,
+        );
+        let thumb = egui::Rect::from_x_y_ranges(
+            (origin_x + left)..=(origin_x + right),
+            segments[i].y_range(),
+        );
         painter.rect_filled(thumb, inner_radius, chosen_fill(&visuals, track));
         let bar = egui::Rect::from_center_size(
             egui::pos2(thumb.center().x, thumb.bottom() - 3.0),
@@ -662,6 +744,13 @@ pub fn segmented<T: PartialEq + Copy>(
         let pos = segment.center() - galley.size() / 2.0 - Vec2::new(0.0, 1.5);
         painter.galley(pos, galley, ink);
     }
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::RadioGroup,
+            enabled,
+            chosen.map_or("", |i| options[i].1),
+        )
+    });
     response
 }
 
@@ -1400,7 +1489,7 @@ mod tests {
         let axis = data
             .variation_axes()
             .into_iter()
-            .find(|axis| axis.tag.to_string() == "wght")
+            .find(|axis| axis.tag.to_be_bytes() == *b"wght")
             .expect("the font has a wght axis");
         let regular = super::prepare_face(data.clone(), "ja", 0, None);
         let bold = super::prepare_face(data, "ja_bold", 0, Some(super::BOLD_WEIGHT));
@@ -1410,7 +1499,7 @@ mod tests {
                 .coords
                 .as_ref()
                 .iter()
-                .find(|(tag, _)| tag.to_string() == "wght")
+                .find(|(tag, _)| tag.to_be_bytes() == *b"wght")
                 .map_or(axis.default, |c| c.1)
         };
         let expected = |weight: f32| weight.clamp(axis.range.min, axis.range.max);
@@ -1603,5 +1692,18 @@ mod tests {
             text_rect.right() <= control_rect.left(),
             "text_rect={text_rect:?} overlapped control_rect={control_rect:?}"
         );
+    }
+
+    #[test]
+    fn fontconfig_weight_rejects_non_finite_and_margin_clamps() {
+        assert_eq!(fontconfig_weight("inf"), None);
+        assert_eq!(fontconfig_weight("-inf"), None);
+        assert_eq!(fontconfig_weight("NaN"), None);
+        assert_eq!(fontconfig_weight("80"), Some(400.0));
+
+        let m = margin(999.9, -999.9);
+        assert_eq!(m.left, i8::MAX);
+        assert_eq!(m.top, i8::MIN);
+        assert_eq!(margin(f32::NAN, f32::INFINITY), Margin::ZERO);
     }
 }

@@ -6,7 +6,8 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once};
 use std::time::Instant;
 
 use sweet_engine::theme::{AcrylicBlur, Rgb};
@@ -16,17 +17,16 @@ use windows::Win32::Foundation::{
     SetLastError, WPARAM,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED,
-    D2D1_ALPHA_MODE_UNKNOWN, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+    D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_EXTEND_MODE_WRAP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT,
-    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1HwndRenderTarget,
-    ID2D1LinearGradientBrush, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1LinearGradientBrush,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -37,15 +37,14 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmExtendFrameIntoClientArea,
-    DwmSetWindowAttribute,
+    DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint,
     CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint,
-    GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MonitorFromPoint, PAINTSTRUCT, SelectObject,
 };
 use windows::Win32::System::Registry::{
@@ -55,12 +54,11 @@ use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GA_ROOT,
-    GWL_EXSTYLE, GWLP_HWNDPARENT, GWLP_USERDATA, GetAncestor, GetWindowLongPtrW, GetWindowLongW,
-    HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE,
-    PostMessageW, RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowLongW,
-    SetWindowPos, ShowWindow, ULW_ALPHA, ULW_OPAQUE, UpdateLayeredWindow, WM_APP, WM_LBUTTONUP, WM_NCDESTROY,
-    WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    GWLP_HWNDPARENT, GWLP_USERDATA, GetAncestor, GetWindowLongPtrW, HTTRANSPARENT, HWND_TOPMOST,
+    IDC_ARROW, KillTimer, LoadCursorW, MA_NOACTIVATE, PostMessageW, RegisterClassExW, SW_HIDE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, ULW_ALPHA, ULW_OPAQUE, UpdateLayeredWindow, WM_APP, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_core::{Error, HSTRING, Interface, PCWSTR, Result, w};
@@ -164,7 +162,7 @@ pub(crate) fn create_text_format(
         let mut collection = None;
         unsafe {
             if dwrite
-                .GetSystemFontCollection(&mut collection, true)
+                .GetSystemFontCollection(&mut collection, false)
                 .is_ok()
                 && let Some(collection) = collection.as_ref()
             {
@@ -194,10 +192,7 @@ fn candidate_format(
 
 /// The 12 DIP format for the index column and footer. `Current` keeps the
 /// long-standing semi-bold look; an explicit weight applies to this text too.
-fn small_format(
-    dwrite: &IDWriteFactory,
-    weight: CandidateFontWeight,
-) -> Result<IDWriteTextFormat> {
+fn small_format(dwrite: &IDWriteFactory, weight: CandidateFontWeight) -> Result<IDWriteTextFormat> {
     let weight = match weight {
         CandidateFontWeight::Current => DWRITE_FONT_WEIGHT_SEMI_BOLD,
         other => dwrite_weight(other),
@@ -220,10 +215,9 @@ fn index_layouts(
     small: &IDWriteTextFormat,
 ) -> [Option<(IDWriteTextLayout, f32)>; 9] {
     std::array::from_fn(|i| {
-        let layout = unsafe {
-            dwrite.CreateTextLayout(&wide(&(i + 1).to_string()), small, INDEX_W, ROW_H)
-        }
-        .ok()?;
+        let layout =
+            unsafe { dwrite.CreateTextLayout(&wide(&(i + 1).to_string()), small, INDEX_W, ROW_H) }
+                .ok()?;
         let mut metrics = DWRITE_TEXT_METRICS::default();
         let _ = unsafe { layout.GetMetrics(&mut metrics) };
         Some((layout, metrics.height))
@@ -393,20 +387,16 @@ struct State {
     backdrop: Option<Backdrop>,
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
-    target: Option<RenderBackend>,
+    target: Option<(ID2D1DCRenderTarget, LayeredBitmap)>,
     brushes: Option<CachedBrushes>,
-    bitmap_popup: bool,
     per_pixel_alpha: bool,
-    /// The opacity last given to SetLayeredWindowAttributes. Setting it
-    /// takes a fraction of a millisecond, too much for every frame.
-    layered_alpha: Option<u8>,
     last_border: Option<u32>,
     format: IDWriteTextFormat,
     font_family: String,
     font_weight: CandidateFontWeight,
     small: IDWriteTextFormat,
     index_layouts: [Option<(IDWriteTextLayout, f32)>; 9],
-    footer_cache: Option<((bool, usize, usize), IDWriteTextLayout, f32, f32)>,
+    footer_cache: Option<FooterCacheEntry>,
     pal: Palette,
     gaming_mode: bool,
     fade_enabled: bool,
@@ -456,8 +446,21 @@ struct State {
 /// Calls the window's relayout handler after `ms` (from the window's
 /// thread), to look for the composition's position again.
 pub fn relayout_after(hwnd: isize, ms: u32) {
-    unsafe {
-        SetTimer(Some(HWND(hwnd as *mut _)), RELAYOUT_TIMER_ID, ms, None);
+    let live = LIVE_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .hwnds
+        .contains(&hwnd);
+    if live {
+        unsafe {
+            SetTimer(Some(HWND(hwnd as *mut _)), RELAYOUT_TIMER_ID, ms, None);
+        }
+    }
+}
+
+pub(crate) fn hide_hwnd(hwnd: isize) {
+    if hwnd != 0 {
+        hide_now(HWND(hwnd as *mut _));
     }
 }
 
@@ -467,8 +470,15 @@ pub enum BackgroundResult {
     Simeji(sweet_engine::simeji::Response),
 }
 
-static LIVE_MAILBOX: std::sync::Mutex<Vec<(isize, BackgroundResult)>> =
-    std::sync::Mutex::new(Vec::new());
+struct LiveState {
+    hwnds: Vec<isize>,
+    mailbox: Vec<(isize, BackgroundResult)>,
+}
+
+static LIVE_STATE: std::sync::Mutex<LiveState> = std::sync::Mutex::new(LiveState {
+    hwnds: Vec::new(),
+    mailbox: Vec::new(),
+});
 
 /// Delivers a live conversion result to the window `hwnd` (any thread).
 pub fn post_live(hwnd: isize, reading: String, left_context: String, surface: String) {
@@ -476,15 +486,19 @@ pub fn post_live(hwnd: isize, reading: String, left_context: String, surface: St
 }
 
 pub fn post_result(hwnd: isize, result: BackgroundResult) {
-    let mut m = LIVE_MAILBOX.lock().unwrap_or_else(|e| e.into_inner());
+    let mut live = LIVE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if !live.hwnds.contains(&hwnd) {
+        return;
+    }
     let same_kind =
         |item: &BackgroundResult| std::mem::discriminant(item) == std::mem::discriminant(&result);
-    if m.iter().any(|(h, item)| {
+    if live.mailbox.iter().any(|(h, item)| {
         *h == hwnd && matches!((item, &result), (BackgroundResult::Simeji(old), BackgroundResult::Simeji(new)) if old.id > new.id)
     }) {
         return;
     }
-    m.retain(|(h, item)| *h != hwnd || !same_kind(item));
+    live.mailbox
+        .retain(|(h, item)| *h != hwnd || !same_kind(item));
     unsafe {
         if PostMessageW(
             Some(HWND(hwnd as *mut _)),
@@ -494,7 +508,7 @@ pub fn post_result(hwnd: isize, result: BackgroundResult) {
         )
         .is_ok()
         {
-            m.push((hwnd, result));
+            live.mailbox.push((hwnd, result));
         }
     }
 }
@@ -558,7 +572,12 @@ impl State {
     }
 
     fn candidate_rows(&self, client_height: f32) -> CandidateRows {
-        CandidateRows::new(self.rows_top(), self.padding(), client_height, self.rows_style.gap)
+        CandidateRows::new(
+            self.rows_top(),
+            self.padding(),
+            client_height,
+            self.rows_style.gap,
+        )
     }
 
     fn target_height(&self) -> f32 {
@@ -613,15 +632,6 @@ impl State {
         self.is_resizing()
             || self.anim_start.elapsed().as_secs_f32() * 1000.0 < SLIDE_MS
             || (self.fade_enabled && self.shown_at.elapsed().as_secs_f32() * 1000.0 < FADE_MS)
-    }
-
-    /// Whether the visible window is not yet placed at its target size: the
-    /// resize ended between sampling and applying it, or Windows did not
-    /// apply the last placement.
-    /// Whether the window shows a bitmap through UpdateLayeredWindow rather
-    /// than drawing to itself.
-    fn layered_bitmap(&self) -> bool {
-        self.bitmap_popup || self.per_pixel_alpha
     }
 
     fn pending_size(&self) -> bool {
@@ -679,7 +689,11 @@ fn choose_placement(
     Placement {
         x: x.clamp(work.left, (work.right - w).max(work.left)),
         anchor_left: anchor.left,
-        edge: if place_above { anchor.top - 4 } else { anchor.bottom + 4 },
+        edge: if place_above {
+            anchor.top - 4
+        } else {
+            anchor.bottom + 4
+        },
         above: place_above,
         work_top: work.top,
     }
@@ -703,21 +717,29 @@ unsafe fn monitor_work_area(anchor: RECT) -> RECT {
         return mi.rcWork;
     }
     // An unavailable work area should not constrain a valid host anchor.
-    RECT { left: i32::MIN / 2, top: i32::MIN / 2, right: i32::MAX / 2, bottom: i32::MAX / 2 }
+    RECT {
+        left: i32::MIN / 2,
+        top: i32::MIN / 2,
+        right: i32::MAX / 2,
+        bottom: i32::MAX / 2,
+    }
 }
+
+type FooterCacheEntry = ((bool, usize, usize), IDWriteTextLayout, f32, f32);
+type WindowStates = Vec<(isize, Box<State>)>;
 
 thread_local! {
     // The window lives on the host's UI thread; state is per-thread.
     // Never dropped with the thread: when a host exits with a candidate
     // window left, the destructor runs during process shutdown, and
     // releasing Direct2D objects there raises an exception in dxgi.
-    static STATES: std::mem::ManuallyDrop<RefCell<Vec<(isize, Box<State>)>>> =
+    static STATES: std::mem::ManuallyDrop<RefCell<WindowStates>> =
         const { std::mem::ManuallyDrop::new(RefCell::new(Vec::new())) };
 }
 
 fn with_state<R>(hwnd: HWND, f: impl FnOnce(&mut State) -> R) -> Option<R> {
     STATES.with(|s| {
-        let mut s = s.borrow_mut();
+        let mut s = s.try_borrow_mut().ok()?;
         s.iter_mut()
             .find(|(h, _)| *h == hwnd.0 as isize)
             .map(|(_, st)| f(st))
@@ -729,7 +751,7 @@ pub(crate) fn wide(s: &str) -> Vec<u16> {
 }
 
 pub struct CandidateWindow {
-    alive: Rc<std::cell::Cell<bool>>,
+    alive: Arc<AtomicBool>,
     hwnd: HWND,
     owner: std::cell::Cell<isize>,
     blur_queue: RefCell<Option<Rc<BlurQueue>>>,
@@ -758,31 +780,50 @@ fn register_class() {
     });
 }
 
+struct HwndGuard(Option<HWND>);
+
+impl Drop for HwndGuard {
+    fn drop(&mut self) {
+        if let Some(hwnd) = self.0.take() {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+    }
+}
+
+unsafe fn reclaim_alive_userdata(hwnd: HWND) {
+    let ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as usize as *const AtomicBool;
+    if !ptr.is_null() {
+        let alive = unsafe { Arc::from_raw(ptr) };
+        alive.store(false, Ordering::Release);
+    }
+}
+
 unsafe extern "system" fn backdrop_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    match msg {
-        WM_NCDESTROY => unsafe {
-            let alive = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const std::cell::Cell<bool>;
-            if let Some(alive) = alive.as_ref() {
-                alive.set(false);
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+    std::panic::catch_unwind(|| unsafe {
+        match msg {
+            WM_NCDESTROY => {
+                reclaim_alive_userdata(hwnd);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        },
-        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
+            WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    })
+    .unwrap_or(LRESULT(0))
 }
 
 // DWM backdrops require a redirected window. Keep the material directly below
 // the layered candidate surface, which is also used in immersive hosts.
 pub(crate) struct Backdrop {
-    alive: Rc<std::cell::Cell<bool>>,
+    alive: Arc<AtomicBool>,
     hwnd: HWND,
     appearance: (bool, AcrylicBlur),
     composition: Option<BlurComposition>,
@@ -798,14 +839,18 @@ impl Drop for Backdrop {
     fn drop(&mut self) {
         drop(self.composition.take());
         unsafe {
-            if self.alive.get() {
+            if self.alive.load(Ordering::Acquire) {
                 let _ = DestroyWindow(self.hwnd);
             }
         }
     }
 }
 
-pub(crate) fn create_backdrop(owner: Option<HWND>, dark: bool, blur: AcrylicBlur) -> Result<Backdrop> {
+pub(crate) fn create_backdrop(
+    owner: Option<HWND>,
+    dark: bool,
+    blur: AcrylicBlur,
+) -> Result<Backdrop> {
     register_class();
     unsafe {
         let hwnd = CreateWindowExW(
@@ -823,8 +868,12 @@ pub(crate) fn create_backdrop(owner: Option<HWND>, dark: bool, blur: AcrylicBlur
             None,
         )
         .inspect_err(|error| {
-            crate::debug_log!("acrylic: create backdrop window for {}: {error}", crate::window_text(owner));
+            crate::debug_log!(
+                "acrylic: create backdrop window for {}: {error}",
+                crate::window_text(owner)
+            );
         })?;
+        let mut guard = HwndGuard(Some(hwnd));
         let margins = MARGINS {
             cxLeftWidth: -1,
             cxRightWidth: -1,
@@ -845,8 +894,9 @@ pub(crate) fn create_backdrop(owner: Option<HWND>, dark: bool, blur: AcrylicBlur
             (&raw const corner).cast(),
             4,
         );
-        let alive = Rc::new(std::cell::Cell::new(true));
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::as_ptr(&alive) as _);
+        let alive = Arc::new(AtomicBool::new(true));
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Arc::into_raw(alive.clone()) as _);
+        guard.0 = None;
         let mut backdrop = Backdrop {
             alive,
             hwnd,
@@ -908,7 +958,7 @@ impl CandidateWindow {
     /// text is in). Owned windows stay above their owner, including in
     /// immersive hosts such as Windows Search, where an unowned topmost
     /// window would end up behind the host's UI.
-    pub fn new(owner: Option<HWND>, bitmap_popup: bool) -> Result<Self> {
+    pub fn new(owner: Option<HWND>) -> Result<Self> {
         register_class();
         // UWP apps such as Sticky Notes run in an app container, where the
         // top-level window of the text may belong to another process and
@@ -960,6 +1010,7 @@ impl CandidateWindow {
         let Some((hwnd, owner)) = created else {
             return Err(error.unwrap_or_else(windows_core::Error::from_thread));
         };
+        let mut guard = HwndGuard(Some(hwnd));
         unsafe {
             let pref = DWMWCP_ROUND;
             let _ = DwmSetWindowAttribute(
@@ -979,9 +1030,7 @@ impl CandidateWindow {
                 dwrite,
                 target: None,
                 brushes: None,
-                bitmap_popup,
                 per_pixel_alpha: false,
-                layered_alpha: None,
                 last_border: None,
                 format,
                 font_family: String::new(),
@@ -1023,9 +1072,15 @@ impl CandidateWindow {
                 on_relayout: None,
                 last_anchor: None,
             };
+            let alive = Arc::new(AtomicBool::new(true));
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Arc::into_raw(alive.clone()) as _);
+            guard.0 = None;
             STATES.with(|s| s.borrow_mut().push((hwnd.0 as isize, Box::new(state))));
-            let alive = Rc::new(std::cell::Cell::new(true));
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::as_ptr(&alive) as _);
+            LIVE_STATE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .hwnds
+                .push(hwnd.0 as isize);
             Ok(Self {
                 alive,
                 hwnd,
@@ -1069,6 +1124,7 @@ impl CandidateWindow {
     }
 
     /// Shows the candidate list and/or typed input next to the focused text.
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &self,
         list: Option<&CandidateList>,
@@ -1088,9 +1144,10 @@ impl CandidateWindow {
             let previous = st.placement.filter(|_| {
                 // Typing moves the caret along the line; keep the side
                 // (above or below) while it stays on the same line.
-                st.visible && st.last_anchor.is_some_and(|last| {
-                    (last.top, last.bottom) == (anchor.top, anchor.bottom)
-                })
+                st.visible
+                    && st
+                        .last_anchor
+                        .is_some_and(|last| (last.top, last.bottom) == (anchor.top, anchor.bottom))
             });
             st.last_anchor = Some(anchor);
             let dpi = GetDpiForWindow(hwnd);
@@ -1140,15 +1197,15 @@ impl CandidateWindow {
                 st.format = format;
                 font_changed = true;
             }
-            if weight_changed
-                && let Ok(small) = small_format(&st.dwrite, rows_style.font_weight)
-            {
+            if weight_changed && let Ok(small) = small_format(&st.dwrite, rows_style.font_weight) {
                 st.small = small;
                 st.index_layouts = index_layouts(&st.dwrite, &st.small);
                 st.footer_cache = None;
             }
             let row_text_limit = (width_limit - st.padding() * 2.0 - INDEX_W - TEXT_PAD_R).max(1.0);
-            if font_changed || st.items != items || st.row_text_limit != row_text_limit
+            if font_changed
+                || st.items != items
+                || st.row_text_limit != row_text_limit
                 || st.rows.iter().any(Option::is_none)
             {
                 st.items = items.to_vec();
@@ -1184,7 +1241,8 @@ impl CandidateWindow {
                 let layout = st
                     .dwrite
                     .CreateTextLayout(
-                        &wide(text), &st.small,
+                        &wide(text),
+                        &st.small,
                         (width_limit - 2.0 * (st.padding() + INPUT_PAD)).clamp(1.0, INPUT_MAX_W),
                         INPUT_H,
                     )
@@ -1218,10 +1276,9 @@ impl CandidateWindow {
             st.fade_enabled = window_fade;
             st.rows_style = rows_style;
             let was_fading_out = st.fading_out.take().is_some();
-            let mut fade = false;
             if !was_visible {
                 st.pal = palette();
-                fade = window_fade
+                let fade = window_fade
                     && !was_fading_out
                     && st
                         .hidden_at
@@ -1275,18 +1332,18 @@ impl CandidateWindow {
             let rect = placement.rect(w_px, h_px);
             let moved = !was_visible || st.placed_rect != Some(rect);
             st.last_rect = Some(rect);
-            (rect, moved, was_visible, fade, st.bitmap_popup, st.pal)
+            (rect, moved, was_visible, st.pal.acrylic)
         });
-        let Some(((x, y, w, h), moved, was_visible, fade, bitmap_popup, pal)) = geom else {
+        let Some(((x, y, w, h), moved, was_visible, acrylic)) = geom else {
             crate::debug_log!("candidate window: no state for {:#x}", hwnd.0 as usize);
             return;
         };
         if !was_visible
             && with_state(self.hwnd, |st| st.backdrop.as_ref().map(|b| b.appearance))
-                != Some(pal.acrylic)
+                != Some(acrylic)
         {
             destroy_backdrop(self.hwnd);
-            if let Some((dark, blur)) = pal.acrylic {
+            if let Some((dark, blur)) = acrylic {
                 match BlurQueue::acquire() {
                     Ok(queue) => {
                         self.blur_queue.replace(queue);
@@ -1296,52 +1353,32 @@ impl CandidateWindow {
                     }
                 }
                 let owner = HWND(self.owner.get() as _);
-                let backdrop =
-                    create_backdrop((!owner.is_invalid()).then_some(owner), dark, blur)
-                        .inspect_err(|error| crate::debug_log!("candidate acrylic: {error}"))
-                        .ok();
+                let backdrop = create_backdrop((!owner.is_invalid()).then_some(owner), dark, blur)
+                    .inspect_err(|error| crate::debug_log!("candidate acrylic: {error}"))
+                    .ok();
                 with_state(self.hwnd, |st| st.backdrop = backdrop);
             }
         }
-        let (per_pixel_alpha, changed) = with_state(self.hwnd, |st| {
+        let per_pixel_alpha = with_state(self.hwnd, |st| {
             let per_pixel_alpha = st.pal.bg_alpha < 1.0;
-            let changed = st.per_pixel_alpha != per_pixel_alpha;
-            if changed {
+            if st.per_pixel_alpha != per_pixel_alpha {
                 st.per_pixel_alpha = per_pixel_alpha;
                 st.rainbow_border = None;
                 st.target = None;
                 st.brushes = None;
-                st.layered_alpha = None;
             }
-            (per_pixel_alpha, changed)
+            per_pixel_alpha
         })
         .unwrap_or_default();
         unsafe {
-            if changed && !bitmap_popup {
-                // Switching between SetLayeredWindowAttributes and
-                // UpdateLayeredWindow requires resetting WS_EX_LAYERED.
-                let style = GetWindowLongW(self.hwnd, GWL_EXSTYLE);
-                SetWindowLongW(self.hwnd, GWL_EXSTYLE, style & !(WS_EX_LAYERED.0 as i32));
-                SetWindowLongW(self.hwnd, GWL_EXSTYLE, style);
-            }
             let _ = KillTimer(Some(self.hwnd), HIDE_TIMER_ID);
-            if !was_visible && !bitmap_popup && !per_pixel_alpha {
-                let alpha = if fade {
-                    0
-                } else {
-                    (255.0 * pal.bg_alpha).round() as u8
-                };
-                let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha, LWA_ALPHA);
-                with_state(self.hwnd, |st| st.layered_alpha = Some(alpha));
-            }
-            let layered_bitmap = with_state(self.hwnd, |st| st.layered_bitmap()).unwrap_or(false);
-            let mut drawn = false;
             if moved {
-                // A bitmap window moves and resizes with its new drawing in
-                // one update, so it never shows the new size with the old
-                // drawing (black where it grew); then it only comes to the top.
-                drawn = layered_bitmap
-                    && matches!(with_state(self.hwnd, |st| render(self.hwnd, st)), Some(Ok(())));
+                // Move, resize, and draw the layered bitmap in one update,
+                // then bring it to the top.
+                let drawn = matches!(
+                    with_state(self.hwnd, |st| render(self.hwnd, st)),
+                    Some(Ok(()))
+                );
                 let placed = if drawn {
                     SetWindowPos(
                         self.hwnd,
@@ -1364,7 +1401,7 @@ impl CandidateWindow {
                     )
                 };
                 crate::debug_log!(
-                    "candidate window: show at ({x}, {y}) {w}x{h}, anchor {}, was visible {was_visible}, bitmap {bitmap_popup}, per-pixel alpha {per_pixel_alpha}, result {placed:?}, visible {}",
+                    "candidate window: show at ({x}, {y}) {w}x{h}, anchor {}, was visible {was_visible}, per-pixel alpha {per_pixel_alpha}, result {placed:?}, visible {}",
                     crate::rect_text(anchor),
                     windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.hwnd).as_bool()
                 );
@@ -1385,18 +1422,13 @@ impl CandidateWindow {
             if with_state(self.hwnd, |st| st.animating() || st.pending_size()).unwrap_or(true) {
                 SetTimer(Some(self.hwnd), TIMER_ID, 8, None);
             }
-            if layered_bitmap && !moved {
+            if !moved {
                 // Draw the new contents now rather than waiting for WM_PAINT.
-                drawn = matches!(with_state(self.hwnd, |st| render(self.hwnd, st)), Some(Ok(())));
-            }
-            if !drawn {
-                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                let _ = with_state(self.hwnd, |st| render(self.hwnd, st));
             }
         }
     }
 
-    /// Creates the Direct2D render target (and its D3D device) ahead of
-    /// time; doing it on first show costs ~200 ms.
     /// Sets the handler for clicks on candidate rows.
     pub fn set_on_click(&self, f: impl Fn(usize) + 'static) {
         with_state(self.hwnd, |st| st.on_click = Some(std::rc::Rc::new(f)));
@@ -1424,18 +1456,11 @@ impl CandidateWindow {
 
     /// Raw window handle, for [`post_live`] from other threads.
     pub fn is_alive(&self) -> bool {
-        self.alive.get()
+        self.alive.load(Ordering::Acquire)
     }
 
     pub fn raw(&self) -> isize {
         self.hwnd.0 as isize
-    }
-
-    /// Runs from the message loop so activation itself stays fast.
-    pub fn warm_up(&self) {
-        unsafe {
-            let _ = PostMessageW(Some(self.hwnd), WM_APP_WARM_UP, WPARAM(0), LPARAM(0));
-        }
     }
 
     pub fn hide(&self) {
@@ -1512,17 +1537,22 @@ fn finish_hide(hwnd: HWND) {
 
 impl Drop for CandidateWindow {
     fn drop(&mut self) {
+        {
+            let mut live = LIVE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            live.hwnds.retain(|h| *h != self.hwnd.0 as isize);
+            live.mailbox.retain(|(h, _)| *h != self.hwnd.0 as isize);
+        }
         destroy_backdrop(self.hwnd);
-        STATES.with(|s| s.borrow_mut().retain(|(h, _)| *h != self.hwnd.0 as isize));
+        STATES.with(|s| {
+            if let Ok(mut s) = s.try_borrow_mut() {
+                s.retain(|(h, _)| *h != self.hwnd.0 as isize);
+            }
+        });
         unsafe {
             if self.is_alive() {
                 let _ = DestroyWindow(self.hwnd);
             }
         }
-        LIVE_MAILBOX
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|(h, _)| *h != self.hwnd.0 as isize);
     }
 }
 
@@ -1629,13 +1659,8 @@ pub(crate) fn draw_rainbow_border(
     }
 }
 
-enum RenderBackend {
-    Window(ID2D1HwndRenderTarget),
-    Bitmap(ID2D1DCRenderTarget, LayeredBitmap),
-}
-
 /// The Search compositor can leave an HWND render target blank. An owned
-/// layered popup can receive the complete candidate image in one update.
+/// layered popup receives the complete candidate image in one update.
 pub(crate) struct LayeredBitmap {
     dc: HDC,
     bitmap: HBITMAP,
@@ -1674,6 +1699,14 @@ impl LayeredBitmap {
                     return Err(error);
                 }
             };
+            if bits.is_null() {
+                let _ = DeleteObject(HGDIOBJ(bitmap.0));
+                let _ = DeleteDC(dc);
+                return Err(Error::new(
+                    E_FAIL,
+                    "Could not lock the candidate bitmap pixels",
+                ));
+            }
             let previous = SelectObject(dc, HGDIOBJ(bitmap.0));
             if previous.is_invalid() {
                 let _ = DeleteObject(HGDIOBJ(bitmap.0));
@@ -1766,20 +1799,27 @@ fn render(hwnd: HWND, st: &mut State) -> Result<()> {
     unsafe {
         // A bitmap window takes its place and size from the update that
         // shows the drawing, so draw at the size it is about to have.
-        let frame = st.layered_bitmap().then_some(st.last_rect).flatten();
+        let frame = st.last_rect;
         let mut rc = RECT::default();
         match frame {
-            Some((_, _, w, h)) => rc = RECT { left: 0, top: 0, right: w, bottom: h },
+            Some((_, _, w, h)) => {
+                rc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: w,
+                    bottom: h,
+                }
+            }
             None => windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc)?,
         }
         let size = D2D_SIZE_U {
-            width: (rc.right - rc.left) as u32,
-            height: (rc.bottom - rc.top) as u32,
+            width: (rc.right - rc.left).max(0) as u32,
+            height: (rc.bottom - rc.top).max(0) as u32,
         };
         if size.width == 0 || size.height == 0 {
             return Ok(());
         }
-        if let Some(RenderBackend::Bitmap(target, bitmap)) = st.target.as_mut() {
+        if let Some((target, bitmap)) = st.target.as_mut() {
             if size.width > bitmap.size.width || size.height > bitmap.size.height {
                 let grown = D2D_SIZE_U {
                     width: size.width.max(bitmap.size.width),
@@ -1790,81 +1830,27 @@ fn render(hwnd: HWND, st: &mut State) -> Result<()> {
             target.BindDC(bitmap.dc, &rc)?;
         }
         if st.target.is_none() {
-            let mut props = D2D1_RENDER_TARGET_PROPERTIES {
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_UNKNOWN,
+                    alphaMode: if st.per_pixel_alpha {
+                        D2D1_ALPHA_MODE_PREMULTIPLIED
+                    } else {
+                        D2D1_ALPHA_MODE_IGNORE
+                    },
                 },
                 ..Default::default()
             };
-            st.target = Some(if st.layered_bitmap() {
-                props.r#type = D2D1_RENDER_TARGET_TYPE_SOFTWARE;
-                props.pixelFormat.alphaMode = if st.per_pixel_alpha {
-                    D2D1_ALPHA_MODE_PREMULTIPLIED
-                } else {
-                    D2D1_ALPHA_MODE_IGNORE
-                };
-                let bitmap = LayeredBitmap::new(size)?;
-                let target = st.d2d.CreateDCRenderTarget(&props)?;
-                target.BindDC(bitmap.dc, &rc)?;
-                RenderBackend::Bitmap(target, bitmap)
-            } else {
-                let hprops = D2D1_HWND_RENDER_TARGET_PROPERTIES {
-                    hwnd,
-                    pixelSize: size,
-                    presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
-                };
-                RenderBackend::Window(st.d2d.CreateHwndRenderTarget(&props, &hprops)?)
-            });
+            let bitmap = LayeredBitmap::new(size)?;
+            let target = st.d2d.CreateDCRenderTarget(&props)?;
+            target.BindDC(bitmap.dc, &rc)?;
+            st.target = Some((target, bitmap));
             st.brushes = None;
         }
-        let rt: ID2D1RenderTarget = match st.target.as_ref().unwrap() {
-            RenderBackend::Window(target) => {
-                if target.GetPixelSize() != size {
-                    target.Resize(&size)?;
-                }
-                target.cast()?
-            }
-            RenderBackend::Bitmap(target, _) => target.cast()?,
-        };
+        let rt: ID2D1RenderTarget = st.target.as_ref().unwrap().0.cast()?;
         if st.gaming_mode && st.rainbow_border.is_none() {
             st.rainbow_border = make_rainbow_border(&rt).ok();
-        }
-        let dpi = 96.0 * st.scale;
-        rt.SetDpi(dpi, dpi);
-        rt.BeginDraw();
-        let mut background = st.pal.bg;
-        if st.per_pixel_alpha {
-            background.a = st.pal.bg_alpha;
-        }
-        rt.Clear(Some(&background));
-        let pad = st.padding();
-        let width = size.width as f32 / st.scale;
-        let height = size.height as f32 / st.scale;
-        let rows = st.candidate_rows(height);
-        let highlight_row = st.highlight_row();
-        if st.page_len > 0 {
-            let footer_key = (st.suggest, st.selected, st.total);
-            if st
-                .footer_cache
-                .as_ref()
-                .is_none_or(|(k, _, _, _)| *k != footer_key)
-            {
-                let text = if st.suggest {
-                    wide("Tab")
-                } else {
-                    wide(&format!("{} / {}", st.selected + 1, st.total))
-                };
-                st.footer_cache = st
-                    .dwrite
-                    .CreateTextLayout(&text, &st.small, 500.0, FOOTER_H)
-                    .ok()
-                    .map(|l| {
-                        let mut m = DWRITE_TEXT_METRICS::default();
-                        let _ = l.GetMetrics(&mut m);
-                        (footer_key, l, m.width, m.height)
-                    });
-            }
         }
         match st.brushes.as_mut() {
             Some(b) => {
@@ -1902,6 +1888,42 @@ fn render(hwnd: HWND, st: &mut State) -> Result<()> {
                     accent_color: st.pal.accent,
                     separator_color: st.pal.separator,
                 });
+            }
+        }
+        let dpi = 96.0 * st.scale;
+        rt.SetDpi(dpi, dpi);
+        rt.BeginDraw();
+        let mut background = st.pal.bg;
+        if st.per_pixel_alpha {
+            background.a = st.pal.bg_alpha;
+        }
+        rt.Clear(Some(&background));
+        let pad = st.padding();
+        let width = size.width as f32 / st.scale;
+        let height = size.height as f32 / st.scale;
+        let rows = st.candidate_rows(height);
+        let highlight_row = st.highlight_row();
+        if st.page_len > 0 {
+            let footer_key = (st.suggest, st.selected, st.total);
+            if st
+                .footer_cache
+                .as_ref()
+                .is_none_or(|(k, _, _, _)| *k != footer_key)
+            {
+                let text = if st.suggest {
+                    wide("Tab")
+                } else {
+                    wide(&format!("{} / {}", st.selected + 1, st.total))
+                };
+                st.footer_cache = st
+                    .dwrite
+                    .CreateTextLayout(&text, &st.small, 500.0, FOOTER_H)
+                    .ok()
+                    .map(|l| {
+                        let mut m = DWRITE_TEXT_METRICS::default();
+                        let _ = l.GetMetrics(&mut m);
+                        (footer_key, l, m.width, m.height)
+                    });
             }
         }
         let brushes = st.brushes.as_ref().unwrap();
@@ -1977,7 +1999,10 @@ fn render(hwnd: HWND, st: &mut State) -> Result<()> {
                 let y = rows.row_top(i as f32) + (ROW_H + pitch) / 2.0;
                 let y = ((y * st.scale).floor() + thickness / 2.0) / st.scale;
                 rt.DrawLine(
-                    windows_numerics::Vector2 { X: pad + SEPARATOR_INSET, Y: y },
+                    windows_numerics::Vector2 {
+                        X: pad + SEPARATOR_INSET,
+                        Y: y,
+                    },
                     windows_numerics::Vector2 {
                         X: (width - pad - SEPARATOR_INSET).max(pad),
                         Y: y,
@@ -2051,19 +2076,14 @@ fn render(hwnd: HWND, st: &mut State) -> Result<()> {
             st.pal.bg_alpha
         };
         let alpha = (255.0 * opacity * st.fade_factor()).round() as u8;
-        if let Some(RenderBackend::Bitmap(_, bitmap)) = &st.target {
+        if let Some((_, bitmap)) = &st.target {
             let pos = frame.map(|(x, y, _, _)| POINT { x, y });
             bitmap.present_size(hwnd, pos, size, alpha, st.per_pixel_alpha)?;
-            st.layered_alpha = None;
-        } else if st.layered_alpha != Some(alpha) {
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
-            st.layered_alpha = Some(alpha);
         }
     }
     Ok(())
 }
 
-const WM_APP_WARM_UP: u32 = WM_APP + 1;
 const WM_APP_LIVE: u32 = WM_APP + 2;
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -2076,11 +2096,17 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
     unsafe {
         match msg {
             WM_NCDESTROY => {
-                let alive = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const std::cell::Cell<bool>;
-                if let Some(alive) = alive.as_ref() {
-                    alive.set(false);
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                {
+                    let mut live = LIVE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    live.hwnds.retain(|h| *h != hwnd.0 as isize);
+                    live.mailbox.retain(|(h, _)| *h != hwnd.0 as isize);
                 }
+                STATES.with(|s| {
+                    if let Ok(mut s) = s.try_borrow_mut() {
+                        s.retain(|(h, _)| *h != hwnd.0 as isize);
+                    }
+                });
+                reclaim_alive_userdata(hwnd);
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
@@ -2121,25 +2147,16 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             }
             WM_APP_LIVE => {
                 let item = {
-                    let mut m = LIVE_MAILBOX.lock().unwrap_or_else(|e| e.into_inner());
-                    m.iter()
+                    let mut live = LIVE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    live.mailbox
+                        .iter()
                         .position(|(h, _)| *h == hwnd.0 as isize)
-                        .map(|i| m.remove(i))
+                        .map(|i| live.mailbox.remove(i))
                 };
                 let handler = with_state(hwnd, |st| st.on_live.clone()).flatten();
                 if let (Some((_, result)), Some(f)) = (item, handler) {
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(result)));
                 }
-                LRESULT(0)
-            }
-            WM_APP_WARM_UP => {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    with_state(hwnd, |st| {
-                        if st.target.is_none() && !st.bitmap_popup {
-                            let _ = render(hwnd, st);
-                        }
-                    });
-                }));
                 LRESULT(0)
             }
             WM_TIMER if wparam.0 == RELAYOUT_TIMER_ID => {
@@ -2158,7 +2175,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 if with_state(hwnd, |st| st.visible && st.gaming_mode && !st.animating())
                     == Some(true)
                 {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    let _ = with_state(hwnd, |st| render(hwnd, st));
                 }
                 LRESULT(0)
             }
@@ -2191,21 +2208,6 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     }
                 })
                 .flatten();
-                let layered_bitmap = with_state(hwnd, |st| st.layered_bitmap()).unwrap_or(false);
-                // A bitmap window moves with its drawing in render below.
-                if let Some((x, y, w, h)) = resize_rect.filter(|_| !layered_bitmap) {
-                    let placed = SetWindowPos(
-                        hwnd,
-                        None,
-                        x,
-                        y,
-                        w,
-                        h,
-                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW | SWP_SHOWWINDOW,
-                    );
-                    let rect = (x, y, w, h);
-                    with_state(hwnd, |st| st.placed_rect = placed.is_ok().then_some(rect));
-                }
                 let animating = with_state(hwnd, |st| {
                     (st.visible || st.fading_out.is_some()) && (st.animating() || st.pending_size())
                 })
@@ -2215,10 +2217,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 }
                 let drawn = with_state(hwnd, |st| render(hwnd, st));
                 if let Some(rect) = resize_rect {
-                    if layered_bitmap {
-                        let placed = matches!(drawn, Some(Ok(())));
-                        with_state(hwnd, |st| st.placed_rect = placed.then_some(rect));
-                    }
+                    let placed = matches!(drawn, Some(Ok(())));
+                    with_state(hwnd, |st| st.placed_rect = placed.then_some(rect));
                     // Behind the drawn list, so the backdrop never shows alone.
                     position_backdrop(hwnd, rect);
                 }
@@ -2287,14 +2287,19 @@ mod tests {
         use windows::Win32::Graphics::Gdi::GetPixel;
 
         let line_pixels = |separator: bool| {
-            let popup = CandidateWindow::new(None, true).unwrap();
+            let popup = CandidateWindow::new(None).unwrap();
             let candidates = CandidateList {
                 items: vec!["一".into(), "二".into(), "三".into()],
                 selected: 2,
                 page_size: 9,
                 kind: ListKind::Conversion,
             };
-            let anchor = RECT { left: 80, top: 80, right: 120, bottom: 100 };
+            let anchor = RECT {
+                left: 80,
+                top: 80,
+                right: 120,
+                bottom: 100,
+            };
             let style = RowStyle {
                 gap: 8.0,
                 separator,
@@ -2305,7 +2310,7 @@ mod tests {
                 state.size_from = state.size_to;
                 state.target = None;
                 render(popup.hwnd, state).unwrap();
-                let Some(RenderBackend::Bitmap(_, bitmap)) = &state.target else {
+                let Some((_, bitmap)) = &state.target else {
                     panic!("expected a bitmap render target");
                 };
                 // The middle of the gap below the first row, away from text.
@@ -2327,8 +2332,18 @@ mod tests {
 
     #[test]
     fn resize_keeps_its_anchor_at_the_screen_edge() {
-        let work = RECT { left: 0, top: 0, right: 800, bottom: 600 };
-        let anchor = RECT { left: 760, top: 520, right: 780, bottom: 540 };
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 600,
+        };
+        let anchor = RECT {
+            left: 760,
+            top: 520,
+            right: 780,
+            bottom: 540,
+        };
         let small = choose_placement(anchor, work, 100, 40, None);
         assert_eq!(small.rect(100, 40), (700, 544, 100, 40));
 
@@ -2343,8 +2358,18 @@ mod tests {
 
     #[test]
     fn typing_moves_the_popup_with_the_caret_on_the_same_side() {
-        let work = RECT { left: 0, top: 0, right: 800, bottom: 600 };
-        let first = RECT { left: 100, top: 520, right: 100, bottom: 540 };
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 600,
+        };
+        let first = RECT {
+            left: 100,
+            top: 520,
+            right: 100,
+            bottom: 540,
+        };
         let above = choose_placement(first, work, 100, 80, None);
         assert_eq!(above.rect(100, 80), (100, 436, 100, 80));
 
@@ -2360,30 +2385,54 @@ mod tests {
         register_class();
         let owner = unsafe {
             CreateWindowExW(
-                WS_EX_TOOLWINDOW, CLASS_NAME, PCWSTR::null(), WS_POPUP,
-                0, 0, 1, 1, None, None, Some(crate::dll_instance()), None,
-            ).unwrap()
+                WS_EX_TOOLWINDOW,
+                CLASS_NAME,
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                Some(crate::dll_instance()),
+                None,
+            )
+            .unwrap()
         };
-        let popup = CandidateWindow::new(Some(owner), true).unwrap();
+        let popup = CandidateWindow::new(Some(owner)).unwrap();
         assert!(popup.is_alive());
         unsafe { DestroyWindow(owner).unwrap() };
         assert!(!popup.is_alive());
         drop(popup);
-        let replacement = CandidateWindow::new(None, true).unwrap();
+        let replacement = CandidateWindow::new(None).unwrap();
         assert!(replacement.is_alive());
     }
 
     #[test]
     fn long_suggestions_stay_on_one_line_within_the_monitor() {
-        let popup = CandidateWindow::new(None, true).unwrap();
+        let popup = CandidateWindow::new(None).unwrap();
         let candidates = CandidateList {
             items: vec!["あ".repeat(2000), "短い候補".into()],
             selected: 0,
             page_size: 9,
             kind: ListKind::Suggestion,
         };
-        let anchor = RECT { left: 80, top: 80, right: 120, bottom: 100 };
-        popup.show(Some(&candidates), None, anchor, false, false, "", RowStyle::default());
+        let anchor = RECT {
+            left: 80,
+            top: 80,
+            right: 120,
+            bottom: 100,
+        };
+        popup.show(
+            Some(&candidates),
+            None,
+            anchor,
+            false,
+            false,
+            "",
+            RowStyle::default(),
+        );
         let work = unsafe { monitor_work_area(anchor) };
         with_state(popup.hwnd, |state| {
             let (layout, _) = state.rows[0].as_ref().unwrap();
@@ -2392,24 +2441,46 @@ mod tests {
             assert_eq!(metrics.lineCount, 1);
             let (left, _, width, _) = state.last_rect.unwrap();
             assert!(left >= work.left && left + width <= work.right);
-        }).unwrap();
+        })
+        .unwrap();
     }
 
     #[test]
     fn visible_suggestions_shrink_after_text_is_deleted() {
-        let popup = CandidateWindow::new(None, true).unwrap();
+        let popup = CandidateWindow::new(None).unwrap();
         let mut candidates = CandidateList {
             items: vec!["あ".repeat(28)],
             selected: 0,
             page_size: 9,
             kind: ListKind::Suggestion,
         };
-        let anchor = RECT { left: 80, top: 80, right: 120, bottom: 100 };
-        popup.show(Some(&candidates), None, anchor, false, false, "", RowStyle::default());
+        let anchor = RECT {
+            left: 80,
+            top: 80,
+            right: 120,
+            bottom: 100,
+        };
+        popup.show(
+            Some(&candidates),
+            None,
+            anchor,
+            false,
+            false,
+            "",
+            RowStyle::default(),
+        );
         let wide = with_state(popup.hwnd, |state| state.size_to.0).unwrap();
 
         candidates.items[0] = "ああ".into();
-        popup.show(Some(&candidates), None, anchor, false, false, "", RowStyle::default());
+        popup.show(
+            Some(&candidates),
+            None,
+            anchor,
+            false,
+            false,
+            "",
+            RowStyle::default(),
+        );
         let narrow = with_state(popup.hwnd, |state| state.size_to.0).unwrap();
         assert!(narrow < wide, "candidate width stayed at {wide}");
     }
@@ -2418,7 +2489,7 @@ mod tests {
     fn bitmap_popup_draws_candidate_text_and_presents_it() {
         use windows::Win32::Graphics::Gdi::{DIBSECTION, GetObjectW, GetPixel};
 
-        let popup = CandidateWindow::new(None, true).unwrap();
+        let popup = CandidateWindow::new(None).unwrap();
         let candidates = CandidateList {
             items: vec!["候補".into()],
             selected: 0,
@@ -2431,10 +2502,18 @@ mod tests {
             right: 120,
             bottom: 100,
         };
-        popup.show(Some(&candidates), None, anchor, false, false, "", RowStyle::default());
+        popup.show(
+            Some(&candidates),
+            None,
+            anchor,
+            false,
+            false,
+            "",
+            RowStyle::default(),
+        );
         with_state(popup.hwnd, |state| {
             render(popup.hwnd, state).unwrap();
-            let Some(RenderBackend::Bitmap(_, bitmap)) = &state.target else {
+            let Some((_, bitmap)) = &state.target else {
                 panic!("expected a bitmap render target");
             };
             let background = unsafe { GetPixel(bitmap.dc, 0, 0) };
@@ -2452,7 +2531,7 @@ mod tests {
             state.per_pixel_alpha = true;
             state.target = None;
             render(popup.hwnd, state).unwrap();
-            let Some(RenderBackend::Bitmap(_, bitmap)) = &state.target else {
+            let Some((_, bitmap)) = &state.target else {
                 panic!("expected a premultiplied bitmap render target");
             };
             let mut section = DIBSECTION::default();
@@ -2471,7 +2550,13 @@ mod tests {
                     section.dsBm.bmWidthBytes as usize * bitmap.size.height as usize,
                 );
                 assert_eq!(pixels[3], 140);
-                assert!(pixels.chunks_exact(4).any(|pixel| pixel[3] == 255));
+                assert!(
+                    pixels
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|pixel| pixel[3] == 255)
+                );
             }
         })
         .unwrap();
@@ -2540,7 +2625,7 @@ mod tests {
         assert_eq!(interpolate_size(start, end, RESIZE_MS), end);
         assert_eq!(interpolate_size(start, end, RESIZE_MS * 2.0), end);
 
-        let popup = CandidateWindow::new(None, true).unwrap();
+        let popup = CandidateWindow::new(None).unwrap();
         let anchor = RECT {
             left: 80,
             top: 80,
@@ -2553,7 +2638,15 @@ mod tests {
             page_size: 9,
             kind: ListKind::Conversion,
         };
-        popup.show(Some(&short_list), None, anchor, false, false, "", RowStyle::default());
+        popup.show(
+            Some(&short_list),
+            None,
+            anchor,
+            false,
+            false,
+            "",
+            RowStyle::default(),
+        );
         // First show starts directly at target size without animating from zero.
         let initial_to = with_state(popup.hwnd, |st| {
             assert!(!st.is_resizing());
@@ -2573,7 +2666,15 @@ mod tests {
             kind: ListKind::Conversion,
         };
         let before_resize = Instant::now();
-        popup.show(Some(&tall_list), None, anchor, false, false, "", RowStyle::default());
+        popup.show(
+            Some(&tall_list),
+            None,
+            anchor,
+            false,
+            false,
+            "",
+            RowStyle::default(),
+        );
         with_state(popup.hwnd, |st| {
             assert_eq!(st.size_from, initial_to);
             assert!(st.size_to.0 > initial_to.0);

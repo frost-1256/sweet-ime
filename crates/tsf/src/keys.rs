@@ -7,6 +7,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 /// Keys that toggle the IME on/off.
+#[allow(clippy::enum_variant_names)]
 #[derive(Clone, Copy)]
 pub enum Toggle {
     Toggle,
