@@ -62,7 +62,8 @@ pub enum PosClass {
 }
 
 impl PosClass {
-    fn from_u8(v: u8) -> Self {
+    #[inline]
+    pub(crate) fn from_u8(v: u8) -> Self {
         match v {
             1 => Self::Functional,
             2 => Self::Prefix,
@@ -106,23 +107,68 @@ impl PosClass {
     }
 }
 
-const META_CLASS_MASK: u8 = 0x07;
-const META_BOS_AUX: u8 = 0x08;
-const META_NON_NOUN: u8 = 0x10;
-fn classify_meta(feature: &str) -> u8 {
-    let mut meta = PosClass::classify(feature) as u8;
+pub(crate) const META_CLASS_MASK: u16 = 0x0007;
+pub(crate) const META_BOS_AUX: u16 = 0x0008;
+pub(crate) const META_NON_NOUN: u16 = 0x0010;
+pub(crate) const META_NOUN_HIJIRITSU: u16 = 0x0020;
+pub(crate) const META_KEIYODOSHI_GOKAN: u16 = 0x0040;
+pub(crate) const META_FUKUSHI_KANOU: u16 = 0x0080;
+pub(crate) const META_DOUSHI_JIRITSU: u16 = 0x0100;
+pub(crate) const META_SAHEN_SETSUZOKU: u16 = 0x0200;
+pub(crate) const META_DOUSHI_RENYOU: u16 = 0x0400;
+pub(crate) const META_KAKUJOSHI: u16 = 0x0800;
+pub(crate) const META_JOSHI: u16 = 0x1000;
+pub(crate) const META_KEIYOUSHI: u16 = 0x2000;
+pub(crate) const META_NOUN_SUFFIX: u16 = 0x4000;
+
+fn classify_meta(feature: &str) -> u16 {
+    let mut meta = PosClass::classify(feature) as u16;
     if feature.starts_with("動詞,非自立,") || feature.starts_with("形容詞,非自立,") {
         meta |= META_BOS_AUX;
     }
     if !feature.starts_with("名詞") {
         meta |= META_NON_NOUN;
     }
+    if feature.starts_with("名詞,非自立") {
+        meta |= META_NOUN_HIJIRITSU;
+    }
+    if feature.starts_with("名詞,形容動詞語幹") {
+        meta |= META_KEIYODOSHI_GOKAN;
+    }
+    if feature.starts_with("名詞,副詞可能") {
+        meta |= META_FUKUSHI_KANOU;
+    }
+    if feature.starts_with("動詞,自立") {
+        meta |= META_DOUSHI_JIRITSU;
+        if feature.starts_with("動詞,自立,") && feature.contains(",連用") {
+            meta |= META_DOUSHI_RENYOU;
+        }
+    }
+    if feature.starts_with("名詞,サ変接続") {
+        meta |= META_SAHEN_SETSUZOKU;
+    }
+    if feature.starts_with("助詞") {
+        meta |= META_JOSHI;
+        if feature.starts_with("助詞,格助詞,") {
+            meta |= META_KAKUJOSHI;
+        }
+    }
+    if feature.starts_with("形容詞") {
+        meta |= META_KEIYOUSHI;
+    }
+    if feature.starts_with("名詞,接尾") {
+        meta |= META_NOUN_SUFFIX;
+    }
     meta
 }
 
 #[cfg(test)]
 mod metadata_tests {
-    use super::{META_BOS_AUX, META_CLASS_MASK, META_NON_NOUN, PosClass, classify_meta};
+    use super::{
+        META_BOS_AUX, META_CLASS_MASK, META_DOUSHI_JIRITSU, META_DOUSHI_RENYOU, META_FUKUSHI_KANOU,
+        META_JOSHI, META_KAKUJOSHI, META_KEIYODOSHI_GOKAN, META_KEIYOUSHI, META_NON_NOUN,
+        META_NOUN_HIJIRITSU, META_NOUN_SUFFIX, META_SAHEN_SETSUZOKU, PosClass, classify_meta,
+    };
 
     #[test]
     fn cached_feature_flags_match_the_original_prefix_checks() {
@@ -130,17 +176,57 @@ mod metadata_tests {
             "動詞,非自立,*,*,一段,基本形,来る",
             "形容詞,非自立,*,*,形容詞,基本形,ない",
             "動詞,自立,*,*,一段,基本形,来る",
+            "動詞,自立,*,*,一段,連用形,見る",
             "名詞,非自立,一般,*,*,*,こと",
+            "名詞,形容動詞語幹,*,*,*,*,あと",
+            "名詞,副詞可能,*,*,*,*,時間",
+            "名詞,サ変接続,*,*,*,*,連絡",
+            "名詞,接尾,サ変接続,*,*,*,化",
+            "助詞,格助詞,一般,*,*,*,に",
             "名詞,一般,*,*,*,*,*",
             "",
         ] {
             let meta = classify_meta(feature);
-            assert_eq!(meta & META_CLASS_MASK, PosClass::classify(feature) as u8);
+            assert_eq!(meta & META_CLASS_MASK, PosClass::classify(feature) as u16);
             assert_eq!(
                 meta & META_BOS_AUX != 0,
                 feature.starts_with("動詞,非自立,") || feature.starts_with("形容詞,非自立,")
             );
             assert_eq!(meta & META_NON_NOUN != 0, !feature.starts_with("名詞"));
+            assert_eq!(
+                meta & META_NOUN_HIJIRITSU != 0,
+                feature.starts_with("名詞,非自立")
+            );
+            assert_eq!(
+                meta & META_KEIYODOSHI_GOKAN != 0,
+                feature.starts_with("名詞,形容動詞語幹")
+            );
+            assert_eq!(
+                meta & META_FUKUSHI_KANOU != 0,
+                feature.starts_with("名詞,副詞可能")
+            );
+            assert_eq!(
+                meta & META_DOUSHI_JIRITSU != 0,
+                feature.starts_with("動詞,自立")
+            );
+            assert_eq!(
+                meta & META_DOUSHI_RENYOU != 0,
+                feature.starts_with("動詞,自立,") && feature.contains(",連用")
+            );
+            assert_eq!(
+                meta & META_SAHEN_SETSUZOKU != 0,
+                feature.starts_with("名詞,サ変接続")
+            );
+            assert_eq!(meta & META_JOSHI != 0, feature.starts_with("助詞"));
+            assert_eq!(
+                meta & META_KAKUJOSHI != 0,
+                feature.starts_with("助詞,格助詞,")
+            );
+            assert_eq!(meta & META_KEIYOUSHI != 0, feature.starts_with("形容詞"));
+            assert_eq!(
+                meta & META_NOUN_SUFFIX != 0,
+                feature.starts_with("名詞,接尾")
+            );
         }
     }
 }
@@ -184,8 +270,8 @@ pub struct Dictionary {
     conn_off: usize,
     /// A lexicon without a connection matrix.
     lexicon: bool,
-    /// Precomputed coarse POS class and feature flags per POS id (`dim` bytes).
-    pos_meta: Box<[u8]>,
+    /// Precomputed coarse POS class and feature flags per POS id (`dim` entries).
+    pos_meta: Box<[u16]>,
     /// Start of the POS feature section in `map`, or 0 when absent.
     feat_base: usize,
     /// Relative byte offsets from `feat_base` for each feature record (`dim + 1` entries).
@@ -341,7 +427,7 @@ impl Dictionary {
             offs.into_boxed_slice()
         } else {
             for i in 0..dim {
-                pos_meta.push(PosClass::from_u8(b[class_off + i]) as u8);
+                pos_meta.push(PosClass::from_u8(b[class_off + i]) as u16);
             }
             Box::new([])
         };
@@ -411,14 +497,8 @@ impl Dictionary {
         if self.lexicon || row >= self.dim || col >= self.dim {
             return 0;
         }
-        let Some(o) = row
-            .checked_mul(self.dim)
-            .and_then(|n| n.checked_add(col))
-            .and_then(|n| n.checked_mul(2))
-            .and_then(|n| n.checked_add(self.conn_off))
-        else {
-            return 0;
-        };
+        // `open_file_checked` verified `conn_off + dim * dim * 2 <= map.len()`.
+        let o = self.conn_off + (row * self.dim + col) * 2;
         self.map
             .get(o..o + 2)
             .map_or(0, |b| i16::from_le_bytes([b[0], b[1]]) as i32)
@@ -430,12 +510,10 @@ impl Dictionary {
     pub(crate) fn connection_row_le(&self, rid: u16) -> Option<&[i16]> {
         #[cfg(target_endian = "little")]
         if !self.lexicon && usize::from(rid) < self.dim {
-            let start = usize::from(rid)
-                .checked_mul(self.dim)?
-                .checked_mul(2)?
-                .checked_add(self.conn_off)?;
-            let len = self.dim.checked_mul(2)?;
-            let bytes = self.map.get(start..start.checked_add(len)?)?;
+            // `open_file_checked` verified `conn_off + dim * dim * 2 <= map.len()`.
+            let start = self.conn_off + usize::from(rid) * self.dim * 2;
+            let len = self.dim * 2;
+            let bytes = self.map.get(start..start + len)?;
             if (bytes.as_ptr() as usize).is_multiple_of(std::mem::align_of::<i16>()) {
                 // SAFETY: length is `self.dim * 2` bytes, pointer is aligned to `i16`,
                 // and target endianness matches the little-endian dictionary layout.
@@ -448,11 +526,16 @@ impl Dictionary {
     }
 
     #[inline]
+    pub(crate) fn pos_meta_bits(&self, id: u16) -> u16 {
+        self.pos_meta.get(id as usize).copied().unwrap_or(0)
+    }
+
+    #[inline]
     pub fn pos_class(&self, id: u16) -> PosClass {
         self.pos_meta
             .get(id as usize)
-            .map_or(PosClass::Content, |m| {
-                PosClass::from_u8(m & META_CLASS_MASK)
+            .map_or(PosClass::Content, |&m| {
+                PosClass::from_u8((m & META_CLASS_MASK) as u8)
             })
     }
 
@@ -460,14 +543,14 @@ impl Dictionary {
     pub(crate) fn is_bos_auxiliary(&self, id: u16) -> bool {
         self.pos_meta
             .get(id as usize)
-            .is_some_and(|m| m & META_BOS_AUX != 0)
+            .is_some_and(|&m| m & META_BOS_AUX != 0)
     }
 
     #[inline]
     pub(crate) fn is_known_non_noun(&self, id: u16) -> bool {
         self.pos_meta
             .get(id as usize)
-            .is_some_and(|m| m & META_NON_NOUN != 0)
+            .is_some_and(|&m| m & META_NON_NOUN != 0)
     }
 
     fn entry_range(&self, packed: u64) -> Option<std::ops::Range<usize>> {
@@ -665,6 +748,77 @@ impl<'a> LazyEntry<'a> {
     #[inline]
     pub fn surface(self) -> Option<&'a str> {
         std::str::from_utf8(self.surface_bytes).ok()
+    }
+
+    #[inline]
+    pub fn surface_bytes(self) -> &'a [u8] {
+        self.surface_bytes
+    }
+
+    #[inline]
+    pub fn surface_len(self) -> usize {
+        self.surface_bytes.len()
+    }
+}
+
+/// Visits dictionary words whose reading is a prefix of `text` without
+/// touching or UTF-8 validating surface strings unless the caller inspects
+/// `entry.surface()`.
+impl Dictionary {
+    pub(crate) fn common_prefix_lazy<'s>(
+        &'s self,
+        text: &str,
+        mut f: impl FnMut(usize, LazyEntry<'s>),
+    ) {
+        let fst = self.fst.as_fst();
+        let mut node = fst.root();
+        let mut out = Output::zero();
+        let b: &'s [u8] = &self.map;
+        let str_bytes = &b[self.str_off..self.str_end];
+        let text_bytes = text.as_bytes();
+        for (i, &byte) in text_bytes.iter().enumerate() {
+            let Some(ti) = node.find_input(byte) else {
+                return;
+            };
+            let t = node.transition(ti);
+            out = out.cat(t.out);
+            node = fst.node(t.addr);
+            if node.is_final()
+                && text_bytes
+                    .get(i + 1)
+                    .is_none_or(|&next| (next & 0xc0) != 0x80)
+            {
+                let packed = out.cat(node.final_output()).value();
+                let len = i + 1;
+                if let Some(range) = self.entry_range(packed) {
+                    for idx in range {
+                        let o = self.ent_off + idx * ENTRY_LEN;
+                        let lid = rd_u16(b, o);
+                        let rid = rd_u16(b, o + 2);
+                        if usize::from(lid) >= self.dim || usize::from(rid) >= self.dim {
+                            continue;
+                        }
+                        let slen = rd_u16(b, o + 6) as usize;
+                        let soff = rd_u32(b, o + 8) as usize;
+                        let Some(end) = soff.checked_add(slen) else {
+                            continue;
+                        };
+                        let Some(surface_bytes) = str_bytes.get(soff..end) else {
+                            continue;
+                        };
+                        f(
+                            len,
+                            LazyEntry {
+                                lid,
+                                rid,
+                                cost: rd_u16(b, o + 4) as i16,
+                                surface_bytes,
+                            },
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 

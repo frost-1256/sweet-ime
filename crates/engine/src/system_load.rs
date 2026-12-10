@@ -165,6 +165,14 @@ fn sample_cpu_counters() -> Option<CpuCounters> {
     }
     unsafe extern "system" {
         fn GetSystemTimes(idle: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+        fn GetCurrentProcess() -> isize;
+        fn GetProcessTimes(
+            process: isize,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
     }
     let (mut idle, mut kernel, mut user) = (
         FileTime::default(),
@@ -176,10 +184,32 @@ fn sample_cpu_counters() -> Option<CpuCounters> {
     if ok == 0 {
         return None;
     }
+    let (mut create, mut exit, mut p_kernel, mut p_user) = (
+        FileTime::default(),
+        FileTime::default(),
+        FileTime::default(),
+        FileTime::default(),
+    );
+    // Subtract our own process's CPU ticks so Sweet IME's own conversion
+    // threads do not trigger external-load CPU throttling against themselves.
+    let self_busy = if unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut create,
+            &mut exit,
+            &mut p_kernel,
+            &mut p_user,
+        )
+    } != 0
+    {
+        p_kernel.ticks().saturating_add(p_user.ticks())
+    } else {
+        0
+    };
     let idle = idle.ticks();
     // On Windows, `kernel` includes `idle`.
     let total = kernel.ticks().saturating_add(user.ticks());
-    let busy = total.saturating_sub(idle);
+    let busy = total.saturating_sub(idle).saturating_sub(self_busy);
     Some(CpuCounters { busy, total })
 }
 
@@ -219,7 +249,23 @@ fn sample_memory_percent() -> Option<u8> {
 #[cfg(target_os = "linux")]
 fn sample_cpu_counters() -> Option<CpuCounters> {
     let text = std::fs::read_to_string("/proc/stat").ok()?;
-    parse_proc_stat_cpu(&text)
+    let mut sys = parse_proc_stat_cpu(&text)?;
+    if let Ok(self_stat) = std::fs::read_to_string("/proc/self/stat")
+        && let Some(self_ticks) = parse_proc_self_ticks(&self_stat)
+    {
+        sys.busy = sys.busy.saturating_sub(self_ticks);
+    }
+    Some(sys)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_self_ticks(text: &str) -> Option<u64> {
+    let after_comm = text.rsplit_once(") ")?.1;
+    let mut fields = after_comm.split_whitespace();
+    // After `(comm)`, field 12 (0-indexed: 11) is `utime` and 13 (`12`) is `stime`.
+    let utime: u64 = fields.nth(11)?.parse().ok()?;
+    let stime: u64 = fields.next()?.parse().ok()?;
+    Some(utime.saturating_add(stime))
 }
 
 #[cfg(target_os = "linux")]
@@ -468,6 +514,10 @@ mod tests {
         let mem =
             "MemTotal:       16000000 kB\nMemFree:         500000 kB\nMemAvailable:   1600000 kB\n";
         assert_eq!(parse_proc_meminfo(mem), Some(90));
+
+        // 1234 (sweet-core (1)) S 1 1 1 0 -1 0 0 0 0 0 42 8 0 0
+        let self_stat = "1234 (sweet-core (1)) S 1 1 1 0 -1 0 0 0 0 0 42 8 0 0\n";
+        assert_eq!(parse_proc_self_ticks(self_stat), Some(50));
     }
 
     #[test]

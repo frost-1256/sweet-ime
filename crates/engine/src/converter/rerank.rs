@@ -17,6 +17,10 @@ pub enum FastDecision {
     /// `choose()`, and skip a redundant `generate_spelled()` if `choose()` keeps
     /// candidate 0.
     FallbackChooseOnly,
+    /// Like [`FastDecision::FallbackChooseOnly`], restricted to the subset of
+    /// candidate indices (starting with `0`) whose upper bounds were not
+    /// eliminated during draft verification.
+    FallbackSubset(Vec<usize>),
 }
 
 /// Picks the best whole-sentence candidate (e.g. with a neural LM).
@@ -91,7 +95,15 @@ pub trait Reranker: Send + Sync {
 /// diverse candidates from.
 const RERANK_POOL: usize = 6;
 
-/// Words of `c` as (reading start, reading end, surface), offsets in bytes.
+fn words_iter(words: &[Word]) -> impl Iterator<Item = (usize, usize, &Word)> {
+    words.iter().scan(0, |at, word| {
+        let start = *at;
+        *at += word.reading.len();
+        Some((start, *at, word))
+    })
+}
+
+/// Words of `c` as (reading start, reading end, word), offsets in bytes.
 fn spans(c: &Conversion) -> impl Iterator<Item = (usize, usize, &Word)> {
     c.segments
         .iter()
@@ -105,6 +117,12 @@ fn spans(c: &Conversion) -> impl Iterator<Item = (usize, usize, &Word)> {
 
 fn word_spans(c: &Conversion) -> Vec<(usize, usize, &str)> {
     spans(c)
+        .map(|(start, end, word)| (start, end, word.surface.as_str()))
+        .collect()
+}
+
+fn raw_word_spans(words: &[Word]) -> Vec<(usize, usize, &str)> {
+    words_iter(words)
         .map(|(start, end, word)| (start, end, word.surface.as_str()))
         .collect()
 }
@@ -126,6 +144,13 @@ fn personal_spans(c: &Conversion) -> Vec<(usize, usize, &str)> {
         .collect()
 }
 
+fn personal_spans_in_words(words: &[Word]) -> Vec<(usize, usize, &str)> {
+    words_iter(words)
+        .filter(|(_, _, word)| word.learned || word.user)
+        .map(|(start, end, word)| (start, end, word.surface.as_str()))
+        .collect()
+}
+
 fn keeps_personal_words(c: &Conversion, personal: &[(usize, usize, &str)]) -> bool {
     if personal.is_empty() {
         return true;
@@ -134,37 +159,62 @@ fn keeps_personal_words(c: &Conversion, personal: &[(usize, usize, &str)]) -> bo
     personal.iter().all(|span| words.contains(span))
 }
 
+fn keeps_personal_in_words(words: &[Word], personal: &[(usize, usize, &str)]) -> bool {
+    if personal.is_empty() {
+        return true;
+    }
+    personal.iter().all(|&(ps, pe, psurf)| {
+        words_iter(words).any(|(s, e, w)| s == ps && e == pe && w.surface == psurf)
+    })
+}
+
 /// Alternatives `convert_best` offers the reranker beyond its N-best.
 const RERANK_EXTRA: usize = 2;
 
-/// Maximum number of synthesized crossover candidates combining disjoint
+/// Maximum number of synthesized 2-way crossover candidates combining disjoint
 /// single-region alternatives from `diverse`.
-const RERANK_CROSSOVER: usize = 2;
+const RERANK_CROSSOVER: usize = 3;
 
-/// Combines two candidates that each differ from `base` in disjoint byte
-/// regions by taking `a`'s words in `ra`, `b`'s words in `rb`, and `base`'s
-/// words everywhere else. Returns the combined words if the spans align on
-/// word boundaries.
-fn crossover_words(
-    base: &Conversion,
-    a: &Conversion,
-    ra: (usize, usize),
-    b: &Conversion,
-    rb: (usize, usize),
-) -> Option<Vec<Word>> {
-    let (first_c, first_r, second_c, second_r) = if ra.1 <= rb.0 {
-        (a, ra, b, rb)
-    } else if rb.1 <= ra.0 {
-        (b, rb, a, ra)
-    } else {
+type RawCandidate = (i32, String, Vec<Word>);
+
+/// Extracts the maximal contiguous byte spans where `words` differs from `best`.
+fn diff_spans(words: &[Word], best: &[(usize, usize, &str)]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (start, end, word) in words_iter(words) {
+        if best.contains(&(start, end, word.surface.as_str())) {
+            continue;
+        }
+        if let Some(last) = out.last_mut()
+            && last.1 == start
+        {
+            last.1 = end;
+        } else {
+            out.push((start, end));
+        }
+    }
+    out
+}
+
+/// Combines two or more disjoint single-region edits onto `base` by taking each
+/// edit's words inside its byte span and `base`'s words everywhere else.
+/// Returns `None` if any spans overlap or fail to align on word boundaries.
+fn crossover_multi_words(base: &[Word], edits: &[(&[Word], (usize, usize))]) -> Option<Vec<Word>> {
+    if edits.len() < 2 {
         return None;
-    };
-    let slice_words = |c: &Conversion, from: usize, to: usize, out: &mut Vec<Word>| -> bool {
+    }
+    let mut ordered: Vec<(&[Word], (usize, usize))> = edits.to_vec();
+    ordered.sort_unstable_by_key(|&(_, (start, _))| start);
+    for pair in ordered.windows(2) {
+        if pair[0].1.1 > pair[1].1.0 {
+            return None;
+        }
+    }
+    let slice_words = |src: &[Word], from: usize, to: usize, out: &mut Vec<Word>| -> bool {
         if from == to {
             return true;
         }
         let mut pos = from;
-        for (start, end, word) in spans(c) {
+        for (start, end, word) in words_iter(src) {
             if end <= from {
                 continue;
             }
@@ -179,17 +229,19 @@ fn crossover_words(
         }
         pos == to
     };
-    let total_len: usize = spans(base).last().map_or(0, |(_, end, _)| end);
-    let mut words = Vec::new();
-    if !slice_words(base, 0, first_r.0, &mut words)
-        || !slice_words(first_c, first_r.0, first_r.1, &mut words)
-        || !slice_words(base, first_r.1, second_r.0, &mut words)
-        || !slice_words(second_c, second_r.0, second_r.1, &mut words)
-        || !slice_words(base, second_r.1, total_len, &mut words)
-    {
+    let total_len: usize = base.iter().map(|w| w.reading.len()).sum();
+    let mut out = Vec::with_capacity(base.len());
+    let mut cursor = 0usize;
+    for (src, (start, end)) in ordered {
+        if !slice_words(base, cursor, start, &mut out) || !slice_words(src, start, end, &mut out) {
+            return None;
+        }
+        cursor = end;
+    }
+    if !slice_words(base, cursor, total_len, &mut out) {
         return None;
     }
-    Some(words)
+    Some(out)
 }
 
 /// Maximum number of alternatives for the same byte span placed in the primary
@@ -197,12 +249,228 @@ fn crossover_words(
 /// only one ambiguous span, deferred candidates still fill the remaining slots.
 const MAX_PER_REGION: usize = 4;
 
-/// The reranker's candidates from the cost-ordered `pool`: up to `n` best
+/// Selects diverse raw candidates from the cost-ordered `pool`: up to `n` best
 /// candidates without letting one ambiguous span monopolize all slots, then up
-/// to [`RERANK_EXTRA`] cheapest alternatives for uncovered regions, plus up to
-/// [`RERANK_CROSSOVER`] candidates that combine two disjoint single-region
-/// alternatives (so multi-ambiguity sentences like 講座/口座 + 解説/開設 don't
-/// drop the joint fix even when the combined path falls outside the N-best pool).
+/// to [`RERANK_EXTRA`] cheapest alternatives for uncovered regions, plus
+/// cost-ordered disjoint 2-way (and up to one 3-way) crossover candidates.
+fn diverse_raw(
+    conv: &Converter,
+    pool: &[RawCandidate],
+    n: usize,
+    bos_rid: u16,
+) -> Vec<RawCandidate> {
+    if pool.len() <= 2 {
+        return pool.to_vec();
+    }
+    let base_cost = pool[0].0;
+    let best = raw_word_spans(&pool[0].2);
+    let personal = personal_spans_in_words(&pool[0].2);
+    let (extra_limit, crossover_limit) = if n >= 16 {
+        (RERANK_EXTRA * 2, RERANK_CROSSOVER * 2)
+    } else {
+        (RERANK_EXTRA, RERANK_CROSSOVER)
+    };
+    type Span = (usize, usize);
+    type DeferredCandidate = (usize, Option<Span>, Vec<Span>);
+    type SpanEdit = (usize, Span);
+    type PairJob = (u8, i32, SpanEdit, SpanEdit);
+
+    let mut picked: Vec<usize> = Vec::with_capacity(n + extra_limit);
+    picked.push(0);
+    let mut deferred: Vec<DeferredCandidate> = Vec::new();
+    let mut region_counts: Vec<(Span, usize)> = Vec::new();
+    let mut covered_spans: Vec<Span> = Vec::new();
+    let mut single_sources: Vec<(usize, Span, i32)> = Vec::new();
+
+    for (i, (cost, _, words)) in pool.iter().enumerate().skip(1) {
+        if picked.len() >= n {
+            break;
+        }
+        if !keeps_personal_in_words(words, &personal) {
+            picked.push(i);
+            continue;
+        }
+        let spans = diff_spans(words, &best);
+        let single = (spans.len() == 1).then(|| spans[0]);
+        if let Some(span) = single {
+            if let Some((_, count)) = region_counts.iter_mut().find(|(s, _)| *s == span) {
+                if *count >= MAX_PER_REGION {
+                    deferred.push((i, single, spans));
+                    continue;
+                }
+                *count += 1;
+            } else {
+                region_counts.push((span, 1));
+            }
+            single_sources.push((i, span, (*cost - base_cost).max(0)));
+        }
+        for &sp in &spans {
+            if !covered_spans.contains(&sp) {
+                covered_spans.push(sp);
+            }
+        }
+        picked.push(i);
+    }
+    for (i, single, spans) in deferred {
+        if picked.len() >= n {
+            break;
+        }
+        if let Some(span) = single {
+            single_sources.push((i, span, (pool[i].0 - base_cost).max(0)));
+        }
+        for sp in spans {
+            if !covered_spans.contains(&sp) {
+                covered_spans.push(sp);
+            }
+        }
+        picked.push(i);
+    }
+    for (i, (cost, _, words)) in pool.iter().enumerate().skip(1) {
+        if picked.len() >= n + extra_limit {
+            break;
+        }
+        if picked.contains(&i) || !keeps_personal_in_words(words, &personal) {
+            continue;
+        }
+        let spans = diff_spans(words, &best);
+        if spans.is_empty() {
+            continue;
+        }
+        if spans
+            .iter()
+            .all(|&(rs, re)| !covered_spans.iter().any(|&(a, b)| rs < b && a < re))
+        {
+            if spans.len() == 1 {
+                single_sources.push((i, spans[0], (*cost - base_cost).max(0)));
+            }
+            for sp in spans {
+                covered_spans.push(sp);
+            }
+            picked.push(i);
+        }
+    }
+
+    let mut out: Vec<RawCandidate> = picked.iter().map(|&i| pool[i].clone()).collect();
+    if single_sources.len() < 2 {
+        return out;
+    }
+
+    // Group single-region sources by span so the first region's variants cannot
+    // exhaust `crossover_limit` before pairs of later regions are considered.
+    let mut primary_per_span: Vec<(usize, (usize, usize), i32)> = Vec::new();
+    let mut secondary_per_span: Vec<(usize, (usize, usize), i32)> = Vec::new();
+    for &(idx, span, delta) in &single_sources {
+        if !primary_per_span.iter().any(|&(_, s, _)| s == span) {
+            primary_per_span.push((idx, span, delta));
+        } else if !secondary_per_span.iter().any(|&(_, s, _)| s == span) {
+            secondary_per_span.push((idx, span, delta));
+        }
+    }
+
+    // Rank disjoint primary-pair combinations by combined cost delta first,
+    // followed by primary+secondary pairs if slots remain.
+    let mut pair_jobs: Vec<PairJob> = Vec::new();
+    for a in 0..primary_per_span.len() {
+        for b in (a + 1)..primary_per_span.len() {
+            let (ia, ra, da) = primary_per_span[a];
+            let (ib, rb, db) = primary_per_span[b];
+            if ra.1 <= rb.0 || rb.1 <= ra.0 {
+                pair_jobs.push((0, da.saturating_add(db), (ia, ra), (ib, rb)));
+            }
+        }
+    }
+    for &(ia, ra, da) in &primary_per_span {
+        for &(ib, rb, db) in &secondary_per_span {
+            if ra.1 <= rb.0 || rb.1 <= ra.0 {
+                pair_jobs.push((1, da.saturating_add(db), (ia, ra), (ib, rb)));
+            }
+        }
+    }
+    pair_jobs.sort_by_key(|&(tier, delta, (ia, _), (ib, _))| (tier, delta, ia, ib));
+
+    let mut try_add_crossover = |edits: &[(&[Word], (usize, usize))]| -> bool {
+        let Some(words) = crossover_multi_words(&pool[0].2, edits) else {
+            return false;
+        };
+        if !keeps_personal_in_words(&words, &personal) {
+            return false;
+        }
+        let target: String = words.iter().map(|w| w.surface.as_str()).collect();
+        if out.iter().any(|(_, s, _)| *s == target) {
+            return false;
+        }
+        if let Some(found) = pool
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(idx, (_, s, w))| {
+                !picked.contains(idx) && *s == target && keeps_personal_in_words(w, &personal)
+            })
+            .map(|(idx, _)| idx)
+        {
+            picked.push(found);
+            out.push(pool[found].clone());
+            true
+        } else {
+            let mut cost = 0i32;
+            let mut prev_rid = bos_rid;
+            for w in &words {
+                cost = cost
+                    .saturating_add(conv.dict.connection(prev_rid, w.lid))
+                    .saturating_add(w.cost);
+                prev_rid = w.rid;
+            }
+            cost = cost.saturating_add(conv.dict.connection(prev_rid, 0));
+            out.push((cost, target, words));
+            true
+        }
+    };
+
+    let mut added_crossovers = 0usize;
+    for (_, _, (ia, ra), (ib, rb)) in pair_jobs {
+        if added_crossovers >= crossover_limit {
+            break;
+        }
+        let edits = [(pool[ia].2.as_slice(), ra), (pool[ib].2.as_slice(), rb)];
+        if try_add_crossover(&edits) {
+            added_crossovers += 1;
+        }
+    }
+
+    // When a sentence has 3+ mutually disjoint ambiguous regions, also
+    // synthesize the single cheapest 3-way joint combination.
+    if primary_per_span.len() >= 3 {
+        let mut best_triple: Option<(i32, [SpanEdit; 3])> = None;
+        for a in 0..primary_per_span.len() {
+            let (ia, ra, da) = primary_per_span[a];
+            for b in (a + 1)..primary_per_span.len() {
+                let (ib, rb, db) = primary_per_span[b];
+                if !(ra.1 <= rb.0 || rb.1 <= ra.0) {
+                    continue;
+                }
+                for &(ic, rc, dc) in &primary_per_span[b + 1..] {
+                    if (ra.1 <= rc.0 || rc.1 <= ra.0) && (rb.1 <= rc.0 || rc.1 <= rb.0) {
+                        let sum = da.saturating_add(db).saturating_add(dc);
+                        if best_triple.is_none_or(|(best_sum, _)| sum < best_sum) {
+                            best_triple = Some((sum, [(ia, ra), (ib, rb), (ic, rc)]));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((_, [(ia, ra), (ib, rb), (ic, rc)])) = best_triple {
+            let edits = [
+                (pool[ia].2.as_slice(), ra),
+                (pool[ib].2.as_slice(), rb),
+                (pool[ic].2.as_slice(), rc),
+            ];
+            let _ = try_add_crossover(&edits);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
 fn diverse(
     conv: &Converter,
     pool: &[Conversion],
@@ -210,153 +478,60 @@ fn diverse(
     boundaries: &[usize],
     bos_rid: u16,
 ) -> Vec<Conversion> {
-    if pool.len() <= n {
-        return pool.to_vec();
-    }
-    let best = word_spans(&pool[0]);
-    let personal = personal_spans(&pool[0]);
-    let region = |c: &Conversion| {
-        let mut diff = spans(c)
-            .map(|(start, end, word)| (start, end, word.surface.as_str()))
-            .filter(|w| !best.contains(w));
-        let first = diff.next()?;
-        Some((first.0, diff.last().unwrap_or(first).1))
-    };
-    let (extra_limit, crossover_limit) = if n >= 16 {
-        (RERANK_EXTRA * 2, RERANK_CROSSOVER * 2)
-    } else {
-        (RERANK_EXTRA, RERANK_CROSSOVER)
-    };
-    // Fill the primary `n` slots in cost order, deferring candidates beyond
-    // `MAX_PER_REGION` for the same span so a single high-fanout homophone
-    // cannot crowd out alternatives in another clause.
-    let mut picked: Vec<usize> = Vec::with_capacity(n + extra_limit);
-    picked.push(0);
-    let mut deferred: Vec<usize> = Vec::new();
-    let mut region_counts: Vec<((usize, usize), usize)> = Vec::new();
-    let mut region_sources: Vec<(usize, (usize, usize))> = Vec::new();
-    for (i, c) in pool.iter().enumerate().skip(1) {
-        if picked.len() >= n {
-            break;
-        }
-        let r = keeps_personal_words(c, &personal)
-            .then(|| region(c))
-            .flatten();
-        if let Some(span) = r {
-            if let Some((_, count)) = region_counts.iter_mut().find(|(s, _)| *s == span) {
-                if *count >= MAX_PER_REGION {
-                    deferred.push(i);
-                    continue;
-                }
-                *count += 1;
-            } else {
-                region_counts.push((span, 1));
-            }
-            region_sources.push((i, span));
-        }
-        picked.push(i);
-    }
-    for i in deferred {
-        if picked.len() >= n {
-            break;
-        }
-        if keeps_personal_words(&pool[i], &personal)
-            && let Some(span) = region(&pool[i])
-        {
-            region_sources.push((i, span));
-        }
-        picked.push(i);
-    }
-    for (i, c) in pool.iter().enumerate().skip(1) {
-        if picked.len() >= n + extra_limit {
-            break;
-        }
-        if picked.contains(&i) || !keeps_personal_words(c, &personal) {
-            continue;
-        }
-        let Some(r) = region(c) else { continue };
-        if !region_sources.iter().any(|&(_, (a, b))| r.0 < b && a < r.1) {
-            region_sources.push((i, r));
-            picked.push(i);
-        }
-    }
-    let mut out: Vec<Conversion> = picked.iter().map(|&i| pool[i].clone()).collect();
-    // Combine two disjoint single-region changes: prefer the exact pool entry
-    // when present, otherwise synthesize the combined path directly so long
-    // sentences with multiple ambiguities don't lose the joint fix.
-    let mut added_crossovers = 0;
-    'outer: for i in 0..region_sources.len() {
-        for j in (i + 1)..region_sources.len() {
-            if added_crossovers >= crossover_limit {
-                break 'outer;
-            }
-            let (ia, ra) = region_sources[i];
-            let (ib, rb) = region_sources[j];
-            let Some(words) = crossover_words(&pool[0], &pool[ia], ra, &pool[ib], rb) else {
-                continue;
-            };
-            let target: String = words.iter().map(|w| w.surface.as_str()).collect();
-            if out.iter().any(|c| has_surface(c, &target)) {
-                continue;
-            }
-            if let Some(found) = pool
+    let raw: Vec<RawCandidate> = pool
+        .iter()
+        .map(|c| {
+            let words: Vec<Word> = c
+                .segments
                 .iter()
-                .enumerate()
-                .skip(1)
-                .find(|(idx, c)| {
-                    !picked.contains(idx)
-                        && keeps_personal_words(c, &personal)
-                        && has_surface(c, &target)
-                })
-                .map(|(idx, _)| idx)
-            {
-                picked.push(found);
-                out.push(pool[found].clone());
-                added_crossovers += 1;
-            } else {
-                let mut cost = 0i32;
-                let mut prev_rid = bos_rid;
-                for w in &words {
-                    cost = cost
-                        .saturating_add(conv.dict.connection(prev_rid, w.lid))
-                        .saturating_add(w.cost);
-                    prev_rid = w.rid;
-                }
-                cost = cost.saturating_add(conv.dict.connection(prev_rid, 0));
-                let segments = conv.segment(words, boundaries);
-                let synthesized = Conversion { segments, cost };
-                if keeps_personal_words(&synthesized, &personal)
-                    && !out.iter().any(|c| has_surface(c, &target))
-                {
-                    out.push(synthesized);
-                    added_crossovers += 1;
-                }
-            }
-        }
-    }
-    out
+                .flat_map(|s| s.words.iter().cloned())
+                .collect();
+            (c.cost, c.surface(), words)
+        })
+        .collect();
+    diverse_raw(conv, &raw, n, bos_rid)
+        .into_iter()
+        .map(|(cost, _, words)| Conversion {
+            segments: conv.segment(words, boundaries),
+            cost,
+        })
+        .collect()
 }
 
-fn homophone_pool(
-    pool: &[Conversion],
-    ordinary: &mut Vec<Conversion>,
+fn homophone_repetitions_in_words(words: &[Word], reading: &str, count: usize) -> Option<usize> {
+    let mut spellings = Vec::new();
+    let mut pairs = 0;
+    for word in words {
+        if word.reading == reading && super::kanji_homophone(word) {
+            pairs += spellings
+                .iter()
+                .filter(|&&surface| surface == word.surface)
+                .count();
+            spellings.push(word.surface.as_str());
+        }
+    }
+    (spellings.len() == count).then_some(pairs)
+}
+
+fn homophone_pool_raw(
+    pool: &[RawCandidate],
+    ordinary: &mut Vec<RawCandidate>,
     reading: &str,
     count: usize,
 ) {
-    let personal = personal_spans(&pool[0]);
-    let repetitions = pool[0].homophone_repetitions(reading, count).unwrap_or(0);
-    let original: Vec<_> = ordinary.iter().map(Conversion::surface).collect();
-    let mut combinations: Vec<_> = pool
+    let personal = personal_spans_in_words(&pool[0].2);
+    let repetitions = homophone_repetitions_in_words(&pool[0].2, reading, count).unwrap_or(0);
+    let mut combinations: Vec<(usize, &RawCandidate)> = pool
         .iter()
         .filter_map(|candidate| {
-            let repeats = candidate.homophone_repetitions(reading, count)?;
+            let repeats = homophone_repetitions_in_words(&candidate.2, reading, count)?;
             ((repeats < repetitions || (repeats == 0 && repetitions == 0))
-                && keeps_personal_words(candidate, &personal)
-                && !original.contains(&candidate.surface()))
+                && keeps_personal_in_words(&candidate.2, &personal)
+                && !ordinary.iter().any(|(_, s, _)| *s == candidate.1))
             .then_some((repeats, candidate))
         })
         .collect();
-    combinations.sort_by_key(|(repeats, candidate)| (*repeats, candidate.cost));
+    combinations.sort_by_key(|(repeats, candidate)| (*repeats, candidate.0));
     let limit = if count >= 3 { 12 } else { 6 };
     ordinary.extend(
         combinations
@@ -450,6 +625,18 @@ impl Converter {
         left_context: &str,
         still_needed: impl Fn() -> bool,
     ) -> Vec<Conversion> {
+        let mut res = self.convert_best_inner(text, boundaries, left_context, still_needed);
+        widen_conversions_for_context(text, left_context, &mut res);
+        res
+    }
+
+    fn convert_best_inner(
+        &self,
+        text: &str,
+        boundaries: &[usize],
+        left_context: &str,
+        still_needed: impl Fn() -> bool,
+    ) -> Vec<Conversion> {
         let full_n = self
             .reranker
             .as_ref()
@@ -469,21 +656,25 @@ impl Converter {
                 .reranker
                 .as_ref()
                 .is_some_and(|r| r.repeated_homophones());
-            let pool = self.convert_pool_in_context(text, boundaries, left_context, normal, expand);
-            let mut candidates = diverse(
-                self,
-                &pool[..normal.min(pool.len())],
-                target_n,
-                boundaries,
-                bos_rid,
-            );
+            let pool =
+                self.convert_raw_pool_in_context(text, boundaries, left_context, normal, expand);
+            let mut selected =
+                diverse_raw(self, &pool[..normal.min(pool.len())], target_n, bos_rid);
             if expand
-                && let Some((reading, count)) =
-                    pool.first().and_then(Conversion::repeated_kanji_reading)
+                && let Some((reading, count)) = pool
+                    .first()
+                    .and_then(|(_, _, words)| super::lattice::repeated_kanji_in_words(words))
             {
-                homophone_pool(&pool, &mut candidates, reading, count);
+                let reading = reading.to_owned();
+                homophone_pool_raw(&pool, &mut selected, &reading, count);
             }
-            candidates
+            selected
+                .into_iter()
+                .map(|(cost, _, words)| Conversion {
+                    segments: self.segment(words, boundaries),
+                    cost,
+                })
+                .collect::<Vec<_>>()
         };
         let mut used_fast_pool = false;
         let mut res = if let Some(k) = fast_n {
@@ -556,7 +747,15 @@ impl Converter {
                     }
                     Some(FastDecision::Generated(surface)) => {
                         if let Some(i) = res.iter().position(|c| has_surface(c, &surface)) {
-                            if i == 0 || !super::negative_adverb::lacks_negation(text, &res[i]) {
+                            if i == 0
+                                || (!super::negative_adverb::lacks_negation(text, &res[i])
+                                    && !self.adds_lone_given_name(&res[i], &res[0])
+                                    && !self.replaces_single_kanji_word_with_katakana(
+                                        &surface,
+                                        Some(&res[i]),
+                                        &res[0],
+                                    ))
+                            {
                                 let idx = if self.katakana_on.load(Relaxed) {
                                     let key = english_key(&res[i]);
                                     res.iter().position(|c| english_key(c) == key).unwrap_or(i)
@@ -578,6 +777,11 @@ impl Converter {
                             if !conversion
                                 .as_ref()
                                 .is_some_and(|c| self.adds_lone_given_name(c, &res[0]))
+                                && !self.replaces_single_kanji_word_with_katakana(
+                                    &surface,
+                                    conversion.as_ref(),
+                                    &res[0],
+                                )
                             {
                                 let segments = conversion.map_or_else(
                                     || {
@@ -619,7 +823,34 @@ impl Converter {
                     Some(FastDecision::FallbackChooseOnly) => {
                         skip_generate_if_unchanged = true;
                     }
+                    Some(FastDecision::FallbackSubset(indices)) if !used_fast_pool => {
+                        let valid: Vec<usize> =
+                            indices.into_iter().filter(|&idx| idx < res.len()).collect();
+                        if valid.len() <= 1 {
+                            return res;
+                        }
+                        let subset: Vec<Conversion> =
+                            valid.iter().map(|&idx| res[idx].clone()).collect();
+                        if let Some(si) =
+                            self.rerank_index_opt(r.as_ref(), text, left_context, &subset, false)
+                            && let Some(&orig_i) = valid.get(si)
+                            && orig_i > 0
+                        {
+                            let c = res.remove(orig_i);
+                            res.insert(0, c);
+                        }
+                        return res;
+                    }
+                    Some(FastDecision::FallbackSubset(_)) => {
+                        skip_generate_if_unchanged = true;
+                    }
                     _ => {}
+                }
+            }
+            if used_fast_pool {
+                res = build_candidates(full_n, RERANK_POOL);
+                if !still_needed() {
+                    return Vec::new();
                 }
             }
             if skip_generate_if_unchanged {
@@ -631,13 +862,11 @@ impl Converter {
                 }
                 return res;
             }
-            if used_fast_pool {
-                res = build_candidates(full_n, RERANK_POOL);
-                if !still_needed() {
-                    return Vec::new();
-                }
-            }
-            if let Some(i) = self.rerank_index(r.as_ref(), text, left_context, &res)
+            let can_generate = boundaries.is_empty()
+                && res.first().is_some_and(|b| personal_spans(b).is_empty())
+                && super::extras::casual_phrases(text).next().is_none();
+            if let Some(i) =
+                self.rerank_index_opt(r.as_ref(), text, left_context, &res, can_generate)
                 && i > 0
             {
                 let c = res.remove(i);
@@ -645,10 +874,9 @@ impl Converter {
             }
             let spelled = RefCell::new(None);
             if still_needed()
-                && boundaries.is_empty()
+                && can_generate
                 && let Some(best) = res.first()
                 && personal_spans(best).is_empty()
-                && super::extras::casual_phrases(text).next().is_none()
                 && let Some(surface) = self.rerank.cached_generate(
                     r.as_ref(),
                     text,
@@ -673,6 +901,11 @@ impl Converter {
                 if conversion
                     .as_ref()
                     .is_some_and(|c| self.adds_lone_given_name(c, best))
+                    || self.replaces_single_kanji_word_with_katakana(
+                        &surface,
+                        conversion.as_ref(),
+                        best,
+                    )
                 {
                     return res;
                 }
@@ -714,7 +947,48 @@ impl Converter {
         }
         res
     }
+}
 
+/// Widens ASCII digits in finished candidates when the reading or active
+/// context line uses full-width digits exclusively (without literal ASCII digits
+/// in `text`), keeping canonical half-width digits during lattice search and
+/// neural reranking.
+fn widen_conversions_for_context(text: &str, left_context: &str, res: &mut [Conversion]) {
+    if res.is_empty() || text.bytes().any(|b| b.is_ascii_digit()) {
+        return;
+    }
+    let ctx_line = super::lattice::active_context_line(left_context);
+    let wide = text.chars().any(|c| ('０'..='９').contains(&c))
+        || (ctx_line.chars().any(|c| ('０'..='９').contains(&c))
+            && !ctx_line.bytes().any(|b| b.is_ascii_digit()));
+    if !wide {
+        return;
+    }
+    let widen_in_place = |s: &mut String| {
+        if s.bytes().any(|b| b.is_ascii_digit()) {
+            *s = s
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_digit() {
+                        char::from_u32(u32::from(c) + 0xFEE0).unwrap_or(c)
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+        }
+    };
+    for conv in res {
+        for seg in &mut conv.segments {
+            widen_in_place(&mut seg.surface);
+            for w in &mut seg.words {
+                widen_in_place(&mut w.surface);
+            }
+        }
+    }
+}
+
+impl Converter {
     /// Whether `c` uses a given name that neither follows a family name, nor
     /// sits inside a contiguous kanji compound, nor appears in `best`. Given
     /// names have many readings, so a model generation can read an ordinary
@@ -726,36 +1000,138 @@ impl Converter {
             return false;
         };
         let is_kanji = |ch: char| matches!(ch, '一'..='鿿' | '々');
-        let words: Vec<&Word> = c.segments.iter().flat_map(|s| &s.words).collect();
-        words.iter().enumerate().any(|(i, w)| {
-            if w.lid != given || w.rid != given {
-                return false;
-            }
-            let after_family = i > 0 && words[i - 1].rid == family;
-            let in_kanji_compound = i
-                .checked_sub(1)
-                .is_some_and(|p| words[p].surface.chars().next_back().is_some_and(is_kanji))
-                || words
+        let best_spans: Vec<(usize, usize, &Word)> = spans(best).collect();
+        let word_spans_c: Vec<(usize, usize, &Word)> = spans(c).collect();
+        word_spans_c
+            .iter()
+            .enumerate()
+            .any(|(i, &(g_start, g_end, w))| {
+                if w.lid != given || w.rid != given {
+                    return false;
+                }
+                let after_family = i > 0 && word_spans_c[i - 1].2.rid == family;
+                let left_is_kanji = i.checked_sub(1).is_some_and(|p| {
+                    word_spans_c[p]
+                        .2
+                        .surface
+                        .chars()
+                        .next_back()
+                        .is_some_and(is_kanji)
+                });
+                let right_is_kanji = word_spans_c
                     .get(i + 1)
-                    .is_some_and(|n| n.surface.chars().next().is_some_and(is_kanji));
-            !after_family
-                && !in_kanji_compound
-                && !best
-                    .segments
-                    .iter()
-                    .flat_map(|s| &s.words)
-                    .any(|b| b.surface == w.surface)
-        })
+                    .is_some_and(|n| n.2.surface.chars().next().is_some_and(is_kanji));
+                // Do not decompose a single lexicalized all-kanji word already in
+                // `best` (e.g. 唖娘 -> 忍 + 娘) using a given-name homophone.
+                let splits_best_kanji_word = best_spans.iter().any(|&(bs, be, bw)| {
+                    bs <= g_start
+                        && g_end <= be
+                        && (be - bs) > (g_end - g_start)
+                        && bw.surface.chars().all(is_kanji)
+                });
+                // Do not turn a trailing 1-mora kana suffix/particle after a kanji
+                // noun (e.g. 北斗ら -> 北斗羅) into a given name.
+                let replaces_trailing_kana_suffix = !right_is_kanji
+                    && w.reading.chars().count() == 1
+                    && best_spans.iter().any(|&(bs, be, bw)| {
+                        bs == g_start && be == g_end && bw.surface == w.reading
+                    });
+                let in_kanji_compound = (left_is_kanji || right_is_kanji)
+                    && !splits_best_kanji_word
+                    && !replaces_trailing_kana_suffix;
+                !after_family
+                    && !in_kanji_compound
+                    && !best_spans.iter().any(|&(_, _, b)| b.surface == w.surface)
+            })
     }
 
-    fn rerank_index(
+    /// Rejects out-of-pool neural generations that fall back to phonetic
+    /// katakana (unspelled, or fragmented into multiple katakana pieces) over a
+    /// span where `best` already has a single kanji-containing dictionary word
+    /// (such as 暁に船を出だす -> 暁に船をイダス).
+    fn replaces_single_kanji_word_with_katakana(
         &self,
-        reranker: &dyn Reranker,
-        reading: &str,
-        context: &str,
-        candidates: &[Conversion],
-    ) -> Option<usize> {
-        self.rerank_index_opt(reranker, reading, context, candidates, true)
+        generated_surface: &str,
+        spelled: Option<&Conversion>,
+        best: &Conversion,
+    ) -> bool {
+        let is_kanji = |ch: char| matches!(ch, '一'..='鿿' | '々');
+        let is_katakana = |ch: char| matches!(ch, 'ァ'..='ヺ' | 'ー');
+        let best_surface = best.surface();
+        if best_surface == generated_surface {
+            return false;
+        }
+        // Locate the differing character window on `generated_surface` vs `best_surface`.
+        let prefix_chars = best_surface
+            .chars()
+            .zip(generated_surface.chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let best_rem: Vec<char> = best_surface.chars().skip(prefix_chars).collect();
+        let gen_rem: Vec<char> = generated_surface.chars().skip(prefix_chars).collect();
+        let suffix_chars = best_rem
+            .iter()
+            .rev()
+            .zip(gen_rem.iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let gen_diff = &gen_rem[..gen_rem.len() - suffix_chars];
+        let best_diff = &best_rem[..best_rem.len() - suffix_chars];
+        if gen_diff.len() < 2
+            || !gen_diff.iter().all(|&c| is_katakana(c))
+            || !best_diff.iter().copied().any(is_kanji)
+        {
+            return false;
+        }
+        match spelled {
+            None => {
+                // Unspelled pure-katakana replacement over kanji: check whether
+                // `best` covered the differing surface window within a single
+                // kanji-containing dictionary word.
+                let prefix_bytes: usize = best_surface
+                    .chars()
+                    .take(prefix_chars)
+                    .map(char::len_utf8)
+                    .sum();
+                let diff_bytes: usize = best_diff.iter().copied().map(char::len_utf8).sum();
+                let diff_end = prefix_bytes + diff_bytes;
+                let mut cur = 0usize;
+                for w in best.segments.iter().flat_map(|s| &s.words) {
+                    let next = cur + w.surface.len();
+                    if cur <= prefix_bytes && diff_end <= next {
+                        return w.cost < 11_500 && w.surface.chars().any(is_kanji);
+                    }
+                    cur = next;
+                }
+                false
+            }
+            Some(c) => {
+                // Spelled out-of-pool katakana replacement: reject when `c`
+                // replaces a single kanji+okurigana dictionary word in `best`
+                // with fragmented katakana pieces or a much costlier katakana
+                // homophone (e.g. 暁に船を出だす -> 暁に船をイダス).
+                let best_words: Vec<(usize, usize, &Word)> = spans(best).collect();
+                let gen_words: Vec<(usize, usize, &Word)> = spans(c).collect();
+                best_words.iter().any(|&(bs, be, bw)| {
+                    bw.cost < 11_500
+                        && bw.surface.chars().any(is_kanji)
+                        && bw.surface.chars().any(|ch| matches!(ch, 'ぁ'..='ゖ'))
+                        && {
+                            let covering: Vec<_> = gen_words
+                                .iter()
+                                .filter(|&&(gs, ge, _)| gs < be && bs < ge)
+                                .collect();
+                            !covering.is_empty()
+                                && (covering.len() >= 2 || c.cost > best.cost.saturating_add(1_200))
+                                && covering.first().is_some_and(|&&(gs, _, _)| gs == bs)
+                                && covering.last().is_some_and(|&&(_, ge, _)| ge == be)
+                                && covering
+                                    .iter()
+                                    .all(|&&(_, _, gw)| gw.surface.chars().all(is_katakana))
+                        }
+                })
+            }
+        }
     }
 
     fn rerank_index_opt(
@@ -1285,6 +1661,71 @@ mod tests {
             "基本的に高い乾舷を持つ長船首楼型船体で外洋での凌波性は良好であった。",
         );
         assert!(!conv.adds_lone_given_name(&ship_gen, &ship_best));
+        // Splitting a single lexicalized all-kanji word already in `best` or
+        // replacing a trailing 1-mora kana suffix with a given-name POS entry
+        // is rejected even next to kanji.
+        let word = |r: &str, s: &str, lid: u16, rid: u16| Word {
+            reading: r.into(),
+            surface: s.into(),
+            lid,
+            rid,
+            cost: 5000,
+            learned: false,
+            user: false,
+        };
+        let lexical_best = Conversion {
+            segments: vec![Segment {
+                reading: "おしむすめ".into(),
+                surface: "唖娘".into(),
+                words: vec![word("おしむすめ", "唖娘", conv.noun_pos, conv.noun_pos)],
+            }],
+            cost: 5000,
+        };
+        let split_given = Conversion {
+            segments: vec![Segment {
+                reading: "おしむすめ".into(),
+                surface: "忍娘".into(),
+                words: vec![
+                    word("おし", "忍", given, given),
+                    word("むすめ", "娘", conv.noun_pos, conv.noun_pos),
+                ],
+            }],
+            cost: 7000,
+        };
+        assert!(conv.adds_lone_given_name(&split_given, &lexical_best));
+        let suffix_best = Conversion {
+            segments: vec![Segment {
+                reading: "ほくとらの".into(),
+                surface: "北斗らの".into(),
+                words: vec![
+                    word("ほくと", "北斗", conv.noun_pos, conv.noun_pos),
+                    word("ら", "ら", conv.noun_pos, conv.noun_pos),
+                    word("の", "の", conv.noun_pos, conv.noun_pos),
+                ],
+            }],
+            cost: 5000,
+        };
+        let suffix_given = Conversion {
+            segments: vec![Segment {
+                reading: "ほくとらの".into(),
+                surface: "北斗羅の".into(),
+                words: vec![
+                    word("ほくと", "北斗", conv.noun_pos, conv.noun_pos),
+                    word("ら", "羅", given, given),
+                    word("の", "の", conv.noun_pos, conv.noun_pos),
+                ],
+            }],
+            cost: 7000,
+        };
+        assert!(conv.adds_lone_given_name(&suffix_given, &suffix_best));
+        // Out-of-pool fragmented katakana replacing a single kanji+okurigana verb is rejected.
+        let boat_best = spell("あかつきにふねをいだす", "暁に船を出だす");
+        let boat_gen = conv.spell("あかつきにふねをいだす", "暁に船をイダス");
+        assert!(conv.replaces_single_kanji_word_with_katakana(
+            "暁に船をイダス",
+            boat_gen.as_ref(),
+            &boat_best,
+        ));
     }
 
     #[test]

@@ -1,12 +1,15 @@
 //! GPT-2 forward pass with a KV cache, loading HF safetensors (F32/BF16/F16).
 
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::kernels::quantized::matmul_weight_prequantized_blocks;
+use crate::kernels::quantized::matmul_weight_team_blocks;
 use crate::kernels::{
-    GROUP, Q8_0Matrix, Q8Matrix, QuantizedRows, WeightMatrix, apply_rope_interleaved_f32,
-    argmax_with_max_f32, attention_row_f32, attention_row_gqa_f32, log_normalizer_f32,
-    log_sum_exp_with_max_f32, matmul_weight_prequantized,
+    GROUP, Q8_0Matrix, Q8Matrix, QuantizedRows, SendMutPtr, WeightMatrix,
+    apply_rope_interleaved_f32, argmax_with_max_f32, attention_row_f32, attention_row_gqa_f32,
+    log_normalizer_f32, log_sum_exp_with_max_f32, quantize_gelu_team, quantize_layer_norm_team,
+    quantize_one_row_team, quantize_rms_norm_team, quantize_swiglu_team, run_team, team_threads,
 };
 
 mod gguf;
@@ -16,16 +19,28 @@ mod weights;
 pub(crate) use weights::f16_to_f32;
 
 #[derive(Default)]
+struct TeamCell<T>(UnsafeCell<T>);
+unsafe impl<T: Send> Sync for TeamCell<T> {}
+
+impl<T> TeamCell<T> {
+    #[inline]
+    fn get(&self) -> *mut T {
+        self.0.get()
+    }
+}
+
+#[derive(Default)]
 struct ForwardScratch {
     x: Vec<f32>,
     qkv: Vec<f32>,
-    att: Vec<f32>,
     ff: Vec<f32>,
-    scores: Vec<f32>,
     logits: Vec<f32>,
-    act: QuantizedRows,
+    act: TeamCell<QuantizedRows>,
+    att_act: TeamCell<QuantizedRows>,
+    ff_act: TeamCell<QuantizedRows>,
     anc_data: Vec<usize>,
     anc_ranges: Vec<(usize, usize)>,
+    counters: Vec<AtomicUsize>,
 }
 
 impl ForwardScratch {
@@ -38,14 +53,21 @@ impl ForwardScratch {
         };
         let row_cap = 128 * e;
         trim_buf(&mut self.x, row_cap);
-        trim_buf(&mut self.att, row_cap);
         trim_buf(&mut self.qkv, 128 * 3 * e);
         trim_buf(&mut self.ff, 128 * fc_out);
         trim_buf(&mut self.logits, 128 * vsz);
         if e == 0 {
-            self.act.trim(0, 0);
+            self.act.0.get_mut().trim(0, 0);
+            self.att_act.0.get_mut().trim(0, 0);
+            self.ff_act.0.get_mut().trim(0, 0);
         } else {
-            self.act.trim(128 * fc_out, 128 * (fc_out / GROUP).max(1));
+            let e_s = 128 * (e / GROUP).max(1);
+            self.act.0.get_mut().trim(128 * e, e_s);
+            self.att_act.0.get_mut().trim(128 * e, e_s);
+            self.ff_act
+                .0
+                .get_mut()
+                .trim(128 * fc_out, 128 * (fc_out / GROUP).max(1));
         }
         if self.anc_data.capacity() > 4096 {
             self.anc_data.clear();
@@ -56,8 +78,11 @@ impl ForwardScratch {
             self.anc_ranges.clear();
             self.anc_ranges.shrink_to(anc_cap);
         }
-        let score_cap = if e == 0 { 0 } else { 512 };
-        trim_buf(&mut self.scores, score_cap);
+        let counter_cap = if e == 0 { 0 } else { 256 };
+        if self.counters.capacity() > counter_cap {
+            self.counters.clear();
+            self.counters.shrink_to(counter_cap);
+        }
     }
 }
 
@@ -555,7 +580,7 @@ impl Model {
         if t == 0 {
             return consume(&[]);
         }
-        let mut cancelled = false;
+        let cancelled;
         let past = cache.len;
         assert_eq!(cache.k.len(), self.cfg.n_layer, "kv cache layer mismatch");
         assert_eq!(cache.v.len(), self.cfg.n_layer, "kv cache layer mismatch");
@@ -587,13 +612,14 @@ impl Model {
             let ForwardScratch {
                 x,
                 qkv,
-                att,
                 ff,
-                scores,
                 logits,
                 act,
+                att_act,
+                ff_act,
                 anc_data,
                 anc_ranges,
+                counters,
             } = &mut scratch;
             // Flat ancestor chains (root..=self) within the batch.
             anc_data.clear();
@@ -619,209 +645,538 @@ impl Model {
                 anc_ranges.push((start, end));
             }
             let max_ctx = past + max_depth;
-            let x = scratch_prefix(x, t * e);
-            let qkv = scratch_prefix(qkv, t * qkv_dim);
-            let att = scratch_prefix(att, t * e);
-            let ff = scratch_prefix(ff, t * fc_out);
-            let scores = scratch_prefix(scores, max_ctx);
-            let logits = scratch_prefix(logits, rows * vsz);
-            for (i, &tok) in tokens.iter().enumerate() {
-                let xr = &mut x[i * e..][..e];
-                match &self.wte {
-                    EmbeddingTable::F32(r) => {
-                        let wte = &d[r.clone()];
-                        let te = &wte[tok as usize * e..][..e];
-                        if is_llama {
-                            xr.copy_from_slice(te);
-                        } else {
-                            let (as_, ae) = anc_ranges[i];
-                            let pos = (past + (ae - as_) - 1).min(self.cfg.n_positions - 1);
-                            let pe = &wpe[pos * e..][..e];
-                            for j in 0..e {
-                                xr[j] = te[j] + pe[j];
+            let x_slice = scratch_prefix(x, t * e);
+            let qkv_slice = scratch_prefix(qkv, t * qkv_dim);
+            let ff_slice = scratch_prefix(ff, t * fc_out);
+            let logits_slice = scratch_prefix(logits, rows * vsz);
+
+            let save_n = save_kv_prefix.min(t);
+            if save_n > 0 {
+                let new_kv_elems = (past + save_n) * kv_dim;
+                for li in 0..self.cfg.n_layer {
+                    cache.k[li].resize(new_kv_elems, 0.0);
+                    cache.v[li].resize(new_kv_elems, 0.0);
+                }
+            }
+            type KvLayerView<'a> = (&'a [f32], &'a [f32], SendMutPtr<f32>, SendMutPtr<f32>);
+            let kv_views: Vec<KvLayerView<'_>> = cache
+                .k
+                .iter_mut()
+                .zip(cache.v.iter_mut())
+                .map(|(kb, vb)| {
+                    let (kp, ks) = kb.split_at_mut(past * kv_dim);
+                    let (vp, vs) = vb.split_at_mut(past * kv_dim);
+                    (
+                        &*kp,
+                        &*vp,
+                        SendMutPtr(ks.as_mut_ptr()),
+                        SendMutPtr(vs.as_mut_ptr()),
+                    )
+                })
+                .collect();
+
+            let (raw_act_qp, raw_act_sp, e_kpad, e_groups) = act.0.get_mut().prepare_for_team(t, e);
+            let (raw_att_qp, raw_att_sp, _, _) = att_act.0.get_mut().prepare_for_team(t, e);
+            let (raw_ff_qp, raw_ff_sp, ff_kpad, ff_groups) =
+                ff_act.0.get_mut().prepare_for_team(t, n_ff);
+            let act_qp = SendMutPtr(raw_act_qp);
+            let act_sp = SendMutPtr(raw_act_sp);
+            let att_qp = SendMutPtr(raw_att_qp);
+            let att_sp = SendMutPtr(raw_att_sp);
+            let ff_qp = SendMutPtr(raw_ff_qp);
+            let ff_sp = SendMutPtr(raw_ff_sp);
+
+            let need_counters = self.layers.len() * 6 + 4;
+            if counters.len() < need_counters {
+                counters.resize_with(need_counters, || AtomicUsize::new(0));
+            }
+            for c in &mut counters[..need_counters] {
+                *c.get_mut() = 0;
+            }
+            let counters_ref: &[AtomicUsize] = &counters[..need_counters];
+
+            let xp = SendMutPtr(x_slice.as_mut_ptr());
+            let qkvp = SendMutPtr(qkv_slice.as_mut_ptr());
+            let ffp = SendMutPtr(ff_slice.as_mut_ptr());
+            let logitsp = SendMutPtr(logits_slice.as_mut_ptr());
+            let anc_data_ref: &[usize] = anc_data;
+            let anc_ranges_ref: &[(usize, usize)] = anc_ranges;
+            let team_cancelled = AtomicBool::new(sweet_engine::cancel::is_cancelled());
+            let cancel_token = sweet_engine::cancel::current();
+            let max_threads = team_threads(t, e);
+            let n_layers = self.layers.len();
+            let total_qkv_blocks = qkv_dim.div_ceil(16);
+            let total_e_blocks = e.div_ceil(16);
+            let total_fc_blocks = fc_out.div_ceil(16);
+            let total_v_blocks = vsz.div_ceil(16);
+
+            let act_ref: &TeamCell<QuantizedRows> = act;
+            let att_act_ref: &TeamCell<QuantizedRows> = att_act;
+            let ff_act_ref: &TeamCell<QuantizedRows> = ff_act;
+            if !team_cancelled.load(Ordering::Relaxed) {
+                run_team(max_threads, |tid, threads, barrier| {
+                    let (xp, qkvp, ffp, logitsp) = (xp, qkvp, ffp, logitsp);
+                    let (act_qp, act_sp, att_qp, att_sp, ff_qp, ff_sp) =
+                        (act_qp, act_sp, att_qp, att_sp, ff_qp, ff_sp);
+                    let mut c_idx = 0usize;
+                    let split_rows = |n_rows: usize| -> (usize, usize) {
+                        let r0 = tid * n_rows / threads;
+                        let r1 = (tid + 1) * n_rows / threads;
+                        (r0, r1)
+                    };
+
+                    // Token + positional embeddings on `[er0, er1)`, kept hot in
+                    // L1d for Layer 0's immediate LN1 + quantization below.
+                    let (er0, er1) = split_rows(t);
+                    for i in er0..er1 {
+                        let tok = tokens[i];
+                        let xr = unsafe { std::slice::from_raw_parts_mut(xp.0.add(i * e), e) };
+                        match &self.wte {
+                            EmbeddingTable::F32(r) => {
+                                let wte = &d[r.clone()];
+                                let te = &wte[tok as usize * e..][..e];
+                                if is_llama {
+                                    xr.copy_from_slice(te);
+                                } else {
+                                    let (as_, ae) = anc_ranges_ref[i];
+                                    let pos = (past + (ae - as_) - 1).min(self.cfg.n_positions - 1);
+                                    let pe = &wpe[pos * e..][..e];
+                                    for j in 0..e {
+                                        xr[j] = te[j] + pe[j];
+                                    }
+                                }
+                            }
+                            EmbeddingTable::Q8_0(mat) => {
+                                if is_llama {
+                                    mat.dequantize_row(tok as usize, xr);
+                                } else {
+                                    let (as_, ae) = anc_ranges_ref[i];
+                                    let pos = (past + (ae - as_) - 1).min(self.cfg.n_positions - 1);
+                                    let pe = &wpe[pos * e..][..e];
+                                    mat.dequantize_row_add(tok as usize, pe, xr);
+                                }
                             }
                         }
                     }
-                    EmbeddingTable::Q8_0(mat) => {
+                    let mut att_stack = [0.0f32; 1024];
+                    let mut att_heap = Vec::new();
+                    if e > att_stack.len() {
+                        att_heap.resize(e, 0.0);
+                    }
+
+                    for (li, (lr, ql)) in self.layers.iter().zip(&self.weight_layers).enumerate() {
+                        if li > 0 && team_cancelled.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let l = self.view(d, lr);
+                        let start = if li + 1 == n_layers { t - rows } else { 0 };
+                        let active = t - start;
+
+                        // 1) LN1 / RMSNorm1 + int8 quantization of `x[0..t]` -> `act`.
+                        // On Layer 0, each worker already owns `x[er0..er1]` in L1d.
+                        unsafe {
+                            if is_llama {
+                                quantize_rms_norm_team(
+                                    xp.0, l.ln1_w, eps, e, e_kpad, e_groups, act_qp.0, act_sp.0,
+                                    er0, er1,
+                                );
+                            } else {
+                                quantize_layer_norm_team(
+                                    xp.0, l.ln1_w, l.ln1_b, eps, e, e_kpad, e_groups, act_qp.0,
+                                    act_sp.0, er0, er1,
+                                );
+                            }
+                        }
+                        barrier.wait();
+
+                        // 2) QKV projection.
+                        let attn_bias = (!is_llama).then_some(l.attn_b);
+                        if start > 0 && e.is_multiple_of(16) && qkv_dim.is_multiple_of(16) {
+                            let q_blocks = e / 16;
+                            let kv_counter = &counters_ref[c_idx];
+                            c_idx += 1;
+                            unsafe {
+                                matmul_weight_team_blocks(
+                                    &*act_ref.get(),
+                                    &ql.attn_w,
+                                    attn_bias,
+                                    qkvp.0,
+                                    t,
+                                    q_blocks,
+                                    total_qkv_blocks,
+                                    false,
+                                    threads,
+                                    kv_counter,
+                                );
+                            }
+                            barrier.sync_with(tid, || unsafe {
+                                (*act_ref.get()).drop_prefix_rows(start);
+                            });
+                            let q_counter = &counters_ref[c_idx];
+                            c_idx += 1;
+                            unsafe {
+                                matmul_weight_team_blocks(
+                                    &*act_ref.get(),
+                                    &ql.attn_w,
+                                    attn_bias,
+                                    qkvp.0.add(start * qkv_dim),
+                                    active,
+                                    0,
+                                    q_blocks,
+                                    false,
+                                    threads,
+                                    q_counter,
+                                );
+                            }
+                        } else {
+                            let qkv_counter = &counters_ref[c_idx];
+                            c_idx += 1;
+                            unsafe {
+                                matmul_weight_team_blocks(
+                                    &*act_ref.get(),
+                                    &ql.attn_w,
+                                    attn_bias,
+                                    qkvp.0,
+                                    t,
+                                    0,
+                                    total_qkv_blocks,
+                                    false,
+                                    threads,
+                                    qkv_counter,
+                                );
+                            }
+                        }
+                        barrier.wait();
+
+                        // 3) Optional RoPE on `qkv`.
                         if is_llama {
-                            mat.dequantize_row(tok as usize, xr);
+                            for (offset, &(as_, ae)) in anc_ranges_ref[er0..er1].iter().enumerate()
+                            {
+                                let i = er0 + offset;
+                                let pos = past + (ae - as_) - 1;
+                                let row = unsafe {
+                                    std::slice::from_raw_parts_mut(qkvp.0.add(i * qkv_dim), qkv_dim)
+                                };
+                                let (q_slice, kv_slice) = row.split_at_mut(e);
+                                if i >= start {
+                                    apply_rope_interleaved_f32(
+                                        q_slice, nh, hd, rope_dim, pos, rope_theta,
+                                    );
+                                }
+                                apply_rope_interleaved_f32(
+                                    &mut kv_slice[..kv_dim],
+                                    nkv,
+                                    hd,
+                                    rope_dim,
+                                    pos,
+                                    rope_theta,
+                                );
+                            }
+                            barrier.wait();
+                        }
+
+                        // 4) Parallel KV cache save + L1d-fused causal/tree attention
+                        // and immediate per-row int8 quantization into `att_act`.
+                        let (kc, vc, k_save, v_save) = kv_views[li];
+                        let qkv_ro = unsafe { std::slice::from_raw_parts(qkvp.0, t * qkv_dim) };
+                        if save_n > 0 {
+                            let (sr0, sr1) = split_rows(save_n);
+                            for i in sr0..sr1 {
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        qkvp.0.add(i * qkv_dim + e),
+                                        k_save.0.add(i * kv_dim),
+                                        kv_dim,
+                                    );
+                                    std::ptr::copy_nonoverlapping(
+                                        qkvp.0.add(i * qkv_dim + e + kv_dim),
+                                        v_save.0.add(i * kv_dim),
+                                        kv_dim,
+                                    );
+                                }
+                            }
+                        }
+                        let att_counter = &counters_ref[c_idx];
+                        c_idx += 1;
+                        let att_step = if active >= 32 { 2 } else { 1 };
+                        let att_row: &mut [f32] = if e <= att_stack.len() {
+                            &mut att_stack[..e]
                         } else {
-                            let (as_, ae) = anc_ranges[i];
-                            let pos = (past + (ae - as_) - 1).min(self.cfg.n_positions - 1);
-                            let pe = &wpe[pos * e..][..e];
-                            mat.dequantize_row_add(tok as usize, pe, xr);
-                        }
-                    }
-                }
-            }
-            for (li, (lr, ql)) in self.layers.iter().zip(&self.weight_layers).enumerate() {
-                // Obsolete work stops between layers. The caller discards
-                // the logits and the cache.
-                if sweet_engine::cancel::is_cancelled() {
-                    cancelled = true;
-                    break;
-                }
-                let l = self.view(d, lr);
-                // All rows supply keys and values. In the final layer, only
-                // the rows whose logits are requested need queries, attention
-                // output, and the feed-forward network.
-                let start = if li + 1 == self.layers.len() {
-                    t - rows
-                } else {
-                    0
-                };
-                let active = t - start;
-                if start > 0 && e.is_multiple_of(16) && qkv_dim.is_multiple_of(16) {
-                    let q_blocks = e / 16;
-                    let total_blocks = qkv_dim / 16;
-                    let attn_bias = (!is_llama).then_some(l.attn_b);
-                    if is_llama {
-                        act.quantize_rms_norm(x, l.ln1_w, eps, t, e);
-                    } else {
-                        act.quantize_layer_norm(x, l.ln1_w, l.ln1_b, eps, t, e);
-                    }
-                    // Compute K and V for all rows in a single pass over the K/V weights.
-                    matmul_weight_prequantized_blocks(
-                        act,
-                        &ql.attn_w,
-                        attn_bias,
-                        qkv,
-                        t,
-                        q_blocks,
-                        total_blocks,
-                        false,
-                    );
-                    // Reuse the already-quantized rows `[start..t)` instead of
-                    // re-running LayerNorm/RMSNorm and quantization for Q.
-                    act.drop_prefix_rows(start);
-                    // Compute Q only for the active rows whose logits are requested.
-                    matmul_weight_prequantized_blocks(
-                        act,
-                        &ql.attn_w,
-                        attn_bias,
-                        &mut qkv[start * qkv_dim..],
-                        active,
-                        0,
-                        q_blocks,
-                        false,
-                    );
-                } else if is_llama {
-                    act.quantize_rms_norm(x, l.ln1_w, eps, t, e);
-                    matmul_weight_prequantized(act, &ql.attn_w, None, qkv, t, false);
-                } else {
-                    act.quantize_layer_norm(x, l.ln1_w, l.ln1_b, eps, t, e);
-                    matmul_weight_prequantized(act, &ql.attn_w, Some(l.attn_b), qkv, t, false);
-                }
-                if is_llama {
-                    for i in 0..t {
-                        let (as_, ae) = anc_ranges[i];
-                        let pos = past + (ae - as_) - 1;
-                        let row = &mut qkv[i * qkv_dim..(i + 1) * qkv_dim];
-                        let (q_slice, kv_slice) = row.split_at_mut(e);
-                        if i >= start {
-                            apply_rope_interleaved_f32(q_slice, nh, hd, rope_dim, pos, rope_theta);
-                        }
-                        apply_rope_interleaved_f32(
-                            &mut kv_slice[..kv_dim],
-                            nkv,
-                            hd,
-                            rope_dim,
-                            pos,
-                            rope_theta,
-                        );
-                    }
-                }
-                let att = &mut att[..active * e];
-                {
-                    let kc = &cache.k[li];
-                    let vc = &cache.v[li];
-                    let anc_data_ref: &[usize] = anc_data;
-                    let anc_ranges_ref: &[(usize, usize)] = anc_ranges;
-                    let run_row = |i: usize, att_row: &mut [f32], row_scores: &mut [f32]| {
-                        let (as_, ae) = anc_ranges_ref[i];
-                        if nkv == nh {
-                            attention_row_f32(
-                                qkv,
-                                kc,
-                                vc,
-                                &anc_data_ref[as_..ae],
-                                past,
-                                e,
-                                nh,
-                                hd,
-                                scale,
-                                i,
-                                att_row,
-                                row_scores,
-                            );
-                        } else {
-                            attention_row_gqa_f32(
-                                qkv,
-                                kc,
-                                vc,
-                                &anc_data_ref[as_..ae],
-                                past,
-                                e,
-                                nh,
-                                nkv,
-                                hd,
-                                scale,
-                                i,
-                                att_row,
-                                row_scores,
-                            );
-                        }
-                    };
-                    if active >= 8 && active * max_ctx >= 256 {
-                        use rayon::prelude::*;
+                            &mut att_heap[..e]
+                        };
                         if max_ctx <= 256 {
-                            att.par_chunks_exact_mut(e)
-                                .enumerate()
-                                .for_each(|(i, att_row)| {
-                                    let mut row_scores = [0f32; 256];
-                                    run_row(start + i, att_row, &mut row_scores[..max_ctx]);
-                                });
+                            let mut row_scores = [0.0f32; 256];
+                            loop {
+                                let i0 = att_counter.fetch_add(att_step, Ordering::Relaxed);
+                                if i0 >= active {
+                                    break;
+                                }
+                                let i1 = (i0 + att_step).min(active);
+                                for rel in i0..i1 {
+                                    let row_i = start + rel;
+                                    let (as_, ae) = anc_ranges_ref[row_i];
+                                    if nkv == nh {
+                                        attention_row_f32(
+                                            qkv_ro,
+                                            kc,
+                                            vc,
+                                            &anc_data_ref[as_..ae],
+                                            past,
+                                            e,
+                                            nh,
+                                            hd,
+                                            scale,
+                                            row_i,
+                                            att_row,
+                                            &mut row_scores[..max_ctx],
+                                        );
+                                    } else {
+                                        attention_row_gqa_f32(
+                                            qkv_ro,
+                                            kc,
+                                            vc,
+                                            &anc_data_ref[as_..ae],
+                                            past,
+                                            e,
+                                            nh,
+                                            nkv,
+                                            hd,
+                                            scale,
+                                            row_i,
+                                            att_row,
+                                            &mut row_scores[..max_ctx],
+                                        );
+                                    }
+                                    unsafe {
+                                        quantize_one_row_team(
+                                            att_row, e, e_kpad, e_groups, att_qp.0, att_sp.0, rel,
+                                        );
+                                    }
+                                }
+                            }
                         } else {
-                            att.par_chunks_exact_mut(e).enumerate().for_each_init(
-                                || vec![0f32; max_ctx],
-                                |row_scores, (i, att_row)| run_row(start + i, att_row, row_scores),
+                            let mut row_scores = vec![0.0f32; max_ctx];
+                            loop {
+                                let i0 = att_counter.fetch_add(att_step, Ordering::Relaxed);
+                                if i0 >= active {
+                                    break;
+                                }
+                                let i1 = (i0 + att_step).min(active);
+                                for rel in i0..i1 {
+                                    let row_i = start + rel;
+                                    let (as_, ae) = anc_ranges_ref[row_i];
+                                    if nkv == nh {
+                                        attention_row_f32(
+                                            qkv_ro,
+                                            kc,
+                                            vc,
+                                            &anc_data_ref[as_..ae],
+                                            past,
+                                            e,
+                                            nh,
+                                            hd,
+                                            scale,
+                                            row_i,
+                                            att_row,
+                                            &mut row_scores,
+                                        );
+                                    } else {
+                                        attention_row_gqa_f32(
+                                            qkv_ro,
+                                            kc,
+                                            vc,
+                                            &anc_data_ref[as_..ae],
+                                            past,
+                                            e,
+                                            nh,
+                                            nkv,
+                                            hd,
+                                            scale,
+                                            row_i,
+                                            att_row,
+                                            &mut row_scores,
+                                        );
+                                    }
+                                    unsafe {
+                                        quantize_one_row_team(
+                                            att_row, e, e_kpad, e_groups, att_qp.0, att_sp.0, rel,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        barrier.wait();
+
+                        // 5) Project `proj_w` (`att_act -> x[start..t]`).
+                        let proj_counter = &counters_ref[c_idx];
+                        c_idx += 1;
+                        let x_active_ptr = unsafe { xp.0.add(start * e) };
+                        unsafe {
+                            matmul_weight_team_blocks(
+                                &*att_act_ref.get(),
+                                &ql.proj_w,
+                                (!is_llama).then_some(l.proj_b),
+                                x_active_ptr,
+                                active,
+                                0,
+                                total_e_blocks,
+                                true,
+                                threads,
+                                proj_counter,
                             );
                         }
-                    } else {
-                        for (i, att_row) in att.chunks_exact_mut(e).enumerate() {
-                            run_row(start + i, att_row, scores);
+                        barrier.wait();
+
+                        // 6) LN2 / RMSNorm2 + int8 quantization of `x[start..t]` -> `act`.
+                        let (ar0, ar1) = split_rows(active);
+                        unsafe {
+                            if is_llama {
+                                quantize_rms_norm_team(
+                                    x_active_ptr,
+                                    l.ln2_w,
+                                    eps,
+                                    e,
+                                    e_kpad,
+                                    e_groups,
+                                    act_qp.0,
+                                    act_sp.0,
+                                    ar0,
+                                    ar1,
+                                );
+                            } else {
+                                quantize_layer_norm_team(
+                                    x_active_ptr,
+                                    l.ln2_w,
+                                    l.ln2_b,
+                                    eps,
+                                    e,
+                                    e_kpad,
+                                    e_groups,
+                                    act_qp.0,
+                                    act_sp.0,
+                                    ar0,
+                                    ar1,
+                                );
+                            }
+                        }
+                        barrier.wait();
+
+                        // 7) FFN up-projection (`fc_w`) + activation + quantization -> `ff_act`.
+                        let fc1_counter = &counters_ref[c_idx];
+                        c_idx += 1;
+                        unsafe {
+                            matmul_weight_team_blocks(
+                                &*act_ref.get(),
+                                &ql.fc_w,
+                                (!is_llama).then_some(l.fc_b),
+                                ffp.0,
+                                active,
+                                0,
+                                total_fc_blocks,
+                                false,
+                                threads,
+                                fc1_counter,
+                            );
+                        }
+                        barrier.wait();
+                        unsafe {
+                            if is_llama {
+                                quantize_swiglu_team(
+                                    ffp.0, n_ff, ff_kpad, ff_groups, ff_qp.0, ff_sp.0, ar0, ar1,
+                                );
+                            } else {
+                                quantize_gelu_team(
+                                    ffp.0, n_ff, ff_kpad, ff_groups, ff_qp.0, ff_sp.0, ar0, ar1,
+                                );
+                            }
+                        }
+                        barrier.wait();
+
+                        // 8) FFN down-projection `fc2_w` -> `x[start..t]`.
+                        let fc2_counter = &counters_ref[c_idx];
+                        c_idx += 1;
+                        unsafe {
+                            matmul_weight_team_blocks(
+                                &*ff_act_ref.get(),
+                                &ql.fc2_w,
+                                (!is_llama).then_some(l.fc2_b),
+                                x_active_ptr,
+                                active,
+                                0,
+                                total_e_blocks,
+                                true,
+                                threads,
+                                fc2_counter,
+                            );
+                        }
+                        if tid == 0 && li + 1 < n_layers {
+                            let is_canc = in_pool_with(
+                                cancel_token.clone(),
+                                sweet_engine::cancel::is_cancelled,
+                            );
+                            if is_canc {
+                                team_cancelled.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        barrier.wait();
+                    }
+
+                    // Final norm + LM head projection on the requested `rows`.
+                    if !team_cancelled.load(Ordering::Relaxed) {
+                        let (lr0, lr1) = split_rows(rows);
+                        let src_ptr = unsafe { xp.0.add((t - rows) * e) };
+                        unsafe {
+                            if is_llama {
+                                quantize_rms_norm_team(
+                                    src_ptr,
+                                    &d[self.lnf_w.clone()],
+                                    eps,
+                                    e,
+                                    e_kpad,
+                                    e_groups,
+                                    act_qp.0,
+                                    act_sp.0,
+                                    lr0,
+                                    lr1,
+                                );
+                            } else {
+                                quantize_layer_norm_team(
+                                    src_ptr,
+                                    &d[self.lnf_w.clone()],
+                                    &d[self.lnf_b.clone()],
+                                    eps,
+                                    e,
+                                    e_kpad,
+                                    e_groups,
+                                    act_qp.0,
+                                    act_sp.0,
+                                    lr0,
+                                    lr1,
+                                );
+                            }
+                        }
+                        barrier.wait();
+
+                        let lm_counter = &counters_ref[c_idx];
+                        unsafe {
+                            matmul_weight_team_blocks(
+                                &*act_ref.get(),
+                                &self.wte_t_w,
+                                None,
+                                logitsp.0,
+                                rows,
+                                0,
+                                total_v_blocks,
+                                false,
+                                threads,
+                                lm_counter,
+                            );
                         }
                     }
-                }
-                let save_n = save_kv_prefix.min(t);
-                if save_n > 0 {
-                    cache.k[li].reserve(save_n * kv_dim);
-                    cache.v[li].reserve(save_n * kv_dim);
-                    for i in 0..save_n {
-                        cache.k[li]
-                            .extend_from_slice(&qkv[i * qkv_dim + e..i * qkv_dim + e + kv_dim]);
-                        cache.v[li].extend_from_slice(
-                            &qkv[i * qkv_dim + e + kv_dim..i * qkv_dim + e + 2 * kv_dim],
-                        );
-                    }
-                }
-                let x = &mut x[start * e..];
-                let ff = &mut ff[..active * fc_out];
-                act.quantize(att, active, e);
-                if is_llama {
-                    matmul_weight_prequantized(act, &ql.proj_w, None, x, active, true);
-                    act.quantize_rms_norm(x, l.ln2_w, eps, active, e);
-                    matmul_weight_prequantized(act, &ql.fc_w, None, ff, active, false);
-                    act.quantize_swiglu(ff, active, n_ff);
-                    matmul_weight_prequantized(act, &ql.fc2_w, None, x, active, true);
-                } else {
-                    matmul_weight_prequantized(act, &ql.proj_w, Some(l.proj_b), x, active, true);
-                    act.quantize_layer_norm(x, l.ln2_w, l.ln2_b, eps, active, e);
-                    matmul_weight_prequantized(act, &ql.fc_w, Some(l.fc_b), ff, active, false);
-                    act.quantize_gelu(ff, active, n_ff);
-                    matmul_weight_prequantized(act, &ql.fc2_w, Some(l.fc2_b), x, active, true);
-                }
+                });
             }
+
+            cancelled = team_cancelled.load(Ordering::Relaxed);
             if cancelled {
                 // Earlier layers already appended their K/V rows. Restore the
                 // cache to the state before this call so a retry does not
@@ -830,23 +1185,8 @@ impl Model {
                     cache.k[layer].truncate(past * kv_dim);
                     cache.v[layer].truncate(past * kv_dim);
                 }
-            } else {
-                let src = &x[(t - rows) * e..];
-                if is_llama {
-                    act.quantize_rms_norm(src, &d[self.lnf_w.clone()], eps, rows, e);
-                } else {
-                    act.quantize_layer_norm(
-                        src,
-                        &d[self.lnf_w.clone()],
-                        &d[self.lnf_b.clone()],
-                        eps,
-                        rows,
-                        e,
-                    );
-                }
-                matmul_weight_prequantized(act, &self.wte_t_w, None, logits, rows, false);
             }
-            consume(logits)
+            consume(logits_slice)
         };
         // Keep steady-state memory bounded after unusually large batches,
         // and release scratch buffers immediately under memory pressure.

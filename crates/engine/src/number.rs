@@ -16,11 +16,59 @@ pub struct NumberReading {
 enum Tok {
     /// A digit; `sokuon` forms (いっ, はっ) only come before a unit or a counter.
     Digit { v: u64, sokuon: bool },
+    /// Short digit readings (`よ` = 4, `く` = 9) valid only as the final ones
+    /// digit immediately before a counter that takes that reading (`よねん`, `くにち`).
+    CounterDigit {
+        v: u64,
+        counters: &'static [&'static str],
+    },
     /// 十, 百 or 千; `sokuon` forms (じゅっ, ひゃっ) end the number.
     Unit { v: u64, sokuon: bool },
     /// 万, 億 or 兆.
     Big(u64),
 }
+
+const YO_COUNTERS: &[&str] = &[
+    "ねん",
+    "にん",
+    "じ",
+    "かげつ",
+    "かい",
+    "まい",
+    "ほん",
+    "ばん",
+    "だい",
+    "わり",
+    "とう",
+    "ひき",
+    "けん",
+    "さつ",
+    "せいき",
+    "しゅうかん",
+    "かこく",
+    "ちょうめ",
+    "めい",
+];
+
+const KU_COUNTERS: &[&str] = &[
+    "にち",
+    "がつ",
+    "じ",
+    "にん",
+    "まい",
+    "ほん",
+    "かい",
+    "ばん",
+    "だい",
+    "わり",
+    "とう",
+    "ひき",
+    "けん",
+    "さつ",
+    "せいき",
+    "ちょうめ",
+    "めい",
+];
 
 const TOKENS: &[(&str, Tok)] = {
     use Tok::*;
@@ -52,6 +100,13 @@ const TOKENS: &[(&str, Tok)] = {
             Digit {
                 v: 4,
                 sokuon: false,
+            },
+        ),
+        (
+            "よ",
+            CounterDigit {
+                v: 4,
+                counters: YO_COUNTERS,
             },
         ),
         (
@@ -96,6 +151,13 @@ const TOKENS: &[(&str, Tok)] = {
             Digit {
                 v: 9,
                 sokuon: false,
+            },
+        ),
+        (
+            "く",
+            CounterDigit {
+                v: 9,
+                counters: KU_COUNTERS,
             },
         ),
         (
@@ -261,6 +323,19 @@ fn walk(text: &str, pos: usize, st: &mut State, out: &mut Vec<NumberReading>) {
                     true
                 }
             }
+            Tok::CounterDigit { v, counters } => {
+                let after = &rest[kana.len()..];
+                if st.digit.is_some()
+                    || st.parts == 0
+                    || !counters.iter().any(|c| after.starts_with(c))
+                {
+                    false
+                } else {
+                    st.digit = Some(v);
+                    st.closed = true;
+                    true
+                }
+            }
             Tok::Unit { v, sokuon } => {
                 let allowed =
                     (st.last_unit == 0 || v < st.last_unit) && unit_follows(st.prev, kana);
@@ -393,6 +468,13 @@ mod tests {
         );
         assert_eq!(values("さんじゅっぷん"), vec![(5, 30)]);
         assert_eq!(values("じゅうはちねん"), vec![(5, 18)]);
+        assert_eq!(
+            values("にせんじゅうよねん"),
+            vec![(3, 2000), (6, 2010), (7, 2014)]
+        );
+        assert_eq!(values("にじゅうよじかん"), vec![(4, 20), (5, 24)]);
+        assert_eq!(values("にじゅうくにち"), vec![(4, 20), (5, 29)]);
+        assert_eq!(values("にじゅうよ"), vec![(4, 20)]);
         // Wrong sound changes and lone words are not numbers.
         assert!(values("さんせん").is_empty());
         assert!(values("じゅうしょ").is_empty());

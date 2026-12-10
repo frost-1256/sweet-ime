@@ -18,6 +18,7 @@ pub(super) enum Origin {
     ReleasePhrase,
     Greeting,
     CasualPhrase,
+    ColloquialEnding,
 }
 
 /// A word placed into the lattice in addition to the system dictionary.
@@ -38,7 +39,7 @@ const USER_WORD_COST: i32 = 3000;
 const USER_WORD_BONUS: i32 = 1000;
 /// Cost of a number written in kanji (三千); the Arabic forms cost more.
 const NUMBER_COST: i32 = 2000;
-pub(super) const NUMBER_ARABIC_EXTRA: i32 = 900;
+pub(super) const NUMBER_ARABIC_EXTRA: i32 = 650;
 /// Extra cost when the reading is also a dictionary word.
 const NUMBER_WORD_PENALTY: i32 = 800;
 /// Extra cost for a number ending in に, which is usually the particle.
@@ -225,37 +226,30 @@ impl Converter {
     /// Numbers read out in kana in `text` (さんぜん), as lattice extras in
     /// kanji (三千) and Arabic digits (3000, and 10万 for large values).
     pub(super) fn number_extras(&self, text: &str, out: &mut Vec<Extra>) {
+        self.number_extras_in_context(text, "", out);
+    }
+
+    pub(super) fn number_extras_in_context(
+        &self,
+        text: &str,
+        _left_context: &str,
+        out: &mut Vec<Extra>,
+    ) {
         let Some((kanji_id, arabic_id)) = self.number_pos else {
             return;
         };
-        // Keep digit width consistent within one conversion: a reading that
-        // already carries full-width digits (３年９月) gets １５日, not 15日.
-        let wide = text.chars().any(|c| ('０'..='９').contains(&c));
-        let widen = |s: &str| -> String {
-            if !wide {
-                return s.to_owned();
-            }
-            s.chars()
-                .map(|c| {
-                    if c.is_ascii_digit() {
-                        char::from_u32(u32::from(c) + 0xFEE0).unwrap_or(c)
-                    } else {
-                        c
-                    }
-                })
-                .collect()
-        };
-        let digits = |value: u64| widen(&value.to_string());
+        let digits = |value: u64| value.to_string();
         for (pos, _) in text.char_indices() {
             for n in crate::number::parse_prefixes(&text[pos..]) {
                 let (start, end) = (pos, pos + n.len);
                 // A reading that is also an ordinary word (さんじゅう 三重)
                 // is more often that word.
-                let word = self.dict.lookup_entries(&text[start..end]).any(|e| {
-                    !e.surface.chars().all(|c| {
-                        c.is_ascii_digit() || "〇一二三四五六七八九十百千万億兆".contains(c)
-                    })
-                });
+                let word = (end - start <= 3)
+                    || self.dict.lookup_entries(&text[start..end]).any(|e| {
+                        !e.surface.chars().all(|c| {
+                            c.is_ascii_digit() || "〇一二三四五六七八九十百千万億兆".contains(c)
+                        })
+                    });
                 // A trailing に is more often the particle (三重に重なる).
                 let particle = text[..end].ends_with("に") && end - start > "に".len();
                 let cost = NUMBER_COST
@@ -274,15 +268,21 @@ impl Converter {
                 };
                 // Multi-digit numbers (10, 50, 300, 2009) are overwhelmingly
                 // written in Arabic digits in modern Japanese, while single
-                // digits (一..九) frequently appear in kanji idioms (一人, 一度).
-                // Keep multi-digit Arabic costs above ordinary dictionary words
-                // (e.g. 後10 vs 50 in 戦後10年) while still beating kanji forms.
+                // digits (一..九) and standalone round big units (一万, 一億, 一兆)
+                // keep kanji as the primary form.
+                let standalone_unit = start == 0
+                    && end == text.len()
+                    && matches!(n.value, 10_000 | 100_000_000 | 1_000_000_000_000);
                 let arabic_extra = if n.value >= 10 {
-                    700
+                    if word { 700 } else { 610 }
                 } else {
                     NUMBER_ARABIC_EXTRA
                 };
-                let kanji_extra = if n.value >= 10 { 800 } else { 0 };
+                let kanji_extra = if n.value >= 10 && !standalone_unit {
+                    800
+                } else {
+                    0
+                };
                 push(
                     kanji_id,
                     cost + kanji_extra,
@@ -290,8 +290,12 @@ impl Converter {
                 );
                 push(arabic_id, cost + arabic_extra, digits(n.value));
                 if let Some(s) = crate::number::to_arabic_big(n.value) {
-                    let s = widen(&s);
-                    push(arabic_id, cost + arabic_extra - 100, s);
+                    let big_extra = if standalone_unit {
+                        arabic_extra
+                    } else {
+                        arabic_extra - 100
+                    };
+                    push(arabic_id, cost + big_extra, s);
                 } else if (200..=900).contains(&n.value) && n.value % 100 == 0 {
                     push(
                         arabic_id,
@@ -307,6 +311,42 @@ impl Converter {
                 }
             }
         }
+        // Irregular multi-digit Japanese calendar day readings (`14日`, `20日`, `24日`),
+        // preventing `にじゅうよっか` from splitting into `20四日` and offering
+        // `20日` / `二十日` after `月` (`さんがつはつか`).
+        let day_pos = self.noun_pos;
+        for &(reading, arabic, kanji, after_month_only) in &[
+            ("じゅうよっか", "14日", "十四日", false),
+            ("にじゅうよっか", "24日", "二十四日", false),
+            ("はつか", "20日", "二十日", true),
+        ] {
+            for (start, _) in text.match_indices(reading) {
+                let end = start + reading.len();
+                let after_month = text[..start].ends_with("がつ");
+                if after_month_only && !after_month && !(start == 0 && end == text.len()) {
+                    continue;
+                }
+                let base_cost = if after_month { 2400 } else { 2700 };
+                out.push(Extra {
+                    start,
+                    end,
+                    lid: day_pos,
+                    rid: day_pos,
+                    cost: base_cost,
+                    surface: arabic.to_owned(),
+                    origin: Origin::Number,
+                });
+                out.push(Extra {
+                    start,
+                    end,
+                    lid: day_pos,
+                    rid: day_pos,
+                    cost: base_cost + 200,
+                    surface: kanji.to_owned(),
+                    origin: Origin::Number,
+                });
+            }
+        }
     }
 
     /// Returns an Arabic-digit variant (`"1人"`, `"2個"`, ...) when `surface`
@@ -314,23 +354,25 @@ impl Converter {
     /// Backed by a static table so lattice construction needs neither a second
     /// FST walk nor per-node string allocations.
     #[inline]
-    pub(super) fn arabic_counter_variant(surface: &str) -> Option<&'static str> {
-        // Every kanji digit is 3 UTF-8 bytes and every counter below is 3..=6 bytes.
+    pub(super) fn counter_variant(surface: &str, wide: bool) -> Option<&'static str> {
         let len = surface.len();
-        if !(6..=9).contains(&len) {
+        if !(4..=9).contains(&len) {
+            return None;
+        }
+        if !wide && surface.as_bytes()[0].is_ascii_digit() {
             return None;
         }
         let mut chars = surface.chars();
         let digit_idx = match chars.next()? {
-            '一' => 0,
-            '二' => 1,
-            '三' => 2,
-            '四' => 3,
-            '五' => 4,
-            '六' => 5,
-            '七' => 6,
-            '八' => 7,
-            '九' => 8,
+            '一' | '1' => 0,
+            '二' | '2' => 1,
+            '三' | '3' => 2,
+            '四' | '4' => 3,
+            '五' | '5' => 4,
+            '六' | '6' => 5,
+            '七' | '7' => 6,
+            '八' | '8' => 7,
+            '九' | '9' => 8,
             _ => return None,
         };
         let rest = chars.as_str();
@@ -426,10 +468,18 @@ impl Converter {
         }
         static TABLE: std::sync::OnceLock<CounterTable> = std::sync::OnceLock::new();
         let table = TABLE.get_or_init(|| {
-            let count = 9 * COUNTERS.len();
-            let mut arena = String::with_capacity(count * 4);
+            let half_count = 9 * COUNTERS.len();
+            let count = half_count * 2;
+            let mut arena = String::with_capacity(count * 5);
             let mut offs = Vec::with_capacity(count + 1);
             for d in '1'..='9' {
+                for c in COUNTERS {
+                    offs.push(arena.len() as u16);
+                    arena.push(d);
+                    arena.push_str(c);
+                }
+            }
+            for d in '１'..='９' {
                 for c in COUNTERS {
                     offs.push(arena.len() as u16);
                     arena.push(d);
@@ -442,25 +492,53 @@ impl Converter {
                 offs: offs.into_boxed_slice(),
             }
         });
-        let idx = digit_idx * COUNTERS.len() + counter_idx;
+        let base = if wide { 9 * COUNTERS.len() } else { 0 };
+        let idx = base + digit_idx * COUNTERS.len() + counter_idx;
         Some(&table.arena[table.offs[idx] as usize..table.offs[idx + 1] as usize])
     }
 
-    /// Every extra lattice word for `text`: learned and user dictionary
-    /// words, and numbers.
-    pub(super) fn extras(&self, text: &str) -> Vec<Extra> {
+    /// Every extra lattice word for `text` in `left_context`: learned and user
+    /// dictionary words, numbers, spellings, and colloquial endings.
+    pub(super) fn extras_in_context(&self, text: &str, left_context: &str) -> Vec<Extra> {
         let mut out = self.learned_extras(text);
         self.user_extras(text, &mut out);
         self.external_extras(text, &mut out);
-        self.number_extras(text, &mut out);
+        self.number_extras_in_context(text, left_context, &mut out);
         self.spelling_extras(text, &mut out);
         self.long_vowel_extras(text, &mut out);
         self.release_phrase_extra(text, &mut out);
         self.greeting_extra(text, &mut out);
+        self.colloquial_ending_extra(text, &mut out);
         for (start, reading, reference) in casual_phrases(text) {
             self.casual_phrase_extra(start, reading, reference, &mut out);
         }
         out
+    }
+
+    /// Colloquial lengthened sentence-ending particles (`来るわぁ`, `行くさー`,
+    /// `着くさぁ`, `いいなぁ`). Without this, the trailing small vowel or `ー`
+    /// becomes an unknown-noun node (`名詞,一般`), which penalizes `終助詞` and
+    /// merges the verb stem + particle into an unrelated noun (`戦ー`, `尽くさぁ`).
+    fn colloquial_ending_extra(&self, text: &str, out: &mut Vec<Extra>) {
+        if self.ending_particles.is_empty() {
+            return;
+        }
+        let body = text.trim_end_matches(['！', '？', '。', '、', '，', '．', '…', '!', '?']);
+        for &(lengthened, lid, rid, base_cost) in &self.ending_particles {
+            if body.len() > lengthened.len() && body.ends_with(lengthened) {
+                let start = body.len() - lengthened.len();
+                out.push(Extra {
+                    start,
+                    end: body.len(),
+                    lid,
+                    rid,
+                    cost: i32::from(base_cost) + 700,
+                    surface: lengthened.to_owned(),
+                    origin: Origin::ColloquialEnding,
+                });
+                break;
+            }
+        }
     }
 
     fn casual_phrase_extra(
@@ -553,25 +631,44 @@ impl Converter {
     /// (ちょーだい), a little ahead of the katakana. Loanwords keep their
     /// katakana: ホール is more common than ほうる.
     pub(super) fn long_vowel_extras(&self, text: &str, out: &mut Vec<Extra>) {
+        const MAX_LONG_VOWEL_LEAD_BYTES: usize = 36;
         let Some(last_mark) = text.rfind('ー') else {
             return;
         };
+        let marks: Vec<usize> = text.match_indices('ー').map(|(i, _)| i).collect();
+        let mut mark_cursor = 0usize;
+        let mut katakana: Vec<(usize, u16, u16, i32)> = Vec::new();
+        let mut expected = String::new();
         for (pos, _) in text[..last_mark + 'ー'.len_utf8()].char_indices() {
-            // Katakana words with ー starting here, by length.
-            let mut katakana: Vec<(usize, u16, u16, i32)> = Vec::new();
+            while mark_cursor < marks.len() && marks[mark_cursor] < pos {
+                mark_cursor += 1;
+            }
+            let Some(&next_mark) = marks.get(mark_cursor) else {
+                break;
+            };
+            // Skip positions too far before the next `ー` to start a single
+            // katakana dictionary word containing `ー`.
+            if next_mark - pos > MAX_LONG_VOWEL_LEAD_BYTES {
+                continue;
+            }
+            let min_len_with_mark = next_mark - pos + 'ー'.len_utf8();
+            katakana.clear();
             let mut checked_len = 0;
-            let mut expected = String::new();
-            self.dict.common_prefix(&text[pos..], |l, e| {
+            self.dict.common_prefix_lazy(&text[pos..], |l, e| {
+                if l < min_len_with_mark || e.surface_len() != l {
+                    return;
+                }
                 if l != checked_len {
                     checked_len = l;
-                    let reading = &text[pos..pos + l];
-                    expected = if reading.contains('ー') {
-                        crate::romaji::to_katakana(reading)
-                    } else {
-                        String::new()
-                    };
+                    expected.clear();
+                    for ch in text[pos..pos + l].chars() {
+                        expected.push(match ch {
+                            'ぁ'..='ゖ' => char::from_u32(u32::from(ch) + 0x60).unwrap_or(ch),
+                            _ => ch,
+                        });
+                    }
                 }
-                if !expected.is_empty() && e.surface == expected {
+                if e.surface_bytes() == expected.as_bytes() {
                     katakana.push((l, e.lid, e.rid, i32::from(e.cost)));
                 }
             });
@@ -622,7 +719,7 @@ impl Converter {
         // Spellings typed as romaji (ime reads いめ), at the start only, or
         // anywhere when no Japanese word starts like them (nvidia reads
         // んゔぃぢあ).
-        let mut push_spelling = |start: usize, reading: &str, spelling: &str| {
+        let push_spelling = |start: usize, reading: &str, spelling: &str, out: &mut Vec<Extra>| {
             let end = start + reading.len();
             out.push(Extra {
                 start,
@@ -635,71 +732,97 @@ impl Converter {
             });
             self.n_row_after(spelling, reading, &text[end..], end, out);
         };
-        // Pre-partition kana-spelled readings once so each conversion only checks
-        // `anywhere` entries and `start_only` entries matching `text`'s first char.
+        // Pre-partition kana-spelled readings once by leading hiragana codepoint
+        // (`0x3041..=0x3096`) so pure-hiragana sentences check all `anywhere`
+        // and `start_only` entries in one O(len) pass instead of dozens of
+        // full-string `match_indices` scans.
+        const HIRA_BASE: usize = 0x3041;
+        const HIRA_SLOTS: usize = 0x3096 - 0x3041 + 1;
         struct KanaSpelledIndex {
-            anywhere: Vec<(&'static str, &'static str)>,
-            by_first_char: std::collections::HashMap<char, Vec<(&'static str, &'static str)>>,
+            anywhere_by_hira: [Vec<(&'static str, &'static str)>; HIRA_SLOTS],
+            anywhere_other: Vec<(&'static str, &'static str)>,
+            start_by_hira: [Vec<(&'static str, &'static str)>; HIRA_SLOTS],
+            start_other: Vec<(&'static str, &'static str)>,
         }
         static KANA_SPELLED: std::sync::OnceLock<KanaSpelledIndex> = std::sync::OnceLock::new();
         let kana_index = KANA_SPELLED.get_or_init(|| {
-            let mut anywhere = Vec::new();
-            let mut by_first_char: std::collections::HashMap<
-                char,
-                Vec<(&'static str, &'static str)>,
-            > = std::collections::HashMap::new();
+            let mut anywhere_by_hira: [Vec<(&'static str, &'static str)>; HIRA_SLOTS] =
+                std::array::from_fn(|_| Vec::new());
+            let mut anywhere_other = Vec::new();
+            let mut start_by_hira: [Vec<(&'static str, &'static str)>; HIRA_SLOTS] =
+                std::array::from_fn(|_| Vec::new());
+            let mut start_other = Vec::new();
             for (reading, spelling) in crate::english::kana_spelled_readings() {
                 let is_anywhere = *spelling == "issue"
                     || reading
                         .starts_with(['ん', 'ぁ', 'ぃ', 'ぅ', 'ぇ', 'ぉ', 'っ', 'ゃ', 'ゅ', 'ょ']);
+                let Some(first) = reading.chars().next() else {
+                    continue;
+                };
+                let slot = (first as usize).wrapping_sub(HIRA_BASE);
                 if is_anywhere {
-                    anywhere.push((reading.as_str(), *spelling));
-                } else if let Some(first) = reading.chars().next() {
-                    by_first_char
-                        .entry(first)
-                        .or_default()
-                        .push((reading.as_str(), *spelling));
+                    if slot < HIRA_SLOTS {
+                        anywhere_by_hira[slot].push((reading.as_str(), *spelling));
+                    } else {
+                        anywhere_other.push((reading.as_str(), *spelling));
+                    }
+                } else if slot < HIRA_SLOTS {
+                    start_by_hira[slot].push((reading.as_str(), *spelling));
+                } else {
+                    start_other.push((reading.as_str(), *spelling));
                 }
+            }
+            for &(reading, spelling) in &[
+                ("ふぃぇ", "file"),
+                ("ぃね", "LINE"),
+                ("ぴっざ", "pizza"),
+                ("じゃゔぁ", "Java"),
+                ("うぃふぃ", "Wi-Fi"),
+            ] {
+                let first = reading.chars().next().unwrap();
+                anywhere_by_hira[(first as usize) - HIRA_BASE].push((reading, spelling));
             }
             KanaSpelledIndex {
-                anywhere,
-                by_first_char,
+                anywhere_by_hira,
+                anywhere_other,
+                start_by_hira,
+                start_other,
             }
         });
-        for &(reading, spelling) in &kana_index.anywhere {
-            for (start, _) in text.match_indices(reading) {
-                push_spelling(start, reading, spelling);
-            }
-        }
-        if let Some(first) = text.chars().next()
-            && let Some(entries) = kana_index.by_first_char.get(&first)
-        {
-            for &(reading, spelling) in entries {
-                if text.starts_with(reading) {
-                    push_spelling(0, reading, spelling);
+        for (pos, ch) in text.char_indices() {
+            let slot = (ch as usize).wrapping_sub(HIRA_BASE);
+            if pos == 0 {
+                if slot < HIRA_SLOTS {
+                    for &(reading, spelling) in &kana_index.start_by_hira[slot] {
+                        if text.starts_with(reading) {
+                            push_spelling(0, reading, spelling, out);
+                        }
+                    }
+                } else {
+                    for &(reading, spelling) in &kana_index.start_other {
+                        if text.starts_with(reading) {
+                            push_spelling(0, reading, spelling, out);
+                        }
+                    }
                 }
             }
-        }
-        // Unambiguous non-Japanese kana sequences produced by typing common
-        // English words in romaji mode (never occur in ordinary Japanese words).
-        for &(reading, spelling) in &[
-            ("ふぃぇ", "file"),
-            ("ぃね", "LINE"),
-            ("ぴっざ", "pizza"),
-            ("じゃゔぁ", "Java"),
-            ("うぃふぃ", "Wi-Fi"),
-        ] {
-            for (start, _) in text.match_indices(reading) {
-                push_spelling(start, reading, spelling);
+            if slot < HIRA_SLOTS {
+                let entries = &kana_index.anywhere_by_hira[slot];
+                if !entries.is_empty() {
+                    let rest = &text[pos..];
+                    for &(reading, spelling) in entries {
+                        if rest.starts_with(reading) {
+                            push_spelling(pos, reading, spelling, out);
+                        }
+                    }
+                }
             }
-        }
-        // `iPad` + `で`/`だ`/`ど` reads `いぱっで`/`いぱっだ`/`いぱっど`.
-        if text.contains("いぱっ") {
-            for (start, _) in text.match_indices("いぱっ") {
-                let end = start + "いぱっ".len();
+            // `iPad` + `で`/`だ`/`ど` reads `いぱっで`/`いぱっだ`/`いぱっど`.
+            if ch == 'い' && text[pos..].starts_with("いぱっ") {
+                let end = pos + "いぱっ".len();
                 if text[end..].starts_with(['で', 'だ', 'ど']) {
                     out.push(Extra {
-                        start,
+                        start: pos,
                         end,
                         lid: id,
                         rid: id,
@@ -708,6 +831,11 @@ impl Converter {
                         origin: Origin::Spelling,
                     });
                 }
+            }
+        }
+        for &(reading, spelling) in &kana_index.anywhere_other {
+            for (start, _) in text.match_indices(reading) {
+                push_spelling(start, reading, spelling, out);
             }
         }
         // Handle English words whose final consonant merged into a following
@@ -851,6 +979,7 @@ impl Converter {
             }
         };
         let max_stem = crate::english::word_index().max_len.max(32);
+        let mut probe = String::with_capacity(max_stem + 4);
 
         for (merged, suffix_ch) in [("しゃ", 's'), ("ちゃ", 'c')] {
             if !text.contains(merged) {
@@ -861,7 +990,6 @@ impl Converter {
                     continue;
                 }
                 let prefix = &text[..pos];
-                let mut probe = String::new();
                 for (start, _) in prefix.char_indices().rev() {
                     if pos - start > max_stem {
                         break;
@@ -899,7 +1027,6 @@ impl Converter {
                 };
                 let particle = ["な", "に", "ぬ", "ね", "の"][vi];
                 let prefix = &text[..pos];
-                let mut probe = String::new();
                 for (start, _) in prefix.char_indices().rev() {
                     if pos - start > max_stem {
                         break;

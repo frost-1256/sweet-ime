@@ -197,6 +197,13 @@ pub struct Converter {
     noun_pos: u16,
     /// Cached POS id for `助詞,接続助詞,*,*,*,*,て` (`0` if absent).
     te_pos: u16,
+    /// Cached POS id for a sokuon `連用タ接続` stem (`0` if absent).
+    sokuon_ta_pos: u16,
+    /// Cached `(lid, rid)` for the case particle `に` (`助詞,格助詞,*`).
+    ni_kakujoshi: Option<(u16, u16)>,
+    /// Cached `(lengthened_reading, lid, rid, cost)` for colloquial lengthened
+    /// sentence-ending particles (`わぁ`, `さー`, `さぁ`, ...).
+    ending_particles: Vec<(&'static str, u16, u16, i16)>,
     /// Cached POS ids for the release-announcement phrase (`でたね`).
     release_phrase_pos: Option<(u16, u16)>,
     /// Cached POS ids for `(family_name, given_name)` to filter full-name predictions.
@@ -372,6 +379,42 @@ impl Converter {
             .pos_id("名詞,一般,*,*,*,*,*")
             .unwrap_or_else(|| dict.unknown_id());
         let te_pos = dict.pos_id("助詞,接続助詞,*,*,*,*,て").unwrap_or(0);
+        let sokuon_ta_pos = (0..dict.pos_count())
+            .find(|&i| {
+                dict.feature(i as u16)
+                    .is_some_and(|f| f.starts_with("動詞,自立,") && f.contains(",連用タ接続,"))
+            })
+            .map_or(0, |i| i as u16);
+        let ni_kakujoshi = dict
+            .lookup_entries("に")
+            .find(|e| {
+                e.surface == "に" && (dict.pos_meta_bits(e.lid) & crate::dict::META_KAKUJOSHI) != 0
+            })
+            .map(|e| (e.lid, e.rid));
+        let mut ending_particles = Vec::new();
+        for (lengthened, base) in [
+            ("わぁ", "わ"),
+            ("さぁ", "さ"),
+            ("さー", "さ"),
+            ("なぁ", "な"),
+            ("ねぇ", "ね"),
+            ("よぉ", "よ"),
+            ("ぞぉ", "ぞ"),
+            ("ぜぇ", "ぜ"),
+        ] {
+            if let Some(e) = dict
+                .lookup_entries(base)
+                .filter(|e| {
+                    e.surface == base
+                        && dict
+                            .feature(e.lid)
+                            .is_some_and(|f| f.starts_with("助詞,終助詞,"))
+                })
+                .min_by_key(|e| e.cost)
+            {
+                ending_particles.push((lengthened, e.lid, e.rid, e.cost));
+            }
+        }
         let release_phrase_pos = dict
             .pos_id("動詞,自立,*,*,一段,連用形,出る")
             .zip(dict.pos_id("助詞,終助詞,*,*,*,*,ね"));
@@ -395,6 +438,9 @@ impl Converter {
             number_pos,
             noun_pos,
             te_pos,
+            sokuon_ta_pos,
+            ni_kakujoshi,
+            ending_particles,
             release_phrase_pos,
             full_name_pos,
             user_pos_ids,
