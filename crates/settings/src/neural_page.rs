@@ -1733,7 +1733,7 @@ impl App {
                                 },
                             );
                         });
-                        for l in d.log.iter().rev().take(4).rev() {
+                        for l in d.log.iter().rev().take(10).rev() {
                             ui.label(RichText::new(l).small().monospace());
                         }
                     }

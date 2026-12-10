@@ -126,8 +126,15 @@ try {
         }
     }
     $staging = "$Out.new"
-    & $tool $source $staging
-    if ($LASTEXITCODE) { throw 'conversion failed' }
+    $errLog = Join-Path $tmp 'pack-stderr.log'
+    & $tool $source $staging 2> $errLog
+    if ($LASTEXITCODE) {
+        if (Test-Path -LiteralPath $errLog) {
+            Get-Content -LiteralPath $errLog -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
+        }
+        Remove-Item -LiteralPath $staging -Force -ErrorAction SilentlyContinue
+        throw "conversion failed (exit code $LASTEXITCODE)"
+    }
     if (Test-Path -LiteralPath $Out) {
         # The IME may have the old file mapped; move it aside.
         $old = "$Out.$([DateTime]::Now.ToString('yyyyMMddHHmmss')).old"
