@@ -250,7 +250,7 @@ impl Composing {
     /// Types `c` as is into an unfinished emoji shortcode at the caret
     /// (`:hugging_f`). Returns false for a key that cannot continue it,
     /// after giving the name back to romaji.
-    fn continue_shortcode(&mut self, c: char) -> bool {
+    fn continue_shortcode(&mut self, c: char, halfwidth_symbols: bool) -> bool {
         if !self.after.is_empty()
             || !self.composer.is_empty()
             || special::open_shortcode(&self.before).is_none()
@@ -262,17 +262,30 @@ impl Composing {
             self.raw.push(c);
             return true;
         }
-        self.reopen_shortcode();
+        self.reopen_shortcode(halfwidth_symbols);
         false
     }
 
-    /// Lets a `:` just typed start an emoji shortcode, so the name after it
-    /// stays in ASCII.
+    /// Lets a `:` (or full-width `：`) just typed start an emoji shortcode, so
+    /// the name after it stays in ASCII.
     fn start_shortcode(&mut self) {
         if !self.after.is_empty() {
             return;
         }
         let kana = self.kana();
+        if let Some(prefix) = kana.strip_suffix('：') {
+            let normalized = format!("{prefix}:");
+            if let Some(last) = normalized.len().checked_sub(1)
+                && special::open_shortcode(&normalized) == Some(last)
+            {
+                self.settle();
+                if self.before.ends_with('：') {
+                    self.before.pop();
+                    self.before.push(':');
+                }
+            }
+            return;
+        }
         if let Some(last) = kana.len().checked_sub(1)
             && special::open_shortcode(&kana) == Some(last)
         {
@@ -281,8 +294,10 @@ impl Composing {
     }
 
     /// Gives the name of an unfinished shortcode back to romaji
-    /// (`:chuui` -> `:ちゅうい`). Returns whether there was one.
-    fn reopen_shortcode(&mut self) -> bool {
+    /// (`:chuui` -> `:ちゅうい`). When no name followed the colon and
+    /// `halfwidth_symbols` is off, restores the trailing `:` to `：`.
+    /// Returns whether the composition changed.
+    fn reopen_shortcode(&mut self, halfwidth_symbols: bool) -> bool {
         if !self.after.is_empty() || !self.composer.is_empty() {
             return false;
         }
@@ -290,8 +305,16 @@ impl Composing {
             return false;
         };
         let name = self.before.split_off(start + 1);
+        if name.is_empty() {
+            if !halfwidth_symbols && self.before.ends_with(':') {
+                self.before.pop();
+                self.before.push('：');
+                return true;
+            }
+            return false;
+        }
         self.composer.push_str(&name);
-        !name.is_empty()
+        true
     }
 
     fn live_composer(&self) -> &Composer {
@@ -629,9 +652,12 @@ impl Session {
             })
     }
 
-    /// Applies this session's punctuation to composers until dropped.
+    /// Applies this session's punctuation and symbol width to composers until dropped.
     fn punctuation_scope(&self) -> romaji::PunctuationScope {
-        romaji::PunctuationScope::enter(self.options.punctuation_style)
+        romaji::PunctuationScope::enter_with(
+            self.options.punctuation_style,
+            self.options.halfwidth_symbols,
+        )
     }
 
     pub fn cancel_simeji(&mut self) {
@@ -681,7 +707,7 @@ impl Session {
         if self.conv.is_none()
             && self.options.emoji
             && !self.comp.literal
-            && self.comp.reopen_shortcode()
+            && self.comp.reopen_shortcode(self.options.halfwidth_symbols)
         {
             match conv {
                 Some(conv) => self.refresh(conv),
@@ -1299,7 +1325,7 @@ impl Session {
         if self.options.emoji
             && !self.comp.literal
             && !matches!(key, Key::Char(_) | Key::Backspace | Key::KanaForm(_))
-            && self.comp.reopen_shortcode()
+            && self.comp.reopen_shortcode(self.options.halfwidth_symbols)
         {
             self.refresh(conv);
         }
@@ -1313,7 +1339,11 @@ impl Session {
                 true
             }
             Key::Char(c) if !c.is_control() => {
-                if self.options.emoji && self.comp.continue_shortcode(c) {
+                if self.options.emoji
+                    && self
+                        .comp
+                        .continue_shortcode(c, self.options.halfwidth_symbols)
+                {
                     return true;
                 }
                 if c.is_ascii_alphabetic() {

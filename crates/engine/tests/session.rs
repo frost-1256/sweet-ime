@@ -3258,6 +3258,111 @@ fn punctuation_style_changes_typed_comma_and_period() {
 }
 
 #[test]
+fn symbols_default_to_fullwidth_and_offer_both_widths_on_space() {
+    let Some(c) = converter() else { return };
+
+    // Default (halfwidth_symbols = false): ASCII symbols enter as full-width
+    // and Space offers the half-width counterpart.
+    for (typed, full, half) in [
+        ("(", "（", "("),
+        (")", "）", ")"),
+        ("@", "＠", "@"),
+        ("#", "＃", "#"),
+        ("!", "！", "!"),
+        ("?", "？", "?"),
+        ("+", "＋", "+"),
+        ("=", "＝", "="),
+    ] {
+        let mut s = plain();
+        assert!(!s.options.halfwidth_symbols);
+        type_str(&mut s, &c, typed);
+        assert_eq!(s.preedit().text, full, "default full-width for {typed}");
+        assert!(s.handle(&c, Key::Space));
+        assert!(s.handle(&c, Key::Space));
+        let cands = &s.candidates().unwrap().items;
+        assert!(
+            cands.iter().any(|item| item == half),
+            "expected half-width {half:?} in candidates for {typed:?}, got {cands:?}"
+        );
+        assert!(
+            cands.iter().any(|item| item == full),
+            "expected full-width {full:?} in candidates for {typed:?}, got {cands:?}"
+        );
+    }
+
+    // halfwidth_symbols = true: ASCII symbols enter as half-width and Space
+    // still offers the full-width counterpart, while Japanese punctuation
+    // (, . - [ ]) stays Japanese.
+    for (typed, half, full) in [
+        ("(", "(", "（"),
+        (")", ")", "）"),
+        ("@", "@", "＠"),
+        ("!", "!", "！"),
+        ("?", "?", "？"),
+        ("/", "/", "・"),
+        ("~", "~", "〜"),
+    ] {
+        let mut s = plain();
+        s.options.halfwidth_symbols = true;
+        type_str(&mut s, &c, typed);
+        assert_eq!(s.preedit().text, half, "halfwidth_symbols for {typed}");
+        assert!(s.handle(&c, Key::Space));
+        assert!(s.handle(&c, Key::Space));
+        let cands = &s.candidates().unwrap().items;
+        assert!(
+            cands.iter().any(|item| item == full),
+            "expected full-width {full:?} in candidates for {typed:?}, got {cands:?}"
+        );
+        assert!(
+            cands.iter().any(|item| item == half),
+            "expected half-width {half:?} in candidates for {typed:?}, got {cands:?}"
+        );
+    }
+
+    let mut s = plain();
+    s.options.halfwidth_symbols = true;
+    type_str(&mut s, &c, "ra-men,[a].");
+    assert_eq!(s.preedit().text, "らーめん、「あ」。");
+
+    // Numeric width variants use full-width comma/period (，．), not 、。
+    let mut s = plain();
+    type_str(&mut s, &c, "2,500.75");
+    assert_eq!(s.preedit().text, "2,500.75");
+    assert!(s.handle(&c, Key::Space));
+    assert!(s.handle(&c, Key::Space));
+    let cands = &s.candidates().unwrap().items;
+    assert!(
+        cands.iter().any(|item| item == "２，５００．７５"),
+        "expected full-width number in {cands:?}"
+    );
+    assert!(
+        !cands.iter().any(|item| item == "２、５００。７５"),
+        "unexpected ideographic comma/period in {cands:?}"
+    );
+
+    // Clock colon stays ASCII between digits; trailing colon after Japanese
+    // becomes full-width `：` when no shortcode follows, while `:smile:` still
+    // converts to emoji.
+    let mut s = plain();
+    type_str(&mut s, &c, "10:30");
+    assert_eq!(s.preedit().text, "10:30");
+    s.reset();
+    type_str(&mut s, &c, "koreha:");
+    assert!(s.handle(&c, Key::Enter));
+    assert_eq!(s.take_commit(), "これは：");
+    type_str(&mut s, &c, ":smile:");
+    assert!(s.handle(&c, Key::Space));
+    assert_eq!(s.preedit().text, "😄");
+
+    // With halfwidth_symbols enabled, a trailing colon stays ASCII `:`.
+    let mut s = plain();
+    s.options.halfwidth_symbols = true;
+    type_str(&mut s, &c, "koreha:");
+    assert!(s.handle(&c, Key::Enter));
+    assert_eq!(s.take_commit(), "これは:");
+}
+
+#[test]
 fn katakana_loanwords_offer_their_english_word_after_the_katakana() {
     let Some(c) = converter() else { return };
     for (reading, katakana, english) in [

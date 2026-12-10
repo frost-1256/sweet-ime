@@ -495,6 +495,8 @@ pub fn calculator_candidates(reading: &str) -> Vec<String> {
             '＊' | '×' => '*',
             '（' => '(',
             '）' => ')',
+            '＾' => '^',
+            '％' => '%',
             '０'..='９' => char::from_u32(c as u32 - '０' as u32 + '0' as u32).unwrap_or(c),
             c => c,
         })

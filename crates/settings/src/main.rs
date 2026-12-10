@@ -804,6 +804,15 @@ impl App {
             setting_divider(ui);
             setting_row(
                 ui,
+                "常に記号を半角で入力",
+                "（）、！、？、＠ などの記号を半角で入力します。変換すると全角候補も選べます。",
+                |ui| {
+                    changed |= toggle(ui, &mut self.opts.halfwidth_symbols).changed();
+                },
+            );
+            setting_divider(ui);
+            setting_row(
+                ui,
                 "句読点",
                 "「,」と「.」で入力する句読点です。数字の間では小数点と桁区切りになります。",
                 |ui| {

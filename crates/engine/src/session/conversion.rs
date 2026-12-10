@@ -96,10 +96,12 @@ impl Session {
 
     /// Symbols, dates, emoji and kaomoji for a segment reading.
     fn special_candidates(&self, reading: &str) -> Vec<String> {
-        let mut v = special::symbol_candidates(reading)
-            .iter()
-            .map(|&symbol| symbol.to_owned())
-            .collect::<Vec<_>>();
+        let mut v = width_variant_candidates(reading);
+        for &symbol in special::symbol_candidates(reading) {
+            if !v.iter().any(|s| s == symbol) {
+                v.push(symbol.to_owned());
+            }
+        }
         if self.options.dates {
             v.extend(special::date_candidates(reading, special::DateTime::now()));
         }
@@ -671,6 +673,84 @@ impl Session {
             _ => true,
         }
     }
+}
+
+fn is_symbol_or_width_char(c: char) -> bool {
+    c.is_ascii_punctuation()
+        || c.is_ascii_digit()
+        || matches!(
+            c,
+            '\u{FF01}'
+                ..='\u{FF5E}'
+                    | '￥'
+                    | '’'
+                    | '”'
+                    | '‘'
+                    | '〜'
+                    | '・'
+                    | 'ー'
+                    | '、'
+                    | '。'
+                    | '「'
+                    | '」'
+        )
+}
+
+fn to_japanese_full_symbol(c: char) -> char {
+    match c {
+        '\\' => '￥',
+        '\'' => '’',
+        '"' => '”',
+        '`' => '‘',
+        '~' => '〜',
+        '/' => '・',
+        '-' => 'ー',
+        '[' => '「',
+        ']' => '」',
+        '!'..='~' => char::from_u32(c as u32 - 0x21 + 0xFF01).unwrap_or(c),
+        _ => c,
+    }
+}
+
+fn to_half_symbol_char(c: char) -> char {
+    match c {
+        '￥' => '\\',
+        '’' => '\'',
+        '”' => '"',
+        '‘' => '`',
+        '〜' => '~',
+        '・' => '/',
+        'ー' => '-',
+        '「' => '[',
+        '」' => ']',
+        '、' => ',',
+        '。' => '.',
+        _ => width::half_ascii_char(c),
+    }
+}
+
+/// Full-width and half-width counterparts for symbol readings, so Space
+/// conversion always offers both widths regardless of `halfwidth_symbols`.
+fn width_variant_candidates(reading: &str) -> Vec<String> {
+    if reading.is_empty()
+        || !reading.chars().all(is_symbol_or_width_char)
+        || reading.chars().all(|c| c.is_ascii_digit())
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut push_unique = |s: String| {
+        if s != reading && !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    let jp_full: String = reading.chars().map(to_japanese_full_symbol).collect();
+    push_unique(jp_full);
+    let ascii_full = width::to_full_ascii(reading);
+    push_unique(ascii_full);
+    let half: String = reading.chars().map(to_half_symbol_char).collect();
+    push_unique(half);
+    out
 }
 
 fn segs_from(conv: Option<&Conversion>, kana: &str) -> Vec<SegState> {

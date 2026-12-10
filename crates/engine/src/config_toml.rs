@@ -213,6 +213,10 @@ pub fn options_to_table(o: &Options) -> Table {
     t.insert("suggestions".into(), Value::Boolean(o.suggestions));
     t.insert("halfwidth_space".into(), Value::Boolean(o.halfwidth_space));
     t.insert(
+        "halfwidth_symbols".into(),
+        Value::Boolean(o.halfwidth_symbols),
+    );
+    t.insert(
         "punctuation_style".into(),
         Value::String(o.punctuation_style.id().into()),
     );
@@ -273,6 +277,11 @@ pub fn options_from_table(t: &Table) -> Options {
             "halfwidth_space" => {
                 if let Some(b) = parse_bool(v) {
                     o.halfwidth_space = b;
+                }
+            }
+            "halfwidth_symbols" => {
+                if let Some(b) = parse_bool(v) {
+                    o.halfwidth_symbols = b;
                 }
             }
             "punctuation_style" => {
@@ -1119,6 +1128,7 @@ mod tests {
             suggestions: true,
             always_show_suggestions: true,
             halfwidth_space: true,
+            halfwidth_symbols: true,
             punctuation_style: PunctuationStyle::JapanesePeriod,
             simeji_cloud: true,
             google_cloud: true,

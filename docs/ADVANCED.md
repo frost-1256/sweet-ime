@@ -146,6 +146,7 @@ live_conversion = true          # ライブ変換
 live_debounce_ms = 0            # バックグラウンド AI ライブ変換の待機時間 (ms, 0〜500)
 suggestions = true              # 予測変換
 halfwidth_space = false         # 未入力時の Space で半角スペースを入力 (Android は既定 true)
+halfwidth_symbols = false       # 記号を常に半角で入力 (Space で全角候補も選択可能)
 punctuation_style = "japanese"  # 句読点: "japanese" (、。), "fullwidth" (，．), "japanese_comma" (、．), "japanese_period" (，。)
 always_show_suggestions = false # 1 文字入力時などにも予測候補を表示
 google_cloud = false            # Space 変換に Google CGI API の変換候補を追加 (プライベート時は無効)

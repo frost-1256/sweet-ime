@@ -171,6 +171,10 @@ pub struct Options {
     pub suggestions: bool,
     /// Insert an ASCII space when Space is pressed with no active reading.
     pub halfwidth_space: bool,
+    /// Emit half-width ASCII symbols (`(`, `)`, `!`, `?`, `@`, ...) instead of
+    /// full-width Japanese symbols while typing. Space still offers full-width
+    /// candidates.
+    pub halfwidth_symbols: bool,
     /// Comma and period that `,` and `.` (and the kana keyboard's 、 and 。)
     /// enter.
     pub punctuation_style: PunctuationStyle,
@@ -262,6 +266,7 @@ impl Default for Options {
             always_show_suggestions: false,
             // Android's Japanese keyboard already uses ASCII space by default.
             halfwidth_space: cfg!(target_os = "android"),
+            halfwidth_symbols: false,
             punctuation_style: PunctuationStyle::Japanese,
             simeji_cloud: false,
             google_cloud: false,
@@ -333,6 +338,7 @@ impl Options {
                 }
                 "suggestions" => o.suggestions = on,
                 "halfwidth_space" => o.halfwidth_space = on,
+                "halfwidth_symbols" => o.halfwidth_symbols = on,
                 "punctuation_style" => {
                     o.punctuation_style = PunctuationStyle::from_id(v).unwrap_or_default()
                 }
@@ -438,6 +444,7 @@ impl Options {
              live_debounce_ms = {}
              suggestions = {}
              halfwidth_space = {}
+             halfwidth_symbols = {}
              punctuation_style = {}
              always_show_suggestions = {}
              simeji_cloud = {}
@@ -479,6 +486,7 @@ impl Options {
             self.live_debounce_ms.min(MAX_LIVE_DEBOUNCE_MS),
             b(self.suggestions),
             b(self.halfwidth_space),
+            b(self.halfwidth_symbols),
             self.punctuation_style.id(),
             b(self.always_show_suggestions),
             b(self.simeji_cloud),
@@ -542,6 +550,7 @@ mod tests {
             suggestions: true,
             always_show_suggestions: true,
             halfwidth_space: true,
+            halfwidth_symbols: true,
             punctuation_style: super::PunctuationStyle::JapanesePeriod,
             simeji_cloud: true,
             google_cloud: true,

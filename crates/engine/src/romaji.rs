@@ -280,6 +280,29 @@ const BASE: &[(&str, &str)] = &[
     ("z]", "』"),
     ("!", "！"),
     ("?", "？"),
+    ("(", "（"),
+    (")", "）"),
+    ("@", "＠"),
+    ("#", "＃"),
+    ("$", "＄"),
+    ("%", "％"),
+    ("^", "＾"),
+    ("&", "＆"),
+    ("*", "＊"),
+    ("_", "＿"),
+    ("+", "＋"),
+    ("=", "＝"),
+    ("{", "｛"),
+    ("}", "｝"),
+    ("|", "｜"),
+    ("\\", "￥"),
+    (";", "；"),
+    (":", "："),
+    ("'", "’"),
+    ("\"", "”"),
+    ("<", "＜"),
+    (">", "＞"),
+    ("`", "‘"),
 ];
 
 /// One table row, as in Mozc's romaji table: typing `input` emits `output`
@@ -527,30 +550,89 @@ impl PunctuationStyle {
 
 thread_local! {
     static PUNCTUATION: Cell<PunctuationStyle> = const { Cell::new(PunctuationStyle::Japanese) };
+    static HALFWIDTH_SYMBOLS: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Makes composers on this thread emit `style`'s comma and period where the
-/// table emits 、 and 。, until the scope drops. Per thread, so sessions
+/// Makes composers on this thread emit `style`'s comma/period and optionally
+/// half-width ASCII symbols until the scope drops. Per thread, so sessions
 /// with different options (and tests running in parallel) do not mix.
-pub(crate) struct PunctuationScope(PunctuationStyle);
+pub(crate) struct PunctuationScope(PunctuationStyle, bool);
 
 impl PunctuationScope {
+    #[cfg(test)]
     pub(crate) fn enter(style: PunctuationStyle) -> Self {
-        Self(PUNCTUATION.replace(style))
+        Self::enter_with(style, false)
+    }
+
+    pub(crate) fn enter_with(style: PunctuationStyle, halfwidth_symbols: bool) -> Self {
+        Self(
+            PUNCTUATION.replace(style),
+            HALFWIDTH_SYMBOLS.replace(halfwidth_symbols),
+        )
     }
 }
 
 impl Drop for PunctuationScope {
     fn drop(&mut self) {
         PUNCTUATION.set(self.0);
+        HALFWIDTH_SYMBOLS.set(self.1);
     }
 }
 
 impl PunctuationScope {
-    /// The table's own 、 and 。, for readings cached across sessions.
+    /// The table's own 、 and 。 with full-width symbols, for readings cached
+    /// across sessions.
     pub(crate) fn canonical() -> Self {
-        Self::enter(PunctuationStyle::Japanese)
+        Self::enter_with(PunctuationStyle::Japanese, false)
     }
+}
+
+/// Returns the half-width ASCII string for a single-key symbol input when
+/// `halfwidth_symbols` is enabled. Leaves `,`/`.` to `PunctuationStyle`, `-`
+/// as `ー`, and `[`/`]` as `「`/`」`.
+fn halfwidth_symbol(input: &str) -> Option<&'static str> {
+    match input {
+        "!" => Some("!"),
+        "?" => Some("?"),
+        "(" => Some("("),
+        ")" => Some(")"),
+        "@" => Some("@"),
+        "#" => Some("#"),
+        "$" => Some("$"),
+        "%" => Some("%"),
+        "^" => Some("^"),
+        "&" => Some("&"),
+        "*" => Some("*"),
+        "_" => Some("_"),
+        "+" => Some("+"),
+        "=" => Some("="),
+        "{" => Some("{"),
+        "}" => Some("}"),
+        "|" => Some("|"),
+        "\\" => Some("\\"),
+        ";" => Some(";"),
+        ":" => Some(":"),
+        "'" => Some("'"),
+        "\"" => Some("\""),
+        "<" => Some("<"),
+        ">" => Some(">"),
+        "`" => Some("`"),
+        "~" => Some("~"),
+        "/" => Some("/"),
+        _ => None,
+    }
+}
+
+fn emit_output<'a>(
+    input: &str,
+    out: &'a str,
+    style: PunctuationStyle,
+    halfwidth_symbols: bool,
+) -> &'a str {
+    if halfwidth_symbols && let Some(half) = halfwidth_symbol(input) {
+        return half;
+    }
+    punctuate(out, style)
 }
 
 /// `text` with ， and ． as the 、 and 。 they stand for. Byte offsets do
@@ -623,8 +705,8 @@ impl Composer {
         }
     }
 
-    /// Between digits, 。 and 、 (or ． and ，) are a decimal point and a thousands
-    /// separator ("5.5", "1,000"); elsewhere they stay Japanese ("5。").
+    /// Between digits, 。 / ．, 、 / ，, and ： become ASCII `.`, `,`, and `:`
+    /// ("5.5", "1,000", "10:30"); elsewhere they stay Japanese ("5。").
     fn number_separator(&mut self) {
         let mut tail = self.kana.chars().rev();
         let (Some(last), Some(sep), Some(before)) = (tail.next(), tail.next(), tail.next()) else {
@@ -636,6 +718,7 @@ impl Composer {
         let ascii = match sep {
             '。' | '．' => '.',
             '、' | '，' => ',',
+            '：' => ':',
             _ => return,
         };
         let at = self.kana.len() - last.len_utf8() - sep.len_utf8();
@@ -655,6 +738,7 @@ impl Composer {
         // A user table can push back its own input forever ("a" -> "" + "a").
         let mut budget = 64 + 4 * self.pending.len();
         let style = PUNCTUATION.get();
+        let halfwidth_symbols = HALFWIDTH_SYMBOLS.get();
         while !self.pending.is_empty() {
             if budget == 0 {
                 self.kana.push_str(&self.pending);
@@ -667,7 +751,12 @@ impl Composer {
                 return; // wait for more input
             }
             if let Some((out, rest)) = t.exact.get(self.pending.as_str()) {
-                self.kana.push_str(punctuate(out, style));
+                self.kana.push_str(emit_output(
+                    self.pending.as_str(),
+                    out,
+                    style,
+                    halfwidth_symbols,
+                ));
                 self.pending.clear();
                 self.pending.push_str(rest);
                 continue;
@@ -682,7 +771,12 @@ impl Composer {
                 .filter(|&i| i > 0)
                 .find_map(|i| t.exact.get(&self.pending[..i]).map(|e| (i, e)));
             if let Some((len, (out, rest))) = longest {
-                self.kana.push_str(punctuate(out, style));
+                self.kana.push_str(emit_output(
+                    &self.pending[..len],
+                    out,
+                    style,
+                    halfwidth_symbols,
+                ));
                 self.pending.replace_range(..len, rest);
             } else {
                 let first = self.pending.remove(0);
