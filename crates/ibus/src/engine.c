@@ -54,11 +54,14 @@ static guint next_engine_id = 1;
 
 static void update_ui(SweetEngine *e);
 
+static gboolean password_field(SweetEngine *e) {
+    return e->purpose == IBUS_INPUT_PURPOSE_PASSWORD || e->purpose == IBUS_INPUT_PURPOSE_PIN;
+}
+
 // Password, PIN and private fields: nothing typed there is learned, and it
 // never goes to a cloud service.
 static gboolean private_field(SweetEngine *e) {
-    return e->purpose == IBUS_INPUT_PURPOSE_PASSWORD || e->purpose == IBUS_INPUT_PURPOSE_PIN ||
-           (e->hints & SWEET_HINT_PRIVATE) != 0;
+    return password_field(e) || (e->hints & SWEET_HINT_PRIVATE) != 0;
 }
 
 static gboolean allow_cloud(SweetEngine *e) { return !private_field(e); }
@@ -122,13 +125,16 @@ static void prepare_key(SweetEngine *e) {
     if (!sweet_is_open(e->ctx)) {
         return;
     }
-    if (!sweet_is_active(e->ctx)) {
-        set_left_context(e);
-    }
+    const gboolean priv = private_field(e);
     // Conversion data is collected only from fcitx5 until the privacy
     // policy covers IBus.
     sweet_set_feedback_field(e->ctx, false);
-    sweet_set_private(e->ctx, private_field(e));
+    sweet_set_private(e->ctx, priv);
+    if (priv) {
+        sweet_set_left_context(e->ctx, "");
+    } else if (!sweet_is_active(e->ctx)) {
+        set_left_context(e);
+    }
 }
 
 /// Deletes the last commit before the caret, once the document shows it is
@@ -284,7 +290,7 @@ static void on_live_ready(void *id) { g_idle_add(apply_live, id); }
 static gboolean sweet_engine_process_key_event(IBusEngine *engine, guint keyval, guint keycode, guint state) {
     (void)keycode;
     SweetEngine *e = SWEET_ENGINE(engine);
-    if (!e->ctx) {
+    if (!e->ctx || password_field(e)) {
         return FALSE;
     }
     const gboolean release = (state & IBUS_RELEASE_MASK) != 0;
@@ -343,10 +349,12 @@ static void sweet_engine_cursor_up(IBusEngine *engine) { forward_key(SWEET_ENGIN
 static void sweet_engine_cursor_down(IBusEngine *engine) { forward_key(SWEET_ENGINE(engine), IBUS_KEY_Down); }
 
 static void sweet_engine_candidate_clicked(IBusEngine *engine, guint index, guint button, guint state) {
-    (void)button;
     (void)state;
     SweetEngine *e = SWEET_ENGINE(engine);
-    if (!e->ctx) {
+    if (!e->ctx || button != 1) {
+        return;
+    }
+    if (index >= sweet_candidate_count(e->ctx)) {
         return;
     }
     // The field may have become private while the candidate window was open.
@@ -407,7 +415,17 @@ static void sweet_engine_set_content_type(IBusEngine *engine, guint purpose, gui
     e->purpose = purpose;
     e->hints = hints;
     if (e->ctx) {
-        sweet_set_private(e->ctx, private_field(e));
+        const gboolean priv = private_field(e);
+        sweet_set_private(e->ctx, priv);
+        if (priv) {
+            sweet_set_left_context(e->ctx, "");
+        }
+        if (password_field(e) && sweet_is_active(e->ctx)) {
+            sweet_reset(e->ctx);
+            ibus_engine_hide_preedit_text(engine);
+            ibus_engine_hide_lookup_table(engine);
+            ibus_engine_hide_auxiliary_text(engine);
+        }
     }
 }
 
@@ -437,6 +455,9 @@ static IBusProperty *property(const char *key, IBusPropType type, const char *la
 static void sweet_engine_init(SweetEngine *e) {
     e->ctx = sweet_context_new();
     e->id = next_engine_id++;
+    if (next_engine_id == 0) {
+        next_engine_id = 1;
+    }
     g_hash_table_insert(live_engines, GUINT_TO_POINTER(e->id), e);
     if (e->ctx) {
         sweet_context_set_notify(e->ctx, on_live_ready, GUINT_TO_POINTER(e->id));
@@ -467,6 +488,10 @@ static void sweet_engine_destroy(IBusObject *object) {
     // Waits for a running live-conversion callback, after which none runs.
     g_clear_pointer(&e->ctx, sweet_context_free);
     g_clear_object(&e->props);
+    e->mode_prop = NULL;
+    e->roman_prop = NULL;
+    e->direct_prop = NULL;
+    e->private_prop = NULL;
     IBUS_OBJECT_CLASS(sweet_engine_parent_class)->destroy(object);
 }
 
@@ -534,6 +559,7 @@ int main(int argc, char **argv) {
                                   ibus_engine_desc_new(SWEET_ENGINE_NAME, "Sweet IME", "Japanese input method",
                                                        "ja", "MIT", "Sweet IME", "", "default"));
         ibus_bus_register_component(bus, component);
+        g_object_unref(component);
     }
 
     // The settings app checks GitHub at most once a day, honors the
@@ -547,5 +573,6 @@ int main(int argc, char **argv) {
     sweet_feedback_flush();
     g_object_unref(factory);
     g_object_unref(bus);
+    g_clear_pointer(&live_engines, g_hash_table_unref);
     return 0;
 }

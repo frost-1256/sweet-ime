@@ -167,6 +167,14 @@ fi
 
 PUBLISHED_VERSION=""
 
+validate_pkg_token() {
+    local label="$1" val="$2"
+    if [ -z "$val" ] || [[ ! "$val" =~ ^[A-Za-z0-9.+:~_-]+$ ]] || [[ "$val" == *..* ]]; then
+        echo "ERROR: invalid ${label} metadata: '${val}'" >&2
+        exit 1
+    fi
+}
+
 # ---- APT repository ----
 if [ "${#DEBS[@]}" -gt 0 ]; then
     APT_DIR="$OUT_DIR/apt"
@@ -181,11 +189,10 @@ if [ "${#DEBS[@]}" -gt 0 ]; then
         pkg="$(dpkg-deb -f "$deb" Package)"
         ver="$(dpkg-deb -f "$deb" Version)"
         arch="$(dpkg-deb -f "$deb" Architecture)"
-        if [ -z "$pkg" ] || [ -z "$ver" ] || [ -z "$arch" ]; then
-            echo "ERROR: could not read Package/Version/Architecture from $deb" >&2
-            exit 1
-        fi
-        cp -f "$deb" "$APT_DIR/pool/main/s/sweet-ime/${pkg}_${ver}_${arch}.deb"
+        validate_pkg_token "Package" "$pkg"
+        validate_pkg_token "Version" "$ver"
+        validate_pkg_token "Architecture" "$arch"
+        cp -f -- "$deb" "$APT_DIR/pool/main/s/sweet-ime/${pkg}_${ver}_${arch}.deb"
         APT_ARCH_SET["$arch"]=1
         if [ -z "$PUBLISHED_VERSION" ]; then
             PUBLISHED_VERSION="$ver"
@@ -250,14 +257,14 @@ if [ "${#RPMS[@]}" -gt 0 ]; then
         read -r name ver rel arch < <(
             rpm -qp --qf '%{NAME} %{VERSION} %{RELEASE} %{ARCH}\n' "$rpm_file"
         )
-        if [ -z "$name" ] || [ -z "$ver" ] || [ -z "$rel" ] || [ -z "$arch" ]; then
-            echo "ERROR: could not query RPM metadata from $rpm_file" >&2
-            exit 1
-        fi
+        validate_pkg_token "RPM NAME" "$name"
+        validate_pkg_token "RPM VERSION" "$ver"
+        validate_pkg_token "RPM RELEASE" "$rel"
+        validate_pkg_token "RPM ARCH" "$arch"
         arch_dir="$RPM_DIR/$arch"
         mkdir -p "$arch_dir"
         dst_rpm="$arch_dir/${name}-${ver}-${rel}.${arch}.rpm"
-        cp -f "$rpm_file" "$dst_rpm"
+        cp -f -- "$rpm_file" "$dst_rpm"
         RPM_ARCH_SET["$arch"]=1
         if [ -z "$PUBLISHED_VERSION" ]; then
             PUBLISHED_VERSION="$ver"
@@ -267,8 +274,19 @@ if [ "${#RPMS[@]}" -gt 0 ]; then
     mapfile -t RPM_ARCHES < <(printf '%s\n' "${!RPM_ARCH_SET[@]}" | sort)
 
     if [ -n "$RPM_CONTAINER" ]; then
-        # Sign and verify RPMs inside a modern RPM/rpm-sequoia container (e.g. fedora:41),
-        # since Ubuntu 24.04's rpm 4.18 cannot import NIST P-384 OpenPGP keys.
+        # Install signing tools into a local image in a secret-free step, then
+        # run the actual GPG/RPM signing offline with --network=none so secrets
+        # are never mounted while networked package scripts execute.
+        SIGNER_IMAGE="sweet-ime-rpm-signer:local-$$"
+        SIGNER_CTX="$WORK_DIR/rpm-signer-image"
+        mkdir -p "$SIGNER_CTX"
+        cat > "$SIGNER_CTX/Dockerfile" <<DOCKEREOF
+FROM ${RPM_CONTAINER}
+RUN dnf install -y --setopt=install_weak_deps=False rpm-sign gnupg2 createrepo_c && dnf clean all
+DOCKEREOF
+        docker build -q -t "$SIGNER_IMAGE" "$SIGNER_CTX" >/dev/null
+        trap 'docker image rm -f "$SIGNER_IMAGE" >/dev/null 2>&1 || true; rm -rf "$WORK_DIR"' EXIT
+
         SIGN_INPUTS="$WORK_DIR/rpm-sign-inputs"
         mkdir -p "$SIGN_INPUTS"
         chmod 700 "$SIGN_INPUTS"
@@ -283,7 +301,7 @@ if [ "${#RPMS[@]}" -gt 0 ]; then
             HAS_PASS=1
         fi
         RPM_DIR_ABS="$(cd "$RPM_DIR" && pwd)"
-        docker run --rm \
+        docker run --rm --network=none --cap-drop=ALL \
             -v "$RPM_DIR_ABS:/rpm:rw" \
             -v "$SIGN_INPUTS:/inputs:ro" \
             -e KEY_FPR="$KEY_FPR" \
@@ -291,8 +309,7 @@ if [ "${#RPMS[@]}" -gt 0 ]; then
             -e HAS_PASS="$HAS_PASS" \
             -e HOST_UID="$(id -u)" \
             -e HOST_GID="$(id -g)" \
-            "$RPM_CONTAINER" bash -euo pipefail -c '
-                dnf install -y --setopt=install_weak_deps=False rpm-sign gnupg2 createrepo_c
+            "$SIGNER_IMAGE" bash -euo pipefail -c '
                 work=$(mktemp -d)
                 trap "rm -rf \"$work\"" EXIT
                 export GNUPGHOME="$work/gnupg"
@@ -331,14 +348,14 @@ if [ "${#RPMS[@]}" -gt 0 ]; then
                     done
                     createrepo_c "$arch_dir"
                 done
-                chown -R "$HOST_UID:$HOST_GID" /rpm
+                chown -R "$HOST_UID:$HOST_GID" /rpm 2>/dev/null || true
             '
     else
         # rpmsign invokes execve(argv[0], argv + 1, ...), so the binary path must be
         # followed by argv[0] ("gpg") before any gpg options.
         RPM_GPG_SIGN_CMD="/usr/bin/gpg gpg --homedir %{_gpg_path} --batch --yes --no-verbose --no-armor --pinentry-mode loopback --digest-algo ${RPM_DIGEST}"
         if [ -n "${PASS_COPY:-}" ]; then
-            RPM_GPG_SIGN_CMD+=" --passphrase-file ${PASS_COPY}"
+            RPM_GPG_SIGN_CMD+=" --passphrase-file \"${PASS_COPY}\""
         fi
         RPM_GPG_SIGN_CMD+=' -u "%{_gpg_name}" -sbo %{__signature_filename} %{__plaintext_filename}'
 

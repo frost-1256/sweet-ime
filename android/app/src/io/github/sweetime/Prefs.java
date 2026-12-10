@@ -129,6 +129,7 @@ final class Prefs {
 
         private static Map<String, String> settings(String text) {
             Map<String, String> values = new LinkedHashMap<>();
+            if (text == null) return values;
             for (String line : text.split("\n")) {
                 String setting = line.split("#", 2)[0].trim();
                 int eq = setting.indexOf('=');

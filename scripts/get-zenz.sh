@@ -13,6 +13,17 @@
 set -eu
 
 model=${1:-Miwa-Keita/zenz-v3.1-xsmall}
+case $model in
+    */*/* | */ | /* | *..* | *[!A-Za-z0-9._/-]*)
+        echo "invalid model repository name: $model" >&2
+        exit 1
+        ;;
+    */*) ;;
+    *)
+        echo "invalid model repository name: $model" >&2
+        exit 1
+        ;;
+esac
 file=${3:-}
 case $(uname -s) in
     Darwin) data="$HOME/Library/Application Support/SweetIME" ;;
@@ -74,7 +85,8 @@ sha256_file() {
 echo "The model is licensed under CC BY-SA 4.0:"
 echo "  https://huggingface.co/$model"
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+out_tmp=""
+trap 'rm -rf "$tmp" "$out_tmp"' EXIT
 if [ -n "$file" ]; then
     case $file in
         *[!A-Za-z0-9._-]* | .gguf) echo "not a .gguf file name: $file" >&2; exit 1 ;;
@@ -90,7 +102,7 @@ fi
 rev=$(pinned_rev "$model")
 for f in $files; do
     echo "downloading $f"
-    curl -q -fsSL --retry 3 --proto '=https' --proto-redir '=https' \
+    curl -q -g -fsSL --retry 3 --tlsv1.2 --proto '=https' --proto-redir '=https' \
         --max-time 900 --max-filesize 500000000 \
         -o "$tmp/$f" "https://huggingface.co/$model/resolve/$rev/$f"
     want=$(pinned_sha256 "$model" "$f")
@@ -100,9 +112,14 @@ for f in $files; do
             echo "SHA-256 mismatch for $f: expected $want, got $got" >&2
             exit 1
         fi
+    else
+        echo "warning: no pinned SHA-256 checksum for $model ($f)" >&2
     fi
 done
-mkdir -p "$(dirname "$out")"
-"$tool" "$source" "$out.new"
-mv -f "$out.new" "$out"
+out_dir=$(dirname "$out")
+mkdir -p "$out_dir"
+out_tmp=$(mktemp "$out_dir/.zenz.swz.XXXXXX")
+"$tool" "$source" "$out_tmp"
+mv -f "$out_tmp" "$out"
+out_tmp=""
 echo "installed $out"

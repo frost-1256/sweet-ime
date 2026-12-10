@@ -108,6 +108,8 @@ final class Native {
     static native boolean zenzActive();
     /** Learn nothing in this field (a password or a private tab). */
     static native void setPrivate(long ctx, boolean on);
+    /** Whether private mode is turned on in config.txt. */
+    static native boolean privateMode(long ctx);
     /** Whether the field may contribute Alpha feedback (an ordinary text field). */
     static native void setFeedbackField(long ctx, boolean on, int inputType);
     /** Sends pending Alpha feedback without waiting for the batch window. */

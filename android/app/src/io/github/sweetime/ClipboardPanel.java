@@ -122,7 +122,7 @@ final class ClipboardPanel extends ScrollView {
         File[] files = imageDir(getContext()).listFiles();
         if (files == null) return;
         for (File f : files) {
-            if (!used.contains(f.getName())) f.delete();
+            if (!used.contains(f.getName()) && !f.getName().endsWith(".tmp")) f.delete();
         }
     }
 
@@ -242,31 +242,35 @@ final class ClipboardPanel extends ScrollView {
         Context c = getContext();
         THUMBNAILS.execute(() -> {
             File dir = imageDir(c);
-            File out = new File(dir, Long.toHexString(System.currentTimeMillis())
-                    + "-" + Integer.toHexString(source.hashCode() & 0xffff) + "." + ext);
+            String finalName = Long.toHexString(System.currentTimeMillis())
+                    + "-" + Integer.toHexString(source.hashCode() & 0xffff) + "." + ext;
+            File tmp = new File(dir, finalName + ".tmp");
+            File out = new File(dir, finalName);
             boolean ok = false;
             try {
                 if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("mkdir " + dir);
                 long size = 0;
                 try (InputStream in = c.getContentResolver().openInputStream(uri);
-                     OutputStream o = new FileOutputStream(out)) {
+                     OutputStream o = new FileOutputStream(tmp)) {
                     if (in == null) throw new IOException("no stream");
                     byte[] buf = new byte[1 << 16];
                     int n;
-                    while ((n = in.read(buf)) > 0) {
+                    while ((n = in.read(buf)) != -1) {
                         size += n;
                         if (size > MAX_IMAGE_BYTES) throw new IOException("too large");
                         o.write(buf, 0, n);
                     }
                 }
+                if (!tmp.renameTo(out)) throw new IOException("rename " + out);
                 ok = true;
             } catch (IOException | RuntimeException ignored) {
                 // Not saved: the image stays pasteable while it is on the clipboard.
+                tmp.delete();
                 out.delete();
             }
             boolean saved = ok;
             post(() -> {
-                if (!saved || !source.equals(savedSource) || !historyEnabled()) {
+                if (!saved || privateField || !source.equals(savedSource) || !historyEnabled()) {
                     if (saved) out.delete();
                     return;
                 }
@@ -411,15 +415,31 @@ final class ClipboardPanel extends ScrollView {
         params.bottomMargin = dp(5);
         items.addView(row, params);
         int w = dp(112);
+        int h = dp(84);
         THUMBNAILS.execute(() -> {
             BitmapFactory.Options o = new BitmapFactory.Options();
             o.inJustDecodeBounds = true;
             BitmapFactory.decodeFile(file.getPath(), o);
+            if (o.outWidth <= 0 || o.outHeight <= 0) return;
             o.inSampleSize = 1;
-            while (o.outWidth / (o.inSampleSize * 2) >= w) o.inSampleSize *= 2;
+            while (o.outWidth / (o.inSampleSize * 2) >= w
+                    || o.outHeight / (o.inSampleSize * 2) >= h) {
+                o.inSampleSize *= 2;
+            }
+            long decodedW = o.outWidth / o.inSampleSize;
+            long decodedH = o.outHeight / o.inSampleSize;
+            if (decodedW * decodedH > 4_000_000L) return;
             o.inJustDecodeBounds = false;
             Bitmap bitmap = BitmapFactory.decodeFile(file.getPath(), o);
-            if (bitmap != null) preview.post(() -> preview.setImageBitmap(bitmap));
+            if (bitmap != null) {
+                preview.post(() -> {
+                    if (row.getParent() == items) {
+                        preview.setImageBitmap(bitmap);
+                    } else {
+                        bitmap.recycle();
+                    }
+                });
+            }
         });
     }
 

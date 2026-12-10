@@ -53,8 +53,21 @@ public final class ClipProvider extends ContentProvider {
     public Cursor query(Uri uri, String[] projection, String selection, String[] args, String sort) {
         File f = file(uri);
         if (f == null) return null;
-        MatrixCursor c = new MatrixCursor(new String[] {OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE});
-        c.addRow(new Object[] {f.getName(), f.length()});
+        String[] cols = (projection == null || projection.length == 0)
+                ? new String[] {OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE}
+                : projection;
+        Object[] row = new Object[cols.length];
+        for (int i = 0; i < cols.length; i++) {
+            if (OpenableColumns.DISPLAY_NAME.equals(cols[i])) {
+                row[i] = f.getName();
+            } else if (OpenableColumns.SIZE.equals(cols[i])) {
+                row[i] = f.length();
+            } else {
+                row[i] = null;
+            }
+        }
+        MatrixCursor c = new MatrixCursor(cols, 1);
+        c.addRow(row);
         return c;
     }
 

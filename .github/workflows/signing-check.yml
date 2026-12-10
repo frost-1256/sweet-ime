@@ -23,6 +23,9 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal
 
+      - name: Build sweet-sign
+        run: cargo build --release --locked -p sweet-sign
+
       - name: Sign and verify a test checksum with Ed25519
         env:
           SIGNING_KEY: ${{ secrets.SWEET_IME_SIGNING_KEY }}
@@ -58,8 +61,8 @@ jobs:
           chmod 600 "$key"
           printf '%s' "$MLDSA_SIGNING_KEY" > "$key"
           printf '%s' "$MLDSA_PUBKEY" > pub.mldsa
-          cargo run --release --locked -p sweet-sign -- sign "$key" manifest.mldsa-input manifest.mldsa-sig
-          cargo run --release --locked -p sweet-sign -- verify pub.mldsa manifest.mldsa-input manifest.mldsa-sig
+          ./target/release/sweet-sign sign "$key" manifest.mldsa-input manifest.mldsa-sig
+          ./target/release/sweet-sign verify pub.mldsa manifest.mldsa-input manifest.mldsa-sig
           echo "ML-DSA signing key and public key match"
 
       - name: Sign and verify a test checksum with P-384
@@ -76,8 +79,8 @@ jobs:
           chmod 600 "$key"
           printf '%s' "$P384_SIGNING_KEY" > "$key"
           printf '%s' "$P384_PUBKEY" > pub.p384
-          cargo run --release --locked -p sweet-sign -- p384-sign "$key" manifest.p384-input manifest.p384-sig
-          cargo run --release --locked -p sweet-sign -- p384-verify pub.p384 manifest.p384-input manifest.p384-sig
+          ./target/release/sweet-sign p384-sign "$key" manifest.p384-input manifest.p384-sig
+          ./target/release/sweet-sign p384-verify pub.p384 manifest.p384-input manifest.p384-sig
           echo "P-384 signing key and public key match"
 
       - name: Sign and verify a test payload with the Linux repo GPG key

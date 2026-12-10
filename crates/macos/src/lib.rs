@@ -37,12 +37,15 @@ fn settings_stamp() -> [Option<SystemTime>; 3] {
     ]
 }
 
-fn load_cached_settings(converter: &(dyn ConverterApi + Send + Sync)) -> (Options, Keymap) {
+fn load_cached_settings(
+    converter: &(dyn ConverterApi + Send + Sync),
+    force: bool,
+) -> (Options, Keymap) {
     let cache = SETTINGS_CACHE.get_or_init(|| Mutex::new(None));
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     if let Some(entry) = guard.as_mut() {
-        if now.saturating_duration_since(entry.checked_at) < Duration::from_millis(500) {
+        if !force && now.saturating_duration_since(entry.checked_at) < Duration::from_millis(500) {
             return (entry.options, entry.keymap.clone());
         }
         entry.checked_at = now;
@@ -81,7 +84,7 @@ fn save_private_mode(converter: &(dyn ConverterApi + Send + Sync), on: bool) -> 
     let cache = SETTINGS_CACHE.get_or_init(|| Mutex::new(None));
     // Read every setting again, as the next check would.
     *cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    load_cached_settings(converter);
+    load_cached_settings(converter, true);
     if !saved {
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = guard.as_mut() {
@@ -122,10 +125,17 @@ pub struct Context {
     snapshot: CString,
 }
 
+impl Drop for Context {
+    fn drop(&mut self) {
+        *self.notify.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        LIVE.cancel_window(self.window_id);
+    }
+}
+
 impl Context {
     fn reload(&mut self) {
         self.modifier_tap = ModifierTap::default();
-        let (options, keymap) = load_cached_settings(self.converter);
+        let (options, keymap) = load_cached_settings(self.converter, true);
         self.session.options = options;
         self.keymap = keymap;
     }
@@ -152,8 +162,11 @@ impl Context {
             ctrl: modifiers & 2 != 0,
             alt: modifiers & 4 != 0,
         };
-        let action =
-            self.keymap.lookup_in(chord, self.session.is_active(), self.session.is_converting());
+        let action = self.keymap.lookup_in(
+            chord,
+            self.session.is_active(),
+            self.session.is_converting(),
+        );
         let key = match action {
             Some(Action::ImeOn) => {
                 self.enabled = true;
@@ -191,8 +204,15 @@ impl Context {
                         | Key::HalfSpace
                         | Key::ReportCommit
                 ))
-            || !self.session.handle(self.converter, key)
         {
+            return false;
+        }
+        // Cancel any in-flight live neural job before calling into the
+        // converter so main-thread keystrokes never block behind slow
+        // inference on the shared stdio transport.
+        LIVE.cancel_window(self.window_id);
+        self.live = None;
+        if !self.session.handle(self.converter, key) {
             return false;
         }
         if let Some(reading) = cloud_reading {
@@ -205,6 +225,8 @@ impl Context {
             }) {
                 self.cloud = Some(receive);
             }
+        } else {
+            self.cloud = None;
         }
         if let Some(report) = self.session.take_report()
             && let Some(path) = paths::reports_file()
@@ -254,6 +276,7 @@ impl Context {
         let Some(list) = self.page() else {
             return false;
         };
+        LIVE.cancel_window(self.window_id);
         if row >= list.page_size
             || !self
                 .session
@@ -270,6 +293,7 @@ impl Context {
 
     fn finish(&mut self, commit: bool) {
         self.modifier_tap = ModifierTap::default();
+        LIVE.cancel_window(self.window_id);
         self.live = None;
         self.cloud = None;
         if commit {
@@ -330,24 +354,28 @@ fn guard<T>(default: T, f: impl FnOnce() -> T) -> T {
 }
 
 fn remote_core_server_path() -> Option<std::path::PathBuf> {
-    if let Some(path) = std::env::var_os("SWEET_IME_CORE_SERVER") {
+    if cfg!(debug_assertions)
+        && let Some(path) = std::env::var_os("SWEET_IME_CORE_SERVER")
+    {
         let path = std::path::PathBuf::from(path);
         return path.is_file().then_some(path);
     }
-    let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        candidates.push(dir.join("sweet-core-server"));
+        let candidate = dir.join("sweet-core-server");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
     }
-    if let Some(dir) = paths::data_dir() {
-        candidates.push(dir.join("sweet-core-server"));
-    }
-    candidates.into_iter().find(|p| p.is_file())
+    None
 }
 
 /// C entry points are declared in macos/bridge.h. The controller guarantees
 /// valid pointers and takes a copy of each snapshot before calling again.
+///
+/// # Safety
+/// `dictionary` must be a valid NUL-terminated C string or null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_macos_load(dictionary: *const c_char) -> bool {
     if dictionary.is_null() {
@@ -431,6 +459,8 @@ pub extern "C" fn sweet_macos_new() -> *mut Context {
     })
 }
 
+/// # Safety
+/// `context` must come from `sweet_macos_new` and not be used afterwards.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_macos_free(context: *mut Context) {
     if context.is_null() {
@@ -439,9 +469,31 @@ pub unsafe extern "C" fn sweet_macos_free(context: *mut Context) {
     guard((), || drop(unsafe { Box::from_raw(context) }));
 }
 
+unsafe fn with_ctx<T>(context: *mut Context, default: T, f: impl FnOnce(&mut Context) -> T) -> T {
+    if context.is_null() {
+        return default;
+    }
+    guard(default, || {
+        let ctx = unsafe { &mut *context };
+        f(ctx)
+    })
+}
+
+unsafe fn with_ctx_ref<T>(context: *const Context, default: T, f: impl FnOnce(&Context) -> T) -> T {
+    if context.is_null() {
+        return default;
+    }
+    guard(default, || {
+        let ctx = unsafe { &*context };
+        f(ctx)
+    })
+}
+
+/// # Safety
+/// `context` must come from `sweet_macos_new` and stay live for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn sweet_macos_activate(context: &mut Context) {
-    guard((), || context.reload());
+pub unsafe extern "C" fn sweet_macos_activate(context: *mut Context) {
+    unsafe { with_ctx(context, (), Context::reload) };
 }
 
 /// Frees what the loaded converter keeps only to speed up the next
@@ -456,60 +508,83 @@ pub extern "C" fn sweet_macos_release_memory() {
     });
 }
 
+/// # Safety
+/// `context` must come from `sweet_macos_new` and stay live for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn sweet_macos_key(
-    context: &mut Context,
+pub unsafe extern "C" fn sweet_macos_key(
+    context: *mut Context,
     vk: u16,
     character: u32,
     modifiers: u8,
 ) -> bool {
-    guard(false, || {
-        context.modifier_tap.press(0, false);
-        context.handle(vk, character, modifiers)
-    })
+    unsafe {
+        with_ctx(context, false, |context| {
+            context.modifier_tap.press(0, false);
+            context.handle(vk, character, modifiers)
+        })
+    }
 }
 
+/// # Safety
+/// `context` must come from `sweet_macos_new` and stay live for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn sweet_macos_modifier(
-    context: &mut Context,
+pub unsafe extern "C" fn sweet_macos_modifier(
+    context: *mut Context,
     vk: u16,
     pressed: bool,
     alone: bool,
 ) -> bool {
-    guard(false, || {
-        if pressed {
-            context.modifier_tap.press(vk, alone);
-            false
-        } else {
-            context.modifier_tap.release(vk) && alone && context.handle(vk, 0, 0)
-        }
-    })
+    unsafe {
+        with_ctx(context, false, |context| {
+            if pressed {
+                context.modifier_tap.press(vk, alone);
+                false
+            } else {
+                context.modifier_tap.release(vk) && alone && context.handle(vk, 0, 0)
+            }
+        })
+    }
 }
 
+/// # Safety
+/// `context` must come from `sweet_macos_new` and stay live for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn sweet_macos_enabled(context: &Context) -> bool {
-    context.enabled
+pub unsafe extern "C" fn sweet_macos_enabled(context: *const Context) -> bool {
+    unsafe { with_ctx_ref(context, false, |context| context.enabled) }
 }
 
+/// # Safety
+/// `context` must come from `sweet_macos_new` and stay live for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn sweet_macos_set_enabled(context: &mut Context, enabled: bool) {
-    guard((), || context.set_enabled(enabled));
+pub unsafe extern "C" fn sweet_macos_set_enabled(context: *mut Context, enabled: bool) {
+    unsafe { with_ctx(context, (), |context| context.set_enabled(enabled)) };
 }
 
+/// # Safety
+/// `context` must come from `sweet_macos_new` and stay live for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn sweet_macos_private_mode(context: &mut Context) -> bool {
-    guard(false, || {
-        load_cached_settings(context.converter).0.private_mode
-    })
+pub unsafe extern "C" fn sweet_macos_private_mode(context: *mut Context) -> bool {
+    unsafe {
+        with_ctx(context, false, |context| {
+            load_cached_settings(context.converter, false)
+                .0
+                .private_mode
+        })
+    }
 }
 
+/// # Safety
+/// `context` must come from `sweet_macos_new` and stay live for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn sweet_macos_set_private_mode(context: &mut Context, on: bool) -> bool {
-    guard(false, || context.set_private_mode(on))
+pub unsafe extern "C" fn sweet_macos_set_private_mode(context: *mut Context, on: bool) -> bool {
+    unsafe { with_ctx(context, false, |context| context.set_private_mode(on)) }
 }
 
 /// Leaves a page request for the settings app, which macOS reuses when it is
 /// already running and so does not see new arguments.
+///
+/// # Safety
+/// `page` must be a valid NUL-terminated C string or null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_macos_request_settings_page(page: *const c_char) -> bool {
     if page.is_null() {
@@ -523,71 +598,95 @@ pub unsafe extern "C" fn sweet_macos_request_settings_page(page: *const c_char) 
     })
 }
 
+/// # Safety
+/// `context` must come from `sweet_macos_new` and stay live for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn sweet_macos_select(context: &mut Context, row: usize) -> bool {
-    guard(false, || context.select(row))
+pub unsafe extern "C" fn sweet_macos_select(context: *mut Context, row: usize) -> bool {
+    unsafe { with_ctx(context, false, |context| context.select(row)) }
 }
 
+/// # Safety
+/// `context` must come from `sweet_macos_new` and stay live for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn sweet_macos_finish(context: &mut Context, commit: bool) {
-    guard((), || context.finish(commit));
+pub unsafe extern "C" fn sweet_macos_finish(context: *mut Context, commit: bool) {
+    unsafe { with_ctx(context, (), |context| context.finish(commit)) };
 }
 
+/// # Safety
+/// `context` must come from `sweet_macos_new` and stay live for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn sweet_macos_snapshot(context: &mut Context) -> *const c_char {
-    guard(std::ptr::null(), || context.snapshot().as_ptr())
+pub unsafe extern "C" fn sweet_macos_snapshot(context: *mut Context) -> *const c_char {
+    unsafe {
+        with_ctx(context, std::ptr::null(), |context| {
+            context.snapshot().as_ptr()
+        })
+    }
 }
 
+/// # Safety
+/// `context` must come from `sweet_macos_new` and stay live for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn sweet_macos_live_pending(context: &Context) -> bool {
-    guard(false, || context.live.is_some() || context.cloud.is_some())
+pub unsafe extern "C" fn sweet_macos_live_pending(context: *const Context) -> bool {
+    unsafe {
+        with_ctx_ref(context, false, |context| {
+            context.live.is_some() || context.cloud.is_some()
+        })
+    }
 }
 
+/// # Safety
+/// `context` must come from `sweet_macos_new` and stay live for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn sweet_macos_set_notify(
-    context: &mut Context,
+pub unsafe extern "C" fn sweet_macos_set_notify(
+    context: *mut Context,
     callback: Option<NotifyFn>,
     user: *mut c_void,
 ) {
-    guard((), || {
-        *context.notify.lock().unwrap_or_else(|e| e.into_inner()) = callback.map(|cb| Notify {
-            callback: cb,
-            user: user as usize,
+    unsafe {
+        with_ctx(context, (), |context| {
+            *context.notify.lock().unwrap_or_else(|e| e.into_inner()) = callback.map(|cb| Notify {
+                callback: cb,
+                user: user as usize,
+            });
         });
-    });
+    }
 }
 
+/// # Safety
+/// `context` must come from `sweet_macos_new` and stay live for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn sweet_macos_apply_live(context: &mut Context) -> bool {
-    guard(false, || {
-        if let Some(result) = context.cloud.as_ref().map(Receiver::try_recv) {
-            match result {
-                Ok(response) => {
-                    context.cloud = None;
-                    if context.session.apply_simeji(context.converter, response) {
-                        context.live = None;
-                        return true;
+pub unsafe extern "C" fn sweet_macos_apply_live(context: *mut Context) -> bool {
+    unsafe {
+        with_ctx(context, false, |context| {
+            if let Some(result) = context.cloud.as_ref().map(Receiver::try_recv) {
+                match result {
+                    Ok(response) => {
+                        context.cloud = None;
+                        if context.session.apply_simeji(context.converter, response) {
+                            context.live = None;
+                            return true;
+                        }
                     }
+                    Err(TryRecvError::Disconnected) => {
+                        context.cloud = None;
+                        context.session.cancel_simeji();
+                    }
+                    Err(TryRecvError::Empty) => {}
                 }
-                Err(TryRecvError::Disconnected) => {
-                    context.cloud = None;
-                    context.session.cancel_simeji();
+            }
+            match context.live.as_ref().map(Receiver::try_recv) {
+                Some(Ok((reading, surface))) => {
+                    context.live = None;
+                    context.session.apply_live(&reading, &surface)
                 }
-                Err(TryRecvError::Empty) => {}
+                Some(Err(TryRecvError::Disconnected)) => {
+                    context.live = None;
+                    false
+                }
+                _ => false,
             }
-        }
-        match context.live.as_ref().map(Receiver::try_recv) {
-            Some(Ok((reading, surface))) => {
-                context.live = None;
-                context.session.apply_live(&reading, &surface)
-            }
-            Some(Err(TryRecvError::Disconnected)) => {
-                context.live = None;
-                false
-            }
-            _ => false,
-        }
-    })
+        })
+    }
 }
 
 #[cfg(test)]
@@ -620,16 +719,18 @@ mod tests {
             .keymap
             .bindings
             .extend(Keymap::parse("#! version 3\nLeftAlt ime_off\nRightAlt ime_on\n").bindings);
-        assert!(!sweet_macos_modifier(&mut context, 0xA4, true, true));
-        assert!(sweet_macos_modifier(&mut context, 0xA4, false, true));
-        assert!(!context.enabled);
-        assert!(!sweet_macos_modifier(&mut context, 0xA5, true, true));
-        assert!(!sweet_macos_key(&mut context, 0x41, 'a' as u32, 4));
-        assert!(!sweet_macos_modifier(&mut context, 0xA5, false, true));
-        assert!(!context.enabled);
-        assert!(!sweet_macos_modifier(&mut context, 0xA5, true, true));
-        assert!(sweet_macos_modifier(&mut context, 0xA5, false, true));
-        assert!(context.enabled);
+        unsafe {
+            assert!(!sweet_macos_modifier(&mut context, 0xA4, true, true));
+            assert!(sweet_macos_modifier(&mut context, 0xA4, false, true));
+            assert!(!context.enabled);
+            assert!(!sweet_macos_modifier(&mut context, 0xA5, true, true));
+            assert!(!sweet_macos_key(&mut context, 0x41, 'a' as u32, 4));
+            assert!(!sweet_macos_modifier(&mut context, 0xA5, false, true));
+            assert!(!context.enabled);
+            assert!(!sweet_macos_modifier(&mut context, 0xA5, true, true));
+            assert!(sweet_macos_modifier(&mut context, 0xA5, false, true));
+            assert!(context.enabled);
+        }
 
         context.session.options.live_conversion = false;
         assert!(context.handle(0x20, ' ' as u32, 0));
@@ -666,7 +767,7 @@ mod tests {
             assert!(context.handle(ch.to_ascii_uppercase() as u16, ch as u32, 0));
         }
         context.set_enabled(false);
-        assert!(!sweet_macos_enabled(&context));
+        assert!(unsafe { !sweet_macos_enabled(&context) });
         let state: serde_json::Value =
             serde_json::from_slice(context.snapshot().to_bytes()).unwrap();
         assert_eq!(state["commit"], "かな");

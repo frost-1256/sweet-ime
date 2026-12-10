@@ -77,11 +77,15 @@ for exe in "$app/Contents/MacOS/SweetIME" "$app/Contents/MacOS/sweet-core-server
 done
 
 identity=${MACOS_CODESIGN_IDENTITY:--}
-codesign --force --sign "$identity" "$app/Contents/MacOS/sweet-core-server"
-codesign --force --sign "$identity" "$settings/Contents/MacOS/sweet-zenz-pack"
-codesign --force --sign "$identity" "$settings/Contents/MacOS/sweet-server"
-codesign --force --sign "$identity" "$settings"
-codesign --force --sign "$identity" "$app"
+sign_args=(--force --sign "$identity")
+if [[ $identity != - ]]; then
+    sign_args+=(--options runtime --timestamp)
+fi
+codesign "${sign_args[@]}" "$app/Contents/MacOS/sweet-core-server"
+codesign "${sign_args[@]}" "$settings/Contents/MacOS/sweet-zenz-pack"
+codesign "${sign_args[@]}" "$settings/Contents/MacOS/sweet-server"
+codesign "${sign_args[@]}" "$settings"
+codesign "${sign_args[@]}" "$app"
 codesign --verify --deep --strict "$app"
 
 mkdir -p "$root/out"

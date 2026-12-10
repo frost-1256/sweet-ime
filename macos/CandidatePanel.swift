@@ -198,6 +198,7 @@ final class CandidatePanel: NSPanel {
     private var measured: [String] = []
     private var measuredWidth: CGFloat = 0
     private var hiding = false
+    private var hideGeneration: UInt64 = 0
     private var hiddenAt: Date?
 
     convenience init(selection: @escaping (Int) -> Void) {
@@ -229,6 +230,14 @@ final class CandidatePanel: NSPanel {
         let point = NSPoint(x: anchor.midX, y: anchor.midY)
         guard !candidates.isEmpty,
             let screen = NSScreen.screens.first(where: { $0.frame.contains(point) })
+                ?? NSScreen.screens.min(by: { a, b in
+                    let dxA = max(a.frame.minX - point.x, 0, point.x - a.frame.maxX)
+                    let dyA = max(a.frame.minY - point.y, 0, point.y - a.frame.maxY)
+                    let dxB = max(b.frame.minX - point.x, 0, point.x - b.frame.maxX)
+                    let dyB = max(b.frame.minY - point.y, 0, point.y - b.frame.maxY)
+                    return (dxA * dxA + dyA * dyA) < (dxB * dxB + dyB * dyB)
+                })
+                ?? NSScreen.main
         else {
             hide()
             return
@@ -270,12 +279,17 @@ final class CandidatePanel: NSPanel {
 
     private func fadeIn() {
         hiding = false
+        hideGeneration &+= 1
         let skip = reduceMotion || hiddenAt.map { Date().timeIntervalSince($0) < CandidateMetrics.fadeSkip } == true
         if !isVisible {
             alphaValue = skip ? 1 : 0
             orderFrontRegardless()
         }
         if skip {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0
+                animator().alphaValue = 1
+            }
             alphaValue = 1
             return
         }
@@ -289,19 +303,22 @@ final class CandidatePanel: NSPanel {
         guard isVisible else { return }
         if !animated || reduceMotion {
             hiding = false
+            hideGeneration &+= 1
             hiddenAt = Date()
             orderOut(nil)
             return
         }
         guard !hiding else { return }
         hiding = true
+        hideGeneration &+= 1
+        let gen = hideGeneration
         hiddenAt = Date()
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = CandidateMetrics.fade
             animator().alphaValue = 0
         }, completionHandler: { [weak self] in
             // Showing again during the fade cancels the hide.
-            guard let self, self.hiding else { return }
+            guard let self, self.hiding, self.hideGeneration == gen else { return }
             self.hiding = false
             self.orderOut(nil)
         })

@@ -1,7 +1,13 @@
 # fcitx5 addon: the Rust engine (static library built with cargo) plus a
 # small C++ frontend.
 cmake_minimum_required(VERSION 3.16)
-project(sweet-ime-fcitx5 VERSION 0.1.2 LANGUAGES C CXX)
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/../../Cargo.toml" SWEET_VERSION_LINE
+     REGEX "^version = \"[0-9]+\\.[0-9]+\\.[0-9]+" LIMIT_COUNT 1)
+string(REGEX REPLACE "^version = \"([0-9]+\\.[0-9]+\\.[0-9]+).*" "\\1" SWEET_PROJECT_VERSION "${SWEET_VERSION_LINE}")
+if(NOT SWEET_PROJECT_VERSION)
+    set(SWEET_PROJECT_VERSION "0.0.0")
+endif()
+project(sweet-ime-fcitx5 VERSION "${SWEET_PROJECT_VERSION}" LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
