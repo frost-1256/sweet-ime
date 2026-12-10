@@ -266,13 +266,26 @@ impl Composing {
         false
     }
 
-    /// Lets a `:` just typed start an emoji shortcode, so the name after it
-    /// stays in ASCII.
+    /// Lets a `:` (or full-width `：`) just typed start an emoji shortcode, so
+    /// the name after it stays in ASCII.
     fn start_shortcode(&mut self) {
         if !self.after.is_empty() {
             return;
         }
         let kana = self.kana();
+        if let Some(prefix) = kana.strip_suffix('：') {
+            let normalized = format!("{prefix}:");
+            if let Some(last) = normalized.len().checked_sub(1)
+                && special::open_shortcode(&normalized) == Some(last)
+            {
+                self.settle();
+                if self.before.ends_with('：') {
+                    self.before.pop();
+                    self.before.push(':');
+                }
+            }
+            return;
+        }
         if let Some(last) = kana.len().checked_sub(1)
             && special::open_shortcode(&kana) == Some(last)
         {
@@ -629,9 +642,12 @@ impl Session {
             })
     }
 
-    /// Applies this session's punctuation to composers until dropped.
+    /// Applies this session's punctuation and symbol width to composers until dropped.
     fn punctuation_scope(&self) -> romaji::PunctuationScope {
-        romaji::PunctuationScope::enter(self.options.punctuation_style)
+        romaji::PunctuationScope::enter_with(
+            self.options.punctuation_style,
+            self.options.halfwidth_symbols,
+        )
     }
 
     pub fn cancel_simeji(&mut self) {
