@@ -49,7 +49,14 @@ pub(crate) fn paint_private_dot(
             let (r, g, b) = if premultiplied {
                 (r, g, b)
             } else {
-                (r / a, g / a, b / a)
+                // Compute a single reciprocal from a clamped divisor instead of
+                // dividing three channels separately: SLP vectorization packs
+                // 3-channel divisions into a 4-lane `divps` whose unused 4th
+                // lane can execute `0.0 / 0.0` and raise
+                // STATUS_FLOAT_INVALID_OPERATION in hosts that unmask SSE FP
+                // exceptions.
+                let inv_a = 1.0 / a.max(f32::EPSILON);
+                (r * inv_a, g * inv_a, b * inv_a)
             };
             let byte = |v: f32| v.round().clamp(0.0, 255.0) as u32;
             px[i] = (byte(a * 255.0) << 24) | (byte(r) << 16) | (byte(g) << 8) | byte(b);
@@ -58,13 +65,57 @@ pub(crate) fn paint_private_dot(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::paint_private_dot;
+
+    /// Runs `f` with SSE invalid-operation, divide-by-zero, and overflow
+    /// exceptions unmasked on x86/x86_64, mirroring hosts such as AFXW.EXE.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    pub(crate) fn with_unmasked_fp_exceptions<R>(f: impl FnOnce() -> R) -> R {
+        struct Guard(u32);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                unsafe {
+                    std::arch::asm!(
+                        "ldmxcsr [{}]",
+                        in(reg) &self.0,
+                        options(nostack, preserves_flags),
+                    );
+                }
+            }
+        }
+        let mut saved = 0u32;
+        unsafe {
+            std::arch::asm!(
+                "stmxcsr [{}]",
+                in(reg) &mut saved,
+                options(nostack, preserves_flags),
+            );
+        }
+        let _guard = Guard(saved);
+        // Clear sticky status flags (bits 0..=5) and unmask IM (7), ZM (9), OM (10).
+        let unmasked = (saved & !0x3F) & !(0x0080 | 0x0200 | 0x0400);
+        unsafe {
+            std::arch::asm!(
+                "ldmxcsr [{}]",
+                in(reg) &unmasked,
+                options(nostack, preserves_flags),
+            );
+        }
+        f()
+    }
+
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    pub(crate) fn with_unmasked_fp_exceptions<R>(f: impl FnOnce() -> R) -> R {
+        f()
+    }
 
     #[test]
     fn paints_an_opaque_dot_and_leaves_the_rest_alone() {
         let mut px = vec![0u32; 16 * 16];
-        paint_private_dot(&mut px, 16, 16, (13.0, 13.0), 3.0, false);
+        with_unmasked_fp_exceptions(|| {
+            paint_private_dot(&mut px, 16, 16, (13.0, 13.0), 3.0, false);
+        });
         assert_eq!(px[13 * 16 + 13] >> 24, 0xFF);
         assert_eq!(px[0], 0);
         let dot = px[13 * 16 + 13];
@@ -76,7 +127,9 @@ mod tests {
     fn blends_over_premultiplied_pixels() {
         let mut px = vec![0u32; 8 * 8];
         px[7 * 8 + 7] = 0x80_80_80_80;
-        paint_private_dot(&mut px, 8, 8, (6.5, 6.5), 2.0, true);
+        with_unmasked_fp_exceptions(|| {
+            paint_private_dot(&mut px, 8, 8, (6.5, 6.5), 2.0, true);
+        });
         assert!(
             px[7 * 8 + 7] >> 24 > 0x80,
             "the dot is composited over the pixel"
