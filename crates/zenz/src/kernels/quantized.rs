@@ -373,32 +373,93 @@ pub fn matmul_weight_prequantized(
     }
 }
 
-/// Like [`matmul_weight_prequantized`], computing only 16-column blocks
-/// `[b_start, b_end)`.
+/// Like [`matmul_weight_prequantized`], participating inside an active
+/// [`super::run_team`] worker team without spawning a new fork-join barrier.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn matmul_weight_prequantized_blocks(
+pub(crate) unsafe fn matmul_weight_team_blocks(
     act: &QuantizedRows,
     w: &WeightMatrix,
     bias: Option<&[f32]>,
-    y: &mut [f32],
+    y: *mut f32,
     m: usize,
     b_start: usize,
     b_end: usize,
     accumulate: bool,
+    threads: usize,
+    next_counter: &std::sync::atomic::AtomicUsize,
 ) {
     match w {
-        WeightMatrix::Q8(q8) => {
-            super::matmul_q8_prequantized_blocks(act, q8, bias, y, m, b_start, b_end, accumulate)
-        }
+        WeightMatrix::Q8(q8) => unsafe {
+            super::matmul_q8_team_blocks(
+                act,
+                q8,
+                bias,
+                y,
+                m,
+                b_start,
+                b_end,
+                accumulate,
+                threads,
+                next_counter,
+            );
+        },
         WeightMatrix::Iq4Xs(iq4) => {
-            let c0 = (b_start * 16).min(iq4.n);
-            let c1 = (b_end * 16).min(iq4.n);
-            matmul_iq4xs_cols(act, iq4, bias, y, m, c0, c1, accumulate);
+            let c_start = (b_start * 16).min(iq4.n);
+            let c_end = (b_end * 16).min(iq4.n);
+            if c_start >= c_end || m == 0 {
+                return;
+            }
+            let active_cols = c_end - c_start;
+            let step = if threads <= 1 {
+                active_cols
+            } else {
+                ((active_cols / (threads * 3)).clamp(16, 128) + 7) & !7
+            };
+            let bp = bias.map_or(std::ptr::null(), |b| b.as_ptr());
+            with_scales_t(act, m, |scales_t, m_pad| {
+                loop {
+                    let off = next_counter.fetch_add(step, std::sync::atomic::Ordering::Relaxed);
+                    let c0 = c_start + off;
+                    if c0 >= c_end {
+                        break;
+                    }
+                    let c1 = (c0 + step).min(c_end);
+                    unsafe {
+                        matmul_iq4xs_dispatch(
+                            act, scales_t, m_pad, iq4, bp, y, m, c0, c1, accumulate,
+                        );
+                    }
+                }
+            });
         }
         WeightMatrix::Q8_0(q80) => {
-            let c0 = (b_start * 16).min(q80.n);
-            let c1 = (b_end * 16).min(q80.n);
-            matmul_q8_0_cols(act, q80, bias, y, m, c0, c1, accumulate);
+            let c_start = (b_start * 16).min(q80.n);
+            let c_end = (b_end * 16).min(q80.n);
+            if c_start >= c_end || m == 0 {
+                return;
+            }
+            let active_cols = c_end - c_start;
+            let step = if threads <= 1 {
+                active_cols
+            } else {
+                ((active_cols / (threads * 3)).clamp(16, 128) + 7) & !7
+            };
+            let bp = bias.map_or(std::ptr::null(), |b| b.as_ptr());
+            with_scales_t(act, m, |scales_t, m_pad| {
+                loop {
+                    let off = next_counter.fetch_add(step, std::sync::atomic::Ordering::Relaxed);
+                    let c0 = c_start + off;
+                    if c0 >= c_end {
+                        break;
+                    }
+                    let c1 = (c0 + step).min(c_end);
+                    unsafe {
+                        matmul_q8_0_dispatch(
+                            act, scales_t, m_pad, q80, bp, y, m, c0, c1, accumulate,
+                        );
+                    }
+                }
+            });
         }
     }
 }

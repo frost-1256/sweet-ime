@@ -14,12 +14,11 @@ pub(crate) fn pool() -> &'static rayon::ThreadPool {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
     POOL.get_or_init(|| {
         let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
-        // Leave headroom for OS/UI threads, and on x86/x86_64 avoid oversubscribing
-        // SMT siblings that contend on the same SIMD/FP pipes and can trip
-        // `system_load::high_cpu` throttling under light background load.
+        // Leave headroom for OS/UI threads while allowing multi-row batches to
+        // use enough hardware prefetch streams to saturate L3/DRAM bandwidth.
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         let n = if avail > 8 {
-            (avail / 2).clamp(6, 8)
+            (avail * 2 / 3).clamp(6, 8)
         } else {
             avail.clamp(1, 8)
         };
@@ -41,6 +40,205 @@ pub(crate) fn pool() -> &'static rayon::ThreadPool {
 struct SendPtr(*mut f32);
 unsafe impl Send for SendPtr {}
 unsafe impl Sync for SendPtr {}
+
+#[derive(Clone, Copy)]
+struct SendI8Ptr(*mut i8);
+unsafe impl Send for SendI8Ptr {}
+unsafe impl Sync for SendI8Ptr {}
+
+pub(crate) struct SendMutPtr<T>(pub *mut T);
+impl<T> Clone for SendMutPtr<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for SendMutPtr<T> {}
+unsafe impl<T> Send for SendMutPtr<T> {}
+unsafe impl<T> Sync for SendMutPtr<T> {}
+
+/// Sense-reversing lock-free spin barrier (~60 ns fast path) with an exact
+/// zero-CPU `Condvar` park fallback if the OS scheduler preempts a worker.
+pub(crate) struct TeamBarrier {
+    threads: usize,
+    state: std::sync::atomic::AtomicUsize,
+    aborted: std::sync::atomic::AtomicBool,
+    park_mu: std::sync::Mutex<()>,
+    park_cv: std::sync::Condvar,
+}
+
+impl TeamBarrier {
+    const COUNT_MASK: usize = 0x7f;
+    const PARKED_BIT: usize = 0x80;
+
+    pub(crate) fn new(threads: usize) -> Self {
+        debug_assert!(threads <= Self::COUNT_MASK);
+        Self {
+            threads,
+            state: std::sync::atomic::AtomicUsize::new(0),
+            aborted: std::sync::atomic::AtomicBool::new(false),
+            park_mu: std::sync::Mutex::new(()),
+            park_cv: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Wakes every peer waiting on this barrier if a worker unwinds on panic.
+    #[cold]
+    pub(crate) fn abort(&self) {
+        use std::sync::atomic::Ordering::Release;
+        let guard = self.park_mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.aborted.store(true, Release);
+        drop(guard);
+        self.park_cv.notify_all();
+    }
+
+    #[inline]
+    pub(crate) fn wait(&self) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+        if self.threads <= 1 || self.aborted.load(Acquire) {
+            return;
+        }
+        let prev = self.state.fetch_add(1, AcqRel);
+        let epoch = prev >> 8;
+        let arrived = (prev & Self::COUNT_MASK) + 1;
+        if arrived == self.threads {
+            let next_state = epoch.wrapping_add(1) << 8;
+            if (prev & Self::PARKED_BIT) == 0 {
+                self.state.store(next_state, Release);
+            } else {
+                let guard = self.park_mu.lock().unwrap_or_else(|e| e.into_inner());
+                self.state.store(next_state, Release);
+                drop(guard);
+                self.park_cv.notify_all();
+            }
+            return;
+        }
+        for _ in 0..8192 {
+            if (self.state.load(Acquire) >> 8) != epoch || self.aborted.load(Acquire) {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+        self.wait_slow(epoch);
+    }
+
+    #[cold]
+    fn wait_slow(&self, epoch: usize) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        loop {
+            let mut guard = self.park_mu.lock().unwrap_or_else(|e| e.into_inner());
+            let mut all_arrived = false;
+            loop {
+                if self.aborted.load(Acquire) {
+                    return;
+                }
+                let cur = self.state.load(Acquire);
+                if (cur >> 8) != epoch {
+                    return;
+                }
+                if (cur & Self::COUNT_MASK) == self.threads {
+                    all_arrived = true;
+                    break;
+                }
+                if (cur & Self::PARKED_BIT) != 0
+                    || self
+                        .state
+                        .compare_exchange_weak(cur, cur | Self::PARKED_BIT, AcqRel, Acquire)
+                        .is_ok()
+                {
+                    break;
+                }
+            }
+            if all_arrived {
+                drop(guard);
+                std::thread::yield_now();
+                if (self.state.load(Acquire) >> 8) != epoch || self.aborted.load(Acquire) {
+                    return;
+                }
+                continue;
+            }
+            while (self.state.load(Acquire) >> 8) == epoch && !self.aborted.load(Acquire) {
+                guard = self.park_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            return;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn sync_with(&self, tid: usize, setup: impl FnOnce()) {
+        self.wait();
+        if tid == 0 {
+            setup();
+        }
+        self.wait();
+    }
+}
+
+static TEAM_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct TeamActiveGuard;
+impl Drop for TeamActiveGuard {
+    fn drop(&mut self) {
+        TEAM_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+struct BarrierAbortGuard<'a> {
+    barrier: &'a TeamBarrier,
+    armed: bool,
+}
+
+impl Drop for BarrierAbortGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.barrier.abort();
+        }
+    }
+}
+
+pub(crate) fn team_threads(t: usize, e: usize) -> usize {
+    let load = sweet_engine::system_load::state();
+    if load.high_memory || t == 0 || t.saturating_mul(e).saturating_mul(e) < (1 << 18) {
+        return 1;
+    }
+    let n = pool().current_num_threads();
+    let cap = if t == 1 {
+        n.min(4)
+    } else if t <= 8 {
+        n.min(6)
+    } else {
+        n
+    };
+    if load.high_cpu { cap.min(2) } else { cap }
+}
+
+pub(crate) fn run_team(max_threads: usize, f: impl Fn(usize, usize, &TeamBarrier) + Sync) {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    let n = max_threads.min(pool().current_num_threads());
+    if n <= 1
+        || TEAM_ACTIVE
+            .compare_exchange(false, true, Acquire, Relaxed)
+            .is_err()
+    {
+        let b = TeamBarrier::new(1);
+        f(0, 1, &b);
+        return;
+    }
+    let _guard = TeamActiveGuard;
+    let b = TeamBarrier::new(n);
+    // `broadcast` guarantees every pool worker runs concurrently, so `n`
+    // participants always reach the barrier without depending on work stealing.
+    pool().broadcast(|ctx| {
+        let tid = ctx.index();
+        if tid < n {
+            let mut abort_guard = BarrierAbortGuard {
+                barrier: &b,
+                armed: true,
+            };
+            f(tid, n, &b);
+            abort_guard.armed = false;
+        }
+    });
+}
 
 /// Activations share one int8 scale per row and group of this many k.
 /// Smaller groups follow the outlier features of GPT-2 activations more closely.
@@ -496,22 +694,37 @@ impl QuantizedRows {
             }
         };
         if m >= 16 && !sweet_engine::system_load::state().high_memory {
-            use rayon::prelude::*;
-            let rows_per_chunk = (m / pool().current_num_threads().max(1)).max(4);
-            let mut work = || {
-                q.par_chunks_mut(rows_per_chunk * k_pad)
-                    .zip(scales.par_chunks_mut(rows_per_chunk * groups))
-                    .enumerate()
-                    .for_each(|(ci, (qc, sc))| {
-                        let r0 = ci * rows_per_chunk;
-                        let rm = qc.len() / k_pad;
+            let threads = pool().current_num_threads().clamp(1, m / 4);
+            if threads > 1 {
+                let qp = SendI8Ptr(q.as_mut_ptr());
+                let sp = SendPtr(scales.as_mut_ptr());
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let step = (m / threads).clamp(2, 8);
+                let worker = || {
+                    let (qp, sp) = (qp, sp);
+                    loop {
+                        let r0 = next.fetch_add(step, std::sync::atomic::Ordering::Relaxed);
+                        if r0 >= m {
+                            break;
+                        }
+                        let rm = (m - r0).min(step);
+                        // SAFETY: each worker claims disjoint row slices `[r0, r0 + rm)`.
+                        let (qc, sc) = unsafe {
+                            (
+                                std::slice::from_raw_parts_mut(qp.0.add(r0 * k_pad), rm * k_pad),
+                                std::slice::from_raw_parts_mut(sp.0.add(r0 * groups), rm * groups),
+                            )
+                        };
                         run_chunk(r0, rm, qc, sc);
-                    });
-            };
-            if pool().current_thread_index().is_some() {
-                work();
+                    }
+                };
+                if pool().current_thread_index().is_some() {
+                    parallel_run(threads, &worker);
+                } else {
+                    pool().install(|| parallel_run(threads, &worker));
+                }
             } else {
-                pool().install(work);
+                run_chunk(0, m, q, scales);
             }
         } else {
             run_chunk(0, m, q, scales);
@@ -588,19 +801,40 @@ impl QuantizedRows {
                 );
             }
         };
-        if m >= 8 && m * k >= 32_768 && !sweet_engine::system_load::state().high_memory {
-            use rayon::prelude::*;
-            let rows_per_chunk = (m / pool().current_num_threads().max(1)).max(2);
-            let mut work = || {
-                ff.par_chunks_mut(rows_per_chunk * k)
-                    .zip(q.par_chunks_mut(rows_per_chunk * k_pad))
-                    .zip(scales.par_chunks_mut(rows_per_chunk * groups))
-                    .for_each(|((fc, qc), sc)| run_chunk(fc, qc, sc));
-            };
-            if pool().current_thread_index().is_some() {
-                work();
+        if m >= 12 && m * k >= 32_768 && !sweet_engine::system_load::state().high_memory {
+            let threads = pool().current_num_threads().clamp(1, m / 2);
+            if threads > 1 {
+                let fp = SendPtr(ff.as_mut_ptr());
+                let qp = SendI8Ptr(q.as_mut_ptr());
+                let sp = SendPtr(scales.as_mut_ptr());
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let step = (m / threads).clamp(2, 8);
+                let worker = || {
+                    let (fp, qp, sp) = (fp, qp, sp);
+                    loop {
+                        let r0 = next.fetch_add(step, std::sync::atomic::Ordering::Relaxed);
+                        if r0 >= m {
+                            break;
+                        }
+                        let rm = (m - r0).min(step);
+                        // SAFETY: each worker claims disjoint row slices `[r0, r0 + rm)`.
+                        let (fc, qc, sc) = unsafe {
+                            (
+                                std::slice::from_raw_parts_mut(fp.0.add(r0 * k), rm * k),
+                                std::slice::from_raw_parts_mut(qp.0.add(r0 * k_pad), rm * k_pad),
+                                std::slice::from_raw_parts_mut(sp.0.add(r0 * groups), rm * groups),
+                            )
+                        };
+                        run_chunk(fc, qc, sc);
+                    }
+                };
+                if pool().current_thread_index().is_some() {
+                    parallel_run(threads, &worker);
+                } else {
+                    pool().install(|| parallel_run(threads, &worker));
+                }
             } else {
-                pool().install(work);
+                run_chunk(ff, q, scales);
             }
         } else {
             run_chunk(ff, q, scales);
@@ -633,7 +867,7 @@ impl QuantizedRows {
             rms_norm_dispatch(xr, w, eps, tmp);
             quantize_dispatch(tmp, 1, e, k_pad, qr, sr);
         };
-        if m >= 16 && !sweet_engine::system_load::state().high_memory {
+        if m >= 64 && !sweet_engine::system_load::state().high_memory {
             use rayon::prelude::*;
             let rows_per_chunk = (m / pool().current_num_threads().max(1)).max(4);
             pool().install(|| {
@@ -708,7 +942,7 @@ impl QuantizedRows {
         let q = &mut self.q[..q_len];
         let scales = &mut self.scales[..s_len];
         let gate_up = &mut gate_up[..m * stride];
-        if m >= 8 && m * n_ff >= 16_384 && !sweet_engine::system_load::state().high_memory {
+        if m >= 24 && m * n_ff >= 65_536 && !sweet_engine::system_load::state().high_memory {
             use rayon::prelude::*;
             let rows_per_chunk = (m / pool().current_num_threads().max(1)).max(2);
             pool().install(|| {
@@ -768,6 +1002,286 @@ impl QuantizedRows {
             &self.q[i * self.k_pad..(i + 1) * self.k_pad],
             &self.scales[i * self.groups..(i + 1) * self.groups],
         )
+    }
+
+    pub(crate) fn prepare_for_team(
+        &mut self,
+        rows: usize,
+        k: usize,
+    ) -> (*mut i8, *mut f32, usize, usize) {
+        let k_pad = padded_k(k);
+        let groups = k_pad / GROUP;
+        let (Some(q_len), Some(s_len)) = (rows.checked_mul(k_pad), rows.checked_mul(groups)) else {
+            panic!("activation buffer is too large");
+        };
+        self.k_pad = k_pad;
+        self.groups = groups;
+        self.rows = rows;
+        self.qmax = activation_qmax();
+        if self.q.len() < q_len {
+            self.q.resize(q_len, 0);
+        }
+        if self.scales.len() < s_len {
+            self.scales.resize(s_len, 0.0);
+        }
+        (self.q.as_mut_ptr(), self.scales.as_mut_ptr(), k_pad, groups)
+    }
+}
+
+/// Quantizes one row `x` (`[1, k]`) into pre-sized destination slot `row_idx`
+/// inside `(qp, sp)`.
+#[inline]
+pub(crate) unsafe fn quantize_one_row_team(
+    xr: &[f32],
+    k: usize,
+    k_pad: usize,
+    groups: usize,
+    qp: *mut i8,
+    sp: *mut f32,
+    row_idx: usize,
+) {
+    let (qc, sc) = unsafe {
+        (
+            std::slice::from_raw_parts_mut(qp.add(row_idx * k_pad), k_pad),
+            std::slice::from_raw_parts_mut(sp.add(row_idx * groups), groups),
+        )
+    };
+    quantize_dispatch(xr, 1, k, k_pad, qc, sc);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn quantize_layer_norm_team(
+    xp: *const f32,
+    w: &[f32],
+    b: &[f32],
+    eps: f32,
+    e: usize,
+    k_pad: usize,
+    groups: usize,
+    qp: *mut i8,
+    sp: *mut f32,
+    r0: usize,
+    r1: usize,
+) {
+    if r0 >= r1 {
+        return;
+    }
+    let rm = r1 - r0;
+    let w = &w[..e];
+    let b = &b[..e];
+    let (qc, sc) = unsafe {
+        (
+            std::slice::from_raw_parts_mut(qp.add(r0 * k_pad), rm * k_pad),
+            std::slice::from_raw_parts_mut(sp.add(r0 * groups), rm * groups),
+        )
+    };
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        for r in 0..rm {
+            unsafe {
+                let xr = std::slice::from_raw_parts(xp.add((r0 + r) * e), e);
+                quantize_layer_norm_row_avx2(
+                    xr,
+                    w,
+                    b,
+                    eps,
+                    k_pad,
+                    &mut qc[r * k_pad..(r + 1) * k_pad],
+                    &mut sc[r * groups..(r + 1) * groups],
+                );
+            }
+        }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        for r in 0..rm {
+            unsafe {
+                let xr = std::slice::from_raw_parts(xp.add((r0 + r) * e), e);
+                quantize_layer_norm_row_neon(
+                    xr,
+                    w,
+                    b,
+                    eps,
+                    k_pad,
+                    &mut qc[r * k_pad..(r + 1) * k_pad],
+                    &mut sc[r * groups..(r + 1) * groups],
+                );
+            }
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    {
+        let mut stack_buf = [0.0f32; 1024];
+        let mut heap_buf = Vec::new();
+        let tmp: &mut [f32] = if e <= stack_buf.len() {
+            &mut stack_buf[..e]
+        } else {
+            heap_buf.resize(e, 0.0);
+            &mut heap_buf
+        };
+        for r in 0..rm {
+            let xr = unsafe { std::slice::from_raw_parts(xp.add((r0 + r) * e), e) };
+            layer_norm_dispatch(xr, w, b, eps, tmp);
+            quantize_dispatch(
+                tmp,
+                1,
+                e,
+                k_pad,
+                &mut qc[r * k_pad..(r + 1) * k_pad],
+                &mut sc[r * groups..(r + 1) * groups],
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn quantize_rms_norm_team(
+    xp: *const f32,
+    w: &[f32],
+    eps: f32,
+    e: usize,
+    k_pad: usize,
+    groups: usize,
+    qp: *mut i8,
+    sp: *mut f32,
+    r0: usize,
+    r1: usize,
+) {
+    if r0 >= r1 {
+        return;
+    }
+    let rm = r1 - r0;
+    let w = &w[..e];
+    let (qc, sc) = unsafe {
+        (
+            std::slice::from_raw_parts_mut(qp.add(r0 * k_pad), rm * k_pad),
+            std::slice::from_raw_parts_mut(sp.add(r0 * groups), rm * groups),
+        )
+    };
+    let mut stack_buf = [0.0f32; 1024];
+    let mut heap_buf = Vec::new();
+    let tmp: &mut [f32] = if e <= stack_buf.len() {
+        &mut stack_buf[..e]
+    } else {
+        heap_buf.resize(e, 0.0);
+        &mut heap_buf
+    };
+    for r in 0..rm {
+        let xr = unsafe { std::slice::from_raw_parts(xp.add((r0 + r) * e), e) };
+        rms_norm_dispatch(xr, w, eps, tmp);
+        quantize_dispatch(
+            tmp,
+            1,
+            e,
+            k_pad,
+            &mut qc[r * k_pad..(r + 1) * k_pad],
+            &mut sc[r * groups..(r + 1) * groups],
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn quantize_gelu_team(
+    fp: *mut f32,
+    k: usize,
+    k_pad: usize,
+    groups: usize,
+    qp: *mut i8,
+    sp: *mut f32,
+    r0: usize,
+    r1: usize,
+) {
+    if r0 >= r1 {
+        return;
+    }
+    let rm = r1 - r0;
+    let (fc, qc, sc) = unsafe {
+        (
+            std::slice::from_raw_parts_mut(fp.add(r0 * k), rm * k),
+            std::slice::from_raw_parts_mut(qp.add(r0 * k_pad), rm * k_pad),
+            std::slice::from_raw_parts_mut(sp.add(r0 * groups), rm * groups),
+        )
+    };
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        for r in 0..rm {
+            unsafe {
+                quantize_gelu_row_avx2(
+                    &fc[r * k..(r + 1) * k],
+                    k_pad,
+                    &mut qc[r * k_pad..(r + 1) * k_pad],
+                    &mut sc[r * groups..(r + 1) * groups],
+                );
+            }
+        }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        for r in 0..rm {
+            unsafe {
+                quantize_gelu_row_neon(
+                    &fc[r * k..(r + 1) * k],
+                    k_pad,
+                    &mut qc[r * k_pad..(r + 1) * k_pad],
+                    &mut sc[r * groups..(r + 1) * groups],
+                );
+            }
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    for r in 0..rm {
+        let row = &mut fc[r * k..(r + 1) * k];
+        gelu_f32(row);
+        quantize_dispatch(
+            row,
+            1,
+            k,
+            k_pad,
+            &mut qc[r * k_pad..(r + 1) * k_pad],
+            &mut sc[r * groups..(r + 1) * groups],
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn quantize_swiglu_team(
+    fp: *mut f32,
+    n_ff: usize,
+    k_pad: usize,
+    groups: usize,
+    qp: *mut i8,
+    sp: *mut f32,
+    r0: usize,
+    r1: usize,
+) {
+    if r0 >= r1 {
+        return;
+    }
+    let stride = 2 * n_ff;
+    let rm = r1 - r0;
+    let (fc, qc, sc) = unsafe {
+        (
+            std::slice::from_raw_parts_mut(fp.add(r0 * stride), rm * stride),
+            std::slice::from_raw_parts_mut(qp.add(r0 * k_pad), rm * k_pad),
+            std::slice::from_raw_parts_mut(sp.add(r0 * groups), rm * groups),
+        )
+    };
+    for r in 0..rm {
+        let row = &mut fc[r * stride..(r + 1) * stride];
+        let (gate, up) = row.split_at_mut(n_ff);
+        swiglu_row_f32(gate, up);
+        quantize_dispatch(
+            gate,
+            1,
+            n_ff,
+            k_pad,
+            &mut qc[r * k_pad..(r + 1) * k_pad],
+            &mut sc[r * groups..(r + 1) * groups],
+        );
     }
 }
 
@@ -1074,7 +1588,7 @@ pub(crate) fn matmul_q8_prequantized_blocks(
         1
     } else {
         // Small single-token projections are memory-bandwidth bound and do not
-        // benefit from SMT threads; larger batches scale well across all threads.
+        // benefit from extra threads; larger batches scale across all workers.
         let max_t = if m == 1 {
             pool().current_num_threads().min(4)
         } else if m <= 8 {
@@ -1124,6 +1638,47 @@ pub(crate) fn matmul_q8_prequantized_blocks(
         } else {
             pool().install(|| parallel_run(threads, &worker));
         }
+    }
+}
+
+/// Team-participating Q8 matmul over blocks `[b_start, b_end)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn matmul_q8_team_blocks(
+    act: &QuantizedRows,
+    w: &Q8Matrix,
+    bias: Option<&[f32]>,
+    y: *mut f32,
+    m: usize,
+    b_start: usize,
+    b_end: usize,
+    accumulate: bool,
+    threads: usize,
+    next_counter: &std::sync::atomic::AtomicUsize,
+) {
+    let b_end = b_end.min(w.n_blocks);
+    if b_start >= b_end || m == 0 {
+        return;
+    }
+    debug_assert_eq!(act.k_pad, w.k_pad);
+    debug_assert!(m <= act.rows);
+    let active_blocks = b_end - b_start;
+    if threads <= 1 {
+        unsafe { matmul_q8_blocks(act, w, bias, y, m, b_start, b_end, accumulate) };
+        return;
+    }
+    let step = if m == 1 {
+        ((active_blocks / (threads * 3)).clamp(2, 8) + 1) & !1
+    } else {
+        (active_blocks / (threads * 4)).clamp(1, 4)
+    };
+    loop {
+        let off = next_counter.fetch_add(step, std::sync::atomic::Ordering::Relaxed);
+        let b0 = b_start + off;
+        if b0 >= b_end {
+            break;
+        }
+        let b1 = (b0 + step).min(b_end);
+        unsafe { matmul_q8_blocks(act, w, bias, y, m, b0, b1, accumulate) };
     }
 }
 
@@ -5385,5 +5940,38 @@ mod tests {
         for r in 0..tail.rows {
             assert_eq!(full.row(r), tail.row(r), "row {r}");
         }
+    }
+
+    #[test]
+    fn team_barrier_synchronizes_subset_and_full_pool() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let pool_n = pool().current_num_threads();
+        for want in [1, 2.min(pool_n), pool_n] {
+            let phase1 = AtomicUsize::new(0);
+            let phase2 = AtomicUsize::new(0);
+            run_team(want, |tid, threads, barrier| {
+                assert_eq!(threads, want);
+                phase1.fetch_add(1, Ordering::Relaxed);
+                barrier.wait();
+                assert_eq!(phase1.load(Ordering::Acquire), want);
+                if tid == 0 {
+                    phase2.store(42, Ordering::Release);
+                }
+                barrier.wait();
+                assert_eq!(phase2.load(Ordering::Acquire), 42);
+            });
+        }
+    }
+
+    #[test]
+    fn team_barrier_abort_unblocks_parked_peer() {
+        let barrier = std::sync::Arc::new(TeamBarrier::new(2));
+        let peer = std::sync::Arc::clone(&barrier);
+        let handle = std::thread::spawn(move || {
+            peer.wait();
+        });
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        barrier.abort();
+        handle.join().expect("peer thread should unblock on abort");
     }
 }
