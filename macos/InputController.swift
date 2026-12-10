@@ -173,6 +173,10 @@ final class SweetInputController: IMKInputController {
 
     override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
+        if IsSecureEventInputEnabled() {
+            discardComposition(sender as? IMKTextInput)
+            return
+        }
         if let context { sweet_macos_activate(context) }
     }
 
@@ -196,16 +200,21 @@ final class SweetInputController: IMKInputController {
         lastSpans = nil
     }
 
-    private func discardComposition() {
+    private func discardComposition(_ client: IMKTextInput? = nil) {
+        let hadMarked = marked
         if let context { sweet_macos_finish(context, false) }
         panel?.hide()
         forgetComposition()
+        if hadMarked {
+            (client ?? self.client())?.setMarkedText(
+                "", selectionRange: NSRange(location: 0, length: 0), replacementRange: noReplacement)
+        }
     }
 
     override func commitComposition(_ sender: Any!) {
         guard let context else { return }
         if IsSecureEventInputEnabled() {
-            discardComposition()
+            discardComposition(sender as? IMKTextInput)
             return
         }
         sweet_macos_finish(context, true)
@@ -215,7 +224,7 @@ final class SweetInputController: IMKInputController {
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
         guard let context, let event else { return false }
         if IsSecureEventInputEnabled() {
-            discardComposition()
+            discardComposition(sender as? IMKTextInput)
             return false
         }
         if event.type == .flagsChanged {
@@ -248,10 +257,11 @@ final class SweetInputController: IMKInputController {
 
     private func publish(to client: IMKTextInput?) {
         guard let context, let state = snapshot(context) else { return }
+        let targetClient = client ?? self.client()
         var anchorIndex = 0
         if !state.commit.isEmpty {
             forgetComposition()
-            client?.insertText(state.commit, replacementRange: noReplacement)
+            targetClient?.insertText(state.commit, replacementRange: noReplacement)
         }
         var preeditUnchanged = false
         if !state.preedit.isEmpty {
@@ -263,23 +273,29 @@ final class SweetInputController: IMKInputController {
                 && lastSpans == state.spans
             if !preeditUnchanged {
                 let text = NSMutableAttributedString(string: state.preedit)
+                let totalLen = text.length
                 for span in state.spans {
-                    let style: NSUnderlineStyle = span.focused ? .thick : .single
-                    text.addAttribute(
-                        .underlineStyle, value: style.rawValue,
-                        range: NSRange(location: span.start, length: span.end - span.start))
+                    let start = max(0, min(span.start, totalLen))
+                    let end = max(start, min(span.end, totalLen))
+                    if end > start {
+                        let style: NSUnderlineStyle = span.focused ? .thick : .single
+                        text.addAttribute(
+                            .underlineStyle, value: style.rawValue,
+                            range: NSRange(location: start, length: end - start))
+                    }
                 }
+                let caret = max(0, min(state.caret, totalLen))
                 marked = true
                 lastPreedit = state.preedit
                 lastSpans = state.spans
                 lastCaret = state.caret
-                client?.setMarkedText(
-                    text, selectionRange: NSRange(location: state.caret, length: 0),
+                targetClient?.setMarkedText(
+                    text, selectionRange: NSRange(location: caret, length: 0),
                     replacementRange: noReplacement)
             }
         } else if marked {
             forgetComposition()
-            client?.setMarkedText(
+            targetClient?.setMarkedText(
                 "", selectionRange: NSRange(location: 0, length: 0), replacementRange: noReplacement)
         }
         if state.candidates.isEmpty {
@@ -294,9 +310,9 @@ final class SweetInputController: IMKInputController {
         {
             anchor = lastAnchorRect
         } else {
-            _ = client?.attributes(forCharacterIndex: anchorIndex, lineHeightRectangle: &anchor)
+            _ = targetClient?.attributes(forCharacterIndex: anchorIndex, lineHeightRectangle: &anchor)
             if anchor.width <= 0 && anchor.height <= 0 && anchorIndex != 0 {
-                _ = client?.attributes(forCharacterIndex: 0, lineHeightRectangle: &anchor)
+                _ = targetClient?.attributes(forCharacterIndex: 0, lineHeightRectangle: &anchor)
             }
             if anchor.width <= 0 && anchor.height <= 0 {
                 hasLastAnchor = false
@@ -352,10 +368,11 @@ final class SweetInputController: IMKInputController {
         guard let context, sweet_macos_enabled(context) != enabled else { return }
         // During secure input the composition is dropped, as commitComposition
         // does, instead of being inserted.
-        if !enabled && IsSecureEventInputEnabled() { discardComposition() }
+        let secure = IsSecureEventInputEnabled()
+        if !enabled && secure { discardComposition() }
         // Turning the IME off commits the composition, as the toggle key does.
         sweet_macos_set_enabled(context, enabled)
-        if !enabled && !IsSecureEventInputEnabled() { publish(to: self.client()) }
+        if !enabled && !secure { publish(to: self.client()) }
     }
 
     @objc func selectRoman(_ sender: Any?) {

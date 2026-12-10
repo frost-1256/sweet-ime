@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+umask 077
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 
@@ -21,7 +22,7 @@ case $# in
     0)
         if [[ -n ${BASH_SOURCE[0]:-} ]]; then
             nearby="$(/usr/bin/dirname "${BASH_SOURCE[0]}")/$app_name"
-            [[ ! -d $nearby ]] || source_bundle=$nearby
+            [[ ! -d $nearby || -L $nearby ]] || source_bundle=$nearby
         fi
         ;;
     2)
@@ -106,10 +107,13 @@ incoming="$work/$app_name"
     || fail "Sweet IME のコード署名を検証できませんでした。"
 version=$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$incoming/Contents/Info.plist")
 
-if [[ -x "$target/Contents/MacOS/sweet-core-server" ]]; then
-    "$target/Contents/MacOS/sweet-core-server" --shutdown >/dev/null 2>&1 || true
+if [[ -x "$incoming/Contents/MacOS/sweet-core-server" && ! -L "$incoming/Contents/MacOS/sweet-core-server" ]]; then
+    "$incoming/Contents/MacOS/sweet-core-server" --shutdown >/dev/null 2>&1 || true
 fi
-[[ ! -d $target ]] || /bin/mv "$target" "$backup"
+if [[ -e $target || -L $target ]]; then
+    check_existing_app "$target"
+    /bin/mv "$target" "$backup"
+fi
 /bin/mv "$incoming" "$target"
 installed=true
 printf 'Sweet IME %s をインストールしました。\n' "$version"

@@ -168,9 +168,6 @@ fn remote_core_server_path() -> Option<PathBuf> {
             candidates.push(dir.join("sweet-core-server"));
         }
     }
-    if let Some(dir) = paths::data_dir() {
-        candidates.push(dir.join("sweet-core-server"));
-    }
     candidates.into_iter().find(|p| p.is_file())
 }
 
@@ -367,9 +364,11 @@ impl SweetContext {
                 shift,
                 alt,
             };
-            if let Some(action) =
-                self.keymap.lookup_in(chord, self.session.is_active(), self.session.is_converting())
-            {
+            if let Some(action) = self.keymap.lookup_in(
+                chord,
+                self.session.is_active(),
+                self.session.is_converting(),
+            ) {
                 return Some(match action {
                     Action::ImeToggle => Input::Toggle(None),
                     Action::ImeOn => Input::Toggle(Some(true)),
@@ -397,7 +396,10 @@ impl SweetContext {
             return false;
         }
         self.session.is_active()
-            || matches!(key, Key::Char(_) | Key::ShiftedLetter(_) | Key::Space | Key::HalfSpace)
+            || matches!(
+                key,
+                Key::Char(_) | Key::ShiftedLetter(_) | Key::Space | Key::HalfSpace
+            )
     }
 
     fn process_key(&mut self, sym: u32, unicode: u32, mods: u32, allow_cloud: bool) -> u32 {
@@ -433,7 +435,8 @@ impl SweetContext {
             Some(Input::Toggle(t)) => {
                 let new = t.unwrap_or(!self.open);
                 if !new && self.session.is_active() {
-                    self.session.commit_all(converter().map(|c| c as &dyn sweet_engine::ConverterApi));
+                    self.session
+                        .commit_all(converter().map(|c| c as &dyn sweet_engine::ConverterApi));
                 }
                 let changed = new != self.open;
                 self.open = new;
@@ -494,7 +497,8 @@ impl SweetContext {
             return;
         };
         let shared = Arc::downgrade(&self.live);
-        let debounce = std::time::Duration::from_millis(self.session.options.live_debounce_ms.into());
+        let debounce =
+            std::time::Duration::from_millis(self.session.options.live_debounce_ms.into());
         // Keep the left context with the result, so a late result from an
         // earlier composition with the same reading is not applied after the
         // cursor moved.
@@ -518,7 +522,12 @@ impl SweetContext {
 
     fn apply_live(&mut self, allow_cloud: bool) -> bool {
         let mut changed = false;
-        let cloud = self.live.cloud.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let cloud = self
+            .live
+            .cloud
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         if !allow_cloud {
             self.session.cancel_simeji();
         }
@@ -697,9 +706,20 @@ impl SweetContext {
         let s = &mut self.snap;
         s.commit = cs(&commit);
         let p = self.session.preedit();
+        let map_offset = |off: usize| -> u32 {
+            let clamped = off.min(p.text.len());
+            if !p.text.as_bytes().contains(&0) {
+                clamped as u32
+            } else {
+                p.text.as_bytes()[..clamped]
+                    .iter()
+                    .filter(|&&b| b != 0)
+                    .count() as u32
+            }
+        };
         s.preedit = cs(&p.text);
         s.typed = typed;
-        s.caret = p.caret as u32;
+        s.caret = map_offset(p.caret);
         s.spans.clear();
         s.spans.extend(p.spans.iter().map(|&(a, b, attr)| {
             let attr = match attr {
@@ -707,7 +727,9 @@ impl SweetContext {
                 SpanAttr::Converted => 1,
                 SpanAttr::Focused => 2,
             };
-            (a as u32, b as u32, attr)
+            let start = map_offset(a);
+            let end = map_offset(b).max(start);
+            (start, end, attr)
         }));
         s.candidates.clear();
         s.cursor = -1;
@@ -967,7 +989,10 @@ mod tests {
         c.session.options.live_conversion = false;
         c.session.options.suggestions = false;
         for ch in "kana".chars() {
-            assert_eq!(c.process_key(ch as u32, ch as u32, 0, false), RESULT_CONSUMED);
+            assert_eq!(
+                c.process_key(ch as u32, ch as u32, 0, false),
+                RESULT_CONSUMED
+            );
         }
         assert_eq!(c.snap.preedit.to_str().unwrap(), "かな");
         assert_eq!(c.process_key(0xff0d, 0x0d, 0, false), RESULT_CONSUMED);

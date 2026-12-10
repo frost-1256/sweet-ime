@@ -118,6 +118,8 @@ stdenv.mkDerivation (finalAttrs: {
   '';
 
   postInstall = ''
+    test -f "$out/lib/fcitx5/sweetui.so"
+    test -f "$out/share/fcitx5/addon/sweetui.conf"
     cmake --install ibus
     install -Dm644 system.dict "$out/share/sweet-ime/system.dict"
     install -Dm755 "$CARGO_TARGET_DIR/release/sweet-settings" "$out/bin/sweet-settings"
@@ -145,7 +147,7 @@ stdenv.mkDerivation (finalAttrs: {
 
   meta = {
     description = "Japanese input method with a dictionary lattice and optional neural reranking (fcitx5 and IBus)";
-    license = lib.licenses.mit;
+    license = with lib.licenses; [ mit asl20 bsd3 isc ];
     platforms = lib.platforms.linux;
     mainProgram = "sweet-settings";
     isIbusEngine = true;

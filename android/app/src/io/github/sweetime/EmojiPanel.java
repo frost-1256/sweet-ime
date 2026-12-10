@@ -90,6 +90,18 @@ final class EmojiPanel extends LinearLayout {
         return Math.round(v * getResources().getDisplayMetrics().density);
     }
 
+    private boolean privateInput;
+
+    void setPrivateInput(boolean on) {
+        privateInput = on;
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        close();
+        super.onDetachedFromWindow();
+    }
+
     void open(Theme theme, boolean english) {
         this.theme = theme;
         lettersLabel = english ? "ABC" : "あいう";
@@ -139,6 +151,7 @@ final class EmojiPanel extends LinearLayout {
 
     private void use(String emoji) {
         listener.onEmoji(emoji);
+        if (privateInput) return;
         recent.remove(emoji);
         recent.add(0, emoji);
         while (recent.size() > MAX_RECENT) recent.remove(recent.size() - 1);
@@ -298,13 +311,17 @@ final class EmojiPanel extends LinearLayout {
 
         /** The emoji at (x, y), as {section, item}, or null. */
         private int[] at(float x, float y) {
+            if (cell <= 0 || cols <= 0) return null;
+            int col = (int) Math.floor(x / cell);
+            if (col < 0 || col >= cols) return null;
             for (int si = 0; si < sections.size(); si++) {
                 Section s = sections.get(si);
                 float top = s.top + titleH;
                 int rows = (s.items.size() + cols - 1) / cols;
                 if (y < top || y >= top + rows * cell) continue;
-                int i = (int) ((y - top) / cell) * cols + (int) (x / cell);
-                return i < s.items.size() ? new int[] {si, i} : null;
+                int row = (int) ((y - top) / cell);
+                int i = row * cols + col;
+                return i >= 0 && i < s.items.size() ? new int[] {si, i} : null;
             }
             return null;
         }

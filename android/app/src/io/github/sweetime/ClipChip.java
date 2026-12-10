@@ -97,8 +97,11 @@ final class ClipChip {
         if (clip == null) return null;
         if (view == null) create();
         long stamp = clip.getDescription().getTimestamp();
-        String text = clip.getItemAt(0).getText().toString();
-        String preview = text.trim().replaceAll("\\s+", " ");
+        CharSequence raw = clip.getItemAt(0).getText();
+        String text = raw == null ? "" : raw.toString();
+        String slice = text.length() > 256 ? text.substring(0, 256) : text;
+        String preview = slice.trim().replaceAll("\\s+", " ");
+        if (preview.isEmpty()) return null;
         main.postDelayed(expire, Math.max(0, SHOW_MS - (System.currentTimeMillis() - stamp)));
         label.setText(preview);
         label.setTextColor(theme.text);

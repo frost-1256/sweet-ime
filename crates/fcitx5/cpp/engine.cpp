@@ -171,11 +171,11 @@ class SweetEngine : public fcitx::InputMethodEngineV2 {
 public:
     explicit SweetEngine(fcitx::Instance *instance)
         : instance_(instance),
-          factory_([this](fcitx::InputContext &ic) { return new SweetState(this, ic); }) {
+          factory_(std::in_place, [this](fcitx::InputContext &ic) { return new SweetState(this, ic); }) {
         if (!sweet_init()) {
             SWEET_WARN() << "system.dict not found; Sweet IME will pass keys through";
         }
-        instance_->inputContextManager().registerProperty("sweetimeState", &factory_);
+        instance_->inputContextManager().registerProperty("sweetimeState", &*factory_);
         switchWatcher_ = instance_->watchEvent(
             fcitx::EventType::InputContextSwitchInputMethod, fcitx::EventWatcherPhase::PostInputMethod,
             [this](fcitx::Event &base) {
@@ -224,6 +224,10 @@ public:
     ~SweetEngine() override {
         // fcitx5 is exiting or restarting: send what is pending.
         sweet_feedback_flush();
+        // Destroy the property factory first so every SweetState frees its
+        // context and clears its live-notify callback before dispatcher_ is
+        // detached and destroyed.
+        factory_.reset();
         dispatcher_.detach();
     }
 
@@ -308,6 +312,8 @@ public:
         input->resetKeys();
         auto *ctx = input->ctx();
         if (ctx && sweet_is_active(ctx)) {
+            sweet_set_private(ctx, privateField(ic));
+            sweet_set_feedback_field(ctx, feedbackField(ic));
             sweet_commit_all(ctx);
             updateUI(ic, ctx);
         }
@@ -325,6 +331,8 @@ public:
         input->resetKeys();
         auto *ctx = input->ctx();
         if (ctx && sweet_is_active(ctx)) {
+            sweet_set_private(ctx, privateField(ic));
+            sweet_set_feedback_field(ctx, feedbackField(ic));
             sweet_commit_all(ctx);
             updateUI(ic, ctx);
         }
@@ -401,6 +409,9 @@ public:
             return false;
         }
         auto *ctx = state(ic)->ctx();
+        if (!ctx) {
+            return false;
+        }
         sweet_set_private(ctx, privateField(ic));
         const char *text = sweet_undoable_commit(ctx);
         if (!text || !*text) {
@@ -499,7 +510,7 @@ public:
     }
 
 private:
-    SweetState *state(fcitx::InputContext *ic) { return ic->propertyFor(&factory_); }
+    SweetState *state(fcitx::InputContext *ic) { return ic->propertyFor(&*factory_); }
 
     std::vector<fcitx::Action *> menuActions() {
         return {&romanAction_, &directAction_, &privateAction_, &settingsAction_, &aboutAction_};
@@ -522,6 +533,8 @@ private:
             return;
         }
         // Turning the IME off commits the composition, as the toggle key does.
+        sweet_set_private(ctx, privateField(ic));
+        sweet_set_feedback_field(ctx, feedbackField(ic));
         sweet_set_open(ctx, open);
         updateUI(ic, ctx);
         modeChanged(ic, ctx);
@@ -654,11 +667,14 @@ private:
     /// What keyEvent sets before the engine sees a key.
     void prepareKey(fcitx::InputContext *ic, SweetContext *ctx) {
         if (sweet_is_open(ctx)) {
-            if (!sweet_is_active(ctx)) {
+            const bool priv = privateField(ic);
+            sweet_set_feedback_field(ctx, feedbackField(ic));
+            sweet_set_private(ctx, priv);
+            if (priv) {
+                sweet_set_left_context(ctx, "");
+            } else if (!sweet_is_active(ctx)) {
                 setLeftContext(ic, ctx);
             }
-            sweet_set_feedback_field(ctx, feedbackField(ic));
-            sweet_set_private(ctx, privateField(ic));
         }
     }
 
@@ -697,8 +713,8 @@ private:
     }
 
     fcitx::Instance *instance_;
-    fcitx::FactoryFor<SweetState> factory_;
     fcitx::EventDispatcher dispatcher_;
+    std::optional<fcitx::FactoryFor<SweetState>> factory_;
     SweetConfig config_;
     std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>> switchWatcher_;
     std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>> panelWatcher_;
@@ -765,7 +781,8 @@ void SweetEngine::updateUI(fcitx::InputContext *ic, SweetContext *ctx) {
         }
         text.append(std::string(pre.substr(start, end - start)), fmt);
     }
-    text.setCursor(static_cast<int>(sweet_preedit_caret(ctx)));
+    const uint32_t caret = std::min<uint32_t>(sweet_preedit_caret(ctx), static_cast<uint32_t>(pre.size()));
+    text.setCursor(static_cast<int>(caret));
     if (ic->capabilityFlags().test(fcitx::CapabilityFlag::Preedit)) {
         panel.setClientPreedit(text);
     } else {
@@ -773,7 +790,7 @@ void SweetEngine::updateUI(fcitx::InputContext *ic, SweetContext *ctx) {
     }
     // The typed keys (konnnitiha) above the candidates, like on Windows.
     const char *typed = sweet_typed_input(ctx);
-    if (typed && typed[0] != ' ') {
+    if (typed && typed[0] != '\0') {
         panel.setAuxUp(fcitx::Text(typed));
     }
 
@@ -808,7 +825,7 @@ void SweetEngine::updateUI(fcitx::InputContext *ic, SweetContext *ctx) {
         panel.setCandidateList(std::move(list));
         const std::string footer =
             suggestion ? "Tab で選択"
-                       : std::to_string(first + static_cast<uint32_t>(cursor) + 1) + " / " +
+                       : std::to_string(first + static_cast<uint32_t>(std::max(cursor, 0)) + 1) + " / " +
                              std::to_string(sweet_candidate_total(ctx));
         panel.setAuxDown(fcitx::Text(footer));
     }

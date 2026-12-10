@@ -104,7 +104,7 @@ cat > "$PKG_ROOT/files/libexec/ibus-engine-sweetime" <<'EOF'
 set -eu
 prefix=$(CDPATH= cd -- "$(/usr/bin/dirname -- "$0")/.." && pwd -P)
 export SWEET_IME_DICT="${SWEET_IME_DICT:-$prefix/share/sweet-ime/system.dict}"
-export PATH="$prefix/bin:$PATH"
+export PATH="$prefix/bin${PATH:+:$PATH}"
 exec "$prefix/libexec/ibus-engine-sweetime.bin" "$@"
 EOF
 
@@ -112,25 +112,51 @@ cat > "$PKG_ROOT/install.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+
 PREFIX="/usr/local"
 CUSTOM_PREFIX=0
 ADDON_DIR=""
 IBUS_COMPONENT_DIR=""
 UNINSTALL=0
 
+require_arg() {
+    if [ "$1" -lt 2 ]; then
+        echo "Missing value for option: $2" >&2
+        exit 1
+    fi
+}
+
+validate_dir_arg() {
+    local name="$1" val="$2"
+    if [ -z "$val" ] || [ "$val" = "/" ]; then
+        echo "Invalid ${name}: '${val}'" >&2
+        exit 1
+    fi
+    case "$val" in
+        *$'\n'*|*$'\r'*)
+            echo "Invalid ${name}: control characters are not allowed" >&2
+            exit 1
+            ;;
+    esac
+}
+
 while [ $# -gt 0 ]; do
     case "$1" in
         --prefix)
-            PREFIX="$2"
+            require_arg $# "$1"
+            PREFIX="${2%/}"
             CUSTOM_PREFIX=1
             shift 2
             ;;
         --addon-dir)
-            ADDON_DIR="$2"
+            require_arg $# "$1"
+            ADDON_DIR="${2%/}"
             shift 2
             ;;
         --ibus-component-dir)
-            IBUS_COMPONENT_DIR="$2"
+            require_arg $# "$1"
+            IBUS_COMPONENT_DIR="${2%/}"
             shift 2
             ;;
         --uninstall)
@@ -147,6 +173,14 @@ while [ $# -gt 0 ]; do
             ;;
     esac
 done
+
+validate_dir_arg "--prefix" "$PREFIX"
+if [ -n "$ADDON_DIR" ]; then
+    validate_dir_arg "--addon-dir" "$ADDON_DIR"
+fi
+if [ -n "$IBUS_COMPONENT_DIR" ]; then
+    validate_dir_arg "--ibus-component-dir" "$IBUS_COMPONENT_DIR"
+fi
 
 SCRIPT_DIR="$(cd "$(/usr/bin/dirname "$0")" && pwd)"
 if [ -z "$ADDON_DIR" ] && [ "$CUSTOM_PREFIX" -eq 0 ]; then
@@ -188,11 +222,56 @@ if [ -z "$IBUS_COMPONENT_DIR" ] && [ "$PREFIX" = /usr/local ]; then
 fi
 IBUS_COMPONENT_DIR="${IBUS_COMPONENT_DIR:-$PREFIX/share/ibus/component}"
 
-if [ "$UNINSTALL" -eq 1 ]; then
-    if [ -x "${PREFIX}/bin/sweet-core-server" ]; then
-        "${PREFIX}/bin/sweet-core-server" --shutdown >/dev/null 2>&1 || true
+root_only() {
+    local owner mode
+    [ -d "$1" ] && [ ! -L "$1" ] || return 1
+    read -r owner mode < <(stat -c '%u %a' -- "$1") || return 1
+    [ "$owner" -eq 0 ] && [ $((8#$mode & 8#022)) -eq 0 ]
+}
+trusted_dir_chain() {
+    local path="$1" parent
+    case "$path" in
+        /*) ;;
+        *) path="$(pwd -P)/$path" ;;
+    esac
+    parent=$(dirname -- "$path")
+    if [ "$parent" != "$path" ]; then
+        trusted_dir_chain "$parent" || return 1
     fi
-    /usr/bin/rm -f "${ADDON_DIR}/sweetime.so" \
+    root_only "$path"
+}
+trusted_existing_prefix() {
+    local path="$1"
+    case "$path" in
+        /*) ;;
+        *) path="$(pwd -P)/$path" ;;
+    esac
+    while [ ! -e "$path" ] && [ ! -L "$path" ] && [ "$path" != "/" ]; do
+        path=$(dirname -- "$path")
+    done
+    trusted_dir_chain "$path"
+}
+
+if [ "$(id -u)" -eq 0 ]; then
+    for check_dir in "$PREFIX" "$ADDON_DIR" "$IBUS_COMPONENT_DIR"; do
+        if ! trusted_existing_prefix "$check_dir"; then
+            echo "Refusing to operate as root on non-root-controlled path: $check_dir" >&2
+            exit 1
+        fi
+    done
+fi
+
+if [ "$UNINSTALL" -eq 1 ]; then
+    if [ -x "${PREFIX}/bin/sweet-core-server" ] && [ ! -L "${PREFIX}/bin/sweet-core-server" ]; then
+        if [ "$(id -u)" -eq 0 ]; then
+            if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && command -v runuser >/dev/null 2>&1; then
+                runuser -u "$SUDO_USER" -- "${PREFIX}/bin/sweet-core-server" --shutdown >/dev/null 2>&1 || true
+            fi
+        else
+            "${PREFIX}/bin/sweet-core-server" --shutdown >/dev/null 2>&1 || true
+        fi
+    fi
+    rm -f -- "${ADDON_DIR}/sweetime.so" \
         "${ADDON_DIR}/sweetui.so" \
         "${IBUS_COMPONENT_DIR}/sweetime.xml" \
         "${PREFIX}/libexec/ibus-engine-sweetime" \
@@ -205,96 +284,81 @@ if [ "$UNINSTALL" -eq 1 ]; then
         "${PREFIX}/share/fcitx5/addon/sweetui.conf" \
         "${PREFIX}/share/fcitx5/inputmethod/sweetime.conf" \
         "${PREFIX}/share/applications/sweet-settings.desktop"
-    /usr/bin/rm -rf "${PREFIX}/share/sweet-ime" "${PREFIX}/share/fcitx5/themes"/sweet-ime-*
+    rm -rf -- "${PREFIX}/share/sweet-ime" "${PREFIX}/share/fcitx5/themes"/sweet-ime-*
     # The settings app registers the server's login startup for the user
     # who ran it. Remove that entry when it starts this installation's server.
     if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
-        USER_HOME="$(/usr/bin/getent passwd "$SUDO_USER" 2>/dev/null | /usr/bin/cut -d: -f6 || true)"
+        USER_HOME="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)"
         USER_CONFIG="${USER_HOME:+$USER_HOME/.config}"
     else
         USER_CONFIG="${XDG_CONFIG_HOME:-${HOME:+$HOME/.config}}"
     fi
     SERVER_ENTRY="${USER_CONFIG:+$USER_CONFIG/autostart/sweet-ime-server.desktop}"
     # The settings app writes the resolved path of the server it ships with.
-    REAL_PREFIX="$(/usr/bin/realpath -m -- "$PREFIX")"
-    if [ -n "$SERVER_ENTRY" ] && [ -f "$SERVER_ENTRY" ] &&
-        /bin/grep -qxF -e "TryExec=${REAL_PREFIX}/bin/sweet-server" \
-            -e "TryExec=${PREFIX}/bin/sweet-server" "$SERVER_ENTRY"; then
-        /usr/bin/rm -f "$SERVER_ENTRY"
+    REAL_PREFIX="$(realpath -m -- "$PREFIX")"
+    if [ -n "$SERVER_ENTRY" ]; then
+        if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && command -v runuser >/dev/null 2>&1; then
+            runuser -u "$SUDO_USER" -- bash -c '
+                entry="$1"; real_p="$2"; raw_p="$3"
+                if [ -f "$entry" ] && [ ! -L "$entry" ] &&
+                    grep -qxF -e "TryExec=${real_p}/bin/sweet-server" -e "TryExec=${raw_p}/bin/sweet-server" -- "$entry"; then
+                    rm -f -- "$entry"
+                fi
+            ' _ "$SERVER_ENTRY" "$REAL_PREFIX" "$PREFIX" || true
+        elif [ -f "$SERVER_ENTRY" ] && [ ! -L "$SERVER_ENTRY" ] &&
+            grep -qxF -e "TryExec=${REAL_PREFIX}/bin/sweet-server" \
+                -e "TryExec=${PREFIX}/bin/sweet-server" -- "$SERVER_ENTRY"; then
+            rm -f -- "$SERVER_ENTRY"
+        fi
     fi
     echo "Sweet IME uninstalled from ${PREFIX} (addon dir: ${ADDON_DIR})."
     exit 0
 fi
 
-/usr/bin/install -Dm755 "$SCRIPT_DIR/files/lib/fcitx5/sweetime.so" "${ADDON_DIR}/sweetime.so"
+component_tmp=""
+conf_tmp=""
+trap 'rm -f -- "$component_tmp" "$conf_tmp"' EXIT
+
+install -Dm755 -- "$SCRIPT_DIR/files/lib/fcitx5/sweetime.so" "${ADDON_DIR}/sweetime.so"
 if [ -f "$SCRIPT_DIR/files/lib/fcitx5/sweetui.so" ]; then
-    /usr/bin/install -Dm755 "$SCRIPT_DIR/files/lib/fcitx5/sweetui.so" "${ADDON_DIR}/sweetui.so"
+    install -Dm755 -- "$SCRIPT_DIR/files/lib/fcitx5/sweetui.so" "${ADDON_DIR}/sweetui.so"
 fi
-/bin/mkdir -p "${PREFIX}/share"
-# Install each file as a new root-owned inode. `cp -a` would keep the owner
-# recorded in the archive, and it would truncate system.dict in place while
-# running fcitx5 instances still have it mapped.
-#
-# An earlier archive install could leave directories owned by a non-root
-# user, who could then replace entries in them. When installing as root,
-# make Sweet IME's own directories root-owned, and in the default prefix also
-# give shared directories back to root without group or other write access.
-# A custom prefix may be a user's home, so its shared directories are left as
-# they are.
-#
-# A directory is changed only when its ancestors are root-owned and writable by
-# root alone, so no one else can swap the path between the check and the
-# change. find lists parents first, so each parent is secured before its
-# children are checked.
+mkdir -p -- "${PREFIX}/share"
 own_dir() {
     case "$1" in
         sweet-ime|sweet-ime/*|fcitx5/themes/sweet-ime-*) return 0 ;;
         *) return 1 ;;
     esac
 }
-root_only() {
-    local owner mode
-    [ -d "$1" ] && [ ! -L "$1" ] || return 1
-    read -r owner mode < <(/usr/bin/stat -c '%u %a' -- "$1") || return 1
-    [ "$owner" -eq 0 ] && [ $((8#$mode & 8#022)) -eq 0 ]
-}
-trusted_dir_chain() {
-    local path="$1" parent
-    case "$path" in
-        /*) ;;
-        *) path="$(pwd -P)/$path" ;;
-    esac
-    parent=$(/usr/bin/dirname -- "$path")
-    if [ "$parent" != "$path" ]; then
-        trusted_dir_chain "$parent" || return 1
-    fi
-    root_only "$path"
-}
 secure_dir() {
     local rel="$1" dst="$2"
-    [ "$(/usr/bin/id -u)" -eq 0 ] || return 0
+    [ "$(id -u)" -eq 0 ] || return 0
     if ! own_dir "$rel" && [ "$CUSTOM_PREFIX" -ne 0 ]; then
         return 0
     fi
-    if ! trusted_dir_chain "$(/usr/bin/dirname -- "$dst")"; then
-        echo "Skipping ownership changes for $dst: its parent path is not controlled by root." >&2
-        return 0
+    if ! trusted_dir_chain "$(dirname -- "$dst")"; then
+        echo "Refusing to install into non-root-controlled directory: $dst" >&2
+        exit 1
     fi
     [ -d "$dst" ] && [ ! -L "$dst" ] || return 0
     if own_dir "$rel"; then
-        /usr/bin/chown -h root:root -- "$dst"
-        /usr/bin/chmod 755 -- "$dst"
+        chown -h root:root -- "$dst"
+        chmod 755 -- "$dst"
     else
-        if [ "$(/usr/bin/stat -c %u -- "$dst")" -ne 0 ]; then
-            /usr/bin/chown -h root:root -- "$dst"
+        if [ "$(stat -c %u -- "$dst")" -ne 0 ]; then
+            chown -h root:root -- "$dst"
         fi
-        /usr/bin/chmod go-w -- "$dst"
+        chmod go-w -- "$dst"
     fi
 }
 # The share directory itself is the parent of everything below.
+if [ -L "${PREFIX}/share" ]; then
+    echo "Refusing to follow symlinked share directory: ${PREFIX}/share" >&2
+    exit 1
+fi
 secure_dir "" "${PREFIX}/share"
 share_src="$SCRIPT_DIR/files/share"
-/usr/bin/find "$share_src" -mindepth 1 -path "$share_src/ibus" -prune -o \
+find "$share_src" -mindepth 1 -path "$share_src/ibus" -prune -o \
     \( -type d -o -type f \) -printf '%P\0' |
     while IFS= read -r -d '' rel; do
         src="$share_src/$rel"
@@ -302,24 +366,28 @@ share_src="$SCRIPT_DIR/files/share"
         if [ -d "$src" ]; then
             # A symlink in place of one of our directories is replaced, not
             # followed as root, when root controls the whole parent path.
-            if own_dir "$rel" && [ -L "$dst" ] \
-                && trusted_dir_chain "$(/usr/bin/dirname -- "$dst")"; then
-                /usr/bin/rm -f -- "$dst"
+            if [ -L "$dst" ]; then
+                if own_dir "$rel" && trusted_dir_chain "$(dirname -- "$dst")"; then
+                    rm -f -- "$dst"
+                else
+                    echo "Refusing to follow symlinked directory: $dst" >&2
+                    exit 1
+                fi
             fi
             if [ -d "$dst" ] && [ ! -L "$dst" ]; then
                 secure_dir "$rel" "$dst"
             elif [ ! -e "$dst" ]; then
-                /usr/bin/install -d -m755 "$dst"
+                install -d -m755 -- "$dst"
             fi
         elif [ -x "$src" ]; then
-            /usr/bin/install -m755 "$src" "$dst"
+            install -m755 -- "$src" "$dst"
         else
-            /usr/bin/install -m644 "$src" "$dst"
+            install -m644 -- "$src" "$dst"
         fi
     done
 
-/usr/bin/install -Dm755 "$SCRIPT_DIR/files/libexec/ibus-engine-sweetime.bin" "${PREFIX}/libexec/ibus-engine-sweetime.bin"
-/usr/bin/install -Dm755 "$SCRIPT_DIR/files/libexec/ibus-engine-sweetime" "${PREFIX}/libexec/ibus-engine-sweetime"
+install -Dm755 -- "$SCRIPT_DIR/files/libexec/ibus-engine-sweetime.bin" "${PREFIX}/libexec/ibus-engine-sweetime.bin"
+install -Dm755 -- "$SCRIPT_DIR/files/libexec/ibus-engine-sweetime" "${PREFIX}/libexec/ibus-engine-sweetime"
 # IBus parses exec as a shell command line. Escape the prefix for both
 # GLib shell parsing and XML before substituting it in the component.
 xml_prefix=${PREFIX//&/'&amp;'}
@@ -336,26 +404,28 @@ if [[ "$PREFIX" != *[[:space:]]* ]]; then
 else
     component_xml=${component_xml//<setup>sweet-settings<\/setup>/}
 fi
-/bin/mkdir -p "$IBUS_COMPONENT_DIR"
-component_tmp=$(/usr/bin/mktemp "$IBUS_COMPONENT_DIR/.sweetime.xml.XXXXXX")
+mkdir -p -- "$IBUS_COMPONENT_DIR"
+component_tmp=$(mktemp "$IBUS_COMPONENT_DIR/.sweetime.xml.XXXXXX")
 printf '%s\n' "$component_xml" > "$component_tmp"
-/usr/bin/chmod 644 "$component_tmp"
-/bin/mv -fT "$component_tmp" "$IBUS_COMPONENT_DIR/sweetime.xml"
+chmod 644 -- "$component_tmp"
+mv -fT -- "$component_tmp" "$IBUS_COMPONENT_DIR/sweetime.xml"
+component_tmp=""
 
 # The settings app reads this to update with the same locations. Create a new
 # file and rename it, so a symlink in a user-writable custom prefix is
 # replaced instead of followed as root.
 conf_dir="${PREFIX}/share/sweet-ime"
-conf_tmp=$(/usr/bin/mktemp "${conf_dir}/.install.conf.XXXXXX")
+conf_tmp=$(mktemp "${conf_dir}/.install.conf.XXXXXX")
 printf 'PREFIX=%s\nADDON_DIR=%s\nIBUS_COMPONENT_DIR=%s\n' "$PREFIX" "$ADDON_DIR" "$IBUS_COMPONENT_DIR" > "$conf_tmp"
-/usr/bin/chmod 644 "$conf_tmp"
-/bin/mv -f "$conf_tmp" "${conf_dir}/install.conf"
+chmod 644 -- "$conf_tmp"
+mv -fT -- "$conf_tmp" "${conf_dir}/install.conf"
+conf_tmp=""
 # Replace the binaries last: if an earlier step fails, the old settings
 # binary keeps reporting the old version and the update can be retried.
-/usr/bin/install -Dm755 "$SCRIPT_DIR/files/bin/sweet-zenz-pack" "${PREFIX}/bin/sweet-zenz-pack"
-/usr/bin/install -Dm755 "$SCRIPT_DIR/files/bin/sweet-server" "${PREFIX}/bin/sweet-server"
-/usr/bin/install -Dm755 "$SCRIPT_DIR/files/bin/sweet-core-server" "${PREFIX}/bin/sweet-core-server"
-/usr/bin/install -Dm755 "$SCRIPT_DIR/files/bin/sweet-settings" "${PREFIX}/bin/sweet-settings"
+install -Dm755 -- "$SCRIPT_DIR/files/bin/sweet-zenz-pack" "${PREFIX}/bin/sweet-zenz-pack"
+install -Dm755 -- "$SCRIPT_DIR/files/bin/sweet-server" "${PREFIX}/bin/sweet-server"
+install -Dm755 -- "$SCRIPT_DIR/files/bin/sweet-core-server" "${PREFIX}/bin/sweet-core-server"
+install -Dm755 -- "$SCRIPT_DIR/files/bin/sweet-settings" "${PREFIX}/bin/sweet-settings"
 
 echo "Sweet IME installed to ${PREFIX} (fcitx5 addon: ${ADDON_DIR}/sweetime.so)."
 echo "Restart fcitx5 (fcitx5 -r) and add Sweet IME in fcitx5-configtool."

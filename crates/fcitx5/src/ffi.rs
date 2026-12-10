@@ -4,12 +4,22 @@ use std::ffi::{CStr, c_char, c_void};
 
 use super::{Notify, NotifyFn, SweetContext, converter, settings_stamp};
 
-unsafe fn ctx<'a>(p: *mut SweetContext) -> &'a mut SweetContext {
-    unsafe { &mut *p }
-}
-
 fn guard<T>(default: T, f: impl FnOnce() -> T) -> T {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(default)
+}
+
+unsafe fn with_ctx<T>(
+    p: *mut SweetContext,
+    default: T,
+    f: impl FnOnce(&mut SweetContext) -> T,
+) -> T {
+    if p.is_null() {
+        return default;
+    }
+    guard(default, || {
+        let c = unsafe { &mut *p };
+        f(c)
+    })
 }
 
 /// Loads the dictionary (and the model) now; returns whether it was found.
@@ -39,8 +49,10 @@ pub unsafe extern "C" fn sweet_context_free(p: *mut SweetContext) {
     if p.is_null() {
         return;
     }
-    let c = unsafe { Box::from_raw(p) };
-    *c.live.notify.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    guard((), || {
+        let c = unsafe { Box::from_raw(p) };
+        *c.live.notify.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    });
 }
 
 /// Sets the callback run on a worker thread when a refined live conversion
@@ -54,11 +66,14 @@ pub unsafe extern "C" fn sweet_context_set_notify(
     f: Option<NotifyFn>,
     user: *mut c_void,
 ) {
-    let c = unsafe { ctx(p) };
-    *c.live.notify.lock().unwrap_or_else(|e| e.into_inner()) = f.map(|f| Notify {
-        f,
-        user: user as usize,
-    });
+    unsafe {
+        with_ctx(p, (), |c| {
+            *c.live.notify.lock().unwrap_or_else(|e| e.into_inner()) = f.map(|f| Notify {
+                f,
+                user: user as usize,
+            });
+        })
+    }
 }
 
 /// Handles a key event. `sym` is an X keysym, `unicode` the character it
@@ -75,19 +90,19 @@ pub unsafe extern "C" fn sweet_process_key(
     mods: u32,
     allow_cloud: bool,
 ) -> u32 {
-    let c = unsafe { ctx(p) };
-    guard(0, || {
-        super::note_input();
-        c.process_key(sym, unicode, mods, allow_cloud)
-    })
+    unsafe {
+        with_ctx(p, 0, |c| {
+            super::note_input();
+            c.process_key(sym, unicode, mods, allow_cloud)
+        })
+    }
 }
 
 /// # Safety
 /// `p` is a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_apply_live(p: *mut SweetContext, allow_cloud: bool) -> bool {
-    let c = unsafe { ctx(p) };
-    guard(false, || c.apply_live(allow_cloud))
+    unsafe { with_ctx(p, false, |c| c.apply_live(allow_cloud)) }
 }
 
 /// Picks entry `index` (absolute) of the candidate list.
@@ -96,16 +111,17 @@ pub unsafe extern "C" fn sweet_apply_live(p: *mut SweetContext, allow_cloud: boo
 /// `p` is a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_select_candidate(p: *mut SweetContext, index: u32) -> bool {
-    let c = unsafe { ctx(p) };
-    guard(false, || {
-        super::note_input();
-        let Some(conv) = converter() else {
-            return false;
-        };
-        let changed = c.session.select_candidate(conv, index as usize);
-        c.snapshot();
-        changed
-    })
+    unsafe {
+        with_ctx(p, false, |c| {
+            super::note_input();
+            let Some(conv) = converter() else {
+                return false;
+            };
+            let changed = c.session.select_candidate(conv, index as usize);
+            c.snapshot();
+            changed
+        })
+    }
 }
 
 /// Commits whatever is shown (focus lost, reset).
@@ -114,43 +130,50 @@ pub unsafe extern "C" fn sweet_select_candidate(p: *mut SweetContext, index: u32
 /// `p` is a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_commit_all(p: *mut SweetContext) {
-    let c = unsafe { ctx(p) };
-    guard((), || {
-        c.session.commit_all(converter().map(|c| c as &dyn sweet_engine::ConverterApi));
-        c.snapshot();
-    })
+    unsafe {
+        with_ctx(p, (), |c| {
+            c.session
+                .commit_all(converter().map(|c| c as &dyn sweet_engine::ConverterApi));
+            c.snapshot();
+        })
+    }
 }
 
 /// # Safety
 /// `p` is a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_reset(p: *mut SweetContext) {
-    let c = unsafe { ctx(p) };
-    guard((), || {
-        c.session.reset();
-        c.snapshot();
-    })
+    unsafe {
+        with_ctx(p, (), |c| {
+            c.session.reset();
+            c.snapshot();
+        })
+    }
 }
 
 /// # Safety
 /// `p` is a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_reset_modifier_tap(p: *mut SweetContext) {
-    unsafe { ctx(p) }.modifier_tap = Default::default();
+    unsafe {
+        with_ctx(p, (), |c| {
+            c.modifier_tap = Default::default();
+        })
+    }
 }
 
 /// # Safety
 /// `p` is a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_is_active(p: *mut SweetContext) -> bool {
-    unsafe { ctx(p) }.session.is_active()
+    unsafe { with_ctx(p, false, |c| c.session.is_active()) }
 }
 
 /// # Safety
 /// `p` is a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_is_open(p: *mut SweetContext) -> bool {
-    unsafe { ctx(p) }.open
+    unsafe { with_ctx(p, false, |c| c.open) }
 }
 
 /// Whether fcitx5 should show the input mode popup ("あ"/"A") on a mode switch.
@@ -159,9 +182,12 @@ pub unsafe extern "C" fn sweet_is_open(p: *mut SweetContext) -> bool {
 /// `p` is a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_mode_indicator(p: *mut SweetContext) -> bool {
-    let c = unsafe { ctx(p) };
-    c.reload_settings_if_changed();
-    c.session.options.mode_indicator
+    unsafe {
+        with_ctx(p, false, |c| {
+            c.reload_settings_if_changed();
+            c.session.options.mode_indicator
+        })
+    }
 }
 
 /// Handles a key an on-screen keyboard sends without a keysym
@@ -175,11 +201,12 @@ pub unsafe extern "C" fn sweet_process_special(
     kind: u32,
     allow_cloud: bool,
 ) -> u32 {
-    let c = unsafe { ctx(p) };
-    guard(0, || {
-        super::note_input();
-        c.process_special(kind, allow_cloud)
-    })
+    unsafe {
+        with_ctx(p, 0, |c| {
+            super::note_input();
+            c.process_special(kind, allow_cloud)
+        })
+    }
 }
 
 /// `STATE_*` bits for an on-screen keyboard.
@@ -188,8 +215,7 @@ pub unsafe extern "C" fn sweet_process_special(
 /// `p` is a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_keyboard_state(p: *mut SweetContext) -> u32 {
-    let c = unsafe { ctx(p) };
-    guard(0, || c.keyboard_state())
+    unsafe { with_ctx(p, 0, |c| c.keyboard_state()) }
 }
 
 /// The text the last commit inserted, while it can be taken back, or null.
@@ -199,20 +225,21 @@ pub unsafe extern "C" fn sweet_keyboard_state(p: *mut SweetContext) -> u32 {
 /// `p` is a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_undoable_commit(p: *mut SweetContext) -> *const c_char {
-    let c = unsafe { ctx(p) };
-    guard(std::ptr::null(), || {
-        if settings_stamp() != c.stamp {
-            c.reload_settings();
-        }
-        let text = c.undoable_commit().map(str::to_owned);
-        match text.and_then(|t| std::ffi::CString::new(t).ok()) {
-            Some(t) => {
-                c.snap.undoable = t;
-                c.snap.undoable.as_ptr()
+    unsafe {
+        with_ctx(p, std::ptr::null(), |c| {
+            if settings_stamp() != c.stamp {
+                c.reload_settings();
             }
-            None => std::ptr::null(),
-        }
-    })
+            let text = c.undoable_commit().map(str::to_owned);
+            match text.and_then(|t| std::ffi::CString::new(t).ok()) {
+                Some(t) => {
+                    c.snap.undoable = t;
+                    c.snap.undoable.as_ptr()
+                }
+                None => std::ptr::null(),
+            }
+        })
+    }
 }
 
 /// Takes the last commit back into the reading. On success, the frontend
@@ -222,8 +249,7 @@ pub unsafe extern "C" fn sweet_undoable_commit(p: *mut SweetContext) -> *const c
 /// `p` is a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_undo_commit(p: *mut SweetContext) -> bool {
-    let c = unsafe { ctx(p) };
-    guard(false, || c.undo_commit())
+    unsafe { with_ctx(p, false, |c| c.undo_commit()) }
 }
 
 /// Whether Backspace should take back the last commit and delete its last
@@ -236,11 +262,12 @@ pub unsafe extern "C" fn sweet_undo_commit(p: *mut SweetContext) -> bool {
 /// `p` is a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_backspace_reopens(p: *mut SweetContext) -> bool {
-    let c = unsafe { ctx(p) };
-    guard(false, || {
-        c.reload_settings_if_changed();
-        c.backspace_reopens()
-    })
+    unsafe {
+        with_ctx(p, false, |c| {
+            c.reload_settings_if_changed();
+            c.backspace_reopens()
+        })
+    }
 }
 
 /// Takes the last commit back into the reading without its last key. On
@@ -250,8 +277,7 @@ pub unsafe extern "C" fn sweet_backspace_reopens(p: *mut SweetContext) -> bool {
 /// `p` is a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_reopen_commit(p: *mut SweetContext) -> bool {
-    let c = unsafe { ctx(p) };
-    guard(false, || c.reopen_commit())
+    unsafe { with_ctx(p, false, |c| c.reopen_commit()) }
 }
 
 /// Whether private mode is on, for the status area menu.
@@ -260,11 +286,12 @@ pub unsafe extern "C" fn sweet_reopen_commit(p: *mut SweetContext) -> bool {
 /// `p` is a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_private_mode(p: *mut SweetContext) -> bool {
-    let c = unsafe { ctx(p) };
-    guard(false, || {
-        c.reload_settings_if_changed();
-        c.session.options.private_mode
-    })
+    unsafe {
+        with_ctx(p, false, |c| {
+            c.reload_settings_if_changed();
+            c.session.options.private_mode
+        })
+    }
 }
 
 /// Turns private mode on or off and saves the setting. Returns whether it
@@ -274,22 +301,23 @@ pub unsafe extern "C" fn sweet_private_mode(p: *mut SweetContext) -> bool {
 /// `p` is a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_set_private_mode(p: *mut SweetContext, on: bool) -> bool {
-    let c = unsafe { ctx(p) };
-    guard(false, || c.set_private_mode(on))
+    unsafe { with_ctx(p, false, |c| c.set_private_mode(on)) }
 }
 
 /// # Safety
 /// `p` is a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_set_open(p: *mut SweetContext, open: bool) {
-    let c = unsafe { ctx(p) };
-    guard((), || {
-        if !open && c.session.is_active() {
-            c.session.commit_all(converter().map(|c| c as &dyn sweet_engine::ConverterApi));
-        }
-        c.open = open;
-        c.snapshot();
-    })
+    unsafe {
+        with_ctx(p, (), |c| {
+            if !open && c.session.is_active() {
+                c.session
+                    .commit_all(converter().map(|c| c as &dyn sweet_engine::ConverterApi));
+            }
+            c.open = open;
+            c.snapshot();
+        })
+    }
 }
 
 /// Text before the caret in the document (UTF-8), for context-aware
@@ -299,13 +327,16 @@ pub unsafe extern "C" fn sweet_set_open(p: *mut SweetContext, open: bool) {
 /// `p` is a live context; `text` is NUL-terminated or null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_set_left_context(p: *mut SweetContext, text: *const c_char) {
-    let c = unsafe { ctx(p) };
-    let t = if text.is_null() {
-        "".into()
-    } else {
-        unsafe { CStr::from_ptr(text) }.to_string_lossy()
-    };
-    c.session.set_left_context(&t);
+    unsafe {
+        with_ctx(p, (), |c| {
+            let t = if text.is_null() {
+                "".into()
+            } else {
+                CStr::from_ptr(text).to_string_lossy()
+            };
+            c.session.set_left_context(&t);
+        })
+    }
 }
 
 /// Text to commit (empty if none). Taken by the last state change.
@@ -314,14 +345,14 @@ pub unsafe extern "C" fn sweet_set_left_context(p: *mut SweetContext, text: *con
 /// `p` is a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_commit_text(p: *mut SweetContext) -> *const c_char {
-    unsafe { ctx(p) }.snap.commit.as_ptr()
+    unsafe { with_ctx(p, c"".as_ptr(), |c| c.snap.commit.as_ptr()) }
 }
 
 /// # Safety
 /// `p` is a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_preedit_text(p: *mut SweetContext) -> *const c_char {
-    unsafe { ctx(p) }.snap.preedit.as_ptr()
+    unsafe { with_ctx(p, c"".as_ptr(), |c| c.snap.preedit.as_ptr()) }
 }
 
 /// The keys typed for the reading (empty unless `show_typed_input` is on
@@ -331,7 +362,7 @@ pub unsafe extern "C" fn sweet_preedit_text(p: *mut SweetContext) -> *const c_ch
 /// `p` is a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_typed_input(p: *mut SweetContext) -> *const c_char {
-    unsafe { ctx(p) }.snap.typed.as_ptr()
+    unsafe { with_ctx(p, c"".as_ptr(), |c| c.snap.typed.as_ptr()) }
 }
 
 /// Caret position in bytes.
@@ -340,14 +371,14 @@ pub unsafe extern "C" fn sweet_typed_input(p: *mut SweetContext) -> *const c_cha
 /// `p` is a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_preedit_caret(p: *mut SweetContext) -> u32 {
-    unsafe { ctx(p) }.snap.caret
+    unsafe { with_ctx(p, 0, |c| c.snap.caret) }
 }
 
 /// # Safety
 /// `p` is a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_preedit_span_count(p: *mut SweetContext) -> u32 {
-    unsafe { ctx(p) }.snap.spans.len() as u32
+    unsafe { with_ctx(p, 0, |c| c.snap.spans.len() as u32) }
 }
 
 /// Span `i`: byte range and attribute (0 input, 1 converted, 2 focused).
@@ -365,12 +396,13 @@ pub unsafe extern "C" fn sweet_preedit_span(
     if start.is_null() || end.is_null() || attr.is_null() {
         return;
     }
-    let c = unsafe { ctx(p) };
-    let (s, e, a) = c.snap.spans.get(i as usize).copied().unwrap_or_default();
     unsafe {
-        *start = s;
-        *end = e;
-        *attr = a;
+        with_ctx(p, (), |c| {
+            let (s, e, a) = c.snap.spans.get(i as usize).copied().unwrap_or_default();
+            *start = s;
+            *end = e;
+            *attr = a;
+        })
     }
 }
 
@@ -380,18 +412,21 @@ pub unsafe extern "C" fn sweet_preedit_span(
 /// `p` is a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_candidate_count(p: *mut SweetContext) -> u32 {
-    unsafe { ctx(p) }.snap.candidates.len() as u32
+    unsafe { with_ctx(p, 0, |c| c.snap.candidates.len() as u32) }
 }
 
 /// # Safety
 /// `p` is a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_candidate(p: *mut SweetContext, i: u32) -> *const c_char {
-    let c = unsafe { ctx(p) };
-    c.snap
-        .candidates
-        .get(i as usize)
-        .map_or(c"".as_ptr(), |s| s.as_ptr())
+    unsafe {
+        with_ctx(p, c"".as_ptr(), |c| {
+            c.snap
+                .candidates
+                .get(i as usize)
+                .map_or(c"".as_ptr(), |s| s.as_ptr())
+        })
+    }
 }
 
 /// Selected row on the page, or -1 (suggestions).
@@ -400,7 +435,7 @@ pub unsafe extern "C" fn sweet_candidate(p: *mut SweetContext, i: u32) -> *const
 /// `p` is a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_candidate_cursor(p: *mut SweetContext) -> i32 {
-    unsafe { ctx(p) }.snap.cursor
+    unsafe { with_ctx(p, -1, |c| c.snap.cursor) }
 }
 
 /// Absolute index of the first candidate on the page.
@@ -409,14 +444,14 @@ pub unsafe extern "C" fn sweet_candidate_cursor(p: *mut SweetContext) -> i32 {
 /// `p` is a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_candidate_page_start(p: *mut SweetContext) -> u32 {
-    unsafe { ctx(p) }.snap.page_start
+    unsafe { with_ctx(p, 0, |c| c.snap.page_start) }
 }
 
 /// # Safety
 /// `p` is a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_candidate_total(p: *mut SweetContext) -> u32 {
-    unsafe { ctx(p) }.snap.total
+    unsafe { with_ctx(p, 0, |c| c.snap.total) }
 }
 
 /// 0: conversion candidates, 1: predictions (Tab to enter).
@@ -425,7 +460,7 @@ pub unsafe extern "C" fn sweet_candidate_total(p: *mut SweetContext) -> u32 {
 /// `p` is a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_candidate_kind(p: *mut SweetContext) -> u32 {
-    unsafe { ctx(p) }.snap.kind
+    unsafe { with_ctx(p, 0, |c| c.snap.kind) }
 }
 
 #[repr(C)]
@@ -499,8 +534,7 @@ pub unsafe extern "C" fn sweet_ui_load_theme(out: *mut SweetUiTheme) {
             let opts = sweet_engine::paths::load_options();
             // This addon has its own copy of the load monitor.
             sweet_engine::system_load::set_enabled(opts.auto_low_load);
-            let low_load =
-                opts.auto_low_load && sweet_engine::system_load::state().is_low_load();
+            let low_load = opts.auto_low_load && sweet_engine::system_load::state().is_low_load();
             let c = if opts.theme == sweet_engine::Theme::Custom {
                 sweet_engine::paths::load_user_theme().colors()
             } else {
@@ -560,8 +594,7 @@ pub unsafe extern "C" fn sweet_ui_load_theme(out: *mut SweetUiTheme) {
 /// `p` is a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_set_feedback_field(p: *mut SweetContext, eligible: bool) {
-    let c = unsafe { ctx(p) };
-    guard((), || c.set_feedback_field(eligible))
+    unsafe { with_ctx(p, (), |c| c.set_feedback_field(eligible)) }
 }
 
 /// Marks a password or otherwise private field, so conversions are not learned.
@@ -570,8 +603,7 @@ pub unsafe extern "C" fn sweet_set_feedback_field(p: *mut SweetContext, eligible
 /// `p` is a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sweet_set_private(p: *mut SweetContext, private_field: bool) {
-    let c = unsafe { ctx(p) };
-    guard((), || c.set_private(private_field))
+    unsafe { with_ctx(p, (), |c| c.set_private(private_field)) }
 }
 
 /// Sends pending Alpha feedback without waiting for the batch window.

@@ -73,7 +73,7 @@ SudachiDict lattice converter and optional on-device zenz neural reranking.
 %install
 rm -rf %{buildroot}
 mkdir -p %{buildroot}/usr
-cp -a "${STAGE_ROOT}/usr/." %{buildroot}/usr/
+cp -a "\$SWEET_STAGE_ROOT/usr/." %{buildroot}/usr/
 
 %preun
 if [ -x /usr/bin/sweet-core-server ]; then
@@ -115,7 +115,7 @@ fi
 /usr/share/sweet-ime
 EOF
 
-rpmbuild -bb \
+SWEET_STAGE_ROOT="$STAGE_ROOT" rpmbuild -bb \
     --target "$RPM_ARCH" \
     --define "_topdir $RPM_TOP" \
     --define "_libdir /usr/lib64" \

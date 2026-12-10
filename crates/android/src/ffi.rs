@@ -17,14 +17,32 @@ fn guard<T>(default: T, f: impl FnOnce() -> T) -> T {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(default)
 }
 
+fn clear_exception(env: &mut JNIEnv) {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+}
+
 fn to_string(env: &mut JNIEnv, s: &JString) -> String {
-    env.get_string(s).map(Into::into).unwrap_or_default()
+    match env.get_string(s) {
+        Ok(text) => text.into(),
+        Err(_) => {
+            clear_exception(env);
+            String::new()
+        }
+    }
 }
 
 fn to_java(env: &mut JNIEnv, s: Option<String>) -> jstring {
-    match s.and_then(|s| env.new_string(s).ok()) {
-        Some(s) => s.into_raw(),
-        None => std::ptr::null_mut(),
+    let Some(s) = s else {
+        return std::ptr::null_mut();
+    };
+    match env.new_string(s) {
+        Ok(s) => s.into_raw(),
+        Err(_) => {
+            clear_exception(env);
+            std::ptr::null_mut()
+        }
     }
 }
 
@@ -81,7 +99,7 @@ pub extern "system" fn Java_io_github_sweetime_Native_create(_: JNIEnv, _: JClas
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_io_github_sweetime_Native_free(_: JNIEnv, _: JClass, p: jlong) {
     if p != 0 {
-        drop(unsafe { Box::from_raw(p as *mut Context) });
+        guard((), || drop(unsafe { Box::from_raw(p as *mut Context) }));
     }
 }
 
@@ -129,8 +147,28 @@ pub unsafe extern "system" fn Java_io_github_sweetime_Native_select(
     let Some(c) = (unsafe { ctx(p) }) else {
         return std::ptr::null_mut();
     };
-    let s = guard(None, || Some(c.select(index.max(0) as usize)));
+    let s = guard(None, || {
+        Some(if index < 0 {
+            c.snapshot()
+        } else {
+            c.select(index as usize)
+        })
+    });
     to_java(&mut env, s)
+}
+
+/// # Safety
+/// `p` is a live context.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_io_github_sweetime_Native_privateMode(
+    _: JNIEnv,
+    _: JClass,
+    p: jlong,
+) -> jboolean {
+    let Some(c) = (unsafe { ctx(p) }) else {
+        return 0;
+    };
+    guard(false, || c.private_mode()) as jboolean
 }
 
 /// # Safety
@@ -396,6 +434,8 @@ pub extern "system" fn Java_io_github_sweetime_Native_zenzActive(_: JNIEnv, _: J
 }
 
 /// Marks the field as private (see [`Context::set_private`]).
+/// # Safety
+/// `p` is a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_io_github_sweetime_Native_setPrivate(
     _: JNIEnv,
@@ -528,7 +568,12 @@ fn register_uploader(env: &mut JNIEnv, class: &JClass) {
     if JAVA.get().is_some() {
         return;
     }
-    let (Ok(vm), Ok(class)) = (env.get_java_vm(), env.new_global_ref(class)) else {
+    let Ok(vm) = env.get_java_vm() else {
+        clear_exception(env);
+        return;
+    };
+    let Ok(class) = env.new_global_ref(class) else {
+        clear_exception(env);
         return;
     };
     if JAVA.set((vm, class)).is_ok() {
@@ -543,8 +588,13 @@ fn upload(url: &str, body: &str) -> std::io::Result<()> {
     let (vm, class) = JAVA.get().ok_or_else(|| fail("no JVM"))?;
     let mut env = vm.attach_current_thread().map_err(|_| fail("attach"))?;
     let class: &JClass = class.as_obj().into();
-    let (Ok(url), Ok(body)) = (env.new_string(url), env.new_string(body)) else {
-        return Err(fail("strings"));
+    let Ok(url) = env.new_string(url) else {
+        clear_exception(&mut env);
+        return Err(fail("url"));
+    };
+    let Ok(body) = env.new_string(body) else {
+        clear_exception(&mut env);
+        return Err(fail("body"));
     };
     let sent = env
         .call_static_method(
@@ -554,9 +604,7 @@ fn upload(url: &str, body: &str) -> std::io::Result<()> {
             &[JValue::Object(&url), JValue::Object(&body)],
         )
         .and_then(|v| v.i());
-    if env.exception_check().unwrap_or(false) {
-        let _ = env.exception_clear();
-    }
+    clear_exception(&mut env);
     match sent {
         Ok(code) if (200..300).contains(&code) => Ok(()),
         Ok(-1) => Err(std::io::Error::other("接続できませんでした")),
@@ -584,7 +632,11 @@ pub unsafe extern "system" fn Java_io_github_sweetime_Native_setFeedbackField(
 
 /// Sends pending feedback without waiting for the batch window.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_sweetime_Native_feedbackFlush(_: JNIEnv, _: JClass) {
+pub extern "system" fn Java_io_github_sweetime_Native_feedbackFlush(
+    mut env: JNIEnv,
+    class: JClass,
+) {
+    register_uploader(&mut env, &class);
     guard((), alpha_feedback::flush_soon);
 }
 
@@ -620,7 +672,9 @@ pub extern "system" fn Java_io_github_sweetime_Native_feedbackEnable(
     path: JString,
 ) -> jboolean {
     let path = to_string(&mut env, &path);
-    guard(false, || alpha_feedback::enable_at(Path::new(&path)).is_ok()) as jboolean
+    guard(false, || {
+        alpha_feedback::enable_at(Path::new(&path)).is_ok()
+    }) as jboolean
 }
 
 /// The privacy policy version that consent covers.
@@ -638,7 +692,8 @@ pub extern "system" fn Java_io_github_sweetime_Native_feedbackPolicyUrl(
     mut env: JNIEnv,
     _: JClass,
 ) -> jstring {
-    to_java(&mut env, Some(alpha_feedback::POLICY_URL.to_owned()))
+    let url = guard(None, || Some(alpha_feedback::POLICY_URL.to_owned()));
+    to_java(&mut env, url)
 }
 
 /// Withdraws consent. Returns whether no consent remains.
@@ -670,9 +725,10 @@ pub extern "system" fn Java_io_github_sweetime_Native_feedbackDebug(
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_sweetime_Native_feedbackSendTest(
     mut env: JNIEnv,
-    _: JClass,
+    class: JClass,
     path: JString,
 ) -> jboolean {
+    register_uploader(&mut env, &class);
     let path = to_string(&mut env, &path);
     guard(false, || alpha_feedback::send_test_at(Path::new(&path))) as jboolean
 }

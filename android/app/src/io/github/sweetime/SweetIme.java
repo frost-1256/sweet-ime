@@ -158,8 +158,13 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
         LiveJob(String request) {
             this.request = request;
             int sep = request.indexOf('\u001f');
-            reading = request.substring(0, sep);
-            left = request.substring(sep + 1);
+            if (sep >= 0) {
+                reading = request.substring(0, sep);
+                left = request.substring(sep + 1);
+            } else {
+                reading = request;
+                left = "";
+            }
         }
 
         @Override
@@ -253,8 +258,9 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
         cancelCloud();
         cloudWorker.shutdownNow();
         refineThread.quitSafely();
-        if (clipboardPanel != null) clipboardPanel.setInputActive(false, privateField);
-        if (clipChip != null) clipChip.setActive(false, privateField);
+        if (clipboardPanel != null) clipboardPanel.setInputActive(false, effectivePrivate());
+        if (clipChip != null) clipChip.setActive(false, effectivePrivate());
+        if (emojiPanel != null) emojiPanel.close();
         if (ctx != 0) {
             Native.free(ctx);
             ctx = 0;
@@ -276,14 +282,18 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
                         ? new String(Files.readAllBytes(stamp.toPath()), StandardCharsets.UTF_8) : "";
                 if (!dict.exists() || !want.equals(have)) {
                     File tmp = new File(getFilesDir(), "system.dict.tmp");
-                    try (InputStream in = getAssets().open("system.dict");
-                         OutputStream out = new FileOutputStream(tmp)) {
-                        byte[] buf = new byte[1 << 20];
-                        int n;
-                        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    try {
+                        try (InputStream in = getAssets().open("system.dict");
+                             OutputStream out = new FileOutputStream(tmp)) {
+                            byte[] buf = new byte[1 << 20];
+                            int n;
+                            while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+                        }
+                        if (!tmp.renameTo(dict)) throw new java.io.IOException("rename failed");
+                        Files.write(stamp.toPath(), want.getBytes(StandardCharsets.UTF_8));
+                    } finally {
+                        tmp.delete();
                     }
-                    if (!tmp.renameTo(dict)) throw new java.io.IOException("rename failed");
-                    Files.write(stamp.toPath(), want.getBytes(StandardCharsets.UTF_8));
                 }
                 boolean ok = Native.init(dict.getAbsolutePath(), getFilesDir().getAbsolutePath());
                 Log.i(TAG, "dictionary loaded: " + ok);
@@ -296,15 +306,31 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
         }, "sweet-ime-load").start();
     }
 
+    private boolean effectivePrivate() {
+        return privateField || (ctx != 0 && Native.privateMode(ctx));
+    }
+
+    private void syncLeftContext() {
+        if (ctx == 0) return;
+        if (effectivePrivate()) {
+            Native.setLeftContext(ctx, "");
+            return;
+        }
+        String before = textBeforeCursor();
+        Native.setLeftContext(ctx, before != null ? before : "");
+    }
+
     private boolean engine() {
-        if (!ready) return false;
+        if (!ready) {
+            if (!loading) loadEngine();
+            return false;
+        }
         if (ctx == 0) {
             ctx = Native.create();
             if (ctx != 0) {
                 Native.setPrivate(ctx, privateField);
                 Native.setFeedbackField(ctx, feedbackField, fieldInputType);
-                String before = textBeforeCursor();
-                if (before != null) Native.setLeftContext(ctx, before);
+                syncLeftContext();
             }
         }
         return ctx != 0;
@@ -313,7 +339,8 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
     @Override
     public View onCreateInputView() {
         theme = Theme.of(this);
-        if (clipboardPanel != null) clipboardPanel.setInputActive(false, privateField);
+        if (clipboardPanel != null) clipboardPanel.setInputActive(false, effectivePrivate());
+        if (emojiPanel != null) emojiPanel.close();
         candidatesExpanded = false;
         clipboardOpen = false;
         emojiOpen = false;
@@ -519,7 +546,9 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
         if (!hardwareCandidates || hwCandidateRoot == null || !hwCandidateRoot.isShown()) return;
         // The floating window covers the screen without resizing the app,
         // and only the list takes touches.
-        View decor = getWindow().getWindow().getDecorView();
+        android.app.Dialog dialog = getWindow();
+        if (dialog == null || dialog.getWindow() == null) return;
+        View decor = dialog.getWindow().getDecorView();
         int[] window = new int[2];
         int[] view = new int[2];
         decor.getLocationInWindow(window);
@@ -740,23 +769,27 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
         }
         composing = false;
         composingLength = 0;
-        int cls = attr.inputType & EditorInfo.TYPE_MASK_CLASS;
-        int variation = attr.inputType & EditorInfo.TYPE_MASK_VARIATION;
+        int inputType = attr != null ? attr.inputType : 0;
+        int imeOptions = attr != null ? attr.imeOptions : 0;
+        int cls = inputType & EditorInfo.TYPE_MASK_CLASS;
+        int variation = inputType & EditorInfo.TYPE_MASK_VARIATION;
         fieldPassword = (cls == EditorInfo.TYPE_CLASS_TEXT
                 && (variation == EditorInfo.TYPE_TEXT_VARIATION_PASSWORD
                     || variation == EditorInfo.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
                     || variation == EditorInfo.TYPE_TEXT_VARIATION_WEB_PASSWORD))
                 || (cls == EditorInfo.TYPE_CLASS_NUMBER
                     && variation == EditorInfo.TYPE_NUMBER_VARIATION_PASSWORD);
-        privateField = fieldPassword || (attr.imeOptions & EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0;
-        fieldInputType = attr.inputType;
-        feedbackField = !privateField && feedbackField(attr.inputType);
+        privateField = fieldPassword || (imeOptions & EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0;
+        fieldInputType = inputType;
+        feedbackField = !privateField && feedbackField(inputType);
         if (ctx != 0) {
             Native.setPrivate(ctx, privateField);
             Native.setFeedbackField(ctx, feedbackField, fieldInputType);
         }
-        if (clipboardPanel != null) clipboardPanel.setInputActive(false, privateField);
-        if (clipChip != null) clipChip.setActive(false, privateField);
+        boolean priv = effectivePrivate();
+        if (clipboardPanel != null) clipboardPanel.setInputActive(false, priv);
+        if (clipChip != null) clipChip.setActive(false, priv);
+        if (emojiPanel != null) emojiPanel.setPrivateInput(priv);
         clipboardOpen = false;
         emojiOpen = false;
         fieldNumeric = cls == EditorInfo.TYPE_CLASS_NUMBER || cls == EditorInfo.TYPE_CLASS_PHONE
@@ -770,10 +803,7 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
             keyboard.setField(fieldUrl, fieldPassword);
             keyboard.setEnglish(english);
         }
-        if (ctx != 0) {
-            String before = textBeforeCursor();
-            if (before != null) Native.setLeftContext(ctx, before);
-        }
+        syncLeftContext();
         showCandidates(new String[0], -1, false);
     }
 
@@ -796,12 +826,21 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
         }
         cloudEnabled = Prefs.flag(this, Prefs.SIMEJI_CLOUD, false)
                 || Prefs.flag(this, Prefs.GOOGLE_CLOUD, false);
+        if (ctx != 0) {
+            if (optionsReloadedInStartInput) {
+                optionsReloadedInStartInput = false;
+            } else {
+                Native.reloadOptions(ctx);
+            }
+        }
+        boolean priv = effectivePrivate();
+        if (emojiPanel != null) emojiPanel.setPrivateInput(priv);
         // Keep the attached view and its navigation-bar insets when changing themes.
         if (keyboard != null) {
             refreshTheme();
             boolean fontChanged = configureKeyboard();
-            clipboardPanel.setInputActive(true, privateField);
-            clipChip.setActive(true, privateField);
+            clipboardPanel.setInputActive(true, priv);
+            clipChip.setActive(true, priv);
             refreshIdleToolbar();
             if (fontChanged && candidateItems.length > 0) {
                 if (candidatesExpanded) renderExpandedCandidates();
@@ -811,13 +850,6 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
                 renderExpandedCandidates();
             }
             if (clipboardOpen) clipboardPanel.open(theme);
-        }
-        if (ctx != 0) {
-            if (optionsReloadedInStartInput) {
-                optionsReloadedInStartInput = false;
-            } else {
-                Native.reloadOptions(ctx);
-            }
         }
         if (keyboard != null) {
             // From the settings file: the engine starts on the first key.
@@ -1100,8 +1132,7 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
         clearUndo();
         if (!engine()) return false;
         if (!composing) {
-            String before = textBeforeCursor();
-            Native.setLeftContext(ctx, before != null ? before : "");
+            syncLeftContext();
         }
         if (code == Native.KEY_ENTER && deferEnter()) return true;
         String s = Native.key(ctx, code);
@@ -1120,8 +1151,7 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
         boolean shortcode = !english && !composing && ":".equals(text) && engine();
         if (!english && (composing || shortcode) && ctx != 0 && text.length() == 1) {
             if (!composing) {
-                String before = textBeforeCursor();
-                Native.setLeftContext(ctx, before != null ? before : "");
+                syncLeftContext();
             }
             String snapshot = Native.symbol(ctx, text.charAt(0));
             if (snapshot != null) {
@@ -1240,8 +1270,7 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
             // A new reading: the text before it is the model's context
             // (it changes with every commit and caret move).
             if (!composing) {
-                String before = textBeforeCursor();
-                Native.setLeftContext(ctx, before != null ? before : "");
+                syncLeftContext();
             }
             if (code == Native.KEY_ENTER && deferEnter()) return;
             String s = Native.key(ctx, code);
@@ -1451,7 +1480,7 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
             while (shown.size() > 32) shown.removeFirst();
         }
         ic.endBatchEdit();
-        if (committed && st.undoable && !privateField) {
+        if (committed && st.undoable && !effectivePrivate()) {
             int end = commitEnd(ic, st.commit);
             if (end >= 0) {
                 undoTarget = new UndoTarget(st.commit, end);
@@ -1505,6 +1534,7 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
         boolean google = Prefs.flag(this, Prefs.GOOGLE_CLOUD, false);
         boolean simeji = Prefs.flag(this, Prefs.SIMEJI_CLOUD, false);
         cloudLookup = cloudWorker.submit(() -> {
+            if (requestId != cloudRequestId) return;
             // Conversions first, then kaomoji. A lookup that fails leaves
             // the other's candidates; null means every lookup failed.
             java.util.LinkedHashSet<String> words = new java.util.LinkedHashSet<>();
@@ -1517,6 +1547,7 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
                     Log.d(TAG, "Google lookup failed: " + error.getClass().getSimpleName());
                 }
             }
+            if (requestId != cloudRequestId) return;
             if (simeji) {
                 try {
                     addItems(words, SimejiCloud.lookup(reading));

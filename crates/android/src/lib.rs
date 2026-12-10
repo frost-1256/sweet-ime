@@ -58,13 +58,19 @@ static FEEDBACK_FIELD: std::sync::Mutex<String> = std::sync::Mutex::new(String::
 
 /// The Alpha feedback state for the settings screen's debug menu.
 pub fn feedback_debug(consent_file: &Path) -> String {
-    let field = FEEDBACK_FIELD.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let field = FEEDBACK_FIELD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let field = if field.is_empty() {
         "まだ入力欄を開いていません".to_string()
     } else {
         field
     };
-    format!("最後に開いた入力欄: {field}\n{}", alpha_feedback::debug_report(alpha_feedback::consent_at(consent_file).is_some()))
+    format!(
+        "最後に開いた入力欄: {field}\n{}",
+        alpha_feedback::debug_report(alpha_feedback::consent_at(consent_file).is_some())
+    )
 }
 
 /// The converter shared by every keyboard in the process, rebuilt when the
@@ -130,17 +136,21 @@ fn refresh_converter_with_options() -> Option<sweet_engine::Options> {
     paths::apply_romaji_table();
     let o = paths::load_options();
     let zenz = wanted_zenz(o.neural);
-    let mut slot = CONV.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(s) = slot.as_ref() {
-        if s.zenz == zenz {
+    {
+        let slot = CONV.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = slot.as_ref()
+            && s.zenz == zenz
+        {
             s.conv.apply_options(&o);
             return Some(o);
         }
     }
+    // Build outside CONV.write() so heavy model loading does not block readers.
     // A model that fails to load leaves the dictionary-only converter.
     let conv = build(dict, zenz.as_deref());
     let loaded = conv.as_ref().is_some_and(|c| c.reranker_loaded());
     if let Some(conv) = conv {
+        let mut slot = CONV.write().unwrap_or_else(|e| e.into_inner());
         *slot = Some(Shared {
             conv: Arc::new(conv),
             zenz: zenz.filter(|_| loaded),
@@ -157,16 +167,21 @@ pub fn pack_zenz(hf_dir: &Path, out: &Path) -> Result<(), String> {
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    sweet_zenz::Zenz::pack(hf_dir, &tmp).map_err(|e| e.to_string())?;
-    let z = sweet_zenz::Zenz::load(&tmp).map_err(|e| e.to_string())?;
-    if z.generate(&sweet_zenz::Zenz::prompt("きょう", ""), 4)
-        .is_empty()
-    {
+    let result = (|| -> Result<(), String> {
+        sweet_zenz::Zenz::pack(hf_dir, &tmp).map_err(|e| e.to_string())?;
+        let z = sweet_zenz::Zenz::load(&tmp).map_err(|e| e.to_string())?;
+        if z.generate(&sweet_zenz::Zenz::prompt("きょう", ""), 4)
+            .is_empty()
+        {
+            return Err("the model produced no text".into());
+        }
+        drop(z);
+        std::fs::rename(&tmp, out).map_err(|e| e.to_string())
+    })();
+    if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
-        return Err("the model produced no text".into());
     }
-    drop(z);
-    std::fs::rename(&tmp, out).map_err(|e| e.to_string())
+    result
 }
 
 /// The best conversion of `reading` (with the model when loaded): runs on
@@ -200,23 +215,13 @@ pub fn cancel_refine() {
 /// Points the per-user files at `files_dir` (the app's private storage)
 /// and loads the dictionary at `dict`. Returns whether it loaded.
 pub fn init(dict: PathBuf, files_dir: &str) -> bool {
-    if DICT_PATH.get().is_none() {
-        // SAFETY: called once, before the engine reads these variables.
-        unsafe {
-            std::env::set_var("XDG_CONFIG_HOME", files_dir);
-            std::env::set_var("XDG_DATA_HOME", files_dir);
-            // The model's quantized weights (`paths::zenz_cache_dir`).
-            std::env::set_var("XDG_CACHE_HOME", Path::new(files_dir).join("cache"));
-            // Host tests on Windows, where `paths` reads these instead, so
-            // they never touch the user's own files.
-            #[cfg(windows)]
-            {
-                std::env::set_var("APPDATA", files_dir);
-                std::env::set_var("LOCALAPPDATA", files_dir);
-            }
-        }
-        let _ = DICT_PATH.set(dict);
-    }
+    let _ = DICT_PATH.get_or_init(|| {
+        let base = Path::new(files_dir).join("sweet-ime");
+        paths::set_config_dir_override(base.clone());
+        paths::set_data_dir_override(base);
+        paths::set_cache_dir_override(Path::new(files_dir).join("cache").join("sweet-ime"));
+        dict
+    });
     converter().is_some()
 }
 
@@ -267,8 +272,13 @@ impl Context {
         self.session.private = on && self.session.options.private_fields;
         if on {
             self.cloud.clear();
+            self.session.set_left_context("");
         }
         self.refresh_feedback();
+    }
+
+    pub fn private_mode(&self) -> bool {
+        self.session.options.private_mode
     }
 
     /// Whether the new field is an ordinary text field that may send
@@ -361,7 +371,10 @@ impl Context {
         let conv = converter()?;
         let conv = &*conv;
         if code == KEY_EXPAND {
-            return self.session.expand_predictions(conv).then(|| self.snapshot());
+            return self
+                .session
+                .expand_predictions(conv)
+                .then(|| self.snapshot());
         }
         let key = Self::key_of(code)?;
         let typing = matches!(key, Key::Char(_) | Key::ShiftedLetter(_));
@@ -390,12 +403,10 @@ impl Context {
 
     pub fn symbol(&mut self, ch: char) -> Option<String> {
         let conv = converter()?;
-        self.session
-            .handle_symbol(conv.as_ref(), ch)
-            .then(|| {
-                self.cloud.clear();
-                self.snapshot()
-            })
+        self.session.handle_symbol(conv.as_ref(), ch).then(|| {
+            self.cloud.clear();
+            self.snapshot()
+        })
     }
 
     pub fn select(&mut self, index: usize) -> String {
@@ -431,17 +442,21 @@ impl Context {
             return Vec::new();
         }
         let mut items = vec![shown];
-        if let Some((reading, _)) = self.session.live_request() {
-            if !items.contains(&reading) && !reading.is_empty() {
-                items.push(reading);
-            }
+        if let Some((reading, _)) = self.session.live_request()
+            && !items.contains(&reading)
+            && !reading.is_empty()
+        {
+            items.push(reading);
         }
         items
     }
 
     pub fn commit_all(&mut self) -> String {
         let conv = converter();
-        self.session.commit_all(conv.as_deref().map(|c| c as &dyn sweet_engine::ConverterApi));
+        self.session.commit_all(
+            conv.as_deref()
+                .map(|c| c as &dyn sweet_engine::ConverterApi),
+        );
         self.snapshot()
     }
 
@@ -479,6 +494,7 @@ impl Context {
     pub fn reset(&mut self) {
         self.session.reset();
         self.session.take_commit();
+        self.session.set_left_context("");
         self.typed.clear();
         self.cloud.clear();
         self.listed.clear();
@@ -486,8 +502,7 @@ impl Context {
 
     /// Reads the settings file again (the settings screen wrote it).
     pub fn reload_options(&mut self) {
-        self.session.options =
-            refresh_converter_with_options().unwrap_or_else(paths::load_options);
+        self.session.options = refresh_converter_with_options().unwrap_or_else(paths::load_options);
         self.set_private(self.private_field);
     }
 
@@ -512,8 +527,7 @@ impl Context {
         self.cloud.clear();
         for item in items.split(ITEM).take(24) {
             // The same check as desktop cloud candidates, for every source.
-            if sweet_engine::simeji::acceptable(item)
-                && !self.cloud.iter().any(|word| word == item)
+            if sweet_engine::simeji::acceptable(item) && !self.cloud.iter().any(|word| word == item)
             {
                 self.cloud.push(item.to_owned());
             }
@@ -649,7 +663,10 @@ mod tests {
 
     #[test]
     fn cloud_candidates_follow_the_current_public_reading() {
-        let dict = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/system.dict"));
+        let dict = PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../data/system.dict"
+        ));
         if !dict.exists() {
             return;
         }
@@ -664,7 +681,9 @@ mod tests {
         assert_eq!(context.cloud_reading().as_deref(), Some("かお"));
         assert!(context.apply_cloud("かおう", "(^^)").is_none());
         // Duplicates and words with hidden characters (U+202E, U+FEFF) are dropped.
-        let snapshot = context.apply_cloud("かお", "(^^)\u{1e}(^^)\u{1e}\u{202e}(^^)\u{1e}\u{feff}").unwrap();
+        let snapshot = context
+            .apply_cloud("かお", "(^^)\u{1e}(^^)\u{1e}\u{202e}(^^)\u{1e}\u{feff}")
+            .unwrap();
         assert_eq!(snapshot.split(FIELD).nth(6), Some("かお\u{1e}(^^)"));
 
         let snapshot = context.key(KEY_EXPAND).unwrap();
@@ -677,7 +696,10 @@ mod tests {
 
         // A request can finish after the normal candidate list opens.
         let snapshot = context.apply_cloud("かお", "(・ω・)").unwrap();
-        assert_eq!(snapshot.split(FIELD).nth(6).unwrap().split(ITEM).next(), Some("(・ω・)"));
+        assert_eq!(
+            snapshot.split(FIELD).nth(6).unwrap().split(ITEM).next(),
+            Some("(・ω・)")
+        );
         let snapshot = context.key(KEY_SPACE).unwrap();
         assert!(snapshot.split(FIELD).nth(6).unwrap().contains("(・ω・)"));
         let snapshot = context.select(0);

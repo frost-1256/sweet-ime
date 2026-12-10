@@ -11,6 +11,8 @@
 #include <cairo/cairo.h>
 #include <pango/pangocairo.h>
 
+#include <limits>
+
 #include <fcitx-utils/event.h>
 #include <fcitx-utils/log.h>
 #include <fcitx-utils/macros.h>
@@ -202,11 +204,13 @@ std::string displayLabel(const std::string &label, uint32_t style, bool vertical
     // The number the provided label starts with ("1. " -> 1).
     int n = 0;
     size_t digits = 0;
-    while (digits < label.size() && label[digits] >= '0' && label[digits] <= '9') {
+    while (digits < label.size() && digits < 9 && label[digits] >= '0' && label[digits] <= '9') {
         n = n * 10 + (label[digits] - '0');
         ++digits;
     }
-    if (digits == 0) return label;
+    if (digits == 0 || (digits < label.size() && label[digits] >= '0' && label[digits] <= '9')) {
+        return label;
+    }
     if (style == 1) return "[" + std::to_string(n) + "]";
     if (style == 2) {
         static constexpr const char *kCircled[] = {
@@ -220,7 +224,8 @@ std::string displayLabel(const std::string &label, uint32_t style, bool vertical
 }
 
 void roundedRectPath(cairo_t *cr, double x, double y, double w, double h, double r) {
-    r = std::min(r, std::min(w, h) * 0.5);
+    if (w <= 0.0 || h <= 0.0) return;
+    r = std::clamp(r, 0.0, std::min(w, h) * 0.5);
     constexpr double deg = M_PI / 180.0;
     cairo_new_sub_path(cr);
     cairo_arc(cr, x + w - r, y + r, r, -90.0 * deg, 0.0);
@@ -918,8 +923,9 @@ private:
             cardH = headH + maxItemH + footH + 2.0 * contentPad;
         }
 
-        width_ = static_cast<int>(std::ceil(cardW + 2.0 * SHADOW_PAD));
-        height_ = static_cast<int>(std::ceil(cardH + 2.0 * SHADOW_PAD));
+        constexpr int MAX_PANEL_DIM = 4096;
+        width_ = std::clamp(static_cast<int>(std::ceil(cardW + 2.0 * SHADOW_PAD)), 1, MAX_PANEL_DIM);
+        height_ = std::clamp(static_cast<int>(std::ceil(cardH + 2.0 * SHADOW_PAD)), 1, MAX_PANEL_DIM);
     }
 
     SweetUiTheme theme_{};
@@ -964,6 +970,7 @@ class XcbPopup {
 public:
     XcbPopup(xcb_connection_t *conn, int screenNum) : conn_(conn) {
         const xcb_setup_t *setup = xcb_get_setup(conn_);
+        if (!setup) return;
         xcb_screen_iterator_t it = xcb_setup_roots_iterator(setup);
         for (int i = 0; i < screenNum && it.rem; ++i) {
             xcb_screen_next(&it);
@@ -1004,8 +1011,8 @@ public:
 
     bool present(SweetPanelRenderer &renderer, const fcitx::Rect &cursor) {
         if (!screen_) return false;
-        const int w = renderer.width();
-        const int h = renderer.height();
+        const int w = std::min(renderer.width(), 4096);
+        const int h = std::min(renderer.height(), 4096);
         if (w <= 0 || h <= 0) {
             hide();
             return false;
@@ -1045,10 +1052,36 @@ public:
         }
 
         if (!surf_ || surfW_ != w || surfH_ != h) {
-            if (cr_) cairo_destroy(cr_);
-            if (surf_) cairo_surface_destroy(surf_);
+            if (cr_) {
+                cairo_destroy(cr_);
+                cr_ = nullptr;
+            }
+            if (surf_) {
+                cairo_surface_destroy(surf_);
+                surf_ = nullptr;
+            }
             surf_ = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+            if (!surf_ || cairo_surface_status(surf_) != CAIRO_STATUS_SUCCESS) {
+                if (surf_) {
+                    cairo_surface_destroy(surf_);
+                    surf_ = nullptr;
+                }
+                surfW_ = 0;
+                surfH_ = 0;
+                return false;
+            }
             cr_ = cairo_create(surf_);
+            if (!cr_ || cairo_status(cr_) != CAIRO_STATUS_SUCCESS) {
+                if (cr_) {
+                    cairo_destroy(cr_);
+                    cr_ = nullptr;
+                }
+                cairo_surface_destroy(surf_);
+                surf_ = nullptr;
+                surfW_ = 0;
+                surfH_ = 0;
+                return false;
+            }
             surfW_ = w;
             surfH_ = h;
         }
@@ -1056,16 +1089,21 @@ public:
         cairo_surface_flush(surf_);
         const unsigned char *data = cairo_image_surface_get_data(surf_);
         const int stride = cairo_image_surface_get_stride(surf_);
+        if (!data || stride <= 0) {
+            return false;
+        }
 
         // Chunk uploads into <= 64 KiB strips so we never exceed libxcb's
         // 262 KiB non-BIG-REQUESTS request limit on the shared connection.
-        const int maxRows = std::max(1, 65536 / std::max(1, stride));
+        const int maxRows = std::max(1, 65536 / stride);
         for (int row = 0; row < h; row += maxRows) {
             const int stripH = std::min(maxRows, h - row);
+            const size_t stripBytes = static_cast<size_t>(stride) * static_cast<size_t>(stripH);
+            const size_t offset = static_cast<size_t>(row) * static_cast<size_t>(stride);
             xcb_put_image(conn_, XCB_IMAGE_FORMAT_Z_PIXMAP, win_, gc_,
                           static_cast<uint16_t>(w), static_cast<uint16_t>(stripH), 0,
                           static_cast<int16_t>(row), 0, depth_,
-                          static_cast<uint32_t>(stride * stripH), data + row * stride);
+                          static_cast<uint32_t>(stripBytes), data + offset);
         }
         xcb_flush(conn_);
         return true;
@@ -1206,8 +1244,7 @@ public:
         for (auto &slot : slots_) {
             slot.destroy();
         }
-        if (pointer_) wl_pointer_destroy(pointer_);
-        if (seat_) wl_seat_destroy(seat_);
+        releaseSeat();
         for (auto &out : outputs_) {
             out->destroy();
         }
@@ -1380,16 +1417,18 @@ public:
                 }
                 if (bgEffectSurface_ && (!lastBlurActive_ || lastBlurW_ != w || lastBlurH_ != h)) {
                     wl_region *region = wl_compositor_create_region(compositor_);
-                    const int rx = static_cast<int>(SHADOW_PAD);
-                    const int ry = static_cast<int>(SHADOW_PAD);
-                    const int rw = std::max(0, w - 2 * rx);
-                    const int rh = std::max(0, h - 2 * ry);
-                    wl_region_add(region, rx, ry, rw, rh);
-                    ext_background_effect_surface_v1_set_blur_region(bgEffectSurface_, region);
-                    wl_region_destroy(region);
-                    lastBlurActive_ = true;
-                    lastBlurW_ = w;
-                    lastBlurH_ = h;
+                    if (region) {
+                        const int rx = static_cast<int>(SHADOW_PAD);
+                        const int ry = static_cast<int>(SHADOW_PAD);
+                        const int rw = std::max(0, w - 2 * rx);
+                        const int rh = std::max(0, h - 2 * ry);
+                        wl_region_add(region, rx, ry, rw, rh);
+                        ext_background_effect_surface_v1_set_blur_region(bgEffectSurface_, region);
+                        wl_region_destroy(region);
+                        lastBlurActive_ = true;
+                        lastBlurW_ = w;
+                        lastBlurH_ = h;
+                    }
                 }
             } else if (bgEffectSurface_ && lastBlurActive_) {
                 ext_background_effect_surface_v1_set_blur_region(bgEffectSurface_, nullptr);
@@ -1405,14 +1444,15 @@ public:
             (!useViewport && compositorVersion_ >= 3) ? std::max(1, currentOutputScale()) : 1;
         // Per wp_fractional_scale_v1: round halfway away from zero when using
         // fractional scaling + wp_viewport; otherwise use exact integer multiples.
-        const int bufW = useViewport
-                             ? std::max(1, static_cast<int>(
-                                               (static_cast<int64_t>(w) * scale120 + 60) / 120))
-                             : w * intScale;
-        const int bufH = useViewport
-                             ? std::max(1, static_cast<int>(
-                                               (static_cast<int64_t>(h) * scale120 + 60) / 120))
-                             : h * intScale;
+        constexpr int64_t MAX_BUF_DIM = 8192;
+        const int64_t rawBufW = useViewport
+                                    ? (static_cast<int64_t>(w) * scale120 + 60) / 120
+                                    : static_cast<int64_t>(w) * intScale;
+        const int64_t rawBufH = useViewport
+                                    ? (static_cast<int64_t>(h) * scale120 + 60) / 120
+                                    : static_cast<int64_t>(h) * intScale;
+        const int bufW = static_cast<int>(std::clamp<int64_t>(rawBufW, 1, MAX_BUF_DIM));
+        const int bufH = static_cast<int>(std::clamp<int64_t>(rawBufH, 1, MAX_BUF_DIM));
 
         bool allocFailed = false;
         ShmSlot *slot = acquireSlot(bufW, bufH, allocFailed);
@@ -1422,7 +1462,16 @@ public:
 
         cairo_surface_t *surf = cairo_image_surface_create_for_data(
             static_cast<unsigned char *>(slot->data), CAIRO_FORMAT_ARGB32, bufW, bufH, bufW * 4);
+        if (!surf || cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
+            if (surf) cairo_surface_destroy(surf);
+            return PresentResult::Failed;
+        }
         cairo_t *cr = cairo_create(surf);
+        if (!cr || cairo_status(cr) != CAIRO_STATUS_SUCCESS) {
+            if (cr) cairo_destroy(cr);
+            cairo_surface_destroy(surf);
+            return PresentResult::Failed;
+        }
         if (bufW != w || bufH != h) {
             cairo_scale(cr, static_cast<double>(bufW) / static_cast<double>(w),
                         static_cast<double>(bufH) / static_cast<double>(h));
@@ -1486,14 +1535,21 @@ private:
         }
 
         bool ensure(wl_shm *shm, int nw, int nh) {
+            if (nw <= 0 || nh <= 0 || nw > 8192 || nh > 8192) return false;
             if (buffer && w == nw && h == nh) return true;
-            const size_t nsize = static_cast<size_t>(nw) * static_cast<size_t>(nh) * 4;
+            const size_t stride = static_cast<size_t>(nw) * 4;
+            const size_t nsize = stride * static_cast<size_t>(nh);
+            if (stride > static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
+                nsize == 0 || nsize > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+                return false;
+            }
             if (pool && nsize <= size) {
                 if (buffer) {
                     wl_buffer_destroy(buffer);
                     buffer = nullptr;
                 }
-                buffer = wl_shm_pool_create_buffer(pool, 0, nw, nh, nw * 4, WL_SHM_FORMAT_ARGB8888);
+                buffer = wl_shm_pool_create_buffer(pool, 0, nw, nh, static_cast<int32_t>(stride),
+                                                   WL_SHM_FORMAT_ARGB8888);
                 if (!buffer) return false;
                 wl_buffer_add_listener(buffer, &kBufferListener, this);
                 w = nw;
@@ -1734,11 +1790,11 @@ private:
                          uint32_t version) {
         auto *self = static_cast<WaylandPopup *>(data);
         const bool wasReady = self->ready();
-        if (std::strcmp(iface, wl_compositor_interface.name) == 0) {
+        if (std::strcmp(iface, wl_compositor_interface.name) == 0 && !self->compositor_) {
             self->compositorVersion_ = std::min(version, 4u);
             self->compositor_ = static_cast<wl_compositor *>(
                 wl_registry_bind(reg, name, &wl_compositor_interface, self->compositorVersion_));
-        } else if (std::strcmp(iface, wl_shm_interface.name) == 0) {
+        } else if (std::strcmp(iface, wl_shm_interface.name) == 0 && !self->shm_) {
             self->shm_ = static_cast<wl_shm *>(
                 wl_registry_bind(reg, name, &wl_shm_interface, 1));
         } else if (std::strcmp(iface, wp_viewporter_interface.name) == 0 && !self->viewporter_) {
@@ -1756,18 +1812,22 @@ private:
                 self->attachSurfaceExtensions();
                 if (self->display_) wl_display_flush(self->display_);
             }
-        } else if (std::strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
+        } else if (std::strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0 && !self->layerShell_) {
             self->layerShellVersion_ = std::min(version, 3u);
             self->layerShell_ = static_cast<zwlr_layer_shell_v1 *>(wl_registry_bind(
                 reg, name, &zwlr_layer_shell_v1_interface, self->layerShellVersion_));
         } else if (std::strcmp(iface, zwp_input_panel_v1_interface.name) == 0 && !self->inputPanel_) {
             self->inputPanel_ = static_cast<zwp_input_panel_v1 *>(
                 wl_registry_bind(reg, name, &zwp_input_panel_v1_interface, 1));
-        } else if (std::strcmp(iface, ext_background_effect_manager_v1_interface.name) == 0) {
+        } else if (std::strcmp(iface, ext_background_effect_manager_v1_interface.name) == 0 &&
+                   !self->bgEffectManager_) {
             self->bgEffectManager_ = static_cast<ext_background_effect_manager_v1 *>(
                 wl_registry_bind(reg, name, &ext_background_effect_manager_v1_interface, 1));
-            ext_background_effect_manager_v1_add_listener(self->bgEffectManager_,
-                                                          &kBgEffectListener, self);
+            if (self->bgEffectManager_) {
+                self->bgEffectName_ = name;
+                ext_background_effect_manager_v1_add_listener(self->bgEffectManager_,
+                                                              &kBgEffectListener, self);
+            }
         } else if (std::strcmp(iface, wl_output_interface.name) == 0) {
             auto info = std::make_unique<OutputInfo>();
             info->owner = self;
@@ -1780,9 +1840,15 @@ private:
                 self->outputs_.push_back(std::move(info));
             }
         } else if (std::strcmp(iface, wl_seat_interface.name) == 0 && !self->seat_) {
+            self->seatVersion_ = std::min(version, 5u);
             self->seat_ = static_cast<wl_seat *>(
-                wl_registry_bind(reg, name, &wl_seat_interface, std::min(version, 5u)));
-            wl_seat_add_listener(self->seat_, &kSeatListener, self);
+                wl_registry_bind(reg, name, &wl_seat_interface, self->seatVersion_));
+            if (self->seat_) {
+                self->seatName_ = name;
+                wl_seat_add_listener(self->seat_, &kSeatListener, self);
+            } else {
+                self->seatVersion_ = 0;
+            }
         }
         if (!wasReady && self->ready() && self->onReady_) {
             self->onReady_();
@@ -1791,6 +1857,22 @@ private:
 
     static void onGlobalRemove(void *data, wl_registry *, uint32_t name) {
         auto *self = static_cast<WaylandPopup *>(data);
+        if (self->seat_ && self->seatName_ == name) {
+            self->releaseSeat();
+            return;
+        }
+        if (self->bgEffectManager_ && self->bgEffectName_ == name) {
+            if (self->bgEffectSurface_) {
+                ext_background_effect_surface_v1_destroy(self->bgEffectSurface_);
+                self->bgEffectSurface_ = nullptr;
+            }
+            ext_background_effect_manager_v1_destroy(self->bgEffectManager_);
+            self->bgEffectManager_ = nullptr;
+            self->bgEffectName_ = 0;
+            self->blurSupported_ = false;
+            self->lastBlurActive_ = false;
+            return;
+        }
         for (auto it = self->outputs_.begin(); it != self->outputs_.end(); ++it) {
             if ((*it)->name == name) {
                 if (self->hostingOutput_ == (*it)->output) {
@@ -1848,15 +1930,42 @@ private:
         .scale = onOutputScale,
     };
 
+    void releasePointer() {
+        if (pointer_) {
+            if (seatVersion_ >= 3) {
+                wl_pointer_release(pointer_);
+            } else {
+                wl_pointer_destroy(pointer_);
+            }
+            pointer_ = nullptr;
+        }
+        pointerInside_ = false;
+    }
+
+    void releaseSeat() {
+        releasePointer();
+        if (seat_) {
+            if (seatVersion_ >= 5) {
+                wl_seat_release(seat_);
+            } else {
+                wl_seat_destroy(seat_);
+            }
+            seat_ = nullptr;
+            seatVersion_ = 0;
+            seatName_ = 0;
+        }
+    }
+
     static void onSeatCapabilities(void *data, wl_seat *seat, uint32_t caps) {
         auto *self = static_cast<WaylandPopup *>(data);
         const bool hasPtr = (caps & WL_SEAT_CAPABILITY_POINTER) != 0;
         if (hasPtr && !self->pointer_) {
             self->pointer_ = wl_seat_get_pointer(seat);
-            wl_pointer_add_listener(self->pointer_, &kPointerListener, self);
+            if (self->pointer_) {
+                wl_pointer_add_listener(self->pointer_, &kPointerListener, self);
+            }
         } else if (!hasPtr && self->pointer_) {
-            wl_pointer_destroy(self->pointer_);
-            self->pointer_ = nullptr;
+            self->releasePointer();
         }
     }
 
@@ -1989,6 +2098,9 @@ private:
     uint32_t layerShellVersion_ = 1;
     ext_background_effect_manager_v1 *bgEffectManager_ = nullptr;
     ext_background_effect_surface_v1 *bgEffectSurface_ = nullptr;
+    uint32_t bgEffectName_ = 0;
+    uint32_t seatVersion_ = 0;
+    uint32_t seatName_ = 0;
     bool blurSupported_ = false;
     bool lastBlurActive_ = false;
     int lastBlurW_ = 0;

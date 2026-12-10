@@ -206,8 +206,11 @@ final class Updater {
         }
     }
 
+    private static final int MAX_METADATA_BYTES = 2 * 1024 * 1024;
+
     private static String get(String url) throws IOException {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setInstanceFollowRedirects(false);
         c.setConnectTimeout(20000);
         c.setReadTimeout(20000);
         c.setRequestProperty("Accept", "application/vnd.github+json");
@@ -219,7 +222,12 @@ final class Updater {
             try (InputStream in = c.getInputStream()) {
                 byte[] buf = new byte[1 << 14];
                 int n;
-                while ((n = in.read(buf)) > 0) body.write(buf, 0, n);
+                int total = 0;
+                while ((n = in.read(buf)) != -1) {
+                    total += n;
+                    if (total > MAX_METADATA_BYTES) throw new IOException("応答が大きすぎます");
+                    body.write(buf, 0, n);
+                }
             }
             return body.toString("UTF-8");
         } finally {
@@ -421,7 +429,7 @@ final class Updater {
             try (InputStream in = conn.getInputStream(); OutputStream o = new FileOutputStream(out)) {
                 byte[] buf = new byte[1 << 16];
                 int n;
-                while ((n = in.read(buf)) > 0) {
+                while ((n = in.read(buf)) != -1) {
                     done += n;
                     if (done > MAX_APK_BYTES) throw new IOException("APK が大きすぎます");
                     o.write(buf, 0, n);
@@ -429,6 +437,9 @@ final class Updater {
                     progress.onProgress(done, total);
                 }
             }
+        } catch (IOException | RuntimeException e) {
+            out.delete();
+            throw e;
         } finally {
             conn.disconnect();
         }
@@ -474,7 +485,7 @@ final class Updater {
                         OutputStream out = s.openWrite("base.apk", 0, apk.length())) {
                     byte[] buf = new byte[1 << 16];
                     int n;
-                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
                     s.fsync(out);
                 }
                 Intent status = new Intent(c, SettingsActivity.class).setAction(ACTION_INSTALL_STATUS)
@@ -486,6 +497,8 @@ final class Updater {
         } catch (IOException | RuntimeException e) {
             pi.abandonSession(id);
             throw e;
+        } finally {
+            apk.delete();
         }
         return id;
     }

@@ -547,7 +547,7 @@ final class KeyboardView extends View {
             case FLICK:
                 return english && upper() ? k.label.toUpperCase(java.util.Locale.ROOT) : k.label;
             default:
-                if (k.isLetter() && upper()) return k.label.toUpperCase();
+                if (k.isLetter() && upper()) return k.label.toUpperCase(java.util.Locale.ROOT);
                 return k.label;
         }
     }

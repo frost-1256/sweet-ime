@@ -318,7 +318,7 @@ public final class SettingsActivity extends Activity {
         aiSummary = entry(list, Icons.SPARKLE, "AI 変換", "", AI);
         learningSummary = entry(list, Icons.HISTORY, "学習とプライバシー", "", LEARNING);
         entry(list, Icons.KEYBOARD, "キーボード", "かな・英数フリック、キーの高さ、振動と音", KEYBOARD);
-        int t = Math.min(Prefs.number(this, Prefs.THEME, 0), Theme.LABELS.length - 1);
+        int t = Math.max(0, Math.min(Prefs.number(this, Prefs.THEME, 0), Theme.LABELS.length - 1));
         entry(list, Icons.PALETTE, "テーマとフォント", Theme.LABELS[t], THEME);
         entry(list, Icons.INFO, "このアプリについて", "バージョン " + version() + "・ライセンス", ABOUT);
 
@@ -914,7 +914,15 @@ public final class SettingsActivity extends Activity {
         StringBuilder text = new StringBuilder(REPORTS_HEADER);
         for (String[] r : reports) text.append(reportLine(r)).append('\n');
         try {
-            Files.write(f.toPath(), text.toString().getBytes(StandardCharsets.UTF_8));
+            File tmp = File.createTempFile("reports-", ".tsv", dir);
+            try {
+                Files.write(tmp.toPath(), text.toString().getBytes(StandardCharsets.UTF_8));
+                Files.move(tmp.toPath(), f.toPath(),
+                        java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                Files.deleteIfExists(tmp.toPath());
+            }
             return true;
         } catch (IOException e) {
             return false;
