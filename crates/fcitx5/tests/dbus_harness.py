@@ -215,9 +215,12 @@ key_event("Alt_R", ALT, released=True)
 check("right Alt tap switched the IME on", key("a"), True)
 
 key("Escape")
-settings = Path(os.environ["XDG_CONFIG_HOME"]) / "sweet-ime" / "config.txt"
+settings = Path(os.environ["XDG_CONFIG_HOME"]) / "sweet-ime" / "config.toml"
 for enabled in (True, False, True):
-    settings.write_text(f"mode_indicator = {'on' if enabled else 'off'}\n", encoding="utf-8")
+    settings.write_text(
+        f"[options]\nmode_indicator = {'true' if enabled else 'false'}\n",
+        encoding="utf-8",
+    )
     pump(0.6)  # The addon checks for settings changes at most twice per second.
     for method in ("keyboard-us", "sweetime"):
         state["mode_tip"] = ""
@@ -280,11 +283,11 @@ if list(menu) == MENU_LABELS:
     check("menu turns the IME on", key("a"), True)
     key("Escape")
     trigger("プライベートモード")
-    check("menu saves private mode", "private_mode = on" in settings.read_text(encoding="utf-8"),
+    check("menu saves private mode", "private_mode = true" in settings.read_text(encoding="utf-8"),
           True)
     trigger("プライベートモード")
     check("menu turns private mode off",
-          "private_mode = off" in settings.read_text(encoding="utf-8"), True)
+          "private_mode = false" in settings.read_text(encoding="utf-8"), True)
 
 # The on-screen keyboard service (io.github.sweetime.Keyboard1).
 keyboard = dbus.Interface(bus.get_object("org.fcitx.Fcitx5", "/sweetime/keyboard"),
