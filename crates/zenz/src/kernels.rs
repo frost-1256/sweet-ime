@@ -61,6 +61,7 @@ unsafe impl<T> Sync for SendMutPtr<T> {}
 pub(crate) struct TeamBarrier {
     threads: usize,
     state: std::sync::atomic::AtomicUsize,
+    aborted: std::sync::atomic::AtomicBool,
     park_mu: std::sync::Mutex<()>,
     park_cv: std::sync::Condvar,
 }
@@ -74,15 +75,26 @@ impl TeamBarrier {
         Self {
             threads,
             state: std::sync::atomic::AtomicUsize::new(0),
+            aborted: std::sync::atomic::AtomicBool::new(false),
             park_mu: std::sync::Mutex::new(()),
             park_cv: std::sync::Condvar::new(),
         }
     }
 
+    /// Wakes every peer waiting on this barrier if a worker unwinds on panic.
+    #[cold]
+    pub(crate) fn abort(&self) {
+        use std::sync::atomic::Ordering::Release;
+        let guard = self.park_mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.aborted.store(true, Release);
+        drop(guard);
+        self.park_cv.notify_all();
+    }
+
     #[inline]
     pub(crate) fn wait(&self) {
         use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
-        if self.threads <= 1 {
+        if self.threads <= 1 || self.aborted.load(Acquire) {
             return;
         }
         let prev = self.state.fetch_add(1, AcqRel);
@@ -101,7 +113,7 @@ impl TeamBarrier {
             return;
         }
         for _ in 0..8192 {
-            if (self.state.load(Acquire) >> 8) != epoch {
+            if (self.state.load(Acquire) >> 8) != epoch || self.aborted.load(Acquire) {
                 return;
             }
             std::hint::spin_loop();
@@ -116,6 +128,9 @@ impl TeamBarrier {
             let mut guard = self.park_mu.lock().unwrap_or_else(|e| e.into_inner());
             let mut all_arrived = false;
             loop {
+                if self.aborted.load(Acquire) {
+                    return;
+                }
                 let cur = self.state.load(Acquire);
                 if (cur >> 8) != epoch {
                     return;
@@ -136,12 +151,12 @@ impl TeamBarrier {
             if all_arrived {
                 drop(guard);
                 std::thread::yield_now();
-                if (self.state.load(Acquire) >> 8) != epoch {
+                if (self.state.load(Acquire) >> 8) != epoch || self.aborted.load(Acquire) {
                     return;
                 }
                 continue;
             }
-            while (self.state.load(Acquire) >> 8) == epoch {
+            while (self.state.load(Acquire) >> 8) == epoch && !self.aborted.load(Acquire) {
                 guard = self.park_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
             return;
@@ -167,17 +182,17 @@ impl Drop for TeamActiveGuard {
     }
 }
 
-fn parallel_team_range(base: usize, count: usize, f: &(impl Fn(usize) + Sync)) {
-    if count <= 1 {
-        f(base);
-        return;
+struct BarrierAbortGuard<'a> {
+    barrier: &'a TeamBarrier,
+    armed: bool,
+}
+
+impl Drop for BarrierAbortGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.barrier.abort();
+        }
     }
-    let left = count / 2;
-    let right = count - left;
-    rayon::join(
-        || parallel_team_range(base, left, f),
-        || parallel_team_range(base + left, right, f),
-    );
 }
 
 pub(crate) fn team_threads(t: usize, e: usize) -> usize {
@@ -198,7 +213,8 @@ pub(crate) fn team_threads(t: usize, e: usize) -> usize {
 
 pub(crate) fn run_team(max_threads: usize, f: impl Fn(usize, usize, &TeamBarrier) + Sync) {
     use std::sync::atomic::Ordering::{Acquire, Relaxed};
-    if max_threads <= 1
+    let n = max_threads.min(pool().current_num_threads());
+    if n <= 1
         || TEAM_ACTIVE
             .compare_exchange(false, true, Acquire, Relaxed)
             .is_err()
@@ -208,17 +224,20 @@ pub(crate) fn run_team(max_threads: usize, f: impl Fn(usize, usize, &TeamBarrier
         return;
     }
     let _guard = TeamActiveGuard;
-    let b = TeamBarrier::new(max_threads);
-    if max_threads == pool().current_num_threads() {
-        pool().broadcast(|ctx| f(ctx.index(), max_threads, &b));
-    } else {
-        let run = || parallel_team_range(0, max_threads, &|tid| f(tid, max_threads, &b));
-        if pool().current_thread_index().is_some() {
-            run();
-        } else {
-            pool().install(run);
+    let b = TeamBarrier::new(n);
+    // `broadcast` guarantees every pool worker runs concurrently, so `n`
+    // participants always reach the barrier without depending on work stealing.
+    pool().broadcast(|ctx| {
+        let tid = ctx.index();
+        if tid < n {
+            let mut abort_guard = BarrierAbortGuard {
+                barrier: &b,
+                armed: true,
+            };
+            f(tid, n, &b);
+            abort_guard.armed = false;
         }
-    }
+    });
 }
 
 /// Activations share one int8 scale per row and group of this many k.
@@ -5921,5 +5940,38 @@ mod tests {
         for r in 0..tail.rows {
             assert_eq!(full.row(r), tail.row(r), "row {r}");
         }
+    }
+
+    #[test]
+    fn team_barrier_synchronizes_subset_and_full_pool() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let pool_n = pool().current_num_threads();
+        for want in [1, 2.min(pool_n), pool_n] {
+            let phase1 = AtomicUsize::new(0);
+            let phase2 = AtomicUsize::new(0);
+            run_team(want, |tid, threads, barrier| {
+                assert_eq!(threads, want);
+                phase1.fetch_add(1, Ordering::Relaxed);
+                barrier.wait();
+                assert_eq!(phase1.load(Ordering::Acquire), want);
+                if tid == 0 {
+                    phase2.store(42, Ordering::Release);
+                }
+                barrier.wait();
+                assert_eq!(phase2.load(Ordering::Acquire), 42);
+            });
+        }
+    }
+
+    #[test]
+    fn team_barrier_abort_unblocks_parked_peer() {
+        let barrier = std::sync::Arc::new(TeamBarrier::new(2));
+        let peer = std::sync::Arc::clone(&barrier);
+        let handle = std::thread::spawn(move || {
+            peer.wait();
+        });
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        barrier.abort();
+        handle.join().expect("peer thread should unblock on abort");
     }
 }

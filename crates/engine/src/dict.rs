@@ -120,6 +120,7 @@ pub(crate) const META_KAKUJOSHI: u16 = 0x0800;
 pub(crate) const META_JOSHI: u16 = 0x1000;
 pub(crate) const META_KEIYOUSHI: u16 = 0x2000;
 pub(crate) const META_NOUN_SUFFIX: u16 = 0x4000;
+pub(crate) const META_DOUSHI: u16 = 0x8000;
 
 fn classify_meta(feature: &str) -> u16 {
     let mut meta = PosClass::classify(feature) as u16;
@@ -138,10 +139,13 @@ fn classify_meta(feature: &str) -> u16 {
     if feature.starts_with("名詞,副詞可能") {
         meta |= META_FUKUSHI_KANOU;
     }
-    if feature.starts_with("動詞,自立") {
-        meta |= META_DOUSHI_JIRITSU;
-        if feature.starts_with("動詞,自立,") && feature.contains(",連用") {
-            meta |= META_DOUSHI_RENYOU;
+    if feature.starts_with("動詞") {
+        meta |= META_DOUSHI;
+        if feature.starts_with("動詞,自立") {
+            meta |= META_DOUSHI_JIRITSU;
+            if feature.starts_with("動詞,自立,") && feature.contains(",連用") {
+                meta |= META_DOUSHI_RENYOU;
+            }
         }
     }
     if feature.starts_with("名詞,サ変接続") {

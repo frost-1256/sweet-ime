@@ -354,25 +354,22 @@ impl Converter {
     /// Backed by a static table so lattice construction needs neither a second
     /// FST walk nor per-node string allocations.
     #[inline]
-    pub(super) fn counter_variant(surface: &str, wide: bool) -> Option<&'static str> {
+    pub(super) fn counter_variant(surface: &str) -> Option<&'static str> {
         let len = surface.len();
-        if !(4..=9).contains(&len) {
-            return None;
-        }
-        if !wide && surface.as_bytes()[0].is_ascii_digit() {
+        if !(6..=9).contains(&len) {
             return None;
         }
         let mut chars = surface.chars();
         let digit_idx = match chars.next()? {
-            '一' | '1' => 0,
-            '二' | '2' => 1,
-            '三' | '3' => 2,
-            '四' | '4' => 3,
-            '五' | '5' => 4,
-            '六' | '6' => 5,
-            '七' | '7' => 6,
-            '八' | '8' => 7,
-            '九' | '9' => 8,
+            '一' => 0,
+            '二' => 1,
+            '三' => 2,
+            '四' => 3,
+            '五' => 4,
+            '六' => 5,
+            '七' => 6,
+            '八' => 7,
+            '九' => 8,
             _ => return None,
         };
         let rest = chars.as_str();
@@ -468,18 +465,10 @@ impl Converter {
         }
         static TABLE: std::sync::OnceLock<CounterTable> = std::sync::OnceLock::new();
         let table = TABLE.get_or_init(|| {
-            let half_count = 9 * COUNTERS.len();
-            let count = half_count * 2;
+            let count = 9 * COUNTERS.len();
             let mut arena = String::with_capacity(count * 5);
             let mut offs = Vec::with_capacity(count + 1);
             for d in '1'..='9' {
-                for c in COUNTERS {
-                    offs.push(arena.len() as u16);
-                    arena.push(d);
-                    arena.push_str(c);
-                }
-            }
-            for d in '１'..='９' {
                 for c in COUNTERS {
                     offs.push(arena.len() as u16);
                     arena.push(d);
@@ -492,8 +481,7 @@ impl Converter {
                 offs: offs.into_boxed_slice(),
             }
         });
-        let base = if wide { 9 * COUNTERS.len() } else { 0 };
-        let idx = base + digit_idx * COUNTERS.len() + counter_idx;
+        let idx = digit_idx * COUNTERS.len() + counter_idx;
         Some(&table.arena[table.offs[idx] as usize..table.offs[idx + 1] as usize])
     }
 

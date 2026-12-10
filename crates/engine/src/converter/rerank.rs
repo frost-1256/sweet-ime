@@ -965,18 +965,36 @@ fn widen_conversions_for_context(text: &str, left_context: &str, res: &mut [Conv
         return;
     }
     let widen_in_place = |s: &mut String| {
-        if s.bytes().any(|b| b.is_ascii_digit()) {
-            *s = s
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_digit() {
-                        char::from_u32(u32::from(c) + 0xFEE0).unwrap_or(c)
-                    } else {
-                        c
-                    }
-                })
-                .collect();
+        if !s.bytes().any(|b| b.is_ascii_digit()) {
+            return;
         }
+        let bytes = s.as_bytes();
+        let mut out = String::with_capacity(s.len() * 2);
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_alphanumeric() {
+                let start = i;
+                let mut has_alpha = false;
+                while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+                    if bytes[i].is_ascii_alphabetic() {
+                        has_alpha = true;
+                    }
+                    i += 1;
+                }
+                if has_alpha {
+                    out.push_str(&s[start..i]);
+                } else {
+                    for &b in &bytes[start..i] {
+                        out.push(char::from_u32(u32::from(b) + 0xFEE0).unwrap_or(b as char));
+                    }
+                }
+            } else {
+                let ch = s[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        *s = out;
     };
     for conv in res {
         for seg in &mut conv.segments {
@@ -1926,5 +1944,29 @@ mod tests {
         let _ = conv.convert_best("あずみの", &[], "");
         let _ = conv.convert_best("あずみの", &[], "");
         assert_eq!(calls.load(Ordering::SeqCst), after_warm + 2);
+    }
+
+    #[test]
+    fn context_digit_widening_skips_ascii_alphanumeric_tokens() {
+        let make = |surface: &str| Conversion {
+            segments: vec![Segment {
+                reading: "てすと".into(),
+                surface: surface.into(),
+                words: vec![Word {
+                    reading: "てすと".into(),
+                    surface: surface.into(),
+                    lid: 0,
+                    rid: 0,
+                    cost: 0,
+                    learned: false,
+                    user: false,
+                }],
+            }],
+            cost: 0,
+        };
+        let mut res = vec![make("2026年10個"), make("Windows11とv2とB5で3回")];
+        widen_conversions_for_context("てすと", "第１回", &mut res);
+        assert_eq!(res[0].surface(), "２０２６年１０個");
+        assert_eq!(res[1].surface(), "Windows11とv2とB5で３回");
     }
 }

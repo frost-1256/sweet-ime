@@ -5,8 +5,8 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 
 use crate::dict::{
-    META_CLASS_MASK, META_DOUSHI_JIRITSU, META_DOUSHI_RENYOU, META_FUKUSHI_KANOU, META_JOSHI,
-    META_KEIYODOSHI_GOKAN, META_KEIYOUSHI, META_NOUN_HIJIRITSU, META_NOUN_SUFFIX,
+    META_CLASS_MASK, META_DOUSHI, META_DOUSHI_JIRITSU, META_DOUSHI_RENYOU, META_FUKUSHI_KANOU,
+    META_JOSHI, META_KEIYODOSHI_GOKAN, META_KEIYOUSHI, META_NOUN_HIJIRITSU, META_NOUN_SUFFIX,
     META_SAHEN_SETSUZOKU, PosClass,
 };
 
@@ -1012,21 +1012,16 @@ impl Converter {
             if has_lexical_ka {
                 false
             } else {
-                let mut min_cost = i16::MAX;
-                let mut any_stem = false;
-                let mut all_keiyodoshi = true;
+                let mut min_keiyodoshi = i16::MAX;
+                let mut min_other = i16::MAX;
                 for e in self.dict.lookup_entries(stem) {
-                    if e.cost <= min_cost.saturating_add(400) {
-                        if e.cost < min_cost {
-                            min_cost = e.cost;
-                        }
-                        any_stem = true;
-                        if (self.dict.pos_meta_bits(e.rid) & META_KEIYODOSHI_GOKAN) == 0 {
-                            all_keiyodoshi = false;
-                        }
+                    if (self.dict.pos_meta_bits(e.rid) & META_KEIYODOSHI_GOKAN) != 0 {
+                        min_keiyodoshi = min_keiyodoshi.min(e.cost);
+                    } else {
+                        min_other = min_other.min(e.cost);
                     }
                 }
-                any_stem && all_keiyodoshi
+                min_keiyodoshi < i16::MAX && min_other > min_keiyodoshi.saturating_add(400)
             }
         };
 
@@ -1216,7 +1211,7 @@ impl Converter {
                     && (6..=9).contains(&e.surface_len())
                     && matches!(e.surface_bytes().first(), Some(0xe4 | 0xe5))
                     && let Some(surface) = e.surface()
-                    && let Some(arabic) = Self::counter_variant(surface, false)
+                    && let Some(arabic) = Self::counter_variant(surface)
                 {
                     let end = pos + l;
                     if !seen_counters.contains(&(end, arabic)) {
@@ -1895,7 +1890,7 @@ impl Converter {
                     kanji_or_katakana(&w.surface) || {
                         let meta = self.dict.pos_meta_bits(w.lid);
                         PosClass::from_u8((meta & META_CLASS_MASK) as u8) == PosClass::Content
-                            && (meta & (META_DOUSHI_JIRITSU | META_KEIYOUSHI)) != 0
+                            && (meta & (META_DOUSHI | META_KEIYOUSHI)) != 0
                     }
                 })
             };
@@ -1938,7 +1933,7 @@ impl Converter {
                 s.words.first().is_some_and(|w| {
                     let meta = self.dict.pos_meta_bits(w.lid);
                     PosClass::from_u8((meta & META_CLASS_MASK) as u8) == PosClass::Content
-                        && (meta & (META_DOUSHI_JIRITSU | META_KEIYOUSHI)) != 0
+                        && (meta & (META_DOUSHI | META_KEIYOUSHI)) != 0
                 })
             };
             // Every boundary before the last segment is either after a particle
