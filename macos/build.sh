@@ -31,6 +31,11 @@ for plist in "$app/Contents/Info.plist" "$settings/Contents/Info.plist"; do
     plutil -replace CFBundleShortVersionString -string "$bundle_version" "$plist"
     plutil -lint "$plist"
 done
+for lang in ja en; do
+    mkdir -p "$resources/${lang}.lproj"
+    cp "macos/${lang}.lproj/InfoPlist.strings" "$resources/${lang}.lproj/InfoPlist.strings"
+    plutil -lint "$resources/${lang}.lproj/InfoPlist.strings"
+done
 cp "$dictionary" "$resources/system.dict"
 cp LICENSE "$settings_resources/licenses/sweet-ime.txt"
 cp "$mozc/README.txt" "$settings_resources/licenses/dictionary-oss.txt"
@@ -45,6 +50,59 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$iconset" -o "$resources/SweetIME.icns"
 cp "$resources/SweetIME.icns" "$settings_resources/"
+
+# Generate a monochrome template TIFF (16x16 @1x + 32x32 @2x) for the macOS
+# input source menu bar icon. Using SweetIME.icns directly renders as a solid
+# white/black square because macOS treats menu icons as alpha templates.
+xcrun swift - "$resources/SweetIMEMenuIcon.tiff" <<'SWIFT'
+import AppKit
+
+func renderRep(scale: Int) -> NSBitmapImageRep {
+    let pt = 16
+    let px = pt * scale
+    let rep = NSBitmapImageRep(
+        bitmapDataPlanes: nil,
+        pixelsWide: px,
+        pixelsHigh: px,
+        bitsPerSample: 8,
+        samplesPerPixel: 4,
+        hasAlpha: true,
+        isPlanar: false,
+        colorSpaceName: .deviceRGB,
+        bytesPerRow: 0,
+        bitsPerPixel: 0
+    )!
+    rep.size = NSSize(width: pt, height: pt)
+    NSGraphicsContext.saveGraphicsState()
+    let ctx = NSGraphicsContext(bitmapImageRep: rep)!
+    NSGraphicsContext.current = ctx
+    ctx.shouldAntialias = true
+    let badge = NSRect(x: 1, y: 1, width: 14, height: 14)
+    NSColor.black.setFill()
+    NSBezierPath(roundedRect: badge, xRadius: 3, yRadius: 3).fill()
+    ctx.cgContext.setBlendMode(.destinationOut)
+    let font = NSFont(name: "HiraginoSans-W6", size: 10.5) ?? NSFont.boldSystemFont(ofSize: 10.5)
+    let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.black]
+    let glyph = NSAttributedString(string: "あ", attributes: attrs)
+    let size = glyph.size()
+    let origin = NSPoint(
+        x: (CGFloat(pt) - size.width) / 2.0,
+        y: (CGFloat(pt) - size.height) / 2.0 - 0.5
+    )
+    glyph.draw(at: origin)
+    NSGraphicsContext.restoreGraphicsState()
+    return rep
+}
+
+let outPath = CommandLine.arguments[1]
+let reps = [renderRep(scale: 1), renderRep(scale: 2)]
+guard let data = NSBitmapImageRep.tiffRepresentationOfImageReps(in: reps) else {
+    fputs("Failed to encode SweetIMEMenuIcon.tiff\n", stderr)
+    exit(1)
+}
+try data.write(to: URL(fileURLWithPath: outPath))
+SWIFT
+test -s "$resources/SweetIMEMenuIcon.tiff"
 
 cargo build --locked --release --target aarch64-apple-darwin --target x86_64-apple-darwin \
     -p sweet-macos -p sweet-settings -p sweet-zenz -p sweet-server -p sweet-core-server

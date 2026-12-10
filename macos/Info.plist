@@ -3,6 +3,8 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key><string>ja</string>
+    <key>CFBundleLocalizations</key>
+    <array><string>ja</string><string>en</string></array>
     <key>CFBundleExecutable</key><string>SweetIME</string>
     <key>CFBundleIdentifier</key><string>io.github.sweetime.inputmethod.japanese</string>
     <key>CFBundleName</key><string>Sweet IME</string>
@@ -28,13 +30,13 @@
                 <key>tsInputModeIsVisibleKey</key><true/>
                 <key>tsInputModePrimaryInScriptKey</key><false/>
                 <key>tsInputModeScriptKey</key><string>smJapanese</string>
-                <key>tsInputModeMenuIconFileKey</key><string>SweetIME.icns</string>
+                <key>tsInputModeMenuIconFileKey</key><string>SweetIMEMenuIcon.tiff</string>
             </dict>
         </dict>
         <key>tsVisibleInputModeOrderedArrayKey</key>
         <array><string>io.github.sweetime.inputmethod.japanese.Hiragana</string></array>
     </dict>
-    <key>tsInputMethodIconFileKey</key><string>SweetIME.icns</string>
+    <key>tsInputMethodIconFileKey</key><string>SweetIMEMenuIcon.tiff</string>
     <key>tsInputMethodCharacterRepertoireKey</key>
     <array><string>Hira</string><string>Kana</string><string>Hani</string><string>Latn</string></array>
 </dict>

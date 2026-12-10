@@ -127,7 +127,10 @@ try {
     }
     $staging = "$Out.new"
     & $tool $source $staging
-    if ($LASTEXITCODE) { throw 'conversion failed' }
+    if ($LASTEXITCODE) {
+        Remove-Item -LiteralPath $staging -Force -ErrorAction SilentlyContinue
+        throw "conversion failed (exit code $LASTEXITCODE)"
+    }
     if (Test-Path -LiteralPath $Out) {
         # The IME may have the old file mapped; move it aside.
         $old = "$Out.$([DateTime]::Now.ToString('yyyyMMddHHmmss')).old"
