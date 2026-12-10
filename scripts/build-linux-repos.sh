@@ -301,17 +301,16 @@ DOCKEREOF
             HAS_PASS=1
         fi
         RPM_DIR_ABS="$(cd "$RPM_DIR" && pwd)"
-        docker run --rm --network=none --cap-drop=ALL \
+        docker run --rm --network=none --cap-drop=ALL --user "$(id -u):$(id -g)" \
             -v "$RPM_DIR_ABS:/rpm:rw" \
             -v "$SIGN_INPUTS:/inputs:ro" \
             -e KEY_FPR="$KEY_FPR" \
             -e RPM_DIGEST="$RPM_DIGEST" \
             -e HAS_PASS="$HAS_PASS" \
-            -e HOST_UID="$(id -u)" \
-            -e HOST_GID="$(id -g)" \
             "$SIGNER_IMAGE" bash -euo pipefail -c '
                 work=$(mktemp -d)
                 trap "rm -rf \"$work\"" EXIT
+                export HOME="$work"
                 export GNUPGHOME="$work/gnupg"
                 mkdir -p "$GNUPGHOME"
                 chmod 700 "$GNUPGHOME"
@@ -348,7 +347,6 @@ DOCKEREOF
                     done
                     createrepo_c "$arch_dir"
                 done
-                chown -R "$HOST_UID:$HOST_GID" /rpm 2>/dev/null || true
             '
     else
         # rpmsign invokes execve(argv[0], argv + 1, ...), so the binary path must be
