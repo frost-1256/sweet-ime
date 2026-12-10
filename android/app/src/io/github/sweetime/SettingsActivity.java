@@ -333,7 +333,6 @@ public final class SettingsActivity extends Activity {
         engineToggle(input, "live_conversion");
         engineToggle(input, "suggestions");
         engineToggle(input, "halfwidth_space");
-        engineToggle(input, "halfwidth_symbols");
         input.addView(engineChoice("句読点",
                 new String[] {"japanese", "fullwidth", "japanese_comma", "japanese_period"},
                 new String[] {"、。", "，．", "、．", "，。"}, "punctuation_style"));

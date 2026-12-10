@@ -707,8 +707,6 @@ fn to_japanese_full_symbol(c: char) -> char {
         '-' => 'ー',
         '[' => '「',
         ']' => '」',
-        ',' => '、',
-        '.' => '。',
         '!'..='~' => char::from_u32(c as u32 - 0x21 + 0xFF01).unwrap_or(c),
         _ => c,
     }
