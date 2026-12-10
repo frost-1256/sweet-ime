@@ -126,8 +126,12 @@ try {
         }
     }
     $staging = "$Out.new"
-    & $tool $source $staging
+    $errLog = Join-Path $tmp 'pack-stderr.log'
+    & $tool $source $staging 2> $errLog
     if ($LASTEXITCODE) {
+        if (Test-Path -LiteralPath $errLog) {
+            Get-Content -LiteralPath $errLog -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
+        }
         Remove-Item -LiteralPath $staging -Force -ErrorAction SilentlyContinue
         throw "conversion failed (exit code $LASTEXITCODE)"
     }
