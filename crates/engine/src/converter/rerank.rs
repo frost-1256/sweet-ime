@@ -964,10 +964,7 @@ fn widen_conversions_for_context(text: &str, left_context: &str, res: &mut [Conv
     if !wide {
         return;
     }
-    let widen_in_place = |s: &mut String| {
-        if !s.bytes().any(|b| b.is_ascii_digit()) {
-            return;
-        }
+    let widen_str = |s: &str| -> String {
         let bytes = s.as_bytes();
         let mut out = String::with_capacity(s.len() * 2);
         let mut i = 0;
@@ -994,13 +991,66 @@ fn widen_conversions_for_context(text: &str, left_context: &str, res: &mut [Conv
                 i += ch.len_utf8();
             }
         }
-        *s = out;
+        out
     };
     for conv in res {
         for seg in &mut conv.segments {
-            widen_in_place(&mut seg.surface);
+            if seg.words.is_empty() {
+                if seg.surface.bytes().any(|b| b.is_ascii_digit()) {
+                    seg.surface = widen_str(&seg.surface);
+                }
+                continue;
+            }
+            if !seg
+                .words
+                .iter()
+                .any(|w| w.surface.bytes().any(|b| b.is_ascii_digit()))
+            {
+                if seg.surface.bytes().any(|b| b.is_ascii_digit()) {
+                    seg.surface = widen_str(&seg.surface);
+                }
+                continue;
+            }
+            let joined: String = seg.words.iter().map(|w| w.surface.as_str()).collect();
+            let jbytes = joined.as_bytes();
+            let mut widen_byte = vec![false; jbytes.len()];
+            let mut i = 0;
+            while i < jbytes.len() {
+                if jbytes[i].is_ascii_alphanumeric() {
+                    let start = i;
+                    let mut has_alpha = false;
+                    while i < jbytes.len() && jbytes[i].is_ascii_alphanumeric() {
+                        if jbytes[i].is_ascii_alphabetic() {
+                            has_alpha = true;
+                        }
+                        i += 1;
+                    }
+                    if !has_alpha {
+                        for flag in &mut widen_byte[start..i] {
+                            *flag = true;
+                        }
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            let mut off = 0;
+            seg.surface.clear();
             for w in &mut seg.words {
-                widen_in_place(&mut w.surface);
+                let wlen = w.surface.len();
+                if widen_byte[off..off + wlen].iter().any(|&f| f) {
+                    let mut out = String::with_capacity(wlen * 2);
+                    for (rel, ch) in w.surface.char_indices() {
+                        if widen_byte[off + rel] && ch.is_ascii_digit() {
+                            out.push(char::from_u32(u32::from(ch) + 0xFEE0).unwrap_or(ch));
+                        } else {
+                            out.push(ch);
+                        }
+                    }
+                    w.surface = out;
+                }
+                seg.surface.push_str(&w.surface);
+                off += wlen;
             }
         }
     }
@@ -1964,9 +2014,42 @@ mod tests {
             }],
             cost: 0,
         };
-        let mut res = vec![make("2026年10個"), make("Windows11とv2とB5で3回")];
+        let mut res = vec![
+            make("2026年10個"),
+            make("Windows11とv2とB5で3回"),
+            Conversion {
+                segments: vec![Segment {
+                    reading: "ぱいそんさんじゅう".into(),
+                    surface: "Python30".into(),
+                    words: vec![
+                        Word {
+                            reading: "ぱいそん".into(),
+                            surface: "Python".into(),
+                            lid: 0,
+                            rid: 0,
+                            cost: 0,
+                            learned: false,
+                            user: false,
+                        },
+                        Word {
+                            reading: "さんじゅう".into(),
+                            surface: "30".into(),
+                            lid: 0,
+                            rid: 0,
+                            cost: 0,
+                            learned: false,
+                            user: false,
+                        },
+                    ],
+                }],
+                cost: 0,
+            },
+        ];
         widen_conversions_for_context("てすと", "第１回", &mut res);
         assert_eq!(res[0].surface(), "２０２６年１０個");
         assert_eq!(res[1].surface(), "Windows11とv2とB5で３回");
+        assert_eq!(res[2].surface(), "Python30");
+        assert_eq!(res[2].segments[0].words[0].surface, "Python");
+        assert_eq!(res[2].segments[0].words[1].surface, "30");
     }
 }
