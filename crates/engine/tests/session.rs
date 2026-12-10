@@ -3353,6 +3353,13 @@ fn symbols_default_to_fullwidth_and_offer_both_widths_on_space() {
     type_str(&mut s, &c, ":smile:");
     assert!(s.handle(&c, Key::Space));
     assert_eq!(s.preedit().text, "😄");
+
+    // With halfwidth_symbols enabled, a trailing colon stays ASCII `:`.
+    let mut s = plain();
+    s.options.halfwidth_symbols = true;
+    type_str(&mut s, &c, "koreha:");
+    assert!(s.handle(&c, Key::Enter));
+    assert_eq!(s.take_commit(), "これは:");
 }
 
 #[test]
