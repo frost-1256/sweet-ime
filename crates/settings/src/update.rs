@@ -378,6 +378,40 @@ fn get(url: &str) -> Result<Vec<u8>, String> {
     ]))
 }
 
+/// Downloads a small release file (the signed manifest and its signatures).
+/// The release host can be much slower than the API on some networks
+/// (#342), so this allows more time than [`get`] and retries a timeout.
+fn get_release_file(url: &str) -> Result<Vec<u8>, String> {
+    run(curl().args(release_file_args(url)))
+}
+
+fn release_file_args(url: &str) -> [&str; 22] {
+    [
+        "-q",
+        "-fsSL",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "120",
+        "--retry",
+        "2",
+        "--retry-delay",
+        "2",
+        "--max-redirs",
+        "5",
+        "--max-filesize",
+        "1048576",
+        "-H",
+        "User-Agent: sweet-ime-updater",
+        "--",
+        url,
+    ]
+}
+
 #[cfg(windows)]
 fn sha256_reader(mut r: impl std::io::Read) -> std::io::Result<String> {
     use sha2::{Digest, Sha256};
@@ -452,32 +486,29 @@ fn manifest_keys_configured() -> bool {
 
 /// Downloads and verifies `SHA256SUMS` and its signatures for `tag`.
 ///
-/// Both configured signatures must verify: Ed25519 (classical) and ML-DSA-65
-/// (post-quantum). `None` means this build has no key, or the release does not
-/// publish a manifest. A build with a key then refuses to install
-/// (`verify_asset`), so a missing or invalid signature cannot silently fall
-/// back to an API digest.
-fn fetch_manifest(tag: &str) -> Option<Manifest> {
+/// Every configured signature must verify: Ed25519, P-384 and ML-DSA-65.
+/// `Ok(None)` means this build has no key. With a key, a manifest that cannot
+/// be downloaded or verified is an error that says why, and nothing is
+/// installed, so a missing or invalid signature cannot silently fall back to
+/// an API digest.
+fn fetch_manifest(tag: &str) -> Result<Option<Manifest>, String> {
     let ed25519 = manifest_key();
     let p384 = p384_key();
     let mldsa = mldsa_key();
     if ed25519.is_none() && p384.is_none() && mldsa.is_none() {
-        return None;
+        return Ok(None);
     }
     let base = format!("https://github.com/{REPO}/releases/download/{tag}");
-    let data = get(&format!("{base}/{MANIFEST}")).ok()?;
-    let ed_sig = match ed25519 {
-        Some(_) => Some(String::from_utf8(get(&format!("{base}/{MANIFEST_SIG}")).ok()?).ok()?),
-        None => None,
+    let fetch = |name: &str| {
+        get_release_file(&format!("{base}/{name}"))
+            .map_err(|e| format!("署名マニフェスト（{name}）を取得できません: {e}"))
     };
-    let p384_sig = match p384 {
-        Some(_) => Some(String::from_utf8(get(&format!("{base}/{MANIFEST_P384}")).ok()?).ok()?),
-        None => None,
-    };
-    let ml_sig = match mldsa {
-        Some(_) => Some(String::from_utf8(get(&format!("{base}/{MANIFEST_MLDSA}")).ok()?).ok()?),
-        None => None,
-    };
+    let text =
+        |name: &str| String::from_utf8(fetch(name)?).map_err(|_| format!("{name} を読めません"));
+    let data = fetch(MANIFEST)?;
+    let ed_sig = ed25519.map(|_| text(MANIFEST_SIG)).transpose()?;
+    let p384_sig = p384.map(|_| text(MANIFEST_P384)).transpose()?;
+    let ml_sig = mldsa.map(|_| text(MANIFEST_MLDSA)).transpose()?;
     verify_manifest_signatures(
         ed25519,
         p384,
@@ -487,8 +518,11 @@ fn fetch_manifest(tag: &str) -> Option<Manifest> {
         p384_sig.as_deref(),
         ml_sig.as_deref(),
     )
-    .ok()?;
-    parse_manifest(tag, &String::from_utf8(data).ok()?)
+    .map_err(|e| format!("署名マニフェストの署名を確認できません: {e}"))?;
+    let data = String::from_utf8(data).map_err(|_| format!("{MANIFEST} を読めません"))?;
+    parse_manifest(tag, &data)
+        .map(Some)
+        .ok_or_else(|| format!("署名マニフェストが {tag} のものではありません"))
 }
 
 /// Verifies every configured signature. Each must be present and valid when
@@ -1028,7 +1062,7 @@ fn install_linux(asset: &Asset, archive: &Path, manifest: Option<&Manifest>) -> 
 pub fn rehearse_linux_install(asset: &Asset, tag: &str) -> Result<(), String> {
     let staging = StagingDir::create().map_err(|e| format!("更新用フォルダーを作れません: {e}"))?;
     let archive = staging.path().join(installer());
-    let manifest = fetch_manifest(tag);
+    let manifest = fetch_manifest(tag)?;
     run_linux_install(asset, &archive, true, manifest.as_ref())
 }
 
@@ -1511,7 +1545,8 @@ impl Updater {
             let manifest = fetch_manifest(&tag);
             #[cfg(windows)]
             {
-                let res = download(&asset, &dest, manifest.as_ref()).and_then(|path| {
+                let res = manifest.and_then(|manifest| {
+                    let path = download(&asset, &dest, manifest.as_ref())?;
                     let want = expected_hash(&asset, manifest.as_ref())?;
                     let lock = verify_and_lock_windows_asset(&asset, &path, manifest.as_ref())?;
                     launch(&path, lock, &want)
@@ -1522,17 +1557,15 @@ impl Updater {
                 let _ = tx.send(Event::Launched(res));
             }
             #[cfg(target_os = "macos")]
-            let _ = tx.send(Event::Installed(install_macos(
-                &asset,
-                &dest,
-                manifest.as_ref(),
-            )));
+            let _ =
+                tx.send(Event::Installed(manifest.and_then(|manifest| {
+                    install_macos(&asset, &dest, manifest.as_ref())
+                })));
             #[cfg(not(any(windows, target_os = "macos")))]
-            let _ = tx.send(Event::Installed(install_linux(
-                &asset,
-                &dest,
-                manifest.as_ref(),
-            )));
+            let _ =
+                tx.send(Event::Installed(manifest.and_then(|manifest| {
+                    install_linux(&asset, &dest, manifest.as_ref())
+                })));
             ctx2.request_repaint();
         });
         self.rx = Some(rx);
@@ -1606,6 +1639,29 @@ mod tests {
         updater.poll(&ctx);
         assert!(matches!(updater.state, State::Failed(_)));
         assert!(!updater.busy());
+    }
+
+    #[test]
+    fn manifest_is_not_fetched_without_a_key() {
+        if manifest_keys_configured() {
+            return;
+        }
+        assert!(matches!(fetch_manifest("v0.0.0"), Ok(None)));
+    }
+
+    #[test]
+    fn release_files_get_more_time_and_retries() {
+        // A slow release host (#342) took 30 seconds for a 4 KB signature,
+        // past the 20 seconds API calls get.
+        let args = release_file_args("https://example.invalid/SHA256SUMS");
+        let value = |flag: &str| {
+            let at = args.iter().position(|a| *a == flag).unwrap();
+            args[at + 1]
+        };
+        assert_eq!(value("--max-time"), "120");
+        assert_eq!(value("--retry"), "2");
+        assert_eq!(value("--proto"), "=https");
+        assert_eq!(args.last(), Some(&"https://example.invalid/SHA256SUMS"));
     }
 
     #[test]
