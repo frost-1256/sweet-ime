@@ -127,6 +127,7 @@ typedef struct SweetUiTheme {
     float accent_bar_width;
     float reading_size;
     uint32_t reading_color;
+    bool segment_preview;
 } SweetUiTheme;
 
 void sweet_ui_load_theme(SweetUiTheme *out);

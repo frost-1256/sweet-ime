@@ -490,6 +490,7 @@ pub struct SweetUiTheme {
     pub accent_bar_width: f32,
     pub reading_size: f32,
     pub reading_color: u32,
+    pub segment_preview: bool,
 }
 
 /// Loads the active Sweet IME theme (including custom User Theme and opacity)
@@ -529,6 +530,7 @@ pub unsafe extern "C" fn sweet_ui_load_theme(out: *mut SweetUiTheme) {
             accent_bar_width: 3.0,
             reading_size: 1.0,
             reading_color: 0,
+            segment_preview: false,
         },
         || {
             let opts = sweet_engine::paths::load_options();
@@ -579,6 +581,7 @@ pub unsafe extern "C" fn sweet_ui_load_theme(out: *mut SweetUiTheme) {
                 accent_bar_width: opts.candidate_accent_bar_width as f32 / 10.0,
                 reading_size: opts.candidate_reading_size as f32 / 100.0,
                 reading_color: opts.candidate_reading_color.code(),
+                segment_preview: opts.candidate_segment_preview,
             }
         },
     );

@@ -115,6 +115,7 @@ Sweet IME の見た目の基準です。設定アプリと候補ウィンドウ�
 | 行の上下の余白 | 6 | ユーザーテーマの `panel_padding`（2〜18） |
 | 文字の太さ | フォント指定のまま | `candidate_font_weight`（current / light / normal / medium / semibold / bold）。Pango のウェイトとして候補・読み・番号・補足に適用する |
 | 読み（プリエディット行）の大きさ・色 | 大きさ 1.0 倍・文字色 | `candidate_reading_size`（0.5〜2.0）と `candidate_reading_color`（text / sub / accent） |
+| 変換中の文節 | 表示しない | `candidate_segment_preview`（on / off）。on のときは、変換中に文節ごとの変換結果を読みと同じ大きさ・色で候補の上に 1 行で描き、文節の間を 6 あける。各文節の下に、フォーカス中は太さ 2 のアクセント色、ほかは太さ 1 の補足の色（不透明度 0.6）で下線を引く。アプリ側のプリエディットを使わないときは、プリエディット行をこの行に置き換える |
 
 ## 候補ウィンドウ（macOS）
 
