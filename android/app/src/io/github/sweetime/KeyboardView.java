@@ -188,26 +188,6 @@ final class KeyboardView extends View {
     /** The pressed key already acted (repeat, long press, swipe): releasing types nothing. */
     private boolean used;
 
-    private static boolean isArrow(KeyDef k) {
-        return k.code == Native.KEY_LEFT || k.code == Native.KEY_RIGHT;
-    }
-
-    /**
-     * While converting, holding ◀ / ▶ shrinks / extends the focused segment
-     * and repeats; a tap still moves to the previous / next segment.
-     */
-    private final Runnable resizeSegment = new Runnable() {
-        @Override
-        public void run() {
-            if (pressed == null || !isArrow(pressed) || !converting || listener == null) return;
-            if (!used && haptic) performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
-            used = true;
-            listener.onKey(pressed.code == Native.KEY_LEFT
-                    ? Native.KEY_SHRINK_SEGMENT : Native.KEY_EXTEND_SEGMENT);
-            handler.postDelayed(this, 250);
-        }
-    };
-
     private final Runnable repeat = new Runnable() {
         @Override
         public void run() {
@@ -848,9 +828,7 @@ final class KeyboardView extends View {
         canFlickHint = hint != null && !EMOJI_HINT.equals(hint);
         used = false;
         if (pressed.hint != null) handler.postDelayed(longPress, 350);
-        if (converting && isArrow(pressed)) {
-            handler.postDelayed(resizeSegment, 400);
-        } else if (repeats(pressed)) {
+        if (repeats(pressed)) {
             fire(pressed);
             used = true;
             handler.postDelayed(repeat, 400);
@@ -893,7 +871,6 @@ final class KeyboardView extends View {
 
     private void endPress() {
         handler.removeCallbacks(repeat);
-        handler.removeCallbacks(resizeSegment);
         handler.removeCallbacks(longPress);
         pressed = null;
         pointerId = -1;
@@ -964,7 +941,6 @@ final class KeyboardView extends View {
                 KeyDef k = keyAt(x, y);
                 if (k != pressed && k != null && !hintEntered && !used) {
                     handler.removeCallbacks(longPress);
-                    handler.removeCallbacks(resizeSegment);
                     pressed = k;
                     canFlickHint = false;
                     if (k.code != SHIFT) lastShiftTap = 0;
