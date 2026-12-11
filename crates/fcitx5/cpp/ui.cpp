@@ -26,6 +26,7 @@
 #include <fcitx/text.h>
 #include <fcitx/userinterface.h>
 #include <fcitx/userinterfacemanager.h>
+#include "segments.h"
 
 #ifdef SWEET_HAVE_WAYLAND
 #include <fcitx-utils/misc.h>
@@ -141,8 +142,18 @@ struct CandidateItem {
     std::string text;
 };
 
+// One segment of the conversion, as the engine split the preedit.
+struct PreeditRun {
+    std::string text;
+    bool focused = false;
+};
+
 struct PanelSnapshot {
     std::string preedit;
+    // The conversion's segments while converting (one has the focus), from
+    // the preedit or the client preedit. Clients often draw the client
+    // preedit with one underline, so the window can show the boundaries.
+    std::vector<PreeditRun> segments;
     std::string aux_up;
     std::string aux_down;
     std::vector<CandidateItem> items;
@@ -254,6 +265,38 @@ void hsvToRgb(double h, double s, double v, double &r, double &g, double &b) {
     r = rp + m;
     g = gp + m;
     b = bp + m;
+}
+
+// The conversion's segments for the preedit `text`. The engine addon keeps
+// them in an input context property: fcitx5 normalizes the client preedit,
+// merging adjacent segments with the same format. Without the property, or
+// when it is stale, the runs of `text` are used (the plain preedit is not
+// normalized). Returns nothing while not converting (no focused segment) or
+// with a single segment, whose boundaries the preedit already shows.
+std::vector<PreeditRun> conversionSegments(fcitx::InputContext *ic, const fcitx::Text &text) {
+    std::vector<PreeditRun> runs;
+    const std::string whole = text.toString();
+    if (auto *property = ic->property(sweetime::kSegmentsProperty)) {
+        const auto &segments = static_cast<sweetime::SegmentsProperty *>(property)->segments;
+        std::string joined;
+        for (const auto &segment : segments) joined += segment.text;
+        if (joined == whole) {
+            for (const auto &segment : segments) {
+                if (!segment.text.empty()) runs.push_back({segment.text, segment.focused});
+            }
+        }
+    }
+    if (runs.empty()) {
+        for (int i = 0; i < static_cast<int>(text.size()); ++i) {
+            if (text.stringAt(i).empty()) continue;
+            runs.push_back(
+                {text.stringAt(i), text.formatAt(i).test(fcitx::TextFormatFlag::HighLight)});
+        }
+    }
+    const bool focus =
+        std::any_of(runs.begin(), runs.end(), [](const PreeditRun &run) { return run.focused; });
+    if (!focus || runs.size() < 2) runs.clear();
+    return runs;
 }
 
 double easeOutCubic(double t) {
@@ -470,6 +513,7 @@ public:
         return std::max(1, static_cast<int>(std::lround(currentSize(Clock::now()).second)));
     }
     bool visible() const { return snap_.visible || fadingOut_; }
+    bool segmentPreview() const { return theme_.segment_preview; }
     float bgAlpha() const { return theme_.bg_alpha; }
 
     double currentFade(Clock::time_point now) const {
@@ -662,13 +706,45 @@ public:
             headerY += h + 6.0;
         }
 
-        // Optional preedit line (when client doesn't display inline preedit).
-        if (!snap_.preedit.empty()) {
+        const uint8_t *readingRgb = theme_.reading_color == 1
+                                        ? theme_.sub
+                                        : (theme_.reading_color == 2 ? theme_.accent : theme_.text);
+        if (showSegments()) {
+            // The conversion split into its segments, each underlined; the
+            // focused one in the accent colour.
+            pango_layout_set_font_description(layout, readingDesc_);
+            int lineH = 0;
+            for (const auto &run : snap_.segments) {
+                pango_layout_set_text(layout, run.text.c_str(), -1);
+                int w = 0, h = 0;
+                pango_layout_get_pixel_size(layout, &w, &h);
+                lineH = std::max(lineH, h);
+            }
+            double x = cardX + contentPad + padH;
+            for (const auto &run : snap_.segments) {
+                pango_layout_set_text(layout, run.text.c_str(), -1);
+                int w = 0, h = 0;
+                pango_layout_get_pixel_size(layout, &w, &h);
+                cairo_set_source_rgba(cr, readingRgb[0] / 255.0, readingRgb[1] / 255.0,
+                                      readingRgb[2] / 255.0, fade);
+                cairo_move_to(cr, x, headerY);
+                pango_cairo_show_layout(cr, layout);
+                const double thickness = run.focused ? 2.0 : 1.0;
+                if (run.focused) {
+                    cairo_set_source_rgba(cr, theme_.accent[0] / 255.0, theme_.accent[1] / 255.0,
+                                          theme_.accent[2] / 255.0, fade);
+                } else {
+                    cairo_set_source_rgba(cr, theme_.sub[0] / 255.0, theme_.sub[1] / 255.0,
+                                          theme_.sub[2] / 255.0, 0.6 * fade);
+                }
+                cairo_rectangle(cr, x, headerY + lineH + 1.0, static_cast<double>(w), thickness);
+                cairo_fill(cr);
+                x += w + SEGMENT_GAP;
+            }
+        } else if (!snap_.preedit.empty()) {
+            // Optional preedit line (when client doesn't display inline preedit).
             pango_layout_set_font_description(layout, readingDesc_);
             pango_layout_set_text(layout, snap_.preedit.c_str(), -1);
-            const uint8_t *readingRgb = theme_.reading_color == 1
-                                            ? theme_.sub
-                                            : (theme_.reading_color == 2 ? theme_.accent : theme_.text);
             cairo_set_source_rgba(cr, readingRgb[0] / 255.0, readingRgb[1] / 255.0,
                                   readingRgb[2] / 255.0, fade);
             cairo_move_to(cr, cardX + contentPad + padH, headerY);
@@ -772,8 +848,15 @@ private:
 
     bool indicatorOnly() const {
         return snap_.items.empty() && snap_.preedit.empty() && snap_.aux_down.empty() &&
-               !snap_.aux_up.empty();
+               !snap_.aux_up.empty() && !showSegments();
     }
+
+    // The candidate_segment_preview setting: the segments line replaces
+    // the preedit line.
+    bool showSegments() const { return theme_.segment_preview && !snap_.segments.empty(); }
+
+    static constexpr double SEGMENT_GAP = 6.0;
+    static constexpr double SEGMENT_UNDERLINE_SPACE = 3.0;
 
     void ensureFonts() {
         if (fontDesc_ && cachedFont_ == prefs_.font && cachedWeight_ == theme_.font_weight &&
@@ -843,7 +926,21 @@ private:
             headW = std::max(headW, auxUpW + 2.0 * padH);
             headH += auxUpH + 6.0;
         }
-        if (!snap_.preedit.empty()) {
+        if (showSegments()) {
+            pango_layout_set_font_description(layout, readingDesc_);
+            double lineW = 0.0;
+            int lineH = 0;
+            for (const auto &run : snap_.segments) {
+                pango_layout_set_text(layout, run.text.c_str(), -1);
+                int w = 0, h = 0;
+                pango_layout_get_pixel_size(layout, &w, &h);
+                lineW += w;
+                lineH = std::max(lineH, h);
+            }
+            lineW += SEGMENT_GAP * static_cast<double>(snap_.segments.size() - 1);
+            headW = std::max(headW, lineW + 2.0 * padH);
+            headH += lineH + SEGMENT_UNDERLINE_SPACE + 6.0;
+        } else if (!snap_.preedit.empty()) {
             pango_layout_set_font_description(layout, readingDesc_);
             pango_layout_set_text(layout, snap_.preedit.c_str(), -1);
             int w = 0, h = 0;
@@ -2288,6 +2385,8 @@ public:
         if (!panel.preedit().empty()) {
             snap.preedit = panel.preedit().toString();
         }
+        snap.segments = conversionSegments(
+            ic, !panel.preedit().empty() ? panel.preedit() : panel.clientPreedit());
         if (!panel.auxUp().empty()) {
             snap.aux_up = panel.auxUp().toString();
         }
@@ -2309,7 +2408,8 @@ public:
             snap.cursor = cands->cursorIndex();
         }
         snap.visible = !snap.items.empty() || !snap.preedit.empty() || !snap.aux_up.empty() ||
-                       !snap.aux_down.empty();
+                       !snap.aux_down.empty() ||
+                       (renderer_.segmentPreview() && !snap.segments.empty());
 
         const bool sameIC = (activeIC_.get() == ic);
         if (!snap.visible && !sameIC) {

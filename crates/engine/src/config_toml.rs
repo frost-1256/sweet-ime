@@ -159,6 +159,10 @@ pub fn display_to_table(o: &Options) -> Table {
         Value::Boolean(o.candidate_separator),
     );
     t.insert(
+        "candidate_segment_preview".into(),
+        Value::Boolean(o.candidate_segment_preview),
+    );
+    t.insert(
         "candidate_number_label_style".into(),
         Value::String(o.candidate_number_label_style.id().into()),
     );
@@ -378,6 +382,11 @@ pub fn options_from_table(t: &Table) -> Options {
             "candidate_separator" => {
                 if let Some(b) = parse_bool(v) {
                     o.candidate_separator = b;
+                }
+            }
+            "candidate_segment_preview" => {
+                if let Some(b) = parse_bool(v) {
+                    o.candidate_segment_preview = b;
                 }
             }
             "candidate_number_label_style" => {
@@ -1155,6 +1164,7 @@ mod tests {
             candidate_selection_corner_radius: 123,
             candidate_row_gap: 145,
             candidate_separator: true,
+            candidate_segment_preview: true,
             candidate_number_label_style: CandidateNumberLabelStyle::Bracket,
             candidate_font_weight: CandidateFontWeight::Bold,
             candidate_accent_bar: false,

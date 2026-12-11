@@ -216,6 +216,9 @@ pub struct Options {
     pub candidate_row_gap: u16,
     /// Draw separator lines between candidate rows in the vertical candidate window.
     pub candidate_separator: bool,
+    /// Show the conversion with its segment boundaries above the candidates
+    /// in the fcitx5 candidate window, for clients that cannot show them.
+    pub candidate_segment_preview: bool,
     /// How the number label in front of each candidate is shown.
     pub candidate_number_label_style: CandidateNumberLabelStyle,
     /// Font weight of the candidate window's text.
@@ -287,6 +290,7 @@ impl Default for Options {
             candidate_selection_corner_radius: 50,
             candidate_row_gap: 20,
             candidate_separator: false,
+            candidate_segment_preview: false,
             candidate_number_label_style: CandidateNumberLabelStyle::Current,
             candidate_font_weight: CandidateFontWeight::Current,
             candidate_accent_bar: true,
@@ -379,6 +383,7 @@ impl Options {
                     }
                 }
                 "candidate_separator" => o.candidate_separator = on,
+                "candidate_segment_preview" => o.candidate_segment_preview = on,
                 "candidate_number_label_style" => {
                     o.candidate_number_label_style =
                         CandidateNumberLabelStyle::from_id(v).unwrap_or_default()
@@ -468,6 +473,7 @@ impl Options {
              candidate_selection_corner_radius = {}
              candidate_row_gap = {}
              candidate_separator = {}
+             candidate_segment_preview = {}
              candidate_number_label_style = {}
              candidate_font_weight = {}
              candidate_accent_bar = {}
@@ -511,6 +517,7 @@ impl Options {
             self.candidate_selection_corner_radius as f32 / 10.0,
             self.candidate_row_gap as f32 / 10.0,
             b(self.candidate_separator),
+            b(self.candidate_segment_preview),
             self.candidate_number_label_style.id(),
             self.candidate_font_weight.id(),
             b(self.candidate_accent_bar),
@@ -575,6 +582,7 @@ mod tests {
             candidate_selection_corner_radius: 123,
             candidate_row_gap: 45,
             candidate_separator: true,
+            candidate_segment_preview: true,
             candidate_number_label_style: super::CandidateNumberLabelStyle::Bracket,
             candidate_font_weight: super::CandidateFontWeight::Bold,
             candidate_accent_bar: false,
@@ -664,6 +672,7 @@ mod tests {
             0
         );
         assert!(!Options::parse("").candidate_separator);
+        assert!(!Options::parse("").candidate_segment_preview);
         assert_eq!(
             Options::parse("").candidate_number_label_style,
             super::CandidateNumberLabelStyle::Current

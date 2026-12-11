@@ -1283,6 +1283,20 @@ impl App {
                                 toggle(ui, &mut self.opts.candidate_separator).changed();
                         },
                     );
+                    #[cfg(target_os = "linux")]
+                    {
+                        setting_divider(ui);
+                        setting_row(
+                            ui,
+                            "変換中の文節を表示",
+                            "変換中に、文節ごとに区切った変換結果を候補の上に表示します。アプリ側で文節の区切りが見えないとき（Wayland など）に使います。fcitx5 のみ。",
+                            |ui| {
+                                display_changed |=
+                                    toggle(ui, &mut self.opts.candidate_segment_preview)
+                                        .changed();
+                            },
+                        );
+                    }
                     #[cfg(not(windows))]
                     {
                         setting_divider(ui);

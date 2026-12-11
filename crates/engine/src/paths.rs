@@ -839,6 +839,7 @@ pub fn import_theme(
             options.candidate_selection_corner_radius = display.candidate_selection_corner_radius;
             options.candidate_row_gap = display.candidate_row_gap;
             options.candidate_separator = display.candidate_separator;
+            options.candidate_segment_preview = display.candidate_segment_preview;
             options.candidate_number_label_style = display.candidate_number_label_style;
             options.candidate_font_weight = display.candidate_font_weight;
             options.candidate_accent_bar = display.candidate_accent_bar;
