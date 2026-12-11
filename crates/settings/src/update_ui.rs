@@ -99,6 +99,11 @@ const INSTALLED: &str = if cfg!(target_os = "macos") {
 };
 
 fn downloading(ui: &mut egui::Ui, u: &Updater, r: &Release) {
+    if u.fetching_manifest() {
+        ui.label(format!("バージョン {} の署名を確認しています…", r.version));
+        ui.spinner();
+        return;
+    }
     ui.label(format!(
         "バージョン {} をダウンロードしています…",
         r.version
