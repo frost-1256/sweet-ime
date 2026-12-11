@@ -517,6 +517,10 @@ public final class SettingsActivity extends Activity {
         TextView note = text("Material 3 のテーマは、Android 12 以降では壁紙の色に合わせます。", 13, theme.subText);
         note.setPadding(dp(4), dp(12), dp(4), 0);
         box.addView(note);
+        LinearLayout keys = card("キー");
+        keys.addView(prefToggle("キーの枠",
+                "キーの背景と影を表示します。オフにすると、押したキーと Enter などの強調キーのほかは文字だけを表示します。",
+                Prefs.KEY_BORDERS, true));
     }
 
     private void fontCard() {
