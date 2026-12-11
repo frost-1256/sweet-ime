@@ -897,6 +897,8 @@ impl Session {
         }
         s.selected = idx;
         cv.window = false;
+        // A transliteration key after choosing starts over.
+        cv.step = None;
         if cv.focus + 1 < cv.segs.len() {
             cv.focus += 1;
         } else {

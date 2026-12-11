@@ -680,6 +680,12 @@ impl Session {
                 // The same key again moves on to its next stage.
                 let stage = match step {
                     Some((last, n)) if last == key => (n + 1) % stages.len(),
+                    // The kana cycle goes on from the form shown now
+                    // (katakana to half-width katakana).
+                    _ if key == Key::KanaCycle => stages
+                        .iter()
+                        .position(|t| *t == s.cands[s.selected])
+                        .map_or(0, |i| (i + 1) % stages.len()),
                     _ => 0,
                 };
                 let text = stages.swap_remove(stage);

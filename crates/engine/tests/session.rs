@@ -1077,6 +1077,53 @@ fn kana_cycle_goes_through_katakana_half_katakana_and_hiragana() {
 }
 
 #[test]
+fn stepwise_transliteration_restarts_after_choosing_a_candidate() {
+    let Some(c) = converter() else { return };
+    let mut s = plain();
+    s.options.stepwise_transliteration = true;
+    type_str(&mut s, &c, "watasihanihonjindesu");
+    assert!(s.handle(&c, Key::Space));
+    let focused = |s: &Session| {
+        let p = s.preedit();
+        p.spans
+            .iter()
+            .find(|span| span.2 == SpanAttr::Focused)
+            .map(|span| p.text[span.0..span.1].to_owned())
+            .unwrap()
+    };
+    let first = focused(&s);
+    assert!(s.handle(&c, Key::ToHiragana));
+    assert!(s.handle(&c, Key::ToHiragana));
+    // Touch keyboards keep the list open and choose from it, which moves
+    // the focus to the next segment without a key press in between.
+    assert!(s.open_candidates(&c));
+    let selected = s.candidates().unwrap().selected;
+    assert!(s.select_candidate(&c, selected));
+    let next = focused(&s);
+    assert_ne!(next, first);
+    assert!(s.handle(&c, Key::ToHiragana));
+    let shown = focused(&s);
+    assert!(
+        !shown.chars().any(|ch| ('ァ'..='ヶ').contains(&ch)),
+        "F6 should start at hiragana, got {shown}"
+    );
+}
+
+#[test]
+fn kana_cycle_goes_on_from_the_form_shown() {
+    let Some(c) = converter() else { return };
+    let mut s = plain();
+    type_str(&mut s, &c, "kana");
+    // F7 shows katakana; the cycle then moves on to half-width katakana.
+    assert!(s.handle(&c, Key::ToKatakana));
+    assert_eq!(s.preedit().text, "カナ");
+    assert!(s.handle(&c, Key::KanaCycle));
+    assert_eq!(s.preedit().text, "ｶﾅ");
+    assert!(s.handle(&c, Key::KanaCycle));
+    assert_eq!(s.preedit().text, "かな");
+}
+
+#[test]
 fn expanding_the_list_keeps_a_transliteration_selected() {
     let Some(c) = converter() else { return };
     let mut s = plain();
