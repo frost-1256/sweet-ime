@@ -167,6 +167,7 @@ pub const ACTIONS: &[(&str, &str, Action)] = &[
     ("half_katakana", "半角カタカナに変換", Action::Key(Key::ToHalfKatakana)),
     ("full_ascii", "全角英数に変換", Action::Key(Key::ToFullAscii)),
     ("half_ascii", "半角英数に変換", Action::Key(Key::ToHalfAscii)),
+    ("kana_cycle", "カタカナ・半角カタカナ・ひらがなを巡回", Action::Key(Key::KanaCycle)),
     ("suggest", "予測候補を選ぶ", Action::Key(Key::Tab)),
     ("undo_commit", "確定を取り消す", Action::Key(Key::UndoCommit)),
     ("report_commit", "直前の変換を報告", Action::Key(Key::ReportCommit)),

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use super::{
     Composing, KANA_TYPO_MARGIN, Key, MIN_KANA_TYPO_KEYS, Session, explicit_spelling_overrides,
-    transliterate,
+    transliteration_stages,
 };
 use crate::{Conversion, ConverterApi, english, romaji, special, typo, width};
 
@@ -26,6 +26,9 @@ pub(super) struct Converting {
     pub(super) focus: usize,
     pub(super) window: bool,
     pub(super) corrected: bool,
+    /// The transliteration key (F6-F10, [`Key::KanaCycle`]) just pressed
+    /// and the stage it showed, so pressing it again shows the next one.
+    pub(super) step: Option<(Key, usize)>,
 }
 
 impl Session {
@@ -173,6 +176,7 @@ impl Session {
                     focus: 0,
                     window: false,
                     corrected: false,
+                    step: None,
                 });
                 return;
             }
@@ -190,6 +194,7 @@ impl Session {
                 focus: 0,
                 window: false,
                 corrected: false,
+                step: None,
             });
             return;
         }
@@ -217,6 +222,7 @@ impl Session {
                 focus: 0,
                 window: false,
                 corrected: false,
+                step: None,
             });
             return;
         }
@@ -233,6 +239,7 @@ impl Session {
                 focus: 0,
                 window: false,
                 corrected: false,
+                step: None,
             });
             return;
         }
@@ -297,6 +304,7 @@ impl Session {
                 focus: 0,
                 window: false,
                 corrected: false,
+                step: None,
             });
             return;
         }
@@ -331,6 +339,7 @@ impl Session {
             focus: 0,
             window: false,
             corrected,
+            step: None,
         });
     }
 
@@ -535,6 +544,7 @@ impl Session {
                 focus,
                 window: false,
                 corrected: old.corrected,
+                step: None,
             });
             return;
         }
@@ -544,11 +554,14 @@ impl Session {
             focus,
             window: false,
             corrected: old.corrected,
+            step: None,
         });
     }
 
     pub(super) fn handle_converting(&mut self, conv: &dyn ConverterApi, key: Key) -> bool {
         let window = self.conv.as_ref().unwrap().window;
+        // Any other key ends a run of transliteration key presses.
+        let step = self.conv.as_mut().unwrap().step.take();
         match key {
             Key::KanaVariant | Key::KanaForm(_) => false,
             Key::Char(c) if window && ('1'..='9').contains(&c) => {
@@ -649,18 +662,27 @@ impl Session {
             | Key::ToKatakana
             | Key::ToHalfKatakana
             | Key::ToFullAscii
-            | Key::ToHalfAscii => {
+            | Key::ToHalfAscii
+            | Key::KanaCycle => {
                 let raw = self.comp.raw.clone();
+                let stepwise = self.options.stepwise_transliteration;
                 let cv = self.conv.as_mut().unwrap();
                 let single = cv.segs.len() == 1;
                 let s = &mut cv.segs[cv.focus];
-                let text =
+                let mut stages =
                     if single && cv.corrected && matches!(key, Key::ToFullAscii | Key::ToHalfAscii)
                     {
-                        transliterate(key, &self.comp.kana(), &raw)
+                        transliteration_stages(key, &self.comp.kana(), &raw, stepwise)
                     } else {
-                        transliterate(key, &s.reading, if single { &raw } else { "" })
+                        let raw = if single { raw.as_str() } else { "" };
+                        transliteration_stages(key, &s.reading, raw, stepwise)
                     };
+                // The same key again moves on to its next stage.
+                let stage = match step {
+                    Some((last, n)) if last == key => (n + 1) % stages.len(),
+                    _ => 0,
+                };
+                let text = stages.swap_remove(stage);
                 if let Some(i) = s.cands.iter().position(|c| *c == text) {
                     s.selected = i;
                 } else {
@@ -668,6 +690,7 @@ impl Session {
                     s.selected = s.cands.len() - 1;
                 }
                 cv.window = false;
+                cv.step = Some((key, stage));
                 true
             }
             _ => true,

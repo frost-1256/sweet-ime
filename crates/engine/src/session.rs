@@ -57,6 +57,9 @@ pub enum Key {
     ToHalfKatakana,
     ToFullAscii,
     ToHalfAscii,
+    /// Cycles the reading through katakana, half-width katakana and
+    /// hiragana on repeated presses (Microsoft IME's 無変換).
+    KanaCycle,
     /// Right after a commit: remove the committed text and edit its
     /// reading again (see [`Session::take_undo`]).
     UndoCommit,
@@ -1417,6 +1420,7 @@ impl Session {
                     focus: 0,
                     window: true,
                     corrected: self.comp.live_typo.is_some(),
+                    step: None,
                 });
                 true
             }
@@ -1473,14 +1477,16 @@ impl Session {
             | Key::ToKatakana
             | Key::ToHalfKatakana
             | Key::ToFullAscii
-            | Key::ToHalfAscii => {
+            | Key::ToHalfAscii
+            | Key::KanaCycle => {
                 if self.comp.literal {
                     return false;
                 }
                 let kana = self.comp.kana();
                 let raw = self.comp.raw.clone();
                 // Collapse to a single segment showing the transliteration.
-                let text = transliterate(key, &kana, &raw);
+                let stepwise = self.options.stepwise_transliteration;
+                let text = transliteration_stages(key, &kana, &raw, stepwise).swap_remove(0);
                 self.conv = Some(Converting {
                     segs: vec![SegState {
                         reading: kana,
@@ -1493,6 +1499,7 @@ impl Session {
                     focus: 0,
                     window: false,
                     corrected: false,
+                    step: Some((key, 0)),
                 });
                 true
             }
@@ -1515,6 +1522,80 @@ fn transliterate(key: Key, kana: &str, raw: &str) -> String {
         Key::ToHalfAscii => ascii,
         _ => kana.to_string(),
     }
+}
+
+/// What repeated presses of a transliteration key cycle through, in order.
+/// The first entry is what one press gives.
+///
+/// [`Key::KanaCycle`] always cycles katakana, half-width katakana and
+/// hiragana. With `stepwise`, the F6-F10 keys step like Microsoft IME:
+/// F6 turns one more character into katakana from the start, F7 and F8 turn
+/// one more character back into hiragana from the end, and F9 and F10 cycle
+/// the letters through as typed, upper case and capitalized.
+fn transliteration_stages(key: Key, kana: &str, raw: &str, stepwise: bool) -> Vec<String> {
+    if key == Key::KanaCycle {
+        return unique_stages(
+            [Key::ToKatakana, Key::ToHalfKatakana, Key::ToHiragana]
+                .map(|k| transliterate(k, kana, raw)),
+        );
+    }
+    let first = transliterate(key, kana, raw);
+    if !stepwise {
+        return vec![first];
+    }
+    let chars: Vec<&str> = kana
+        .char_indices()
+        .map(|(i, c)| &kana[i..i + c.len_utf8()])
+        .collect();
+    let split = |at: usize| (chars[..at].concat(), chars[at..].concat());
+    let half_katakana = |s: &str| width::to_half_katakana(&romaji::to_katakana(s));
+    let stages: Vec<String> = match key {
+        Key::ToHiragana => (0..chars.len().max(1))
+            .map(|n| {
+                let (head, tail) = split(n);
+                romaji::to_katakana(&head) + &tail
+            })
+            .collect(),
+        Key::ToKatakana | Key::ToHalfKatakana => (0..chars.len().max(1))
+            .map(|n| {
+                let (head, tail) = split(chars.len() - n);
+                let head = if key == Key::ToKatakana {
+                    romaji::to_katakana(&head)
+                } else {
+                    half_katakana(&head)
+                };
+                head + &tail
+            })
+            .collect(),
+        Key::ToFullAscii | Key::ToHalfAscii => {
+            let ascii = transliterate(Key::ToHalfAscii, kana, raw);
+            let mut capitalized = ascii.to_lowercase();
+            if let Some(first) = capitalized.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            [ascii.clone(), ascii.to_uppercase(), capitalized]
+                .map(|s| {
+                    if key == Key::ToFullAscii {
+                        width::to_full_ascii(&s)
+                    } else {
+                        s
+                    }
+                })
+                .into()
+        }
+        _ => vec![first],
+    };
+    unique_stages(stages)
+}
+
+fn unique_stages(stages: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for s in stages {
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
 }
 
 const MAX_LEFT_CONTEXT_CHARS: usize = 256;
@@ -1564,6 +1645,38 @@ mod tests {
             "ｋｏ－ｈｉ－"
         );
         assert_eq!(transliterate(Key::ToHalfKatakana, "がっこう", ""), "ｶﾞｯｺｳ");
+    }
+
+    #[test]
+    fn transliteration_stages_step_one_character_at_a_time() {
+        let stages = |key, stepwise| transliteration_stages(key, "がっこう", "gakkou", stepwise);
+        assert_eq!(stages(Key::ToHiragana, false), ["がっこう"]);
+        assert_eq!(
+            stages(Key::ToHiragana, true),
+            ["がっこう", "ガっこう", "ガッこう", "ガッコう"]
+        );
+        assert_eq!(
+            stages(Key::ToKatakana, true),
+            ["ガッコウ", "ガッコう", "ガッこう", "ガっこう"]
+        );
+        assert_eq!(
+            stages(Key::ToHalfKatakana, true),
+            ["ｶﾞｯｺｳ", "ｶﾞｯｺう", "ｶﾞｯこう", "ｶﾞっこう"]
+        );
+        assert_eq!(
+            stages(Key::ToHalfAscii, true),
+            ["gakkou", "GAKKOU", "Gakkou"]
+        );
+        assert_eq!(
+            stages(Key::KanaCycle, false),
+            ["ガッコウ", "ｶﾞｯｺｳ", "がっこう"]
+        );
+        // Readings without letters to change keep one stage.
+        assert_eq!(
+            transliteration_stages(Key::ToHalfAscii, "123", "123", true),
+            ["123"]
+        );
+        assert_eq!(transliteration_stages(Key::ToHiragana, "", "", true), [""]);
     }
 
     #[test]
@@ -1718,6 +1831,7 @@ mod tests {
             focus: 2,
             window: false,
             corrected: false,
+            step: None,
         });
         session.handle(&conv, Key::ExtendSegment);
         let cv = session.conv.as_ref().unwrap();

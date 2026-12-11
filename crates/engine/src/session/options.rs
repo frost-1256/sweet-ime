@@ -175,6 +175,9 @@ pub struct Options {
     /// full-width Japanese symbols while typing. Space still offers full-width
     /// candidates.
     pub halfwidth_symbols: bool,
+    /// Repeated F6-F10 presses change the reading a step at a time, as in
+    /// Microsoft IME, instead of showing the same transliteration again.
+    pub stepwise_transliteration: bool,
     /// Comma and period that `,` and `.` (and the kana keyboard's 、 and 。)
     /// enter.
     pub punctuation_style: PunctuationStyle,
@@ -267,6 +270,7 @@ impl Default for Options {
             // Android's Japanese keyboard already uses ASCII space by default.
             halfwidth_space: cfg!(target_os = "android"),
             halfwidth_symbols: false,
+            stepwise_transliteration: false,
             punctuation_style: PunctuationStyle::Japanese,
             simeji_cloud: false,
             google_cloud: false,
@@ -339,6 +343,7 @@ impl Options {
                 "suggestions" => o.suggestions = on,
                 "halfwidth_space" => o.halfwidth_space = on,
                 "halfwidth_symbols" => o.halfwidth_symbols = on,
+                "stepwise_transliteration" => o.stepwise_transliteration = on,
                 "punctuation_style" => {
                     o.punctuation_style = PunctuationStyle::from_id(v).unwrap_or_default()
                 }
@@ -445,6 +450,7 @@ impl Options {
              suggestions = {}
              halfwidth_space = {}
              halfwidth_symbols = {}
+             stepwise_transliteration = {}
              punctuation_style = {}
              always_show_suggestions = {}
              simeji_cloud = {}
@@ -487,6 +493,7 @@ impl Options {
             b(self.suggestions),
             b(self.halfwidth_space),
             b(self.halfwidth_symbols),
+            b(self.stepwise_transliteration),
             self.punctuation_style.id(),
             b(self.always_show_suggestions),
             b(self.simeji_cloud),
@@ -551,6 +558,7 @@ mod tests {
             always_show_suggestions: true,
             halfwidth_space: true,
             halfwidth_symbols: true,
+            stepwise_transliteration: true,
             punctuation_style: super::PunctuationStyle::JapanesePeriod,
             simeji_cloud: true,
             google_cloud: true,
