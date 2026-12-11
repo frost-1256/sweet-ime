@@ -1008,6 +1008,122 @@ fn transliterate_keys() {
 }
 
 #[test]
+fn transliterate_keys_repeat_the_same_result_by_default() {
+    let Some(c) = converter() else { return };
+    let mut s = plain();
+    type_str(&mut s, &c, "aiu");
+    for _ in 0..3 {
+        assert!(s.handle(&c, Key::ToHiragana));
+        assert_eq!(s.preedit().text, "あいう");
+    }
+}
+
+#[test]
+fn stepwise_transliteration_follows_microsoft_ime() {
+    let Some(c) = converter() else { return };
+    let cases: [(Key, &[&str]); 5] = [
+        (Key::ToHiragana, &["あいう", "アいう", "アイう", "あいう"]),
+        (Key::ToKatakana, &["アイウ", "アイう", "アいう", "アイウ"]),
+        (Key::ToHalfKatakana, &["ｱｲｳ", "ｱｲう", "ｱいう", "ｱｲｳ"]),
+        (Key::ToHalfAscii, &["aiu", "AIU", "Aiu", "aiu"]),
+        (Key::ToFullAscii, &["ａｉｕ", "ＡＩＵ", "Ａｉｕ", "ａｉｕ"]),
+    ];
+    for (key, stages) in cases {
+        let mut s = plain();
+        s.options.stepwise_transliteration = true;
+        type_str(&mut s, &c, "aiu");
+        for stage in stages {
+            assert!(s.handle(&c, key));
+            assert_eq!(s.preedit().text, *stage, "{key:?}");
+        }
+        assert!(s.handle(&c, Key::Enter));
+        assert_eq!(s.take_commit(), stages[stages.len() - 1], "{key:?}");
+    }
+}
+
+#[test]
+fn stepwise_transliteration_restarts_after_another_key() {
+    let Some(c) = converter() else { return };
+    let mut s = plain();
+    s.options.stepwise_transliteration = true;
+    type_str(&mut s, &c, "aiu");
+    assert!(s.handle(&c, Key::ToHiragana));
+    assert!(s.handle(&c, Key::ToHiragana));
+    assert_eq!(s.preedit().text, "アいう");
+    // Another transliteration key starts from its own first stage.
+    assert!(s.handle(&c, Key::ToKatakana));
+    assert_eq!(s.preedit().text, "アイウ");
+    assert!(s.handle(&c, Key::ToHiragana));
+    assert_eq!(s.preedit().text, "あいう");
+    // So does the same key after moving between segments.
+    assert!(s.handle(&c, Key::ToHiragana));
+    assert_eq!(s.preedit().text, "アいう");
+    assert!(s.handle(&c, Key::Right));
+    assert!(s.handle(&c, Key::ToHiragana));
+    assert_eq!(s.preedit().text, "あいう");
+}
+
+#[test]
+fn kana_cycle_goes_through_katakana_half_katakana_and_hiragana() {
+    let Some(c) = converter() else { return };
+    let mut s = plain();
+    type_str(&mut s, &c, "kana");
+    for expected in ["カナ", "ｶﾅ", "かな", "カナ"] {
+        assert!(s.handle(&c, Key::KanaCycle));
+        assert_eq!(s.preedit().text, expected);
+    }
+    assert!(s.handle(&c, Key::Enter));
+    assert_eq!(s.take_commit(), "カナ");
+}
+
+#[test]
+fn stepwise_transliteration_restarts_after_choosing_a_candidate() {
+    let Some(c) = converter() else { return };
+    let mut s = plain();
+    s.options.stepwise_transliteration = true;
+    type_str(&mut s, &c, "watasihanihonjindesu");
+    assert!(s.handle(&c, Key::Space));
+    let focused = |s: &Session| {
+        let p = s.preedit();
+        p.spans
+            .iter()
+            .find(|span| span.2 == SpanAttr::Focused)
+            .map(|span| p.text[span.0..span.1].to_owned())
+            .unwrap()
+    };
+    let first = focused(&s);
+    assert!(s.handle(&c, Key::ToHiragana));
+    assert!(s.handle(&c, Key::ToHiragana));
+    // Touch keyboards keep the list open and choose from it, which moves
+    // the focus to the next segment without a key press in between.
+    assert!(s.open_candidates(&c));
+    let selected = s.candidates().unwrap().selected;
+    assert!(s.select_candidate(&c, selected));
+    let next = focused(&s);
+    assert_ne!(next, first);
+    assert!(s.handle(&c, Key::ToHiragana));
+    let shown = focused(&s);
+    assert!(
+        !shown.chars().any(|ch| ('ァ'..='ヶ').contains(&ch)),
+        "F6 should start at hiragana, got {shown}"
+    );
+}
+
+#[test]
+fn kana_cycle_goes_on_from_the_form_shown() {
+    let Some(c) = converter() else { return };
+    let mut s = plain();
+    type_str(&mut s, &c, "kana");
+    // F7 shows katakana; the cycle then moves on to half-width katakana.
+    assert!(s.handle(&c, Key::ToKatakana));
+    assert_eq!(s.preedit().text, "カナ");
+    assert!(s.handle(&c, Key::KanaCycle));
+    assert_eq!(s.preedit().text, "ｶﾅ");
+    assert!(s.handle(&c, Key::KanaCycle));
+    assert_eq!(s.preedit().text, "かな");
+}
+
+#[test]
 fn expanding_the_list_keeps_a_transliteration_selected() {
     let Some(c) = converter() else { return };
     let mut s = plain();

@@ -813,6 +813,15 @@ impl App {
             setting_divider(ui);
             setting_row(
                 ui,
+                "文字種変換キーで段階的に変換",
+                "F6〜F10 を続けて押すと、MS-IME のように一部ずつ変換します。F6 は先頭から 1 文字ずつカタカナ、F7 / F8 は末尾から 1 文字ずつひらがな、F9 / F10 は小文字 → 大文字 → 先頭だけ大文字です。",
+                |ui| {
+                    changed |= toggle(ui, &mut self.opts.stepwise_transliteration).changed();
+                },
+            );
+            setting_divider(ui);
+            setting_row(
+                ui,
                 "句読点",
                 "「,」と「.」で入力する句読点です。数字の間では小数点と桁区切りになります。",
                 |ui| {

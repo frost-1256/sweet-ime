@@ -221,6 +221,10 @@ pub fn options_to_table(o: &Options) -> Table {
         Value::Boolean(o.halfwidth_symbols),
     );
     t.insert(
+        "stepwise_transliteration".into(),
+        Value::Boolean(o.stepwise_transliteration),
+    );
+    t.insert(
         "punctuation_style".into(),
         Value::String(o.punctuation_style.id().into()),
     );
@@ -286,6 +290,11 @@ pub fn options_from_table(t: &Table) -> Options {
             "halfwidth_symbols" => {
                 if let Some(b) = parse_bool(v) {
                     o.halfwidth_symbols = b;
+                }
+            }
+            "stepwise_transliteration" => {
+                if let Some(b) = parse_bool(v) {
+                    o.stepwise_transliteration = b;
                 }
             }
             "punctuation_style" => {
@@ -1138,6 +1147,7 @@ mod tests {
             always_show_suggestions: true,
             halfwidth_space: true,
             halfwidth_symbols: true,
+            stepwise_transliteration: true,
             punctuation_style: PunctuationStyle::JapanesePeriod,
             simeji_cloud: true,
             google_cloud: true,
