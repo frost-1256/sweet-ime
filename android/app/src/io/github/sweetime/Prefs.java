@@ -22,6 +22,8 @@ final class Prefs {
     static final String KEY_SYMBOLS = "key_symbols";
     static final String NUMBER_PAD = "number_pad";
     static final String KEY_PREVIEW = "key_preview";
+    /** Whether keys are drawn on a filled, shadowed background (#341). */
+    static final String KEY_BORDERS = "key_borders";
     static final String SIMEJI_CLOUD = "simeji_cloud";
     static final String GOOGLE_CLOUD = "google_cloud";
     /** The old height choice (0 low, 1 standard, 2 high), read for the defaults below. */

@@ -166,6 +166,8 @@ final class KeyboardView extends View {
         }
     };
     private boolean keyPreview = true;
+    /** Off: only the pressed key and the accent keys get a background. */
+    private boolean keyBorders = true;
     private float rowHeightDp = 58;
     /** Row height of the 12-key flick pages. */
     private float flickRowHeightDp = 58;
@@ -210,12 +212,13 @@ final class KeyboardView extends View {
     /** Applies the keyboard settings. */
     void configure(Theme theme, boolean haptic, boolean sound, boolean kanaFlick, boolean englishFlick,
                    boolean numberRow, boolean keySymbols,
-                   int kanaFlickBrackets, boolean keyPreview, int keyHeightDp, int flickKeyHeightDp,
-                   int symbolWidth) {
+                   int kanaFlickBrackets, boolean keyPreview, boolean keyBorders, int keyHeightDp,
+                   int flickKeyHeightDp, int symbolWidth) {
         this.theme = theme;
         this.haptic = haptic;
         this.sound = sound;
         this.keyPreview = keyPreview;
+        this.keyBorders = keyBorders;
         boolean layoutChanged = keyHeightDp != rowHeightDp || flickKeyHeightDp != flickRowHeightDp;
         rowHeightDp = keyHeightDp;
         flickRowHeightDp = flickKeyHeightDp;
@@ -570,13 +573,15 @@ final class KeyboardView extends View {
                 float r = k == pressed ? theme.pressedRadius * density
                         : pill ? k.rect.height() / 2 : radius;
                 r = Math.min(r, Math.min(k.rect.width(), k.rect.height()) / 2);
-                if (theme.shadow != 0) {
-                    keyPaint.setColor(theme.shadow);
-                    canvas.drawRoundRect(k.rect.left, k.rect.top + density, k.rect.right,
-                            k.rect.bottom + density, r, r, keyPaint);
+                if (keyBorders || on || k == pressed) {
+                    if (theme.shadow != 0) {
+                        keyPaint.setColor(theme.shadow);
+                        canvas.drawRoundRect(k.rect.left, k.rect.top + density, k.rect.right,
+                                k.rect.bottom + density, r, r, keyPaint);
+                    }
+                    keyPaint.setColor(color);
+                    canvas.drawRoundRect(k.rect, r, r, keyPaint);
                 }
-                keyPaint.setColor(color);
-                canvas.drawRoundRect(k.rect, r, r, keyPaint);
                 if (k.hint != null) {
                     textPaint.setTextSize(10 * density);
                     textPaint.setColor(theme.subText);
