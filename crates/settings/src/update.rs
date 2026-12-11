@@ -7,6 +7,8 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -378,14 +380,39 @@ fn get(url: &str) -> Result<Vec<u8>, String> {
     ]))
 }
 
+/// How many times [`get_release_file`] tries one file.
+const RELEASE_FILE_ATTEMPTS: usize = 3;
+
 /// Downloads a small release file (the signed manifest and its signatures).
 /// The release host can be much slower than the API on some networks
-/// (#342), so this allows more time than [`get`] and retries a timeout.
+/// (#342), so this allows more time than [`get`] and tries again after a
+/// failure.
 fn get_release_file(url: &str) -> Result<Vec<u8>, String> {
-    run(curl().args(release_file_args(url)))
+    retry(RELEASE_FILE_ATTEMPTS, Duration::from_secs(2), || {
+        run(curl().args(release_file_args(url)))
+    })
 }
 
-fn release_file_args(url: &str) -> [&str; 22] {
+/// Calls `attempt` until it succeeds, at most `attempts` times, and returns
+/// the last result. Each call starts from nothing: curl's own `--retry`
+/// would append the retried body to the bytes already written to stdout.
+fn retry<T>(
+    attempts: usize,
+    delay: Duration,
+    mut attempt: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
+    let mut result = attempt();
+    for _ in 1..attempts {
+        if result.is_ok() {
+            break;
+        }
+        std::thread::sleep(delay);
+        result = attempt();
+    }
+    result
+}
+
+fn release_file_args(url: &str) -> [&str; 18] {
     [
         "-q",
         "-fsSL",
@@ -397,10 +424,6 @@ fn release_file_args(url: &str) -> [&str; 22] {
         "15",
         "--max-time",
         "120",
-        "--retry",
-        "2",
-        "--retry-delay",
-        "2",
         "--max-redirs",
         "5",
         "--max-filesize",
@@ -1459,6 +1482,8 @@ pub struct Updater {
     pub channel: Channel,
     rx: Option<Receiver<Event>>,
     download_path: Option<(PathBuf, u64)>,
+    /// Set by the install worker once the signed manifest is verified.
+    manifest_ready: Arc<AtomicBool>,
 }
 
 impl Updater {
@@ -1468,6 +1493,7 @@ impl Updater {
             channel: Remembered::load().channel(),
             rx: None,
             download_path: None,
+            manifest_ready: Arc::default(),
         }
     }
 
@@ -1479,6 +1505,7 @@ impl Updater {
             channel: Remembered::load().channel(),
             rx: None,
             download_path: None,
+            manifest_ready: Arc::default(),
         }
     }
 
@@ -1535,6 +1562,8 @@ impl Updater {
         };
         let dest = staging.path().join(installer());
         self.download_path = Some((dest.clone(), asset.size));
+        let manifest_ready = Arc::new(AtomicBool::new(false));
+        self.manifest_ready = manifest_ready.clone();
         let (tx, rx) = channel();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
@@ -1543,6 +1572,7 @@ impl Updater {
             #[cfg(not(windows))]
             let _staging = staging;
             let manifest = fetch_manifest(&tag);
+            manifest_ready.store(true, AtomicOrdering::Relaxed);
             #[cfg(windows)]
             {
                 let res = manifest.and_then(|manifest| {
@@ -1570,6 +1600,13 @@ impl Updater {
         });
         self.rx = Some(rx);
         self.state = State::Downloading(r);
+    }
+
+    /// Whether the signed manifest is still being fetched, before the
+    /// download starts.
+    pub fn fetching_manifest(&self) -> bool {
+        matches!(self.state, State::Downloading(_))
+            && !self.manifest_ready.load(AtomicOrdering::Relaxed)
     }
 
     /// Download progress as a fraction.
@@ -1631,6 +1668,7 @@ mod tests {
             channel: Channel::Stable,
             rx: Some(rx),
             download_path: None,
+            manifest_ready: Arc::default(),
         };
         let ctx = egui::Context::default();
         updater.poll(&ctx);
@@ -1659,9 +1697,36 @@ mod tests {
             args[at + 1]
         };
         assert_eq!(value("--max-time"), "120");
-        assert_eq!(value("--retry"), "2");
         assert_eq!(value("--proto"), "=https");
+        // A retry inside curl would append to the partial body on stdout.
+        assert!(!args.contains(&"--retry"));
         assert_eq!(args.last(), Some(&"https://example.invalid/SHA256SUMS"));
+    }
+
+    #[test]
+    fn retry_returns_only_the_successful_attempt() {
+        let mut calls = 0;
+        let result = retry(3, Duration::ZERO, || {
+            calls += 1;
+            if calls == 1 {
+                Err("curl: (28) timed out".to_string())
+            } else {
+                Ok(vec![calls])
+            }
+        });
+        assert_eq!(result, Ok(vec![2]));
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn retry_gives_up_with_the_last_error() {
+        let mut calls = 0;
+        let result: Result<(), String> = retry(3, Duration::ZERO, || {
+            calls += 1;
+            Err(format!("attempt {calls}"))
+        });
+        assert_eq!(result, Err("attempt 3".to_string()));
+        assert_eq!(calls, 3);
     }
 
     #[test]
@@ -2105,6 +2170,7 @@ mod tests {
             channel: Channel::Stable,
             rx: None,
             download_path: None,
+            manifest_ready: Arc::default(),
         };
         let ctx = egui::Context::default();
         updater.select_channel(Channel::Alpha, &ctx);
