@@ -292,6 +292,7 @@ mod tests {
             candidate_gaming_border_width: 25,
             candidate_row_gap: 45,
             candidate_separator: true,
+            candidate_segment_preview: true,
             candidate_number_label_style: crate::CandidateNumberLabelStyle::Circled,
             candidate_font_weight: crate::CandidateFontWeight::Bold,
             candidate_accent_bar: false,

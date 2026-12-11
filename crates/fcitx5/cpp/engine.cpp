@@ -33,6 +33,8 @@
 #include <fcitx/userinterface.h>
 #include <fcitx/userinterfacemanager.h>
 
+#include "segments.h"
+
 #include <cstdlib>
 #include <dlfcn.h>
 #include <functional>
@@ -176,6 +178,8 @@ public:
             SWEET_WARN() << "system.dict not found; Sweet IME will pass keys through";
         }
         instance_->inputContextManager().registerProperty("sweetimeState", &*factory_);
+        instance_->inputContextManager().registerProperty(sweetime::kSegmentsProperty,
+                                                          &segmentsFactory_);
         switchWatcher_ = instance_->watchEvent(
             fcitx::EventType::InputContextSwitchInputMethod, fcitx::EventWatcherPhase::PostInputMethod,
             [this](fcitx::Event &base) {
@@ -715,6 +719,8 @@ private:
     fcitx::Instance *instance_;
     fcitx::EventDispatcher dispatcher_;
     std::optional<fcitx::FactoryFor<SweetState>> factory_;
+    fcitx::FactoryFor<sweetime::SegmentsProperty> segmentsFactory_{
+        [](fcitx::InputContext &) { return new sweetime::SegmentsProperty; }};
     SweetConfig config_;
     std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>> switchWatcher_;
     std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>> panelWatcher_;
@@ -768,6 +774,8 @@ void SweetEngine::updateUI(fcitx::InputContext *ic, SweetContext *ctx) {
     const char *prePtr = sweet_preedit_text(ctx);
     const std::string_view pre = prePtr ? std::string_view(prePtr) : std::string_view{};
     fcitx::Text text;
+    auto &segments = ic->propertyFor(&segmentsFactory_)->segments;
+    segments.clear();
     const uint32_t spans = sweet_preedit_span_count(ctx);
     for (uint32_t i = 0; i < spans; ++i) {
         uint32_t start = 0, end = 0, attr = 0;
@@ -779,7 +787,9 @@ void SweetEngine::updateUI(fcitx::InputContext *ic, SweetContext *ctx) {
         if (attr == SWEET_SPAN_FOCUSED) {
             fmt |= fcitx::TextFormatFlag::HighLight;
         }
-        text.append(std::string(pre.substr(start, end - start)), fmt);
+        std::string part(pre.substr(start, end - start));
+        segments.push_back({part, attr == SWEET_SPAN_FOCUSED});
+        text.append(std::move(part), fmt);
     }
     const uint32_t caret = std::min<uint32_t>(sweet_preedit_caret(ctx), static_cast<uint32_t>(pre.size()));
     text.setCursor(static_cast<int>(caret));

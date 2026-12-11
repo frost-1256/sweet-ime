@@ -26,6 +26,7 @@
 #include <fcitx/text.h>
 #include <fcitx/userinterface.h>
 #include <fcitx/userinterfacemanager.h>
+#include "segments.h"
 
 #ifdef SWEET_HAVE_WAYLAND
 #include <fcitx-utils/misc.h>
@@ -266,19 +267,34 @@ void hsvToRgb(double h, double s, double v, double &r, double &g, double &b) {
     b = bp + m;
 }
 
-// The conversion's segments in `text`: the engine formats each segment
-// as one run and highlights the focused one. Returns nothing while not
-// converting (no highlighted run) or with a single segment, whose boundary
-// the preedit already shows.
-std::vector<PreeditRun> conversionSegments(const fcitx::Text &text) {
+// The conversion's segments for the preedit `text`. The engine addon keeps
+// them in an input context property: fcitx5 normalizes the client preedit,
+// merging adjacent segments with the same format. Without the property, or
+// when it is stale, the runs of `text` are used (the plain preedit is not
+// normalized). Returns nothing while not converting (no focused segment) or
+// with a single segment, whose boundaries the preedit already shows.
+std::vector<PreeditRun> conversionSegments(fcitx::InputContext *ic, const fcitx::Text &text) {
     std::vector<PreeditRun> runs;
-    bool focus = false;
-    for (int i = 0; i < static_cast<int>(text.size()); ++i) {
-        if (text.stringAt(i).empty()) continue;
-        const bool focused = text.formatAt(i).test(fcitx::TextFormatFlag::HighLight);
-        focus = focus || focused;
-        runs.push_back({text.stringAt(i), focused});
+    const std::string whole = text.toString();
+    if (auto *property = ic->property(sweetime::kSegmentsProperty)) {
+        const auto &segments = static_cast<sweetime::SegmentsProperty *>(property)->segments;
+        std::string joined;
+        for (const auto &segment : segments) joined += segment.text;
+        if (joined == whole) {
+            for (const auto &segment : segments) {
+                if (!segment.text.empty()) runs.push_back({segment.text, segment.focused});
+            }
+        }
     }
+    if (runs.empty()) {
+        for (int i = 0; i < static_cast<int>(text.size()); ++i) {
+            if (text.stringAt(i).empty()) continue;
+            runs.push_back(
+                {text.stringAt(i), text.formatAt(i).test(fcitx::TextFormatFlag::HighLight)});
+        }
+    }
+    const bool focus =
+        std::any_of(runs.begin(), runs.end(), [](const PreeditRun &run) { return run.focused; });
     if (!focus || runs.size() < 2) runs.clear();
     return runs;
 }
@@ -2370,7 +2386,7 @@ public:
             snap.preedit = panel.preedit().toString();
         }
         snap.segments = conversionSegments(
-            !panel.preedit().empty() ? panel.preedit() : panel.clientPreedit());
+            ic, !panel.preedit().empty() ? panel.preedit() : panel.clientPreedit());
         if (!panel.auxUp().empty()) {
             snap.aux_up = panel.auxUp().toString();
         }
