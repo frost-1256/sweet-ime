@@ -48,7 +48,7 @@ let
 in
 stdenv.mkDerivation (finalAttrs: {
   pname = "sweet-ime";
-  version = "2.1.0";
+  version = "2.2.0";
 
   src = lib.fileset.toSource {
     root = ../.;
