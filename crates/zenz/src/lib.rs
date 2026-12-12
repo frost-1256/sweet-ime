@@ -302,6 +302,14 @@ impl Zenz {
         Self::prompt_with_limit(reading, left_context, context.min(budget))
     }
 
+    fn is_small(&self) -> bool {
+        let cfg = &self.model.cfg;
+        matches!(
+            (cfg.arch, cfg.n_layer, cfg.n_embd, cfg.vocab_size),
+            (model::Arch::Gpt2, 12, 768, 6000)
+        )
+    }
+
     fn is_xsmall(&self) -> bool {
         let cfg = &self.model.cfg;
         matches!(
@@ -471,7 +479,7 @@ impl Zenz {
         Option<f32>,
         Option<f32>,
         Option<PruneReason>,
-        Option<Vec<bool>>,
+        Option<Vec<(bool, f32)>>,
         String,
     ) {
         let cancel = sweet_engine::cancel::current();
@@ -519,7 +527,7 @@ impl Zenz {
         Option<f32>,
         Option<f32>,
         Option<PruneReason>,
-        Option<Vec<bool>>,
+        Option<Vec<(bool, f32)>>,
     ) {
         let eos = self.tokenizer.eos;
         let cached = self
@@ -545,7 +553,7 @@ impl Zenz {
         let mut out_chars = 0usize;
         let mut total_score = 0.0f32;
         let mut draft_score: Option<f32> = known_draft_score;
-        let mut alt_survives: Option<Vec<bool>> = None;
+        let mut alt_survives: Option<Vec<(bool, f32)>> = None;
         let mut hit_eos = false;
         let mut pruned: Option<PruneReason> = None;
         let mut at = 0;
@@ -812,14 +820,17 @@ impl Zenz {
                                         .iter()
                                         .map(|&(lcp, btok, req_lb)| {
                                             if lcp > n {
-                                                return true;
+                                                return (true, 0.0);
                                             }
                                             let (mx, ls) = norms[lcp];
                                             let ub = cum[lcp]
                                                 + (rows[lcp * v + btok as usize] - mx - ls);
-                                            ub >= dsc + req_lb - 0.03
+                                            let base = spec.get(lcp).copied().unwrap_or(eos);
+                                            let gain = rows[lcp * v + btok as usize]
+                                                - rows[lcp * v + base as usize];
+                                            (ub >= dsc + req_lb - 0.03, gain)
                                         })
-                                        .collect::<Vec<bool>>()
+                                        .collect::<Vec<_>>()
                                 });
                                 (Some(dsc), surv)
                             } else {
@@ -936,7 +947,7 @@ impl Zenz {
             let min_surv_req = branches
                 .iter()
                 .zip(surv.iter())
-                .filter(|&(_, &ok)| ok)
+                .filter(|&(_, &(ok, _))| ok)
                 .map(|(&(_, _, req_lb), _)| req_lb)
                 .reduce(f32::min)
                 .unwrap_or(f32::INFINITY);
@@ -2411,16 +2422,25 @@ impl sweet_engine::Reranker for ZenzReranker {
         }
     }
 
-    fn fast_candidates_for(&self, reading: &str, _left_context: &str) -> Option<usize> {
-        // Verify a small set of drafts first. The converter rebuilds the
-        // full pool if decoding declines or requests fallback scoring.
+    fn join_prefixes(&self, left_context: &str) -> bool {
+        self.zenz.is_xsmall() && !active_line(left_context).trim().is_empty()
+    }
+
+    fn fast_candidates_for(&self, reading: &str, left_context: &str) -> Option<usize> {
+        // One independent prefix per join is cheap enough to cover up to
+        // twenty drafts. The converter still caps this at candidates_for().
         if !self.zenz.is_xsmall() || self.n_very_long <= 4 {
             return None;
         }
         let len = reading.chars().count();
-        (len >= VERY_LONG_READING_CHARS
-            && (self.generate_min_chars..=self.generate_max_chars).contains(&len))
-        .then_some(4)
+        if !(self.generate_min_chars..=self.generate_max_chars).contains(&len) {
+            return None;
+        }
+        if self.join_prefixes(left_context) {
+            (len >= SHORT_READING_CHARS).then_some(20)
+        } else {
+            (len >= VERY_LONG_READING_CHARS).then_some(4)
+        }
     }
 
     fn fast_decide(
@@ -2527,19 +2547,63 @@ impl sweet_engine::Reranker for ZenzReranker {
             req_alt = alt_branches
                 .iter()
                 .zip(surv.iter())
-                .filter(|&(_, &ok)| ok)
+                .filter(|&(_, &(ok, _))| ok)
                 .map(|(&(_, _, req_lb), _)| req_lb)
                 .reduce(f32::min)
                 .unwrap_or(f32::INFINITY);
         }
+        let rank_branches =
+            (self.zenz.is_xsmall() || self.zenz.is_small()) && reading_chars >= SHORT_READING_CHARS;
+        // Only change the winner policy for xsmall with left context. The
+        // larger model uses token odds solely to order the alternatives.
+        let local = rank_branches && self.join_prefixes(left_context);
+        // The first divergent token shares its entire history with the
+        // draft. Its log odds rank alternatives cheaply, but do not give
+        // the likelihood of the rest of the sentence.
+        let finish = |decision| {
+            let Some(branches) = alt_survives.as_ref().filter(|_| rank_branches) else {
+                return Some(decision);
+            };
+            if !matches!(decision, FastDecision::Pick(_) | FastDecision::Generated(_)) {
+                return Some(decision);
+            }
+            let mut scores = vec![f32::NEG_INFINITY; cands.len()];
+            for (&idx, &(_, gain)) in eligible_indices.iter().zip(branches) {
+                let penalty = cands[idx].cost.saturating_sub(first.cost) as f32 / 500.0;
+                scores[idx] = gain.clamp(-6.0, 6.0) - penalty;
+            }
+            let mut order: Vec<_> = (1..cands.len()).collect();
+            order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+            Some(match decision {
+                FastDecision::Pick(index) => FastDecision::RankedPick { index, order },
+                FastDecision::Generated(surface) => {
+                    FastDecision::RankedGenerated { surface, order }
+                }
+                other => other,
+            })
+        };
         let make_fallback = |exclude_cand: Option<usize>| -> FastDecision {
             if let Some(surv) = &alt_survives {
                 let mut subset = Vec::with_capacity(1 + surv.len());
                 subset.push(0);
-                for (&cand_i, &ok) in eligible_indices.iter().zip(surv.iter()) {
-                    if ok && Some(cand_i) != exclude_cand {
+                for (&cand_i, &(ok, gain)) in eligible_indices.iter().zip(surv.iter()) {
+                    if ok
+                        && Some(cand_i) != exclude_cand
+                        && (!local
+                            || (reading_chars >= VERY_LONG_READING_CHARS
+                                && mid_sentence
+                                && gain > 0.0)
+                            || gain
+                                > (cands[cand_i].cost.saturating_sub(first.cost)) as f32 / 500.0)
+                    {
                         subset.push(cand_i);
                     }
+                }
+                if reading_chars >= VERY_LONG_READING_CHARS
+                    && local
+                    && (subset.len() > 1 || exclude_cand.is_some())
+                {
+                    return FastDecision::FallbackChooseOnly;
                 }
                 if subset.len() <= 1 {
                     FastDecision::Pick(0)
@@ -2555,15 +2619,15 @@ impl sweet_engine::Reranker for ZenzReranker {
             }
         };
         match pruned {
-            Some(PruneReason::ScoreFloor) => return Some(FastDecision::Pick(0)),
+            Some(PruneReason::ScoreFloor) => return finish(FastDecision::Pick(0)),
             Some(PruneReason::MaxChars | PruneReason::InvalidToken) => {
-                return Some(make_fallback(None));
+                return finish(make_fallback(None));
             }
             None => {}
         }
         let generated = unify_digit_width(decoded.trim());
         if generated == best_surface {
-            return Some(FastDecision::Pick(0));
+            return finish(FastDecision::Pick(0));
         }
         if generated.is_empty()
             || !preserves_delimiters(reading, &generated)
@@ -2572,16 +2636,16 @@ impl sweet_engine::Reranker for ZenzReranker {
                 .chars()
                 .any(|c| c.is_control() || matches!(c, '\u{EE00}'..='\u{EE02}'))
         {
-            return Some(make_fallback(None));
+            return finish(make_fallback(None));
         }
         let gen_chars = generated.chars().count();
         if gen_chars < (reading_chars / 3).max(2) || gen_chars > reading_chars + 2 {
-            return Some(make_fallback(None));
+            return finish(make_fallback(None));
         }
         let mut r_iter = reading.chars();
         for ch in generated.chars() {
             if ('ぁ'..='ゖ').contains(&ch) && !r_iter.any(|rc| rc == ch) {
-                return Some(make_fallback(None));
+                return finish(make_fallback(None));
             }
         }
         let norm_gen = normalize(&generated);
@@ -2613,7 +2677,7 @@ impl sweet_engine::Reranker for ZenzReranker {
                 return None;
             }
             let [generated_score] = scores.as_slice() else {
-                return Some(make_fallback(None));
+                return finish(make_fallback(None));
             };
             (ds, *generated_score)
         } else {
@@ -2624,10 +2688,38 @@ impl sweet_engine::Reranker for ZenzReranker {
                 return None;
             }
             let [best_score, generated_score] = scores.as_slice() else {
-                return Some(make_fallback(None));
+                return finish(make_fallback(None));
             };
             (*best_score, *generated_score)
         };
+        if local {
+            let margin = generated_score - best_score;
+            // Two separated edits need support at distinct token sites.
+            // Positive odds at a single site can mask a poor second edit.
+            let supported = alt_survives.as_ref().is_some_and(|branches| {
+                let mut sites = branches
+                    .iter()
+                    .zip(&alt_branches)
+                    .filter_map(|(&(_, gain), &(at, _, _))| (gain > 0.0).then_some(at));
+                sites
+                    .next()
+                    .is_some_and(|first| sites.any(|other| other != first))
+            });
+            if !mid_sentence
+                && reading_chars >= VERY_LONG_READING_CHARS
+                && separate_edits(&best_surface, &generated)
+                && !supported
+                && margin < 3.0
+            {
+                return finish(FastDecision::FallbackChooseOnly);
+            }
+            if (respells(&best_surface, &generated)
+                && best_surface.bytes().any(|b| b.is_ascii_digit()))
+                || (separate_edits(&best_surface, &generated) && !supported && margin < 2.0)
+            {
+                return finish(FastDecision::Pick(0));
+            }
+        }
         let keep0_or_fallback = |gen_sc: f32, best_sc: f32| {
             if gen_sc <= best_sc + req_alt + oov_guard {
                 FastDecision::Pick(0)
@@ -2643,6 +2735,9 @@ impl sweet_engine::Reranker for ZenzReranker {
             .skip(1)
             .find(|(_, c)| c.surface() == generated.as_ref())
             .map(|(idx, _)| idx)
+            // The extra joins improve recall. Only the original four
+            // cheapest slots qualify for the long-input shortcut.
+            && (k < 4 || !local || reading_chars < VERY_LONG_READING_CHARS)
             && cands[k].cost <= first.cost.saturating_add(cost_window)
         {
             // A greedy draft can combine several independent substitutions.
@@ -2663,23 +2758,31 @@ impl sweet_engine::Reranker for ZenzReranker {
                 req += self.script_margin;
             }
             if generated_score - best_score >= cost_pen + req {
-                return Some(FastDecision::Pick(k));
+                return finish(FastDecision::Pick(k));
             }
             if is_respell || generated_score <= best_score + effective_override + oov_guard {
-                return Some(FastDecision::Pick(0));
+                return finish(FastDecision::Pick(0));
             }
-            return Some(make_fallback(Some(k)));
+            return finish(make_fallback(Some(k)));
         }
         // Only emit novel (out-of-lattice) generations on readings with ASCII
         // or digits when every ASCII letter and digit is preserved intact.
         if has_ascii_or_digit && !preserves_ascii_alnum(reading, &generated) {
-            return Some(keep0_or_fallback(generated_score, best_score));
+            return finish(keep0_or_fallback(generated_score, best_score));
         }
         if generated_score <= best_score + req_gen + oov_guard {
-            return Some(keep0_or_fallback(generated_score, best_score));
+            return finish(keep0_or_fallback(generated_score, best_score));
         }
         let margin = match spelled_cost(&generated) {
             Some(cost) => {
+                if local
+                    && cost.saturating_sub(first.cost) > cost_window
+                    && changes_kanji(&best_surface, &generated)
+                    && best_surface.chars().count() == generated.chars().count()
+                    && !separate_edits(&best_surface, &generated)
+                {
+                    return finish(FastDecision::Pick(0));
+                }
                 (self.generated_edit_mix(reading_chars, mid_sentence, &best_surface, &generated)
                     * (cost - first.cost) as f32
                     / 500.0)
@@ -2689,14 +2792,14 @@ impl sweet_engine::Reranker for ZenzReranker {
             None if reading_chars < SHORT_READING_CHARS
                 && changes_kanji(&best_surface, &generated) =>
             {
-                return Some(keep0_or_fallback(generated_score, best_score));
+                return finish(keep0_or_fallback(generated_score, best_score));
             }
             None => generate_margin + oov_guard,
         };
         if generated_score > best_score + margin {
-            Some(FastDecision::Generated(generated.into_owned()))
+            finish(FastDecision::Generated(generated.into_owned()))
         } else {
-            Some(keep0_or_fallback(generated_score, best_score))
+            finish(keep0_or_fallback(generated_score, best_score))
         }
     }
 }
@@ -2955,6 +3058,8 @@ mod tests {
             Zenz::prompt_with_limit(&sentence, &context, 32)
         );
         assert_eq!(reranker.fast_candidates_for(long, ""), None);
+        assert_eq!(reranker.fast_candidates_for(long, "前文"), Some(20));
+        assert_eq!(reranker.fast_candidates_for(long, "前文\n"), None);
         assert_eq!(reranker.fast_candidates_for(&long.repeat(2), ""), Some(4));
         assert_eq!(reranker.fast_candidates_for(&long.repeat(10), ""), None);
         assert_eq!(reranker.effective_mix(10, false), reranker.mix);

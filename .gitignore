@@ -2,6 +2,7 @@
 /third_party/mozc-data
 /third_party/sudachidict
 /data/*.dict
+/data/*.ctx
 /third_party/zenz
 /dist
 /data/*.swz
