@@ -2566,6 +2566,9 @@ unsafe fn matmul_q8_avx2(
 ) {
     #[cfg(target_arch = "x86_64")]
     if m == 1 {
+        // The single-row micro kernels re-add the +64 bias per tile, so they
+        // only accept unshifted rows. Batches are shifted only for `rows >= 4`.
+        debug_assert!(!a.shifted, "single-row AVX2 matmul needs unshifted rows");
         let qp = w.q().as_ptr();
         let sp = w.scales().as_ptr();
         let mut jb = b0;

@@ -289,6 +289,9 @@ impl Zenz {
             .max(8);
         // Save prefill work on short xsmall prompts. Longer sentences
         // benefit from more context to disambiguate the topic.
+        // Keep the 24-character boundary exclusive here: a reading of exactly
+        // VERY_LONG_READING_CHARS still uses the short window, while the search
+        // heuristics treat that length as long. The values are tuned separately.
         let context = if !self.is_xsmall() {
             DEFAULT_CONTEXT_CHARS
         } else if reading_chars > VERY_LONG_READING_CHARS {
