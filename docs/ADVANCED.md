@@ -113,6 +113,7 @@ curl -s -X POST -d '{"hiragana":"かんじ","num_candidates":5}' http://127.0.0.
 # {"candidates":["感じ","漢字","幹事","かんじ","監事"]}
 ```
 - `POST /api/kanji/convert`: `hiragana`（読み、256 文字まで）、`context`（前の文、任意。末尾 256 文字を使います）、`num_candidates`（既定 1、1〜20。karukan-server と同じ）。候補は `sweet-cli eval` と同じく、モデルで並べ替えた最良のものの後に、ラティスの N-best を重複なく続けたものです。karukan-server の `model`・`beam_search_type` は受け取って無視します。
+  モデルで採点した候補は `candidate_tokens` に含まれます。各要素の `index` は `candidates` 内の 0 始まりの位置、`text` は候補の文字列、`score` は zenz の対数確率（終端トークンを含む）です。スコアがない場合、`candidate_tokens` は省略されます。
 - `GET /api/health`: `{"status":"ok","server":"sweet-server"}`（`server` は karukan-server にない項目です）
 
 ### 制限

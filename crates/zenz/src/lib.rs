@@ -2146,6 +2146,11 @@ impl sweet_engine::Reranker for ZenzReranker {
         true
     }
 
+    fn score_candidates(&self, reading: &str, context: &str, candidates: &[String]) -> Vec<f32> {
+        self.zenz
+            .score(&self.zenz.prompt_for(reading, context), candidates)
+    }
+
     fn choose(
         &self,
         reading: &str,

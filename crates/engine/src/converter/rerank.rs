@@ -73,6 +73,11 @@ pub trait Reranker: Send + Sync {
     /// lattice order.
     fn choose(&self, reading: &str, left_context: &str, candidates: &[Conversion])
     -> Option<usize>;
+    /// Model log probabilities in candidate order, when available.
+    fn score_candidates(&self, _reading: &str, _context: &str, _candidates: &[String]) -> Vec<f32> {
+        Vec::new()
+    }
+
     /// Like [`Reranker::choose`], when the caller will not run
     /// [`Reranker::generate_spelled`] afterward (allows skipping greedy proofs).
     fn choose_without_generate(
@@ -706,6 +711,21 @@ impl Converter {
     /// Whether a reranker is loaded at all (regardless of the switch).
     pub fn reranker_loaded(&self) -> bool {
         self.reranker.is_some()
+    }
+
+    /// Scores returned surfaces with the enabled model.
+    pub fn score_candidates(
+        &self,
+        reading: &str,
+        context: &str,
+        candidates: &[String],
+    ) -> Vec<f32> {
+        self.reranker
+            .as_ref()
+            .filter(|_| self.has_reranker() && !candidates.is_empty())
+            .map_or_else(Vec::new, |r| {
+                r.score_candidates(reading, context, candidates)
+            })
     }
 
     /// Frees the reranker's caches while the input method is idle, such as
