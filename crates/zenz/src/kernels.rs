@@ -500,7 +500,7 @@ pub(crate) fn has_avx2_fma() -> bool {
 /// fit in signed 16-bit without saturating, halving `vpmaddwd` and `vpaddd`
 /// instructions in the matmul inner loop.
 #[inline]
-fn activation_qmax() -> u8 {
+pub(crate) fn activation_qmax() -> u8 {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         static QMAX: OnceLock<u8> = OnceLock::new();
@@ -531,6 +531,8 @@ pub struct QuantizedRows {
     rows: usize,
     /// Maximum magnitude (`63` or `127`) used when quantizing `q`.
     qmax: u8,
+    /// AVX2 team rows already include the +64 activation bias.
+    shifted: bool,
 }
 
 impl QuantizedRows {
@@ -567,6 +569,7 @@ impl QuantizedRows {
         self.groups = groups;
         self.rows = m;
         self.qmax = activation_qmax();
+        self.shifted = false;
         if self.q.len() < q_len {
             self.q.resize(q_len, 0);
         }
@@ -621,6 +624,7 @@ impl QuantizedRows {
         self.groups = groups;
         self.rows = m;
         self.qmax = activation_qmax();
+        self.shifted = false;
         if self.q.len() < q_len {
             self.q.resize(q_len, 0);
         }
@@ -744,6 +748,7 @@ impl QuantizedRows {
         self.groups = groups;
         self.rows = m;
         self.qmax = activation_qmax();
+        self.shifted = false;
         if self.q.len() < q_len {
             self.q.resize(q_len, 0);
         }
@@ -854,6 +859,7 @@ impl QuantizedRows {
         self.groups = groups;
         self.rows = m;
         self.qmax = activation_qmax();
+        self.shifted = false;
         if self.q.len() < q_len {
             self.q.resize(q_len, 0);
         }
@@ -933,6 +939,7 @@ impl QuantizedRows {
         self.groups = groups;
         self.rows = m;
         self.qmax = activation_qmax();
+        self.shifted = false;
         if self.q.len() < q_len {
             self.q.resize(q_len, 0);
         }
@@ -1008,6 +1015,7 @@ impl QuantizedRows {
         &mut self,
         rows: usize,
         k: usize,
+        shifted: bool,
     ) -> (*mut i8, *mut f32, usize, usize) {
         let k_pad = padded_k(k);
         let groups = k_pad / GROUP;
@@ -1018,6 +1026,7 @@ impl QuantizedRows {
         self.groups = groups;
         self.rows = rows;
         self.qmax = activation_qmax();
+        self.shifted = shifted;
         if self.q.len() < q_len {
             self.q.resize(q_len, 0);
         }
@@ -2555,10 +2564,13 @@ unsafe fn matmul_q8_avx2(
     b1: usize,
     accumulate: bool,
 ) {
-    let qp = w.q().as_ptr();
-    let sp = w.scales().as_ptr();
     #[cfg(target_arch = "x86_64")]
     if m == 1 {
+        // The single-row micro kernels re-add the +64 bias per tile, so they
+        // only accept unshifted rows. Batches are shifted only for `rows >= 4`.
+        debug_assert!(!a.shifted, "single-row AVX2 matmul needs unshifted rows");
+        let qp = w.q().as_ptr();
+        let sp = w.scales().as_ptr();
         let mut jb = b0;
         while jb + 2 <= b1 && (jb + 2) * 16 <= w.n {
             let strip0 = unsafe { qp.add(jb * w.k_pad * 16) };
@@ -2587,11 +2599,35 @@ unsafe fn matmul_q8_avx2(
         }
         return;
     }
+    if a.shifted {
+        unsafe { avx2_batch::<true>(a, w, bp, y, m, b0, b1, accumulate) };
+    } else {
+        unsafe { avx2_batch::<false>(a, w, bp, y, m, b0, b1, accumulate) };
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn avx2_batch<const SHIFTED: bool>(
+    a: &QuantizedRows,
+    w: &Q8Matrix,
+    bp: *const f32,
+    y: *mut f32,
+    m: usize,
+    b0: usize,
+    b1: usize,
+    accumulate: bool,
+) {
+    let qp = w.q().as_ptr();
+    let sp = w.scales().as_ptr();
+    let wsp = w.w_sum().as_ptr();
     if a.groups > 64 && m > AVX2_ROWS {
         const G_BLOCK: usize = 32;
         for jb in b0..b1 {
             let strip = unsafe { qp.add(jb * w.k_pad * 16) };
             let j = jb * 16;
+            let ws = unsafe { wsp.add(j * a.groups) };
             let mut g0 = 0;
             while g0 < a.groups {
                 let g1 = (g0 + G_BLOCK).min(a.groups);
@@ -2604,28 +2640,26 @@ unsafe fn matmul_q8_avx2(
                     unsafe {
                         match rows {
                             #[cfg(target_arch = "x86_64")]
-                            1 => micro_q8_avx2_1x16(
+                            1 if !SHIFTED => micro_q8_avx2_1x16(
                                 a, strip, sp, block_bp, y, i, j, w.n, block_acc, g0, g1,
                             ),
                             #[cfg(target_arch = "x86_64")]
-                            2 => micro_q8_avx2_2x16(
+                            2 if !SHIFTED => micro_q8_avx2_2x16(
                                 a, strip, sp, block_bp, y, i, j, w.n, block_acc, g0, g1,
                             ),
-                            #[cfg(target_arch = "x86")]
-                            1 => micro_q8_avx2::<1>(
-                                a, strip, sp, block_bp, y, i, j, w.n, block_acc, g0, g1,
+                            1 => micro_q8_avx2::<1, SHIFTED>(
+                                a, strip, ws, sp, block_bp, y, i, j, w.n, block_acc, g0, g1,
                             ),
-                            #[cfg(target_arch = "x86")]
-                            2 => micro_q8_avx2::<2>(
-                                a, strip, sp, block_bp, y, i, j, w.n, block_acc, g0, g1,
+                            2 => micro_q8_avx2::<2, SHIFTED>(
+                                a, strip, ws, sp, block_bp, y, i, j, w.n, block_acc, g0, g1,
                             ),
                             #[cfg(target_arch = "x86_64")]
-                            3 => micro_q8_avx2::<3>(
-                                a, strip, sp, block_bp, y, i, j, w.n, block_acc, g0, g1,
+                            3 => micro_q8_avx2::<3, SHIFTED>(
+                                a, strip, ws, sp, block_bp, y, i, j, w.n, block_acc, g0, g1,
                             ),
                             #[cfg(target_arch = "x86_64")]
-                            _ => micro_q8_avx2::<4>(
-                                a, strip, sp, block_bp, y, i, j, w.n, block_acc, g0, g1,
+                            _ => micro_q8_avx2::<4, SHIFTED>(
+                                a, strip, ws, sp, block_bp, y, i, j, w.n, block_acc, g0, g1,
                             ),
                             #[cfg(target_arch = "x86")]
                             _ => unreachable!(),
@@ -2641,35 +2675,34 @@ unsafe fn matmul_q8_avx2(
     for jb in b0..b1 {
         let strip = unsafe { qp.add(jb * w.k_pad * 16) };
         let j = jb * 16;
+        let ws = unsafe { wsp.add(j * a.groups) };
         let mut i = 0;
         while i < m {
             let rows = (m - i).min(AVX2_ROWS);
             unsafe {
                 match rows {
                     #[cfg(target_arch = "x86_64")]
-                    1 => {
+                    1 if !SHIFTED => {
                         micro_q8_avx2_1x16(a, strip, sp, bp, y, i, j, w.n, accumulate, 0, a.groups)
                     }
                     #[cfg(target_arch = "x86_64")]
-                    2 => {
+                    2 if !SHIFTED => {
                         micro_q8_avx2_2x16(a, strip, sp, bp, y, i, j, w.n, accumulate, 0, a.groups)
                     }
-                    #[cfg(target_arch = "x86")]
-                    1 => {
-                        micro_q8_avx2::<1>(a, strip, sp, bp, y, i, j, w.n, accumulate, 0, a.groups)
-                    }
-                    #[cfg(target_arch = "x86")]
-                    2 => {
-                        micro_q8_avx2::<2>(a, strip, sp, bp, y, i, j, w.n, accumulate, 0, a.groups)
-                    }
+                    1 => micro_q8_avx2::<1, SHIFTED>(
+                        a, strip, ws, sp, bp, y, i, j, w.n, accumulate, 0, a.groups,
+                    ),
+                    2 => micro_q8_avx2::<2, SHIFTED>(
+                        a, strip, ws, sp, bp, y, i, j, w.n, accumulate, 0, a.groups,
+                    ),
                     #[cfg(target_arch = "x86_64")]
-                    3 => {
-                        micro_q8_avx2::<3>(a, strip, sp, bp, y, i, j, w.n, accumulate, 0, a.groups)
-                    }
+                    3 => micro_q8_avx2::<3, SHIFTED>(
+                        a, strip, ws, sp, bp, y, i, j, w.n, accumulate, 0, a.groups,
+                    ),
                     #[cfg(target_arch = "x86_64")]
-                    _ => {
-                        micro_q8_avx2::<4>(a, strip, sp, bp, y, i, j, w.n, accumulate, 0, a.groups)
-                    }
+                    _ => micro_q8_avx2::<4, SHIFTED>(
+                        a, strip, ws, sp, bp, y, i, j, w.n, accumulate, 0, a.groups,
+                    ),
                     #[cfg(target_arch = "x86")]
                     _ => unreachable!(),
                 }
@@ -3097,16 +3130,18 @@ unsafe fn micro_q8_avx2_2x16(
     }
 }
 
-/// `R` rows x 16 columns. `vpmaddubsw` multiplies unsigned by signed bytes,
-/// so each activation's sign moves onto the weights (`vpsignb`). With both
-/// in [-127, 127], a pair of products never saturates the 16-bit sums.
+/// `R` rows x 16 columns. For seven-bit activations use
+/// sum((x + 64) * w) - 64 * sum(w), with the weight sums already packed
+/// for VNNI. The shifted bytes are in 1..=127, so each signed pair fits
+/// i16 even at 2 * 127 * 128. Full-range inputs still use sign transfer.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2,fma")]
 #[inline]
 #[allow(clippy::too_many_arguments)]
-unsafe fn micro_q8_avx2<const R: usize>(
+unsafe fn micro_q8_avx2<const R: usize, const SHIFTED: bool>(
     a: &QuantizedRows,
     strip: *const i8,
+    sums: *const i16,
     scales: *const f32,
     bp: *const f32,
     y: *mut f32,
@@ -3134,48 +3169,29 @@ unsafe fn micro_q8_avx2<const R: usize>(
         for g in g_start..g_end {
             let mut iacc = [[_mm256_setzero_si256(); 2]; R];
             if a.qmax <= 63 {
-                for kk4 in (g * GROUP / 4..(g + 1) * GROUP / 4).step_by(2) {
-                    let wpa = strip.add(kk4 * 64);
-                    let wpb = wpa.add(64);
-                    // Load `a` and `b` weights on demand inside the `r` loop
-                    // (both stay in L1d) so live YMM registers stay <= 15 at
-                    // R = 4 with zero stack spills.
+                let bias = _mm256_set1_epi8(if SHIFTED { 0 } else { 64 });
+                let ws = sums.add(g * 16);
+                let bias0 =
+                    _mm256_slli_epi32::<6>(_mm256_cvtepi16_epi32(_mm_loadu_si128(ws.cast())));
+                let bias1 = _mm256_slli_epi32::<6>(_mm256_cvtepi16_epi32(_mm_loadu_si128(
+                    ws.add(8).cast(),
+                )));
+                for acc_row in &mut iacc {
+                    acc_row[0] = _mm256_sub_epi32(_mm256_setzero_si256(), bias0);
+                    acc_row[1] = _mm256_sub_epi32(_mm256_setzero_si256(), bias1);
+                }
+                for kk4 in g * GROUP / 4..(g + 1) * GROUP / 4 {
+                    let wp = strip.add(kk4 * 64);
+                    let w0 = _mm256_loadu_si256(wp.cast());
+                    let w1 = _mm256_loadu_si256(wp.add(32).cast());
                     for (r, acc_row) in iacc.iter_mut().enumerate() {
                         let xp = xq.add(r * a.k_pad + kk4 * 4);
-                        let xv_a = _mm256_set1_epi32((xp as *const i32).read_unaligned());
-                        let xa_a = _mm256_abs_epi8(xv_a);
-                        let p0a = _mm256_maddubs_epi16(
-                            xa_a,
-                            _mm256_sign_epi8(_mm256_loadu_si256(wpa as *const __m256i), xv_a),
+                        let xv = _mm256_add_epi8(
+                            bias,
+                            _mm256_set1_epi32(xp.cast::<i32>().read_unaligned()),
                         );
-                        let p1a = _mm256_maddubs_epi16(
-                            xa_a,
-                            _mm256_sign_epi8(
-                                _mm256_loadu_si256(wpa.add(32) as *const __m256i),
-                                xv_a,
-                            ),
-                        );
-
-                        let xv_b = _mm256_set1_epi32((xp.add(4) as *const i32).read_unaligned());
-                        let xa_b = _mm256_abs_epi8(xv_b);
-                        let p0 = _mm256_add_epi16(
-                            p0a,
-                            _mm256_maddubs_epi16(
-                                xa_b,
-                                _mm256_sign_epi8(_mm256_loadu_si256(wpb as *const __m256i), xv_b),
-                            ),
-                        );
-                        let p1 = _mm256_add_epi16(
-                            p1a,
-                            _mm256_maddubs_epi16(
-                                xa_b,
-                                _mm256_sign_epi8(
-                                    _mm256_loadu_si256(wpb.add(32) as *const __m256i),
-                                    xv_b,
-                                ),
-                            ),
-                        );
-
+                        let p0 = _mm256_maddubs_epi16(xv, w0);
+                        let p1 = _mm256_maddubs_epi16(xv, w1);
                         acc_row[0] = _mm256_add_epi32(acc_row[0], _mm256_madd_epi16(p0, ones));
                         acc_row[1] = _mm256_add_epi32(acc_row[1], _mm256_madd_epi16(p1, ones));
                     }
@@ -5745,6 +5761,82 @@ mod tests {
         // Large enough to split across workers.
         (5, 512, 300),
     ];
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn avx2_offset_cancels_at_extremes_across_group_blocks() {
+        if !has_avx2_fma() {
+            return;
+        }
+        // Exercise both row tiles, a partial output strip, the split K loop
+        // and a padded final group even on VNNI hosts with qmax=127.
+        let (m, k, n) = (7, 65 * GROUP + 1, 19);
+        let w: Vec<f32> = (0..k * n)
+            .map(|i| {
+                // Give the low and high eight columns opposite weight sums.
+                if (i % n / 8 + i / n / GROUP) % 2 == 0 {
+                    127.0
+                } else {
+                    -127.0
+                }
+            })
+            .collect();
+        let q = Q8Matrix::from_f32(&w, k, n);
+        let mut a = QuantizedRows::default();
+        a.quantize(&vec![0.0; m * k], m, k);
+        a.qmax = 63;
+        a.scales.fill(1.0);
+        for (i, row) in a.q.chunks_mut(a.k_pad).enumerate() {
+            row[..k].fill([-63, 0, 63][i % 3]);
+        }
+        let mut actual = vec![0.0; m * n];
+        let mut expected = actual.clone();
+        // SAFETY: feature check above and buffers cover all rows and columns.
+        unsafe {
+            matmul_q8_generic(
+                &a,
+                &q,
+                std::ptr::null(),
+                expected.as_mut_ptr(),
+                m,
+                0,
+                q.n_blocks,
+                false,
+            );
+            matmul_q8_avx2(
+                &a,
+                &q,
+                std::ptr::null(),
+                actual.as_mut_ptr(),
+                m,
+                0,
+                q.n_blocks,
+                false,
+            );
+        }
+        assert_eq!(actual, expected);
+        a.shifted = true;
+        for v in &mut a.q {
+            *v = v.wrapping_add(64);
+        }
+        for rows in 4..=m {
+            actual.fill(f32::NAN);
+            // SAFETY: same AVX2 check and buffers as above, with fewer rows.
+            unsafe {
+                matmul_q8_avx2(
+                    &a,
+                    &q,
+                    std::ptr::null(),
+                    actual.as_mut_ptr(),
+                    rows,
+                    0,
+                    q.n_blocks,
+                    false,
+                );
+            }
+            assert_eq!(actual[..rows * n], expected[..rows * n]);
+        }
+    }
 
     #[test]
     fn q8_kernels_match_the_integer_reference() {

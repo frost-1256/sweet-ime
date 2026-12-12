@@ -28,7 +28,8 @@ const CONTEXT_TAG: char = '\u{EE02}';
 /// Left context is limited to its last N characters (extended by up to 4
 /// characters when the cut would otherwise split a contiguous kanji compound,
 /// and clamped dynamically to the loaded model's positional window).
-pub const MAX_CONTEXT_CHARS: usize = 16;
+pub const MAX_CONTEXT_CHARS: usize = 32;
+const DEFAULT_CONTEXT_CHARS: usize = 16;
 
 #[derive(Clone, Debug)]
 enum CachedGreedy {
@@ -272,7 +273,7 @@ impl Zenz {
 
     /// Builds the v3 conversion prompt (up to and including the output tag).
     pub fn prompt(reading: &str, left_context: &str) -> String {
-        Self::prompt_with_limit(reading, left_context, MAX_CONTEXT_CHARS)
+        Self::prompt_with_limit(reading, left_context, DEFAULT_CONTEXT_CHARS)
     }
 
     /// Like [`Zenz::prompt`], clamping the context window so models with compact
@@ -286,7 +287,27 @@ impl Zenz {
             .n_positions
             .saturating_sub(reading_chars.saturating_mul(2).saturating_add(24))
             .max(8);
-        Self::prompt_with_limit(reading, left_context, MAX_CONTEXT_CHARS.min(budget))
+        // Save prefill work on short xsmall prompts. Longer sentences
+        // benefit from more context to disambiguate the topic.
+        // Keep the 24-character boundary exclusive here: a reading of exactly
+        // VERY_LONG_READING_CHARS still uses the short window, while the search
+        // heuristics treat that length as long. The values are tuned separately.
+        let context = if !self.is_xsmall() {
+            DEFAULT_CONTEXT_CHARS
+        } else if reading_chars > VERY_LONG_READING_CHARS {
+            MAX_CONTEXT_CHARS
+        } else {
+            14
+        };
+        Self::prompt_with_limit(reading, left_context, context.min(budget))
+    }
+
+    fn is_xsmall(&self) -> bool {
+        let cfg = &self.model.cfg;
+        matches!(
+            (cfg.arch, cfg.n_layer, cfg.n_embd, cfg.vocab_size),
+            (model::Arch::Gpt2, 6, 512, 6000)
+        )
     }
 
     fn prompt_with_limit(reading: &str, left_context: &str, max_context_chars: usize) -> String {
@@ -937,14 +958,19 @@ impl Zenz {
             }
             offs
         };
-        let mut all_drafts: Vec<(&[u32], Vec<usize>)> = Vec::with_capacity(1 + alt_drafts.len());
-        all_drafts.push((draft_ids, build_offs(draft_ids)));
-        for alt in alt_drafts {
-            all_drafts.push((alt.as_slice(), build_offs(alt)));
+        // A complete prefill or EOS needs no resynchronization tables.
+        let mut all_drafts = Vec::new();
+        if !prefill_done && next != eos && out.len() < max_tokens {
+            all_drafts.reserve(1 + alt_drafts.len());
+            all_drafts.push((draft_ids, build_offs(draft_ids)));
+            for alt in alt_drafts {
+                all_drafts.push((alt.as_slice(), build_offs(alt)));
+            }
         }
         let mut cur_di = 0usize;
         let mut char_drift: isize = 0;
-        let draft_has_long_ascii = max_chars.is_some()
+        let draft_has_long_ascii = !all_drafts.is_empty()
+            && max_chars.is_some()
             && !draft_ids.is_empty()
             && self
                 .tokenizer
@@ -1636,7 +1662,20 @@ impl ZenzReranker {
             })
         };
         let mid_sentence = is_mid_sentence(left_context);
-        let cost_window = if mid_sentence { 3200 } else { 2000 };
+        let reading_chars = reading.chars().count();
+        // For isolated short readings rely more on the lattice. Keep the
+        // wider search for very short, often ambiguous homophones.
+        let cost_window = if mid_sentence {
+            3200
+        } else if (4..=8).contains(&reading_chars)
+            && left_context.is_empty()
+            && repeated.is_none()
+            && self.zenz.is_xsmall()
+        {
+            800
+        } else {
+            2000
+        };
         eligible.retain(|&i| {
             let candidate = &cands[i];
             let window = if repeated
@@ -1651,7 +1690,6 @@ impl ZenzReranker {
         if eligible.len() == 1 {
             return eligible.first().copied();
         }
-        let reading_chars = reading.chars().count();
         let prompt = self.zenz.prompt_for(reading, left_context);
         let prompt_ids = self.zenz.encode_prompt(&prompt);
         if prompt_ids.is_empty() {
@@ -1785,7 +1823,28 @@ impl ZenzReranker {
         Some(eligible[best])
     }
 
+    // Xsmall needs strong dictionary priors on isolated words. Once the
+    // reading supplies sentence context, relax those priors for alternatives
+    // supported by the lattice. Keep the full margins for generated text
+    // outside the candidate pool.
+    fn lattice_weight(&self, reading_chars: usize) -> f32 {
+        if reading_chars >= 20 && self.zenz.is_xsmall() {
+            0.5
+        } else {
+            1.0
+        }
+    }
+
     fn effective_mix(&self, reading_chars: usize, mid_sentence: bool) -> f32 {
+        let mix = self.generation_mix(reading_chars, mid_sentence);
+        if mid_sentence {
+            mix
+        } else {
+            mix * self.lattice_weight(reading_chars)
+        }
+    }
+
+    fn generation_mix(&self, reading_chars: usize, mid_sentence: bool) -> f32 {
         if mid_sentence {
             self.mix.min(0.20)
         } else if reading_chars <= 3 {
@@ -1797,11 +1856,27 @@ impl ZenzReranker {
         }
     }
 
-    fn effective_override(&self, _reading_chars: usize, mid_sentence: bool) -> f32 {
+    fn generated_edit_mix(&self, len: usize, mid: bool, best: &str, generated: &str) -> f32 {
+        let mix = self.generation_mix(len, mid);
+        if mid || self.lattice_weight(len) == 1.0 {
+            return mix;
+        }
+        // Trust a local correction more than a rewrite that changes
+        // several spans and the number of characters at the same time.
+        if !separate_edits(best, generated) {
+            mix * 0.75
+        } else if best.chars().count() != generated.chars().count() {
+            mix * 1.25
+        } else {
+            mix
+        }
+    }
+
+    fn effective_override(&self, reading_chars: usize, mid_sentence: bool) -> f32 {
         if mid_sentence {
             0.0
         } else {
-            self.override_margin
+            self.override_margin * self.lattice_weight(reading_chars)
         }
     }
 
@@ -1864,9 +1939,45 @@ fn repeated_homophone_in<'a>(
     }
 }
 
-/// Whether `other` differs from `lattice` only by writing some kana in the
-/// other script (ヤバい and やばい, ホント and ほんと).
+/// Conservative check for disjoint changes at aligned character positions.
+fn separate_edits(a: &str, b: &str) -> bool {
+    let mut changed = false;
+    let mut gap = false;
+    for (x, y) in a.chars().zip(b.chars()) {
+        if x != y {
+            if gap {
+                return true;
+            }
+            changed = true;
+        } else if changed {
+            gap = true;
+        }
+    }
+    false
+}
+
+/// A kana script change or a single Arabic number rewritten in kanji.
 fn respells(lattice: &str, other: &str) -> bool {
+    if lattice.bytes().any(|b| b.is_ascii_digit()) {
+        let common = lattice
+            .chars()
+            .zip(other.chars())
+            .take_while(|(a, b)| a == b)
+            .map(|(ch, _)| ch.len_utf8())
+            .sum::<usize>();
+        let rest = &lattice[common..];
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0
+            && !lattice[..common].ends_with(|c: char| c.is_ascii_digit())
+            && !rest.starts_with('0')
+            && let Ok(value) = rest[..digits].parse::<u64>()
+            && value < 10_000_000_000_000_000
+            && other[common..].strip_prefix(&sweet_engine::number::to_kanji(value))
+                == Some(&rest[digits..])
+        {
+            return true;
+        }
+    }
     let hiragana = |c: char| match c {
         'ァ'..='ヶ' => char::from_u32(u32::from(c) - 0x60).unwrap_or(c),
         c => c,
@@ -1881,6 +1992,7 @@ fn respells(lattice: &str, other: &str) -> bool {
 /// Readings shorter than this, in characters, rarely hold more than one
 /// ambiguous span.
 const SHORT_READING_CHARS: usize = 16;
+const VERY_LONG_READING_CHARS: usize = 24;
 
 /// Whether `generated` writes kanji where it departs from `best`.
 fn changes_kanji(best: &str, generated: &str) -> bool {
@@ -2006,7 +2118,6 @@ impl sweet_engine::Reranker for ZenzReranker {
     fn candidates_for(&self, reading: &str, left_context: &str) -> usize {
         // Longer readings can have several independent ambiguous spans.
         const LONG_READING_CHARS: usize = 16;
-        const VERY_LONG_READING_CHARS: usize = 24;
         if reading.chars().nth(VERY_LONG_READING_CHARS - 1).is_some() {
             return self.n_very_long;
         }
@@ -2058,7 +2169,6 @@ impl sweet_engine::Reranker for ZenzReranker {
         best: &sweet_engine::Conversion,
         spelled_cost: &dyn Fn(&str) -> Option<i32>,
     ) -> Option<String> {
-        const LONG_READING_CHARS: usize = 24;
         let reading_chars = reading.chars().count();
         // Long readings combine several ambiguous spans, so the model's own
         // conversion often beats every lattice candidate. On short readings
@@ -2083,7 +2193,7 @@ impl sweet_engine::Reranker for ZenzReranker {
         if prompt_ids.is_empty() {
             return None;
         }
-        let generate_margin = if reading_chars >= LONG_READING_CHARS {
+        let generate_margin = if reading_chars >= VERY_LONG_READING_CHARS {
             self.generate_margin_long
         } else {
             self.generate_margin
@@ -2275,7 +2385,12 @@ impl sweet_engine::Reranker for ZenzReranker {
         // when the model strongly prefers it.
         let margin = match spelled_cost(&generated) {
             Some(cost) => {
-                let mix = self.effective_mix(reading_chars, is_mid_sentence(left_context));
+                let mix = self.generated_edit_mix(
+                    reading_chars,
+                    is_mid_sentence(left_context),
+                    &best_surface,
+                    &generated,
+                );
                 (mix * (cost - best.cost) as f32 / 500.0).max(spelled_margin) + oov_guard
             }
             // A short reading has few ambiguous spans, and the dictionary
@@ -2296,6 +2411,18 @@ impl sweet_engine::Reranker for ZenzReranker {
         }
     }
 
+    fn fast_candidates_for(&self, reading: &str, _left_context: &str) -> Option<usize> {
+        // Verify a small set of drafts first. The converter rebuilds the
+        // full pool if decoding declines or requests fallback scoring.
+        if !self.zenz.is_xsmall() || self.n_very_long <= 4 {
+            return None;
+        }
+        let len = reading.chars().count();
+        (len >= VERY_LONG_READING_CHARS
+            && (self.generate_min_chars..=self.generate_max_chars).contains(&len))
+        .then_some(4)
+    }
+
     fn fast_decide(
         &self,
         reading: &str,
@@ -2305,7 +2432,6 @@ impl sweet_engine::Reranker for ZenzReranker {
     ) -> Option<sweet_engine::FastDecision> {
         use sweet_engine::FastDecision;
 
-        const LONG_READING_CHARS: usize = 24;
         let first = cands.first()?;
         let reading_chars = reading.chars().count();
         let has_ascii_or_digit = reading
@@ -2333,7 +2459,7 @@ impl sweet_engine::Reranker for ZenzReranker {
         let effective_mix = self.effective_mix(reading_chars, mid_sentence);
         let effective_override = self.effective_override(reading_chars, mid_sentence);
         let spelled_margin = self.effective_spelled_margin(reading_chars);
-        let generate_margin = if reading_chars >= LONG_READING_CHARS {
+        let generate_margin = if reading_chars >= VERY_LONG_READING_CHARS {
             self.generate_margin_long
         } else {
             self.generate_margin
@@ -2509,9 +2635,8 @@ impl sweet_engine::Reranker for ZenzReranker {
                 make_fallback(None)
             }
         };
-        // If the greedy output is already one of the eligible lattice
-        // candidates (including synthesized crossover candidates), apply the
-        // exact same ranking rule as `choose()`.
+        // Compare a greedy lattice candidate against the original best
+        // before deciding whether to score the remaining alternatives.
         if let Some(k) = cands
             .iter()
             .enumerate()
@@ -2520,9 +2645,20 @@ impl sweet_engine::Reranker for ZenzReranker {
             .map(|(idx, _)| idx)
             && cands[k].cost <= first.cost.saturating_add(cost_window)
         {
-            let cost_pen = effective_mix * (cands[k].cost - first.cost) as f32 / 500.0;
+            // A greedy draft can combine several independent substitutions.
+            // Keep the original prior for the shortcut so a strong edit cannot
+            // carry an unrelated weak edit past the full candidate comparison.
+            let multi = !mid_sentence
+                && self.lattice_weight(reading_chars) < 1.0
+                && separate_edits(&best_surface, &generated);
+            let mix = if multi { self.mix } else { effective_mix };
+            let cost_pen = mix * (cands[k].cost - first.cost) as f32 / 500.0;
             let is_respell = respells(&best_surface, &generated);
-            let mut req = effective_override + oov_guard;
+            let mut req = if multi {
+                self.override_margin
+            } else {
+                effective_override
+            } + oov_guard;
             if is_respell {
                 req += self.script_margin;
             }
@@ -2544,7 +2680,11 @@ impl sweet_engine::Reranker for ZenzReranker {
         }
         let margin = match spelled_cost(&generated) {
             Some(cost) => {
-                (effective_mix * (cost - first.cost) as f32 / 500.0).max(spelled_margin) + oov_guard
+                (self.generated_edit_mix(reading_chars, mid_sentence, &best_surface, &generated)
+                    * (cost - first.cost) as f32
+                    / 500.0)
+                    .max(spelled_margin)
+                    + oov_guard
             }
             None if reading_chars < SHORT_READING_CHARS
                 && changes_kanji(&best_surface, &generated) =>
@@ -2599,7 +2739,14 @@ mod tests {
     }
 
     #[test]
-    fn respelling_kana_in_the_other_script_is_not_another_word() {
+    fn distinguish_script_changes_from_independent_edits() {
+        assert!(respells("朝8時に13本", "朝8時に十三本"));
+        assert!(!respells("13本", "十二本"));
+        assert!(!respells("13本", "十三枚"));
+        assert!(!respells("013本", "十三本"));
+        assert!(!respells("13本", "1三本"));
+        assert!(super::separate_edits("青い花", "赤い鳥"));
+        assert!(!super::separate_edits("青い花", "白い花"));
         assert!(respells("それはヤバい", "それはやばい"));
         assert!(respells("ほんとだね", "ホントだね"));
         // Another word, another kanji, or kana for kanji is a real choice.
@@ -2797,6 +2944,27 @@ mod tests {
         };
         let reranker = ZenzReranker::new(model);
         let long = "きしゃのきしゃがきしゃできしゃした";
+        let context = "あ".repeat(40);
+        assert_eq!(
+            reranker.zenz.prompt_for(long, &context),
+            Zenz::prompt_with_limit(long, &context, 14)
+        );
+        let sentence = long.repeat(2);
+        assert_eq!(
+            reranker.zenz.prompt_for(&sentence, &context),
+            Zenz::prompt_with_limit(&sentence, &context, 32)
+        );
+        assert_eq!(reranker.fast_candidates_for(long, ""), None);
+        assert_eq!(reranker.fast_candidates_for(&long.repeat(2), ""), Some(4));
+        assert_eq!(reranker.fast_candidates_for(&long.repeat(10), ""), None);
+        assert_eq!(reranker.effective_mix(10, false), reranker.mix);
+        assert_eq!(reranker.effective_mix(20, false), reranker.mix * 0.5);
+        let edit = |len, mid, surface| reranker.generated_edit_mix(len, mid, "青い花", surface);
+        assert_eq!(edit(19, false, "赤い花"), reranker.mix);
+        assert_eq!(edit(20, true, "赤い花"), reranker.generation_mix(20, true));
+        assert_eq!(edit(20, false, "赤い花"), reranker.mix * 0.75);
+        assert_eq!(edit(20, false, "赤い鳥"), reranker.mix);
+        assert_eq!(edit(20, false, "赤い小鳥"), reranker.mix * 1.25);
         assert_eq!(reranker.candidates_for(long, "　"), 10);
         assert_eq!(reranker.candidates_for(&format!("{long}{long}"), "　"), 20);
         assert_eq!(

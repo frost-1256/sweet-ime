@@ -675,10 +675,34 @@ impl Model {
                 })
                 .collect();
 
-            let (raw_act_qp, raw_act_sp, e_kpad, e_groups) = act.0.get_mut().prepare_for_team(t, e);
-            let (raw_att_qp, raw_att_sp, _, _) = att_act.0.get_mut().prepare_for_team(t, e);
+            // All projections use at least `rows` rows. For AVX2 packed Q8
+            // batches, pay the +64 bias once per activation instead of once
+            // per 16 output columns. Mixed weight formats require signed rows.
+            let shift = rows >= 4
+                && crate::kernels::activation_qmax() == 63
+                && matches!(self.wte_t_w, WeightMatrix::Q8(_))
+                && self.weight_layers.iter().all(|l| {
+                    [&l.attn_w, &l.proj_w, &l.fc_w, &l.fc2_w]
+                        .iter()
+                        .all(|w| matches!(w, WeightMatrix::Q8(_)))
+                });
+            let shift_rows = |ptr: SendMutPtr<i8>, k: usize, start: usize, end: usize| {
+                if shift {
+                    // SAFETY: each worker owns the rows it just quantized.
+                    // Projections read them only after the team barrier.
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts_mut(ptr.0.add(start * k), (end - start) * k)
+                    };
+                    for x in bytes {
+                        *x = x.wrapping_add(64);
+                    }
+                }
+            };
+            let (raw_act_qp, raw_act_sp, e_kpad, e_groups) =
+                act.0.get_mut().prepare_for_team(t, e, shift);
+            let (raw_att_qp, raw_att_sp, _, _) = att_act.0.get_mut().prepare_for_team(t, e, shift);
             let (raw_ff_qp, raw_ff_sp, ff_kpad, ff_groups) =
-                ff_act.0.get_mut().prepare_for_team(t, n_ff);
+                ff_act.0.get_mut().prepare_for_team(t, n_ff, shift);
             let act_qp = SendMutPtr(raw_act_qp);
             let act_sp = SendMutPtr(raw_act_sp);
             let att_qp = SendMutPtr(raw_att_qp);
@@ -787,6 +811,7 @@ impl Model {
                                 );
                             }
                         }
+                        shift_rows(act_qp, e_kpad, er0, er1);
                         barrier.wait();
 
                         // 2) QKV projection.
@@ -951,6 +976,7 @@ impl Model {
                                         quantize_one_row_team(
                                             att_row, e, e_kpad, e_groups, att_qp.0, att_sp.0, rel,
                                         );
+                                        shift_rows(att_qp, e_kpad, rel, rel + 1);
                                     }
                                 }
                             }
@@ -1001,6 +1027,7 @@ impl Model {
                                         quantize_one_row_team(
                                             att_row, e, e_kpad, e_groups, att_qp.0, att_sp.0, rel,
                                         );
+                                        shift_rows(att_qp, e_kpad, rel, rel + 1);
                                     }
                                 }
                             }
@@ -1059,6 +1086,7 @@ impl Model {
                                 );
                             }
                         }
+                        shift_rows(act_qp, e_kpad, ar0, ar1);
                         barrier.wait();
 
                         // 7) FFN up-projection (`fc_w`) + activation + quantization -> `ff_act`.
@@ -1090,6 +1118,7 @@ impl Model {
                                 );
                             }
                         }
+                        shift_rows(ff_qp, ff_kpad, ar0, ar1);
                         barrier.wait();
 
                         // 8) FFN down-projection `fc2_w` -> `x[start..t]`.
@@ -1155,6 +1184,7 @@ impl Model {
                                 );
                             }
                         }
+                        shift_rows(act_qp, e_kpad, lr0, lr1);
                         barrier.wait();
 
                         let lm_counter = &counters_ref[c_idx];
