@@ -30,6 +30,9 @@ fn main() -> Result<()> {
     sweet_engine::user_file::enable_key_store();
     let t0 = Instant::now();
     let mut conv = Converter::new(Dictionary::open(&args[1])?);
+    if let Some(path) = std::env::var_os("SWEET_CONTEXT_STATS") {
+        conv = conv.with_context_stats(path)?;
+    }
     if let Ok(path) = std::env::var("SWEET_USER_DICT") {
         conv = conv.with_user_dict(sweet_engine::UserDictionary::with_file(path));
     }

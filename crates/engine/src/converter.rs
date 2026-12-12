@@ -9,6 +9,7 @@ use crate::dict::{Dictionary, PosClass};
 use crate::learning::UserHistory;
 use crate::user_dict::UserDictionary;
 
+mod context_stats;
 mod extras;
 mod lattice;
 mod negative_adverb;
@@ -184,6 +185,7 @@ pub trait ConverterApi: Send + Sync {
 }
 
 pub struct Converter {
+    stats: Option<Box<context_stats::ContextStats>>,
     dict: Dictionary,
     reranker: Option<Box<dyn Reranker>>,
     history: Mutex<UserHistory>,
@@ -431,6 +433,7 @@ impl Converter {
         }
         Self {
             dict,
+            stats: None,
             reranker: None,
             history: Mutex::new(UserHistory::new()),
             user_dict: Mutex::new(UserDictionary::new()),
