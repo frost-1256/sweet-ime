@@ -14,7 +14,9 @@
 //!
 //!   POST /api/kanji/convert
 //!   {"hiragana": "かんじ", "context": "text before it", "num_candidates": 3}
-//!   -> {"candidates": ["漢字", "感じ", "幹事"]}
+//!   -> {"candidates": ["漢字", "感じ", "幹事"],
+//!       "candidate_tokens": [{"index": 0, "text": "漢字", "score": -0.7}]}
+//!   The response omits candidate_tokens when no model scores are available.
 //!
 //!   GET /api/health -> {"status": "ok", "server": "sweet-server"}
 //!
@@ -68,33 +70,52 @@ struct Request {
     num_candidates: Option<usize>,
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 struct Response {
     candidates: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    candidate_tokens: Vec<CandidateToken>,
+}
+
+#[derive(Serialize)]
+struct CandidateToken {
+    index: usize,
+    text: String,
+    score: f32,
 }
 
 /// What converts: the converter, or another one in the tests.
 trait Convert: Send + Sync {
-    fn candidates(&self, reading: &str, context: &str, n: usize) -> Vec<String>;
+    fn candidates(&self, reading: &str, context: &str, n: usize) -> Response;
 }
 
-/// The candidates of the converter: the best ones (reranked by the model),
-/// then the N-best of the lattice, as `sweet-cli eval` lists them.
+/// The model's conversion candidates come before the lattice N-best.
 impl Convert for Converter {
-    fn candidates(&self, reading: &str, context: &str, n: usize) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        let best = self.convert_best(reading, &[], context);
+    fn candidates(&self, reading: &str, context: &str, n: usize) -> Response {
+        let (best, scores) = self.convert_best_with_scores(reading, &[], context);
+        let mut scores: std::collections::HashMap<_, _> = scores
+            .into_iter()
+            .filter(|(_, score)| score.is_finite())
+            .collect();
         let more = std::iter::once_with(|| self.convert(reading, &[], n)).flatten();
-        for c in best.into_iter().chain(more) {
-            let s = c.surface();
-            if !out.contains(&s) {
-                out.push(s);
+        let mut response = Response::default();
+        for candidate in best.into_iter().chain(more) {
+            let surface = candidate.surface();
+            if !response.candidates.contains(&surface) {
+                if let Some(score) = scores.remove(&surface) {
+                    response.candidate_tokens.push(CandidateToken {
+                        index: response.candidates.len(),
+                        text: surface.clone(),
+                        score,
+                    });
+                }
+                response.candidates.push(surface);
             }
-            if out.len() == n {
+            if response.candidates.len() == n {
                 break;
             }
         }
-        out
+        response
     }
 }
 
@@ -622,10 +643,7 @@ fn route(conv: &dyn Convert, method: &str, path: &str, body: &[u8]) -> (u16, Str
     match (method, path) {
         ("POST", "/api/kanji/convert") => match serde_json::from_slice::<Request>(body) {
             Ok(req) => match candidates(conv, &req) {
-                Some(candidates) => (
-                    200,
-                    serde_json::to_string(&Response { candidates }).unwrap_or_default(),
-                ),
+                Some(response) => (200, serde_json::to_string(&response).unwrap_or_default()),
                 None => (400, r#"{"error":"the reading is too long"}"#.to_string()),
             },
             // Not the error of serde: it may quote the request.
@@ -638,12 +656,12 @@ fn route(conv: &dyn Convert, method: &str, path: &str, body: &[u8]) -> (u16, Str
 }
 
 /// The candidates of a request, None for a reading too long.
-fn candidates(conv: &dyn Convert, req: &Request) -> Option<Vec<String>> {
+fn candidates(conv: &dyn Convert, req: &Request) -> Option<Response> {
     if req.hiragana.chars().count() > MAX_READING {
         return None;
     }
     if req.hiragana.is_empty() {
-        return Some(Vec::new());
+        return Some(Response::default());
     }
     let n = req
         .num_candidates
@@ -656,7 +674,9 @@ fn candidates(conv: &dyn Convert, req: &Request) -> Option<Vec<String>> {
         .nth(skip)
         .map_or("", |(i, _)| &req.context[i..]);
     let mut cs = conv.candidates(&req.hiragana, context, n);
-    cs.truncate(n);
+    cs.candidates.truncate(n);
+    cs.candidate_tokens
+        .retain(|token| token.index < cs.candidates.len());
     Some(cs)
 }
 
@@ -695,12 +715,15 @@ mod tests {
     }
 
     impl Convert for Fake {
-        fn candidates(&self, reading: &str, context: &str, n: usize) -> Vec<String> {
+        fn candidates(&self, reading: &str, context: &str, n: usize) -> Response {
             self.asked
                 .lock()
                 .unwrap()
                 .push((reading.to_string(), context.to_string(), n));
-            (1..=n + 5).map(|i| format!("候補{i}")).collect()
+            Response {
+                candidates: (1..=n + 5).map(|i| format!("候補{i}")).collect(),
+                ..Response::default()
+            }
         }
     }
 
@@ -825,12 +848,26 @@ mod tests {
             context: context.to_string(),
             num_candidates: n,
         };
-        assert_eq!(candidates(&fake, &req("あ", "", Some(0))).unwrap().len(), 1);
         assert_eq!(
-            candidates(&fake, &req("あ", "", Some(1000))).unwrap().len(),
+            candidates(&fake, &req("あ", "", Some(0)))
+                .unwrap()
+                .candidates
+                .len(),
+            1
+        );
+        assert_eq!(
+            candidates(&fake, &req("あ", "", Some(1000)))
+                .unwrap()
+                .candidates
+                .len(),
             MAX_CANDIDATES
         );
-        assert!(candidates(&fake, &req("", "", Some(3))).unwrap().is_empty());
+        assert!(
+            candidates(&fake, &req("", "", Some(3)))
+                .unwrap()
+                .candidates
+                .is_empty()
+        );
         assert!(candidates(&fake, &req(&"あ".repeat(MAX_READING + 1), "", None)).is_none());
         let long = format!("{}末尾", "前".repeat(MAX_CONTEXT));
         candidates(&fake, &req("あ", &long, None)).unwrap();
@@ -971,9 +1008,45 @@ mod tests {
     }
 
     #[test]
+    fn model_scores_reference_returned_candidates() {
+        let Some(conv) = converter() else { return };
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/zenz-v3.1-xsmall.swz");
+        if !path.is_file() {
+            eprintln!("skipped: no {}", path.display());
+            return;
+        }
+        let model = sweet_zenz::Zenz::load(&path).unwrap();
+        let conv = conv.with_reranker(Box::new(sweet_zenz::ZenzReranker::new(model)));
+        let request = r#"{"hiragana":"かんじ","num_candidates":5}"#;
+        let (status, body) = route(&conv, "POST", "/api/kanji/convert", request.as_bytes());
+        assert_eq!(status, 200);
+        let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let (_, repeated) = route(&conv, "POST", "/api/kanji/convert", request.as_bytes());
+        assert_eq!(body, repeated);
+        let candidates = response["candidates"].as_array().unwrap();
+        let tokens = response["candidate_tokens"].as_array().unwrap();
+        assert!(tokens.len() > 1, "{body}");
+        let reference = sweet_zenz::Zenz::load(path).unwrap();
+        let prompt = reference.prompt_for("かんじ", "");
+        let texts: Vec<_> = candidates
+            .iter()
+            .map(|text| text.as_str().unwrap().to_owned())
+            .collect();
+        let expected = reference.score(&prompt, &texts);
+        for token in tokens {
+            let index = token["index"].as_u64().unwrap() as usize;
+            assert_eq!(token["text"], candidates[index]);
+            let score = token["score"].as_f64().unwrap() as f32;
+            assert!(score.is_finite() && score <= 0.0);
+            assert!((score - expected[index]).abs() < 0.02, "{body}");
+        }
+    }
+
+    #[test]
     fn converter_gives_distinct_candidates() {
         let Some(conv) = converter() else { return };
-        let cs = conv.candidates("かんじ", "", 5);
+        let cs = conv.candidates("かんじ", "", 5).candidates;
         assert!(cs.len() <= 5 && cs.contains(&"漢字".to_string()), "{cs:?}");
         let distinct: std::collections::HashSet<_> = cs.iter().collect();
         assert_eq!(distinct.len(), cs.len(), "{cs:?}");

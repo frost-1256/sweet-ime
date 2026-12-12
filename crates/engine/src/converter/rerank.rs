@@ -575,15 +575,22 @@ fn homophone_pool_raw(
     );
 }
 
-/// Reranker key: (reading, left context, candidate surfaces, allow_generate).
-type RerankKey = std::sync::Arc<(String, String, Vec<Conversion>, bool)>;
+// The cache keys include whether the request collects model scores.
+/// Reranker key: (reading, left context, candidates, allow_generate, collect_scores).
+type RerankKey = std::sync::Arc<(String, String, Vec<Conversion>, bool, bool)>;
 
-/// Fast-path reranker key: (reading, left context, candidate surfaces).
-type FastKey = std::sync::Arc<(String, String, Vec<Conversion>)>;
+/// Fast-path reranker key: (reading, left context, candidates, collect_scores).
+type FastKey = std::sync::Arc<(String, String, Vec<Conversion>, bool)>;
 
 /// Generation cache key: (reading, left context, best total cost, best words'
-/// `(reading, surface, cost, learned, user)`).
-type GenerateKey = std::sync::Arc<(String, String, i32, Vec<(String, String, i32, bool, bool)>)>;
+/// `(reading, surface, cost, learned, user)`, collect_scores).
+type GenerateKey = std::sync::Arc<(
+    String,
+    String,
+    i32,
+    Vec<(String, String, i32, bool, bool)>,
+    bool,
+)>;
 
 #[derive(Default)]
 pub(super) struct RerankState {
@@ -591,18 +598,20 @@ pub(super) struct RerankState {
     done: Condvar,
 }
 
+type Scored<V> = (Option<V>, Vec<(String, f32)>);
+
 #[derive(Default)]
 struct Decisions {
     /// Recent decisions, oldest first.
-    cache: Vec<(RerankKey, Option<usize>)>,
+    cache: Vec<(RerankKey, Scored<usize>)>,
     /// Runs in progress on some thread.
     running: Vec<RerankKey>,
     /// Recent generation outcomes (including `None`), oldest first.
-    gen_cache: Vec<(GenerateKey, Option<String>)>,
+    gen_cache: Vec<(GenerateKey, Scored<String>)>,
     /// Generation runs in progress on some thread.
     gen_running: Vec<GenerateKey>,
     /// Recent combined fast-path decisions (including `None` fallbacks).
-    fast_cache: Vec<(FastKey, Option<FastDecision>)>,
+    fast_cache: Vec<(FastKey, Scored<FastDecision>)>,
     /// Fast-path runs in progress on some thread.
     fast_running: Vec<FastKey>,
 }
@@ -706,6 +715,16 @@ impl Converter {
     /// Whether a reranker is loaded at all (regardless of the switch).
     pub fn reranker_loaded(&self) -> bool {
         self.reranker.is_some()
+    }
+
+    /// Converts and collects model log probabilities calculated during conversion.
+    pub fn convert_best_with_scores(
+        &self,
+        text: &str,
+        boundaries: &[usize],
+        left_context: &str,
+    ) -> (Vec<Conversion>, Vec<(String, f32)>) {
+        crate::rerank_scores::capture(|| self.convert_best(text, boundaries, left_context))
     }
 
     /// Frees the reranker's caches while the input method is idle, such as
@@ -1411,7 +1430,7 @@ impl Converter {
     }
 }
 
-type SplitState<K, V> = fn(&mut Decisions) -> (&mut Vec<(K, Option<V>)>, &mut Vec<K>);
+type SplitState<K, V> = fn(&mut Decisions) -> (&mut Vec<(K, Scored<V>)>, &mut Vec<K>);
 
 impl RerankState {
     fn clear(&self) {
@@ -1445,7 +1464,9 @@ impl RerankState {
                     .find(|(k, _)| *k == key)
                     .map(|(_, v)| v.clone())
                 {
-                    return hit;
+                    drop(st);
+                    crate::rerank_scores::record(|| hit.1);
+                    return hit.0;
                 }
             }
             let now = std::time::Instant::now();
@@ -1465,7 +1486,7 @@ impl RerankState {
         struct Done<'a, K: PartialEq + Clone, V: Clone> {
             state: &'a RerankState,
             key: &'a K,
-            outcome: Option<Option<V>>,
+            outcome: Option<Scored<V>>,
             split: SplitState<K, V>,
         }
         impl<K: PartialEq + Clone, V: Clone> Drop for Done<'_, K, V> {
@@ -1497,11 +1518,16 @@ impl RerankState {
             outcome: None,
             split,
         };
-        let result = compute();
+        let (result, scores) = if crate::rerank_scores::enabled() {
+            crate::rerank_scores::capture(compute)
+        } else {
+            (compute(), Vec::new())
+        };
         // A cancelled run may have stopped early, so it is not remembered.
         if !crate::cancel::is_cancelled() {
-            done.outcome = Some(result.clone());
+            done.outcome = Some((result.clone(), scores.clone()));
         }
+        crate::rerank_scores::record(|| scores);
         result
     }
 
@@ -1522,6 +1548,7 @@ impl RerankState {
             left_context.to_string(),
             res.to_vec(),
             allow_generate,
+            crate::rerank_scores::enabled(),
         ));
         self.coalesced_cache(
             key,
@@ -1563,8 +1590,13 @@ impl RerankState {
                 )
             })
             .collect();
-        let key: GenerateKey =
-            std::sync::Arc::new((text.to_string(), left_context.to_string(), best.cost, words));
+        let key: GenerateKey = std::sync::Arc::new((
+            text.to_string(),
+            left_context.to_string(),
+            best.cost,
+            words,
+            crate::rerank_scores::enabled(),
+        ));
         self.coalesced_cache(
             key,
             memoize,
@@ -1584,8 +1616,12 @@ impl RerankState {
         spelled_cost: &dyn Fn(&str) -> Option<i32>,
         memoize: bool,
     ) -> Option<FastDecision> {
-        let key: FastKey =
-            std::sync::Arc::new((text.to_string(), left_context.to_string(), res.to_vec()));
+        let key: FastKey = std::sync::Arc::new((
+            text.to_string(),
+            left_context.to_string(),
+            res.to_vec(),
+            crate::rerank_scores::enabled(),
+        ));
         self.coalesced_cache(
             key,
             memoize,
