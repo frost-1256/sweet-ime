@@ -1,6 +1,6 @@
-//! Practical Japanese benchmark with exact-match, MinCER and per-category
-//! reporting. The data lives in `eval/practical.jsonl`; see `eval/README.md`
-//! for the authoring and hold-out rules.
+//! Generic JSONL benchmark runner with exact-match, MinCER, per-category and
+//! latency reporting. The Japanese benchmark data lives in the separate
+//! `ja-ime-bench` repository: <https://github.com/frost-1256/ja-ime-bench>.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
