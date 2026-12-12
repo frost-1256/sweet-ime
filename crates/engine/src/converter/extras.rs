@@ -232,15 +232,17 @@ impl Converter {
     pub(super) fn number_extras_in_context(
         &self,
         text: &str,
-        _left_context: &str,
+        left_context: &str,
         out: &mut Vec<Extra>,
     ) {
         let Some((kanji_id, arabic_id)) = self.number_pos else {
             return;
         };
         let digits = |value: u64| value.to_string();
+        let mut prefixes = Vec::new();
         for (pos, _) in text.char_indices() {
-            for n in crate::number::parse_prefixes(&text[pos..]) {
+            crate::number::parse_prefixes_into(&text[pos..], &mut prefixes);
+            for n in &prefixes {
                 let (start, end) = (pos, pos + n.len);
                 // A reading that is also an ordinary word (さんじゅう 三重)
                 // is more often that word.
@@ -288,7 +290,14 @@ impl Converter {
                     cost + kanji_extra,
                     crate::number::to_kanji(n.value),
                 );
-                push(arabic_id, cost + arabic_extra, digits(n.value));
+                // Prefer Arabic digits for regular multi-digit days after a month.
+                let suffix = &text[end..];
+                let day = (11..=31).contains(&n.value)
+                    && suffix.starts_with("にち")
+                    && (text[..start].ends_with("がつ")
+                        || (start == 0 && left_context.ends_with('月')));
+                let bonus = if day { 2000 } else { 0 };
+                push(arabic_id, cost + arabic_extra - bonus, digits(n.value));
                 if let Some(s) = crate::number::to_arabic_big(n.value) {
                     let big_extra = if standalone_unit {
                         arabic_extra
@@ -967,7 +976,7 @@ impl Converter {
             }
         };
         let max_stem = crate::english::word_index().max_len.max(32);
-        let mut probe = String::with_capacity(max_stem + 4);
+        let mut probe = String::new();
 
         for (merged, suffix_ch) in [("しゃ", 's'), ("ちゃ", 'c')] {
             if !text.contains(merged) {

@@ -795,15 +795,18 @@ impl Dictionary {
                 let packed = out.cat(node.final_output()).value();
                 let len = i + 1;
                 if let Some(range) = self.entry_range(packed) {
-                    for idx in range {
-                        let o = self.ent_off + idx * ENTRY_LEN;
-                        let lid = rd_u16(b, o);
-                        let rid = rd_u16(b, o + 2);
+                    // The entry section and range were checked at load and
+                    // lookup. Slice once for all homophones of this reading.
+                    let start = self.ent_off + range.start * ENTRY_LEN;
+                    let end = self.ent_off + range.end * ENTRY_LEN;
+                    for entry in b[start..end].chunks_exact(ENTRY_LEN) {
+                        let lid = rd_u16(entry, 0);
+                        let rid = rd_u16(entry, 2);
                         if usize::from(lid) >= self.dim || usize::from(rid) >= self.dim {
                             continue;
                         }
-                        let slen = rd_u16(b, o + 6) as usize;
-                        let soff = rd_u32(b, o + 8) as usize;
+                        let slen = rd_u16(entry, 6) as usize;
+                        let soff = rd_u32(entry, 8) as usize;
                         let Some(end) = soff.checked_add(slen) else {
                             continue;
                         };
@@ -815,7 +818,7 @@ impl Dictionary {
                             LazyEntry {
                                 lid,
                                 rid,
-                                cost: rd_u16(b, o + 4) as i16,
+                                cost: rd_u16(entry, 4) as i16,
                                 surface_bytes,
                             },
                         );

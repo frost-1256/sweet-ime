@@ -270,11 +270,15 @@ fn unit_follows(prev: Option<&str>, unit: &str) -> bool {
 /// last.
 pub fn parse_prefixes(text: &str) -> Vec<NumberReading> {
     let mut out = Vec::new();
-    let mut state = State::default();
-    walk(text, 0, &mut state, &mut out);
+    parse_prefixes_into(text, &mut out);
+    out
+}
+
+pub(crate) fn parse_prefixes_into(text: &str, out: &mut Vec<NumberReading>) {
+    out.clear();
+    walk(text, 0, &mut State::default(), out);
     out.sort_by_key(|n| n.len);
     out.dedup_by_key(|n| n.len);
-    out
 }
 
 #[derive(Clone, Copy, Default)]

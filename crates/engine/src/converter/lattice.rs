@@ -463,7 +463,6 @@ pub(super) fn active_context_line(left_context: &str) -> &str {
 
 /// Prefer common homophones where the surrounding reading or committed left
 /// context already supplies unambiguous collocation context.
-#[allow(clippy::if_same_then_else)]
 fn context_bonus(
     left_context: &str,
     before: &str,
@@ -489,363 +488,415 @@ fn context_bonus(
                 && (ctx.contains(kana) || (!committed.is_empty() && ctx.contains(committed))))
     };
     let is_digit = |ch: char| ch.is_ascii_digit() || ('０'..='９').contains(&ch);
-    if surface == "元" && reading == "もと" && after.starts_with("にもど") {
-        1800
-    } else if surface == "円"
-        && reading == "えん"
-        && (before.ends_with(is_digit) || (before.is_empty() && ctx.ends_with(is_digit)))
-    {
-        1200
-    } else if surface.starts_with('降')
-        && reading.starts_with('ふ')
-        && (prev_ends("あめが", "雨が") || prev_ends("ゆきが", "雪が"))
-    {
-        1200
-    } else if (surface.starts_with('止')
-        || surface.starts_with("やん")
-        || surface.starts_with("やむ"))
-        && reading.starts_with('や')
-        && (prev_ends("あめが", "雨が")
-            || prev_ends("ゆきが", "雪が")
-            || prev_ends("かぜが", "風が"))
-    {
-        1200
-    } else if surface.starts_with('撮')
-        && reading.starts_with('と')
-        && (prev_ends("しゃしんを", "写真を")
-            || prev_ends("どうがを", "動画を")
-            || prev_ends("えいがを", "映画を"))
-    {
-        1200
-    } else if surface == "髪"
-        && reading == "かみ"
-        && (after.starts_with("をき")
-            || after.starts_with("がのび")
-            || after.starts_with("をあら")
-            || after.starts_with("をそめ")
-            || after.starts_with("をかわか"))
-    {
-        1200
-    } else if surface == "風邪"
-        && reading == "かぜ"
-        && (after.starts_with("をひ") || after.starts_with("がなお") || after.starts_with("ぐすり"))
-    {
-        1200
-    } else if surface == "箸"
-        && reading == "はし"
-        && (after.starts_with("でたべ")
-            || after.starts_with("をつか")
-            || after.starts_with("をもつ")
-            || after.starts_with("をおく"))
-    {
-        1200
-    } else if surface.starts_with('渡')
-        && reading.starts_with("わた")
-        && prev_ends("はしを", "橋を")
-    {
-        1200
-    } else if surface.starts_with('着')
-        && (reading.starts_with("つく") || reading.starts_with("つい"))
-        && (prev_ends("えきに", "駅に")
-            || prev_ends("なんじに", "何時に")
-            || prev_ends("くうこうに", "空港に")
-            || prev_ends("いえに", "家に")
-            || prev_ends("ほてるに", "ホテルに"))
-    {
-        1200
-    } else if (surface.starts_with('入') || surface.starts_with('淹'))
-        && reading.starts_with("いれ")
-        && (prev_ends("こーひーを", "コーヒーを")
-            || prev_ends("おちゃを", "お茶を")
-            || prev_ends("こうちゃを", "紅茶を"))
-    {
-        1200
-    } else if surface == "機械"
-        && reading == "きかい"
-        && (after.starts_with("がこしょう")
-            || after.starts_with("をしゅうり")
-            || after.starts_with("をそうさ"))
-    {
-        1200
-    } else if surface == "満車"
-        && reading == "まんしゃ"
-        && prev_ends("ちゅうしゃじょうが", "駐車場が")
-    {
-        1500
-    } else if surface == "口座"
-        && reading == "こうざ"
-        && (after.starts_with("をかいせつ")
-            || after.starts_with("にふりこ")
-            || after.starts_with("からひきお"))
-    {
-        1200
-    } else if surface == "開設"
-        && reading == "かいせつ"
-        && (prev_ends("こうざを", "口座を")
-            || prev_ends("ぎんこうこうざの", "銀行口座の")
-            || prev_ends("ふつうこうざの", "普通口座の"))
-    {
-        1200
-    } else if surface == "漢字"
-        && reading == "かんじ"
-        && (after.starts_with("のよみ")
-            || after.starts_with("をけんさく")
-            || after.starts_with("をかく")
-            || after.starts_with("をおぼ")
-            || prev_contains("ひらがな", "平仮名")
-            || prev_contains("かたかな", "カタカナ")
-            || prev_contains("ろーまじ", "ローマ字")
-            || prev_contains("かなに", "仮名に")
-            || prev_contains("かなを", "仮名を")
-            || prev_contains("かなと", "仮名と")
-            || (prev_ends("にほんごの", "日本語の")
-                && !after.starts_with("がする")
-                && !after.starts_with("がし")))
-    {
-        1500
-    } else if surface == "感じ"
-        && reading == "かんじ"
-        && !(prev_contains("ひらがな", "平仮名")
-            || prev_contains("かたかな", "カタカナ")
-            || prev_contains("ろーまじ", "ローマ字")
-            || prev_contains("かなに", "仮名に")
-            || prev_contains("かなを", "仮名を")
-            || prev_contains("かなと", "仮名と")
-            || prev_contains("もじ", "文字"))
-        && (prev_ends("いい", "良い")
-            || prev_ends("よい", "良い")
-            || prev_ends("こんな", "")
-            || prev_ends("そんな", "")
-            || prev_ends("あんな", "")
-            || prev_ends("どんな", "")
-            || prev_ends("おなじ", "同じ")
-            || prev_ends("へんな", "変な")
-            || prev_ends("いやな", "嫌な")
-            || prev_ends("すてきな", "素敵な")
-            || prev_ends("いう", "言う")
-            || prev_ends("みたいな", "")
-            || prev_ends("って", "")
-            || after.starts_with("がする")
-            || after.starts_with("がし")
-            || after.starts_with("がいい")
-            || after.starts_with("がよい")
-            || after.starts_with("がわる")
-            || after.starts_with("になる")
-            || after.starts_with("になっ")
-            || after.starts_with("になり")
-            || after.starts_with("にする")
-            || after.starts_with("にし")
-            || after.starts_with("かも")
-            || after.starts_with("かな")
-            || after.starts_with("だよね")
-            || after.starts_with("なんだ")
-            || after.starts_with("だけど")
-            || after.starts_with("ですね")
-            || after.starts_with("でした"))
-    {
-        1200
-    } else if surface == "ジム"
-        && reading == "じむ"
-        && (after.starts_with("にかよ") || after.starts_with("にいく"))
-    {
-        1200
-    } else if surface == "仕様"
-        && reading == "しよう"
-        && (after.starts_with("をきめ")
-            || after.starts_with("をかえ")
-            || after.starts_with("をへんこう")
-            || after.starts_with("しょ"))
-    {
-        1200
-    } else if surface == "地震"
-        && reading == "じしん"
-        && (after.starts_with("があっ")
-            || after.starts_with("がおき")
-            || after.starts_with("がくる")
-            || after.starts_with("そくほう"))
-    {
-        1200
-    } else if surface == "異常"
-        && reading == "いじょう"
-        && (after.starts_with("がみつ")
-            || after.starts_with("がはっせい")
-            || after.starts_with("がない")
-            || after.starts_with("がある"))
-    {
-        1500
-    } else if reading == "ほうてい"
-        && surface == "法廷"
-        && (after.starts_with("のはんけつ") || after.starts_with("でしんり"))
-    {
-        1500
-    } else if reading == "じ"
-        && surface == "字"
-        && (after.starts_with("をかく")
-            || after.starts_with("をかい")
-            || after.starts_with("をかき"))
-        && (prev_ends("よみにくい", "読みにくい") || prev_ends("よみやすい", "読みやすい"))
-    {
-        1500
-    } else if reading == "じしん"
-        && surface == "自信"
-        && (after.starts_with("がある")
-            || after.starts_with("がない")
-            || after.starts_with("がなかっ")
-            || after.starts_with("をも")
-            || after.starts_with("にな")
-            || after.starts_with("をつけ")
-            || after.starts_with("をなく")
-            || after.starts_with("をうしな"))
-    {
-        1400
-    } else if reading == "せいど"
-        && surface == "精度"
-        && (after.starts_with("をたか")
-            || after.starts_with("をあげ")
-            || after.starts_with("があが")
-            || after.starts_with("がたか")
-            || after.starts_with("がひく")
-            || after.starts_with("がおち")
-            || after.starts_with("をかいぜん")
-            || after.starts_with("をこうじょう")
-            || after.starts_with("がよ")
-            || after.starts_with("がわる"))
-    {
-        1400
-    } else if surface.starts_with('負')
-        && reading.starts_with('お')
-        && (prev_ends("せきにんを", "責任を")
-            || prev_ends("きずを", "傷を")
-            || prev_ends("ふたんを", "負担を")
-            || prev_ends("ぎむを", "義務を")
-            || prev_ends("しゃっきんを", "借金を")
-            || prev_ends("けがを", "怪我を"))
-    {
-        1400
-    } else if surface.starts_with('応')
-        && reading.starts_with("こたえ")
-        && (prev_ends("きたいに", "期待に")
-            || prev_ends("ようぼうに", "要望に")
-            || prev_ends("ようきゅうに", "要求に")
-            || prev_ends("こえに", "声に")
-            || prev_ends("しんらいに", "信頼に")
-            || prev_ends("ねがいに", "願いに"))
-    {
-        1400
-    } else if surface.starts_with('効')
-        && reading.starts_with('き')
-        && (prev_ends("くすりが", "薬が")
-            || prev_ends("くすりも", "薬も")
-            || prev_ends("くすりは", "薬は")
-            || prev_ends("くーらーが", "クーラーが")
-            || prev_ends("えあこんが", "エアコンが")
-            || prev_ends("れいぼうが", "冷房が")
-            || prev_ends("だんぼうが", "暖房が")
-            || prev_ends("まほうが", "魔法が")
-            || prev_ends("こうかが", "効果が"))
-    {
-        1400
-    } else if surface.starts_with('利')
-        && reading.starts_with('き')
-        && (prev_ends("ぶれーきが", "ブレーキが")
-            || prev_ends("ぶれーきも", "ブレーキも")
-            || prev_ends("ゆうずうが", "融通が")
-            || prev_ends("きが", "気が"))
-    {
-        2400
-    } else if surface.starts_with('聴')
-        && reading.starts_with('き')
-        && (prev_ends("おんがくを", "音楽を")
-            || prev_ends("きょくを", "曲を")
-            || prev_ends("らじおを", "ラジオを")
-            || prev_ends("うたを", "歌を"))
-    {
-        1600
-    } else if surface.starts_with('計')
-        && reading.starts_with("はか")
-        && (prev_ends("じかんを", "時間を")
-            || prev_ends("おんどを", "温度を")
-            || prev_ends("たいおんを", "体温を")
-            || prev_ends("たいむを", "タイムを"))
-    {
-        2400
-    } else if surface.starts_with('量')
-        && reading.starts_with("はか")
-        && (prev_ends("たいじゅうを", "体重を")
-            || prev_ends("おもさを", "重さを")
-            || prev_ends("ぶんりょうを", "分量を")
-            || prev_ends("ようりょうを", "容量を"))
-    {
-        2400
-    } else if surface.starts_with('測')
-        && reading.starts_with("はか")
-        && (prev_ends("きょりを", "距離を")
-            || prev_ends("たかさを", "高さを")
-            || prev_ends("ながさを", "長さを")
-            || prev_ends("めんせきを", "面積を")
-            || prev_ends("すいしんを", "水深を")
-            || prev_ends("しりょくを", "視力を")
-            || prev_ends("けつあつを", "血圧を")
-            || prev_ends("しんちょうを", "身長を"))
-    {
-        2400
-    } else if reading == "しゅうしゅう"
-        && surface == "収拾"
-        && (after.starts_with("がつか")
-            || after.starts_with("がつく")
-            || after.starts_with("をはか"))
-    {
-        2600
-    } else if surface.starts_with('納')
-        && reading.starts_with("おさめ")
-        && (prev_ends("ぜいきんを", "税金を")
-            || prev_ends("かいひを", "会費を")
-            || prev_ends("がくひを", "学費を")
-            || prev_ends("じゅぎょうりょうを", "授業料を")
-            || prev_ends("ねんぐを", "年貢を"))
-    {
-        2000
-    } else if surface.starts_with('修')
-        && reading.starts_with("おさめ")
-        && (prev_ends("がくもんを", "学問を")
-            || prev_ends("かていを", "課程を")
-            || prev_ends("たんいを", "単位を"))
-    {
-        2400
-    } else if reading == "せいさん"
-        && surface == "精算"
-        && (prev_ends("かいけいを", "会計を")
-            || prev_ends("こうつうひを", "交通費を")
-            || prev_ends("けいひを", "経費を")
-            || prev_ends("りょうきんを", "料金を")
-            || prev_ends("だいきんを", "代金を")
-            || after == "き"
-            || after.starts_with("きを")
-            || after.starts_with("きで")
-            || after.starts_with("きに")
-            || after.starts_with("きが")
-            || after.starts_with("きは"))
-    {
-        2400
-    } else if reading == "かんじょう"
-        && surface == "勘定"
-        && (after.starts_with("をはら")
-            || after.starts_with("をおねがい")
-            || after.starts_with("をすま")
-            || prev_ends("お", ""))
-    {
-        2600
-    } else if reading == "きょうかい"
-        && surface == "教会"
-        && (after.starts_with("にいく")
-            || after.starts_with("にいっ")
-            || after.starts_with("へいく")
-            || after.starts_with("のかね")
-            || after.starts_with("でけっこん"))
-    {
-        1400
-    } else {
-        0
+    // Dispatch on the first character so unrelated homophones skip the
+    // remaining surface and context checks.
+    let Some(first) = surface.chars().next() else {
+        return 0;
+    };
+    match first {
+        '位' if surface == "位置"
+            && reading == "いち"
+            && (prev_ends("たいしょうの", "対称の")
+                || prev_ends("げんざいの", "現在の")
+                || prev_ends("ちゅうしんの", "中心の")
+                || after.starts_with("をかくにん")
+                || after.starts_with("をちょうせい")) =>
+        {
+            2200
+        }
+        '信' if surface == "信任" && reading == "しんにん" && after.starts_with("をえ") => {
+            2200
+        }
+        '見' if surface == "見当" && reading == "けんとう" && after.starts_with("をつけ") => {
+            2200
+        }
+        '性' if surface == "性格"
+            && reading == "せいかく"
+            && (prev_ends("わがままな", "")
+                || prev_ends("おだやかな", "穏やかな")
+                || prev_ends("まじめな", "真面目な")
+                || prev_ends("やさしい", "優しい")) =>
+        {
+            1800
+        }
+        '元' if surface == "元" && reading == "もと" && after.starts_with("にもど") => 1800,
+        '円' if surface == "円"
+            && reading == "えん"
+            && (before.ends_with(is_digit) || (before.is_empty() && ctx.ends_with(is_digit))) =>
+        {
+            1200
+        }
+        '降' if reading.starts_with('ふ')
+            && (prev_ends("あめが", "雨が") || prev_ends("ゆきが", "雪が")) =>
+        {
+            1200
+        }
+        '止' | 'や'
+            if (surface.starts_with('止')
+                || surface.starts_with("やん")
+                || surface.starts_with("やむ"))
+                && reading.starts_with('や')
+                && (prev_ends("あめが", "雨が")
+                    || prev_ends("ゆきが", "雪が")
+                    || prev_ends("かぜが", "風が")) =>
+        {
+            1200
+        }
+        '撮' if reading.starts_with('と')
+            && (prev_ends("しゃしんを", "写真を")
+                || prev_ends("どうがを", "動画を")
+                || prev_ends("えいがを", "映画を")) =>
+        {
+            1200
+        }
+        '髪' if surface == "髪"
+            && reading == "かみ"
+            && (after.starts_with("をき")
+                || after.starts_with("がのび")
+                || after.starts_with("をあら")
+                || after.starts_with("をそめ")
+                || after.starts_with("をかわか")) =>
+        {
+            1200
+        }
+        '風' if surface == "風邪"
+            && reading == "かぜ"
+            && (after.starts_with("をひ")
+                || after.starts_with("がなお")
+                || after.starts_with("ぐすり")) =>
+        {
+            1200
+        }
+        '箸' if surface == "箸"
+            && reading == "はし"
+            && (after.starts_with("でたべ")
+                || after.starts_with("をつか")
+                || after.starts_with("をもつ")
+                || after.starts_with("をおく")) =>
+        {
+            1200
+        }
+        '渡' if reading.starts_with("わた") && prev_ends("はしを", "橋を") => 1200,
+        '着' if (reading.starts_with("つく") || reading.starts_with("つい"))
+            && (prev_ends("えきに", "駅に")
+                || prev_ends("なんじに", "何時に")
+                || prev_ends("くうこうに", "空港に")
+                || prev_ends("いえに", "家に")
+                || prev_ends("ほてるに", "ホテルに")) =>
+        {
+            1200
+        }
+        '入' | '淹'
+            if reading.starts_with("いれ")
+                && (prev_ends("こーひーを", "コーヒーを")
+                    || prev_ends("おちゃを", "お茶を")
+                    || prev_ends("こうちゃを", "紅茶を")) =>
+        {
+            1200
+        }
+        '機' if surface == "機械"
+            && reading == "きかい"
+            && (after.starts_with("がこしょう")
+                || after.starts_with("をしゅうり")
+                || after.starts_with("をそうさ")) =>
+        {
+            1200
+        }
+        '満' if surface == "満車"
+            && reading == "まんしゃ"
+            && prev_ends("ちゅうしゃじょうが", "駐車場が") =>
+        {
+            1500
+        }
+        '口' if surface == "口座"
+            && reading == "こうざ"
+            && (after.starts_with("をかいせつ")
+                || after.starts_with("にふりこ")
+                || after.starts_with("からひきお")) =>
+        {
+            1200
+        }
+        '開' if surface == "開設"
+            && reading == "かいせつ"
+            && (prev_ends("こうざを", "口座を")
+                || prev_ends("ぎんこうこうざの", "銀行口座の")
+                || prev_ends("ふつうこうざの", "普通口座の")) =>
+        {
+            1200
+        }
+        '漢' if surface == "漢字"
+            && reading == "かんじ"
+            && (after.starts_with("のよみ")
+                || after.starts_with("をけんさく")
+                || after.starts_with("をかく")
+                || after.starts_with("をおぼ")
+                || prev_contains("ひらがな", "平仮名")
+                || prev_contains("かたかな", "カタカナ")
+                || prev_contains("ろーまじ", "ローマ字")
+                || prev_contains("かなに", "仮名に")
+                || prev_contains("かなを", "仮名を")
+                || prev_contains("かなと", "仮名と")
+                || (prev_ends("にほんごの", "日本語の")
+                    && !after.starts_with("がする")
+                    && !after.starts_with("がし"))) =>
+        {
+            1500
+        }
+        '感' if surface == "感じ"
+            && reading == "かんじ"
+            && !(prev_contains("ひらがな", "平仮名")
+                || prev_contains("かたかな", "カタカナ")
+                || prev_contains("ろーまじ", "ローマ字")
+                || prev_contains("かなに", "仮名に")
+                || prev_contains("かなを", "仮名を")
+                || prev_contains("かなと", "仮名と")
+                || prev_contains("もじ", "文字"))
+            && (prev_ends("いい", "良い")
+                || prev_ends("よい", "良い")
+                || prev_ends("こんな", "")
+                || prev_ends("そんな", "")
+                || prev_ends("あんな", "")
+                || prev_ends("どんな", "")
+                || prev_ends("おなじ", "同じ")
+                || prev_ends("へんな", "変な")
+                || prev_ends("いやな", "嫌な")
+                || prev_ends("すてきな", "素敵な")
+                || prev_ends("いう", "言う")
+                || prev_ends("みたいな", "")
+                || prev_ends("って", "")
+                || after.starts_with("がする")
+                || after.starts_with("がし")
+                || after.starts_with("がいい")
+                || after.starts_with("がよい")
+                || after.starts_with("がわる")
+                || after.starts_with("になる")
+                || after.starts_with("になっ")
+                || after.starts_with("になり")
+                || after.starts_with("にする")
+                || after.starts_with("にし")
+                || after.starts_with("かも")
+                || after.starts_with("かな")
+                || after.starts_with("だよね")
+                || after.starts_with("なんだ")
+                || after.starts_with("だけど")
+                || after.starts_with("ですね")
+                || after.starts_with("でした")) =>
+        {
+            1200
+        }
+        'ジ' if surface == "ジム"
+            && reading == "じむ"
+            && (after.starts_with("にかよ") || after.starts_with("にいく")) =>
+        {
+            1200
+        }
+        '仕' if surface == "仕様"
+            && reading == "しよう"
+            && (after.starts_with("をきめ")
+                || after.starts_with("をかえ")
+                || after.starts_with("をへんこう")
+                || after.starts_with("しょ")) =>
+        {
+            1200
+        }
+        '地' if surface == "地震"
+            && reading == "じしん"
+            && (after.starts_with("があっ")
+                || after.starts_with("がおき")
+                || after.starts_with("がくる")
+                || after.starts_with("そくほう")) =>
+        {
+            1200
+        }
+        '異' if surface == "異常"
+            && reading == "いじょう"
+            && (after.starts_with("がみつ")
+                || after.starts_with("がはっせい")
+                || after.starts_with("がない")
+                || after.starts_with("がある")) =>
+        {
+            1500
+        }
+        '法' if reading == "ほうてい"
+            && surface == "法廷"
+            && (after.starts_with("のはんけつ") || after.starts_with("でしんり")) =>
+        {
+            1500
+        }
+        '字' if reading == "じ"
+            && surface == "字"
+            && (after.starts_with("をかく")
+                || after.starts_with("をかい")
+                || after.starts_with("をかき"))
+            && (prev_ends("よみにくい", "読みにくい") || prev_ends("よみやすい", "読みやすい")) =>
+        {
+            1500
+        }
+        '自' if reading == "じしん"
+            && surface == "自信"
+            && (after.starts_with("がある")
+                || after.starts_with("がない")
+                || after.starts_with("がなかっ")
+                || after.starts_with("をも")
+                || after.starts_with("にな")
+                || after.starts_with("をつけ")
+                || after.starts_with("をなく")
+                || after.starts_with("をうしな")) =>
+        {
+            1400
+        }
+        '精' if reading == "せいど"
+            && surface == "精度"
+            && (after.starts_with("をたか")
+                || after.starts_with("をあげ")
+                || after.starts_with("があが")
+                || after.starts_with("がたか")
+                || after.starts_with("がひく")
+                || after.starts_with("がおち")
+                || after.starts_with("をかいぜん")
+                || after.starts_with("をこうじょう")
+                || after.starts_with("がよ")
+                || after.starts_with("がわる")) =>
+        {
+            1400
+        }
+        '負' if reading.starts_with('お')
+            && (prev_ends("せきにんを", "責任を")
+                || prev_ends("きずを", "傷を")
+                || prev_ends("ふたんを", "負担を")
+                || prev_ends("ぎむを", "義務を")
+                || prev_ends("しゃっきんを", "借金を")
+                || prev_ends("けがを", "怪我を")) =>
+        {
+            1400
+        }
+        '応' if reading.starts_with("こたえ")
+            && (prev_ends("きたいに", "期待に")
+                || prev_ends("ようぼうに", "要望に")
+                || prev_ends("ようきゅうに", "要求に")
+                || prev_ends("こえに", "声に")
+                || prev_ends("しんらいに", "信頼に")
+                || prev_ends("ねがいに", "願いに")) =>
+        {
+            1400
+        }
+        '効' if reading.starts_with('き')
+            && (prev_ends("くすりが", "薬が")
+                || prev_ends("くすりも", "薬も")
+                || prev_ends("くすりは", "薬は")
+                || prev_ends("くーらーが", "クーラーが")
+                || prev_ends("えあこんが", "エアコンが")
+                || prev_ends("れいぼうが", "冷房が")
+                || prev_ends("だんぼうが", "暖房が")
+                || prev_ends("まほうが", "魔法が")
+                || prev_ends("こうかが", "効果が")) =>
+        {
+            1400
+        }
+        '利' if reading.starts_with('き')
+            && (prev_ends("ぶれーきが", "ブレーキが")
+                || prev_ends("ぶれーきも", "ブレーキも")
+                || prev_ends("ゆうずうが", "融通が")
+                || prev_ends("きが", "気が")) =>
+        {
+            2400
+        }
+        '聴' if reading.starts_with('き')
+            && (prev_ends("おんがくを", "音楽を")
+                || prev_ends("きょくを", "曲を")
+                || prev_ends("らじおを", "ラジオを")
+                || prev_ends("うたを", "歌を")) =>
+        {
+            1600
+        }
+        '計' if reading.starts_with("はか")
+            && (prev_ends("じかんを", "時間を")
+                || prev_ends("おんどを", "温度を")
+                || prev_ends("たいおんを", "体温を")
+                || prev_ends("たいむを", "タイムを")) =>
+        {
+            2400
+        }
+        '量' if reading.starts_with("はか")
+            && (prev_ends("たいじゅうを", "体重を")
+                || prev_ends("おもさを", "重さを")
+                || prev_ends("ぶんりょうを", "分量を")
+                || prev_ends("ようりょうを", "容量を")) =>
+        {
+            2400
+        }
+        '測' if reading.starts_with("はか")
+            && (prev_ends("きょりを", "距離を")
+                || prev_ends("たかさを", "高さを")
+                || prev_ends("ながさを", "長さを")
+                || prev_ends("めんせきを", "面積を")
+                || prev_ends("すいしんを", "水深を")
+                || prev_ends("しりょくを", "視力を")
+                || prev_ends("けつあつを", "血圧を")
+                || prev_ends("しんちょうを", "身長を")) =>
+        {
+            2400
+        }
+        '収' if reading == "しゅうしゅう"
+            && surface == "収拾"
+            && (after.starts_with("がつか")
+                || after.starts_with("がつく")
+                || after.starts_with("をはか")) =>
+        {
+            2600
+        }
+        '納' if reading.starts_with("おさめ")
+            && (prev_ends("ぜいきんを", "税金を")
+                || prev_ends("かいひを", "会費を")
+                || prev_ends("がくひを", "学費を")
+                || prev_ends("じゅぎょうりょうを", "授業料を")
+                || prev_ends("ねんぐを", "年貢を")) =>
+        {
+            2000
+        }
+        '修' if reading.starts_with("おさめ")
+            && (prev_ends("がくもんを", "学問を")
+                || prev_ends("かていを", "課程を")
+                || prev_ends("たんいを", "単位を")) =>
+        {
+            2400
+        }
+        '精' if reading == "せいさん"
+            && surface == "精算"
+            && (prev_ends("かいけいを", "会計を")
+                || prev_ends("こうつうひを", "交通費を")
+                || prev_ends("けいひを", "経費を")
+                || prev_ends("りょうきんを", "料金を")
+                || prev_ends("だいきんを", "代金を")
+                || after == "き"
+                || after.starts_with("きを")
+                || after.starts_with("きで")
+                || after.starts_with("きに")
+                || after.starts_with("きが")
+                || after.starts_with("きは")) =>
+        {
+            2400
+        }
+        '勘' if reading == "かんじょう"
+            && surface == "勘定"
+            && (after.starts_with("をはら")
+                || after.starts_with("をおねがい")
+                || after.starts_with("をすま")
+                || prev_ends("お", "")) =>
+        {
+            2600
+        }
+        '教' if reading == "きょうかい"
+            && surface == "教会"
+            && (after.starts_with("にいく")
+                || after.starts_with("にいっ")
+                || after.starts_with("へいく")
+                || after.starts_with("のかね")
+                || after.starts_with("でけっこん")) =>
+        {
+            1400
+        }
+        _ => 0,
     }
 }
 
@@ -1129,12 +1180,25 @@ impl Converter {
                 'は' => rest.starts_with("はし") || rest.starts_with("はか"),
                 'わ' => rest.starts_with("わた"),
                 'つ' => rest.starts_with("つく") || rest.starts_with("つい"),
-                'い' => rest.starts_with("いれ") || rest.starts_with("いじょう"),
+                'い' => {
+                    rest.starts_with("いれ")
+                        || rest.starts_with("いじょう")
+                        || rest.starts_with("いち")
+                }
                 'き' => true,
                 'ま' => rest.starts_with("まんしゃ"),
                 'こ' => rest.starts_with("こうざ") || rest.starts_with("こたえ"),
-                'し' => rest.starts_with("しよう") || rest.starts_with("しゅうしゅう"),
-                'せ' => rest.starts_with("せいど") || rest.starts_with("せいさん"),
+                'し' => {
+                    rest.starts_with("しよう")
+                        || rest.starts_with("しゅうしゅう")
+                        || rest.starts_with("しんにん")
+                }
+                'せ' => {
+                    rest.starts_with("せいど")
+                        || rest.starts_with("せいさん")
+                        || rest.starts_with("せいかく")
+                }
+                'け' => rest.starts_with("けんとう"),
                 'ほ' => rest.starts_with("ほうてい"),
                 'も' => rest.starts_with("もと"),
                 'ふ' | 'や' | 'と' | 'じ' => true,
@@ -2050,7 +2114,7 @@ impl Converter {
     /// are exactly the given spans.
     pub(super) fn segment(&self, mut words: Vec<Word>, boundaries: &[usize]) -> Vec<Segment> {
         ascii_hyphens(&mut words);
-        let mut segs: Vec<Segment> = Vec::new();
+        let mut segs = Vec::with_capacity(words.len().div_ceil(2).min(4));
         let mut prev_class = PosClass::Boundary;
         let mut pos = 0usize;
         // Spans up to the last boundary are fixed by the user; after it the
@@ -2157,7 +2221,7 @@ impl Converter {
                 segs.push(Segment {
                     reading: String::new(),
                     surface: String::new(),
-                    words: Vec::new(),
+                    words: Vec::with_capacity(2),
                 });
             }
             let s = segs.last_mut().unwrap();
@@ -2914,6 +2978,15 @@ mod tests {
             ("日本語の", "かんじ", "漢字"),
             ("いい", "かんじ", "感じ"),
             ("1000", "えん", "円"),
+            ("現在の", "いち", "位置"),
+            ("", "いちをかくにん", "位置を確認"),
+            ("", "しんにんをえる", "信任を得る"),
+            ("", "けんとうをつける", "見当をつける"),
+            ("穏やかな", "せいかく", "性格"),
+            ("", "せいかくな", "正確な"),
+            ("", "けんとうする", "検討する"),
+            ("", "しがつじゅうごにち", "4月15日"),
+            ("１２月", "にじゅうろくにち", "２６日"),
             // Newline resets left_context so the previous line does not bleed across.
             ("写真を\n", "とる", "取る"),
             // Mid-sentence noun/closing-bracket continuations accept leading particles.
