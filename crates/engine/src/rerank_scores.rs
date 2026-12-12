@@ -1,4 +1,7 @@
 //! Request-scoped collection of model log probabilities.
+//!
+//! Record scores on the thread that started the capture. Model work delegated
+//! to a worker pool returns its scores to the caller before recording them.
 
 use std::cell::RefCell;
 
