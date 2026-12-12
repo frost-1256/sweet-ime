@@ -992,6 +992,27 @@ fn extending_a_later_segment_to_the_end_joins_the_rest() {
 }
 
 #[test]
+fn ascii_keys_spell_the_focused_segment_of_several() {
+    let Some(c) = converter() else { return };
+    let mut s = plain();
+    type_str(&mut s, &c, "kyouhatenki");
+    s.handle(&c, Key::Space);
+    let p = s.preedit();
+    assert!(p.spans.len() >= 2, "{p:?}");
+    s.handle(&c, Key::ToHalfAscii);
+    let p = s.preedit();
+    assert!(p.text.starts_with("kyouha"), "{p:?}");
+    assert!(p.text.len() > "kyouha".len(), "{p:?}");
+    s.handle(&c, Key::Right);
+    s.handle(&c, Key::ToFullAscii);
+    assert!(
+        s.preedit().text.ends_with("ｔｅｎｋｉ"),
+        "{:?}",
+        s.preedit()
+    );
+}
+
+#[test]
 fn caret_editing_and_escape() {
     let Some(c) = converter() else { return };
     let mut s = plain();
