@@ -28,7 +28,8 @@ const CONTEXT_TAG: char = '\u{EE02}';
 /// Left context is limited to its last N characters (extended by up to 4
 /// characters when the cut would otherwise split a contiguous kanji compound,
 /// and clamped dynamically to the loaded model's positional window).
-pub const MAX_CONTEXT_CHARS: usize = 16;
+pub const MAX_CONTEXT_CHARS: usize = 32;
+const DEFAULT_CONTEXT_CHARS: usize = 16;
 
 #[derive(Clone, Debug)]
 enum CachedGreedy {
@@ -272,7 +273,7 @@ impl Zenz {
 
     /// Builds the v3 conversion prompt (up to and including the output tag).
     pub fn prompt(reading: &str, left_context: &str) -> String {
-        Self::prompt_with_limit(reading, left_context, MAX_CONTEXT_CHARS)
+        Self::prompt_with_limit(reading, left_context, DEFAULT_CONTEXT_CHARS)
     }
 
     /// Like [`Zenz::prompt`], clamping the context window so models with compact
@@ -286,7 +287,24 @@ impl Zenz {
             .n_positions
             .saturating_sub(reading_chars.saturating_mul(2).saturating_add(24))
             .max(8);
-        Self::prompt_with_limit(reading, left_context, MAX_CONTEXT_CHARS.min(budget))
+        // Save prefill work on short xsmall prompts. Longer sentences
+        // benefit from more context to disambiguate the topic.
+        let context = if !self.is_xsmall() {
+            DEFAULT_CONTEXT_CHARS
+        } else if reading_chars > VERY_LONG_READING_CHARS {
+            MAX_CONTEXT_CHARS
+        } else {
+            14
+        };
+        Self::prompt_with_limit(reading, left_context, context.min(budget))
+    }
+
+    fn is_xsmall(&self) -> bool {
+        let cfg = &self.model.cfg;
+        matches!(
+            (cfg.arch, cfg.n_layer, cfg.n_embd, cfg.vocab_size),
+            (model::Arch::Gpt2, 6, 512, 6000)
+        )
     }
 
     fn prompt_with_limit(reading: &str, left_context: &str, max_context_chars: usize) -> String {
@@ -1641,7 +1659,20 @@ impl ZenzReranker {
             })
         };
         let mid_sentence = is_mid_sentence(left_context);
-        let cost_window = if mid_sentence { 3200 } else { 2000 };
+        let reading_chars = reading.chars().count();
+        // For isolated short readings rely more on the lattice. Keep the
+        // wider search for very short, often ambiguous homophones.
+        let cost_window = if mid_sentence {
+            3200
+        } else if (4..=8).contains(&reading_chars)
+            && left_context.is_empty()
+            && repeated.is_none()
+            && self.zenz.is_xsmall()
+        {
+            800
+        } else {
+            2000
+        };
         eligible.retain(|&i| {
             let candidate = &cands[i];
             let window = if repeated
@@ -1656,7 +1687,6 @@ impl ZenzReranker {
         if eligible.len() == 1 {
             return eligible.first().copied();
         }
-        let reading_chars = reading.chars().count();
         let prompt = self.zenz.prompt_for(reading, left_context);
         let prompt_ids = self.zenz.encode_prompt(&prompt);
         if prompt_ids.is_empty() {
@@ -1790,20 +1820,12 @@ impl ZenzReranker {
         Some(eligible[best])
     }
 
-    fn is_xsmall(&self) -> bool {
-        let cfg = &self.zenz.model.cfg;
-        matches!(
-            (cfg.arch, cfg.n_layer, cfg.n_embd, cfg.vocab_size),
-            (model::Arch::Gpt2, 6, 512, 6000)
-        )
-    }
-
     // Xsmall needs strong dictionary priors on isolated words. Once the
     // reading supplies sentence context, relax those priors for alternatives
     // supported by the lattice. Keep the full margins for generated text
     // outside the candidate pool.
     fn lattice_weight(&self, reading_chars: usize) -> f32 {
-        if reading_chars >= 20 && self.is_xsmall() {
+        if reading_chars >= 20 && self.zenz.is_xsmall() {
             0.5
         } else {
             1.0
@@ -2389,7 +2411,7 @@ impl sweet_engine::Reranker for ZenzReranker {
     fn fast_candidates_for(&self, reading: &str, _left_context: &str) -> Option<usize> {
         // Verify a small set of drafts first. The converter rebuilds the
         // full pool if decoding declines or requests fallback scoring.
-        if !self.is_xsmall() || self.n_very_long <= 4 {
+        if !self.zenz.is_xsmall() || self.n_very_long <= 4 {
             return None;
         }
         let len = reading.chars().count();
@@ -2919,6 +2941,16 @@ mod tests {
         };
         let reranker = ZenzReranker::new(model);
         let long = "きしゃのきしゃがきしゃできしゃした";
+        let context = "あ".repeat(40);
+        assert_eq!(
+            reranker.zenz.prompt_for(long, &context),
+            Zenz::prompt_with_limit(long, &context, 14)
+        );
+        let sentence = long.repeat(2);
+        assert_eq!(
+            reranker.zenz.prompt_for(&sentence, &context),
+            Zenz::prompt_with_limit(&sentence, &context, 32)
+        );
         assert_eq!(reranker.fast_candidates_for(long, ""), None);
         assert_eq!(reranker.fast_candidates_for(&long.repeat(2), ""), Some(4));
         assert_eq!(reranker.fast_candidates_for(&long.repeat(10), ""), None);
