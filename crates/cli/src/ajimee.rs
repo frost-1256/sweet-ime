@@ -24,7 +24,7 @@ fn reading(input: &str) -> String {
         .collect()
 }
 
-fn cer(reference: &str, output: &str) -> f64 {
+pub(crate) fn cer(reference: &str, output: &str) -> f64 {
     let output: Vec<_> = output.chars().collect();
     let mut row: Vec<_> = (0..=output.len()).collect();
     let mut len = 0;

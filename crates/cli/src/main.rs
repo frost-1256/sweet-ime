@@ -3,6 +3,7 @@
 //!   sweet-cli <dict> repl
 //!   sweet-cli <dict> eval <evaluation.tsv>
 //!   sweet-cli <dict> eval-ajimee <evaluation_items.json>
+//!   sweet-cli <dict> eval-practical <practical.jsonl>
 //!   sweet-cli <dict> dump-lattice [input.jsonl|input.tsv|-]
 //!   sweet-cli <dict> bench
 //!   sweet-cli <dict> audit [readings]   (with SWEET_ZENZ; see audit.rs)
@@ -15,12 +16,13 @@ use sweet_engine::{Converter, Dictionary, romaji};
 mod ajimee;
 mod audit;
 mod bunsetsu;
+mod practical;
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         bail!(
-            "usage: sweet-cli <dict> (repl | eval <tsv> | eval-ajimee <json> | dump-lattice [path] | bench | audit [readings] | eval-bunsetsu <tsv> | dump-bunsetsu <file>)"
+            "usage: sweet-cli <dict> (repl | eval <tsv> | eval-ajimee <json> | eval-practical <jsonl> | dump-lattice [path] | bench | audit [readings] | eval-bunsetsu <tsv> | dump-bunsetsu <file>)"
         );
     }
     // `eval` reads reports.tsv, which macOS and Linux encrypt with a key in
@@ -118,6 +120,12 @@ fn main() -> Result<()> {
             };
             ajimee::eval(&conv, path)
         }
+        "eval-practical" => {
+            let Some(path) = args.get(3) else {
+                bail!("usage: sweet-cli <dict> eval-practical <jsonl>");
+            };
+            practical::eval(&conv, path)
+        }
         "eval-bunsetsu" => {
             let Some(path) = args.get(3) else {
                 bail!("usage: sweet-cli <dict> eval-bunsetsu <tsv>");
@@ -169,14 +177,14 @@ fn repl(conv: &Converter) -> Result<()> {
 }
 
 /// Opens the JSON Lines file named by `SWEET_DUMP` for per-item results.
-fn dump_file() -> Result<Option<std::io::BufWriter<std::fs::File>>> {
+pub(crate) fn dump_file() -> Result<Option<std::io::BufWriter<std::fs::File>>> {
     let Some(path) = std::env::var_os("SWEET_DUMP") else {
         return Ok(None);
     };
     Ok(Some(std::io::BufWriter::new(std::fs::File::create(path)?)))
 }
 
-fn dump_line(out: &mut impl Write, value: serde_json::Value) -> Result<()> {
+pub(crate) fn dump_line(out: &mut impl Write, value: serde_json::Value) -> Result<()> {
     writeln!(out, "{value}")?;
     Ok(())
 }
