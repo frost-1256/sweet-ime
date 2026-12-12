@@ -331,6 +331,7 @@ struct ViterbiScratch {
     lat_begin_head: Vec<u32>,
     lat_begin_next: Vec<u32>,
     astar_arena: Vec<(u32, u32)>,
+    deferred: Vec<(Reverse<i32>, Reverse<u32>)>,
     astar_heap: BinaryHeap<(Reverse<i32>, Reverse<u32>)>,
     path_buf: Vec<u32>,
     next_tag: u32,
@@ -350,6 +351,7 @@ impl ViterbiScratch {
             lat_begin_head: Vec::new(),
             lat_begin_next: Vec::new(),
             astar_arena: Vec::new(),
+            deferred: Vec::new(),
             astar_heap: BinaryHeap::new(),
             path_buf: Vec::new(),
             next_tag: 0,
@@ -372,6 +374,10 @@ impl ViterbiScratch {
         if self.astar_arena.capacity() > 4096 {
             self.astar_arena.clear();
             self.astar_arena.shrink_to(1024);
+        }
+        if self.deferred.capacity() > 4096 {
+            self.deferred.clear();
+            self.deferred.shrink_to(1024);
         }
         if self.astar_heap.capacity() > 4096 {
             self.astar_heap.clear();
@@ -1692,6 +1698,12 @@ impl Converter {
         with_viterbi_scratch(|scratch| {
             let mut arena = std::mem::take(&mut scratch.astar_arena);
             let mut heap = std::mem::take(&mut scratch.astar_heap);
+            // Most high-cost alternatives never get popped. Append them
+            // without sifting and heapify only if the near frontier drains.
+            // Arena indices preserve the original insertion order on ties.
+            let mut deferred = std::mem::take(&mut scratch.deferred);
+            deferred.clear();
+            let mut cutoff = lat.nodes[EOS as usize].best.saturating_add(1200);
             let mut path_buf = std::mem::take(&mut scratch.path_buf);
             arena.clear();
             heap.clear();
@@ -1699,14 +1711,16 @@ impl Converter {
             if arena.capacity() < cap {
                 arena.reserve(cap - arena.capacity());
             }
-            if heap.capacity() < cap {
-                heap.reserve(cap - heap.capacity());
-            }
+            heap.reserve(cap.min(256));
             arena.push((EOS, NONE));
             heap.push((Reverse(lat.nodes[EOS as usize].best), Reverse(0u32)));
             let mut pops = 0usize;
             let mut yielded = 0usize;
             while pops < 20_000 {
+                if heap.is_empty() && !deferred.is_empty() {
+                    heap.extend(deferred.drain(..));
+                    cutoff = i32::MAX;
+                }
                 let Some((Reverse(f), Reverse(ai))) = heap.pop() else {
                     break;
                 };
@@ -1737,12 +1751,16 @@ impl Converter {
                     }
                     let g3 = g2.saturating_add(self.dict.connection(prev.rid, nd.lid));
                     arena.push((p, ai));
-                    heap.push((
-                        Reverse(prev.best.saturating_add(g3)),
-                        Reverse((arena.len() - 1) as u32),
-                    ));
+                    let score = prev.best.saturating_add(g3);
+                    let item = (Reverse(score), Reverse((arena.len() - 1) as u32));
+                    if score > cutoff {
+                        deferred.push(item);
+                    } else {
+                        heap.push(item);
+                    }
                 }
             }
+            scratch.deferred = deferred;
             scratch.astar_arena = arena;
             scratch.astar_heap = heap;
             scratch.path_buf = path_buf;
@@ -2492,8 +2510,10 @@ impl Converter {
             return vec![(lat.nodes[EOS as usize].best, surface, words)];
         }
         let initial_cap = n.min(MAX_HOMOPHONE_CANDIDATES);
-        let mut seen = HashSet::with_capacity(initial_cap);
-        let mut res = Vec::with_capacity(initial_cap);
+        // Small draft pools fit in a linear scan. Compare against the stored
+        // surfaces directly to avoid a second String allocation and two hashes.
+        let mut seen = (n > 24).then(|| HashSet::with_capacity(initial_cap));
+        let mut res: Vec<(i32, String, Vec<Word>)> = Vec::with_capacity(initial_cap);
         let mut limit = n;
         let maximum = if expand_homophones {
             n.max(MAX_HOMOPHONE_CANDIDATES)
@@ -2518,22 +2538,26 @@ impl Converter {
             let maybe_ascii_hyphen = text_has_prolonged
                 && surface_buf.contains('ー')
                 && surface_buf.bytes().any(|b| b.is_ascii_alphanumeric());
+            let duplicate = |s: &str| match &seen {
+                Some(set) => set.contains(s),
+                None => res.iter().any(|(_, surface, _)| surface == s),
+            };
             let (words, surface) = if maybe_ascii_hyphen {
                 let mut words = self.to_words(&lat, text, path);
                 ascii_hyphens(&mut words);
                 let surface: String = words.iter().map(|w| w.surface.as_str()).collect();
-                if seen.contains(&surface) {
+                if duplicate(&surface) {
                     return true;
                 }
                 (words, surface)
             } else {
-                if seen.contains(&surface_buf) {
+                if duplicate(&surface_buf) {
                     return true;
                 }
                 let words = self.to_words(&lat, text, path);
                 (words, surface_buf.clone())
             };
-            if seen.insert(surface.clone()) {
+            if seen.as_mut().is_none_or(|set| set.insert(surface.clone())) {
                 if expand_homophones
                     && res.is_empty()
                     && let Some((_, occurrences)) = repeated_kanji_in_words(&words)
@@ -2546,6 +2570,12 @@ impl Converter {
                             64
                         });
                     }
+                }
+                if limit > 24 && seen.is_none() {
+                    // Repeated homophones can expand a small initial pool.
+                    let mut set = HashSet::with_capacity(limit);
+                    set.insert(surface.clone());
+                    seen = Some(set);
                 }
                 res.push((cost, surface, words));
                 if res.len() >= limit {
@@ -3083,6 +3113,31 @@ mod tests {
             conv.convert_best("だいじょうぶか", &[], "")[0].surface(),
             "大丈夫か"
         );
+    }
+
+    #[test]
+    fn deferred_frontier_preserves_order_across_the_cutoff() {
+        let Some(conv) = converter() else { return };
+        // Every path has one word, so we can sort the edges directly.
+        let text = "か";
+        let mut lat = conv.build_lattice(text, &[], &[]);
+        conv.viterbi(&mut lat);
+        let eos = &lat.nodes[EOS as usize];
+        let mut expected: Vec<_> = lat
+            .ends_at(text.len())
+            .map(|id| {
+                let node = &lat.nodes[id as usize];
+                (
+                    node.best + conv.dict.connection(node.rid, eos.lid) + eos.wcost,
+                    vec![id],
+                )
+            })
+            .collect();
+        expected.sort_by_key(|(cost, _)| *cost);
+        assert!(expected.last().unwrap().0 > eos.best + 1200);
+        for n in [1, expected.len(), 2] {
+            assert_eq!(conv.nbest_paths(&lat, n).collect::<Vec<_>>(), expected[..n]);
+        }
     }
 
     #[test]

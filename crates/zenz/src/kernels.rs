@@ -5743,7 +5743,8 @@ mod tests {
         let (m, k, n) = (7, 65 * GROUP + 1, 19);
         let w: Vec<f32> = (0..k * n)
             .map(|i| {
-                if (i % n + i / n / GROUP) % 2 == 0 {
+                // Give the low and high eight columns opposite weight sums.
+                if (i % n / 8 + i / n / GROUP) % 2 == 0 {
                     127.0
                 } else {
                     -127.0

@@ -937,14 +937,19 @@ impl Zenz {
             }
             offs
         };
-        let mut all_drafts: Vec<(&[u32], Vec<usize>)> = Vec::with_capacity(1 + alt_drafts.len());
-        all_drafts.push((draft_ids, build_offs(draft_ids)));
-        for alt in alt_drafts {
-            all_drafts.push((alt.as_slice(), build_offs(alt)));
+        // A complete prefill or EOS needs no resynchronization tables.
+        let mut all_drafts = Vec::new();
+        if !prefill_done && next != eos && out.len() < max_tokens {
+            all_drafts.reserve(1 + alt_drafts.len());
+            all_drafts.push((draft_ids, build_offs(draft_ids)));
+            for alt in alt_drafts {
+                all_drafts.push((alt.as_slice(), build_offs(alt)));
+            }
         }
         let mut cur_di = 0usize;
         let mut char_drift: isize = 0;
-        let draft_has_long_ascii = max_chars.is_some()
+        let draft_has_long_ascii = !all_drafts.is_empty()
+            && max_chars.is_some()
             && !draft_ids.is_empty()
             && self
                 .tokenizer
@@ -1806,6 +1811,15 @@ impl ZenzReranker {
     }
 
     fn effective_mix(&self, reading_chars: usize, mid_sentence: bool) -> f32 {
+        let mix = self.generation_mix(reading_chars, mid_sentence);
+        if mid_sentence {
+            mix
+        } else {
+            mix * self.lattice_weight(reading_chars)
+        }
+    }
+
+    fn generation_mix(&self, reading_chars: usize, mid_sentence: bool) -> f32 {
         if mid_sentence {
             self.mix.min(0.20)
         } else if reading_chars <= 3 {
@@ -1813,7 +1827,7 @@ impl ZenzReranker {
         } else if reading_chars <= 5 {
             self.mix.max(0.55)
         } else {
-            self.mix * self.lattice_weight(reading_chars)
+            self.mix
         }
     }
 
@@ -1884,9 +1898,45 @@ fn repeated_homophone_in<'a>(
     }
 }
 
-/// Whether `other` differs from `lattice` only by writing some kana in the
-/// other script (ヤバい and やばい, ホント and ほんと).
+/// Conservative check for disjoint changes at aligned character positions.
+fn separate_edits(a: &str, b: &str) -> bool {
+    let mut changed = false;
+    let mut gap = false;
+    for (x, y) in a.chars().zip(b.chars()) {
+        if x != y {
+            if gap {
+                return true;
+            }
+            changed = true;
+        } else if changed {
+            gap = true;
+        }
+    }
+    false
+}
+
+/// A kana script change or a single Arabic number rewritten in kanji.
 fn respells(lattice: &str, other: &str) -> bool {
+    if lattice.bytes().any(|b| b.is_ascii_digit()) {
+        let common = lattice
+            .chars()
+            .zip(other.chars())
+            .take_while(|(a, b)| a == b)
+            .map(|(ch, _)| ch.len_utf8())
+            .sum::<usize>();
+        let rest = &lattice[common..];
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0
+            && !lattice[..common].ends_with(|c: char| c.is_ascii_digit())
+            && !rest.starts_with('0')
+            && let Ok(value) = rest[..digits].parse::<u64>()
+            && value < 10_000_000_000_000_000
+            && other[common..].strip_prefix(&sweet_engine::number::to_kanji(value))
+                == Some(&rest[digits..])
+        {
+            return true;
+        }
+    }
     let hiragana = |c: char| match c {
         'ァ'..='ヶ' => char::from_u32(u32::from(c) - 0x60).unwrap_or(c),
         c => c,
@@ -2294,7 +2344,7 @@ impl sweet_engine::Reranker for ZenzReranker {
         // when the model strongly prefers it.
         let margin = match spelled_cost(&generated) {
             Some(cost) => {
-                let mix = self.effective_mix(reading_chars, is_mid_sentence(left_context));
+                let mix = self.generation_mix(reading_chars, is_mid_sentence(left_context));
                 (mix * (cost - best.cost) as f32 / 500.0).max(spelled_margin) + oov_guard
             }
             // A short reading has few ambiguous spans, and the dictionary
@@ -2318,13 +2368,13 @@ impl sweet_engine::Reranker for ZenzReranker {
     fn fast_candidates_for(&self, reading: &str, _left_context: &str) -> Option<usize> {
         // Verify a small set of drafts first. The converter rebuilds the
         // full pool if decoding declines or requests fallback scoring.
-        if !self.is_xsmall() || self.n_very_long <= 6 {
+        if !self.is_xsmall() || self.n_very_long <= 4 {
             return None;
         }
         let len = reading.chars().count();
         (len >= VERY_LONG_READING_CHARS
             && (self.generate_min_chars..=self.generate_max_chars).contains(&len))
-        .then_some(6)
+        .then_some(4)
     }
 
     fn fast_decide(
@@ -2539,9 +2589,8 @@ impl sweet_engine::Reranker for ZenzReranker {
                 make_fallback(None)
             }
         };
-        // If the greedy output is already one of the eligible lattice
-        // candidates (including synthesized crossover candidates), apply the
-        // exact same ranking rule as `choose()`.
+        // Compare a greedy lattice candidate against the original best
+        // before deciding whether to score the remaining alternatives.
         if let Some(k) = cands
             .iter()
             .enumerate()
@@ -2550,9 +2599,20 @@ impl sweet_engine::Reranker for ZenzReranker {
             .map(|(idx, _)| idx)
             && cands[k].cost <= first.cost.saturating_add(cost_window)
         {
-            let cost_pen = effective_mix * (cands[k].cost - first.cost) as f32 / 500.0;
+            // A greedy draft can combine several independent substitutions.
+            // Keep the original prior for the shortcut so a strong edit cannot
+            // carry an unrelated weak edit past the full candidate comparison.
+            let multi = !mid_sentence
+                && self.lattice_weight(reading_chars) < 1.0
+                && separate_edits(&best_surface, &generated);
+            let mix = if multi { self.mix } else { effective_mix };
+            let cost_pen = mix * (cands[k].cost - first.cost) as f32 / 500.0;
             let is_respell = respells(&best_surface, &generated);
-            let mut req = effective_override + oov_guard;
+            let mut req = if multi {
+                self.override_margin
+            } else {
+                effective_override
+            } + oov_guard;
             if is_respell {
                 req += self.script_margin;
             }
@@ -2574,7 +2634,10 @@ impl sweet_engine::Reranker for ZenzReranker {
         }
         let margin = match spelled_cost(&generated) {
             Some(cost) => {
-                (effective_mix * (cost - first.cost) as f32 / 500.0).max(spelled_margin) + oov_guard
+                (self.generation_mix(reading_chars, mid_sentence) * (cost - first.cost) as f32
+                    / 500.0)
+                    .max(spelled_margin)
+                    + oov_guard
             }
             None if reading_chars < SHORT_READING_CHARS
                 && changes_kanji(&best_surface, &generated) =>
@@ -2629,7 +2692,14 @@ mod tests {
     }
 
     #[test]
-    fn respelling_kana_in_the_other_script_is_not_another_word() {
+    fn distinguish_script_changes_from_independent_edits() {
+        assert!(respells("朝8時に13本", "朝8時に十三本"));
+        assert!(!respells("13本", "十二本"));
+        assert!(!respells("13本", "十三枚"));
+        assert!(!respells("013本", "十三本"));
+        assert!(!respells("13本", "1三本"));
+        assert!(super::separate_edits("青い花", "赤い鳥"));
+        assert!(!super::separate_edits("青い花", "白い花"));
         assert!(respells("それはヤバい", "それはやばい"));
         assert!(respells("ほんとだね", "ホントだね"));
         // Another word, another kanji, or kana for kanji is a real choice.
@@ -2828,7 +2898,7 @@ mod tests {
         let reranker = ZenzReranker::new(model);
         let long = "きしゃのきしゃがきしゃできしゃした";
         assert_eq!(reranker.fast_candidates_for(long, ""), None);
-        assert_eq!(reranker.fast_candidates_for(&long.repeat(2), ""), Some(6));
+        assert_eq!(reranker.fast_candidates_for(&long.repeat(2), ""), Some(4));
         assert_eq!(reranker.fast_candidates_for(&long.repeat(10), ""), None);
         assert_eq!(reranker.effective_mix(10, false), reranker.mix);
         assert_eq!(reranker.effective_mix(20, false), reranker.mix * 0.5);
