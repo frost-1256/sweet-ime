@@ -16,6 +16,7 @@ pub mod net;
 pub mod number;
 pub mod paths;
 pub mod reports;
+pub mod rerank_scores;
 pub mod romaji;
 pub mod session;
 pub mod simeji;

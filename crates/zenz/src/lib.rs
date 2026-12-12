@@ -1331,11 +1331,23 @@ impl Zenz {
 
     fn score_tokens(
         &self,
-        mut ids: Vec<u32>,
+        ids: Vec<u32>,
         toks: &[Vec<u32>],
         relative: bool,
         check_greedy: bool,
     ) -> Vec<f32> {
+        self.score_tokens_with_offset(ids, toks, relative, check_greedy, false)
+            .0
+    }
+
+    fn score_tokens_with_offset(
+        &self,
+        mut ids: Vec<u32>,
+        toks: &[Vec<u32>],
+        relative: bool,
+        check_greedy: bool,
+        export_scores: bool,
+    ) -> (Vec<f32>, f32) {
         let prompt_len = ids.len();
         // Shared prefix tokens contribute the same log-probability to every
         // candidate. Keep them in the prompt and skip their vocabulary projections.
@@ -1358,13 +1370,13 @@ impl Zenz {
         }
         let p = ids.len();
         if p == 0 {
-            return vec![f32::NEG_INFINITY; toks.len()];
+            return (vec![f32::NEG_INFINITY; toks.len()], 0.0);
         }
         // Cache both the full prompt and any shared candidate prefix `ids[..p]`
         // so an immediate follow-up `generate` on the same prompt reuses all
         // prompt and shared-trunk KV states without recomputing them.
         let cacheable_len = p;
-        let max_reuse_prefix = if check_greedy {
+        let max_reuse_prefix = if check_greedy || (export_scores && shared > 0) {
             prompt_len.saturating_sub(1)
         } else {
             p - 1
@@ -1418,13 +1430,13 @@ impl Zenz {
         // When `check_greedy` is set, also include `OUTPUT_TAG` and the shared
         // prefix so we can check whether any candidate is already the model's
         // exact greedy output (eliminating a follow-up `generate` pass).
-        let from = if check_greedy {
+        let from = if check_greedy || (export_scores && shared > 0) {
             prompt_last_node
         } else {
             tail_p - 1
         };
         let capture_first_greedy = check_greedy || (shared == 0 && p == prompt_len);
-        let (scores, next_greedy, cached_greedy, cand_scores) =
+        let (scores, next_greedy, cached_greedy, cand_scores, shared_lp) =
             self.model.forward_tree_caching_with(
                 &nodes,
                 &parents,
@@ -1480,13 +1492,15 @@ impl Zenz {
                     // (`Complete`, 0 ms generation), or it exits at a non-trie
                     // token whose cumulative log-prob is an exact upper bound on
                     // the finished greedy score (`Exited`).
-                    let (cached_greedy, cand_scores) = if check_greedy && !normalizers.is_empty() {
-                        let mut shared_lp = 0.0f32;
+                    let mut shared_lp = 0.0f32;
+                    if (check_greedy || export_scores) && !normalizers.is_empty() {
                         for step in 0..shared {
                             let par = prompt_last_node + step;
                             let tok = nodes[par + 1] as usize;
                             shared_lp += log_prob(par, tok);
                         }
+                    }
+                    let (cached_greedy, cand_scores) = if check_greedy && !normalizers.is_empty() {
                         let cand_scores: Vec<(Vec<u32>, f32)> = toks
                             .iter()
                             .zip(&scores)
@@ -1535,7 +1549,7 @@ impl Zenz {
                     } else {
                         (None, Vec::new())
                     };
-                    (scores, first_greedy, cached_greedy, cand_scores)
+                    (scores, first_greedy, cached_greedy, cand_scores, shared_lp)
                 },
             );
         if sweet_engine::system_load::state().high_memory {
@@ -1558,7 +1572,7 @@ impl Zenz {
                 },
             });
         }
-        scores
+        (scores, shared_lp)
     }
 }
 
@@ -1783,12 +1797,22 @@ impl ZenzReranker {
                 .bytes()
                 .any(|b| b.is_ascii_alphabetic() || b.is_ascii_digit())
             && repeated.is_none();
-        let scores = self
-            .zenz
-            .score_tokens(prompt_ids, &cand_toks, true, check_greedy);
+        let (scores, offset) = self.zenz.score_tokens_with_offset(
+            prompt_ids,
+            &cand_toks,
+            true,
+            check_greedy,
+            sweet_engine::rerank_scores::enabled(),
+        );
         if sweet_engine::cancel::is_cancelled() {
             return None;
         }
+        sweet_engine::rerank_scores::record(|| {
+            surfaces
+                .iter()
+                .cloned()
+                .zip(scores.iter().map(|score| score + offset))
+        });
         // Repeated readings can make the model copy the first spelling even
         // where another word is plausible. Keep the original as an option, and
         // reduce lattice cost weight so the lattice's repetition bias does not
@@ -2146,11 +2170,6 @@ impl sweet_engine::Reranker for ZenzReranker {
         true
     }
 
-    fn score_candidates(&self, reading: &str, context: &str, candidates: &[String]) -> Vec<f32> {
-        self.zenz
-            .score(&self.zenz.prompt_for(reading, context), candidates)
-    }
-
     fn choose(
         &self,
         reading: &str,
@@ -2312,6 +2331,10 @@ impl sweet_engine::Reranker for ZenzReranker {
                 (raw_ids, raw_score, ds.or(cached_draft_score), decoded)
             }
         };
+        if let Some(score) = draft_score {
+            sweet_engine::rerank_scores::record(|| [(best_surface.clone(), score)]);
+        }
+
         let generated = unify_digit_width(decoded.trim());
         if sweet_engine::cancel::is_cancelled() {
             return None;
@@ -2350,6 +2373,7 @@ impl sweet_engine::Reranker for ZenzReranker {
         } else {
             0.0
         };
+        let mut offset = 0.0;
         let (best_score, generated_score) = if generated_ids == raw_ids
             && let Some(gen_score) = raw_score
         {
@@ -2380,9 +2404,14 @@ impl sweet_engine::Reranker for ZenzReranker {
             };
             (ds, *generated_score)
         } else {
-            let scores =
-                self.zenz
-                    .score_tokens(prompt_ids, &[draft_ids, generated_ids], true, false);
+            let (scores, shared_lp) = self.zenz.score_tokens_with_offset(
+                prompt_ids,
+                &[draft_ids, generated_ids],
+                true,
+                false,
+                sweet_engine::rerank_scores::enabled(),
+            );
+            offset = shared_lp;
             if sweet_engine::cancel::is_cancelled() {
                 return None;
             }
@@ -2391,6 +2420,12 @@ impl sweet_engine::Reranker for ZenzReranker {
             };
             (*best_score, *generated_score)
         };
+        sweet_engine::rerank_scores::record(|| {
+            [
+                (best_surface.clone(), best_score + offset),
+                (generated.to_string(), generated_score + offset),
+            ]
+        });
         let (best_score, generated_score) = (&best_score, &generated_score);
         // Skip the lattice search if neither margin could accept this score.
         if *generated_score <= *best_score + min_margin + oov_guard {
@@ -2548,6 +2583,9 @@ impl sweet_engine::Reranker for ZenzReranker {
         if sweet_engine::cancel::is_cancelled() {
             return None;
         }
+        if let Some(score) = draft_score {
+            sweet_engine::rerank_scores::record(|| [(best_surface.clone(), score)]);
+        }
         if let Some(surv) = &alt_survives {
             req_alt = alt_branches
                 .iter()
@@ -2669,6 +2707,7 @@ impl sweet_engine::Reranker for ZenzReranker {
         } else {
             0.0
         };
+        let mut offset = 0.0;
         let (best_score, generated_score) = if generated_ids == raw_ids
             && let Some(gen_score) = raw_score
             && let Some(ds) = draft_score
@@ -2686,9 +2725,14 @@ impl sweet_engine::Reranker for ZenzReranker {
             };
             (ds, *generated_score)
         } else {
-            let scores =
-                self.zenz
-                    .score_tokens(prompt_ids, &[draft_ids, generated_ids], true, false);
+            let (scores, shared_lp) = self.zenz.score_tokens_with_offset(
+                prompt_ids,
+                &[draft_ids, generated_ids],
+                true,
+                false,
+                sweet_engine::rerank_scores::enabled(),
+            );
+            offset = shared_lp;
             if sweet_engine::cancel::is_cancelled() {
                 return None;
             }
@@ -2697,6 +2741,12 @@ impl sweet_engine::Reranker for ZenzReranker {
             };
             (*best_score, *generated_score)
         };
+        sweet_engine::rerank_scores::record(|| {
+            [
+                (best_surface.clone(), best_score + offset),
+                (generated.to_string(), generated_score + offset),
+            ]
+        });
         if local {
             let margin = generated_score - best_score;
             // Two separated edits need support at distinct token sites.

@@ -14,7 +14,9 @@
 //!
 //!   POST /api/kanji/convert
 //!   {"hiragana": "かんじ", "context": "text before it", "num_candidates": 3}
-//!   -> {"candidates": ["漢字", "感じ", "幹事"]}
+//!   -> {"candidates": ["漢字", "感じ", "幹事"],
+//!       "candidate_tokens": [{"index": 0, "text": "漢字", "score": -0.7}]}
+//!   The response omits candidate_tokens when no model scores are available.
 //!
 //!   GET /api/health -> {"status": "ok", "server": "sweet-server"}
 //!
@@ -90,39 +92,27 @@ trait Convert: Send + Sync {
 /// The model's conversion candidates come before the lattice N-best.
 impl Convert for Converter {
     fn candidates(&self, reading: &str, context: &str, n: usize) -> Response {
+        let (best, scores) = self.convert_best_with_scores(reading, &[], context);
+        let mut scores: std::collections::HashMap<_, _> = scores
+            .into_iter()
+            .filter(|(_, score)| score.is_finite())
+            .collect();
+        let more = std::iter::once_with(|| self.convert(reading, &[], n)).flatten();
         let mut response = Response::default();
-        for candidate in self.convert_best(reading, &[], context) {
+        for candidate in best.into_iter().chain(more) {
             let surface = candidate.surface();
             if !response.candidates.contains(&surface) {
+                if let Some(score) = scores.remove(&surface) {
+                    response.candidate_tokens.push(CandidateToken {
+                        index: response.candidates.len(),
+                        text: surface.clone(),
+                        score,
+                    });
+                }
                 response.candidates.push(surface);
             }
             if response.candidates.len() == n {
                 break;
-            }
-        }
-        let scores = self.score_candidates(reading, context, &response.candidates);
-        response.candidate_tokens = response
-            .candidates
-            .iter()
-            .zip(scores)
-            .enumerate()
-            .filter(|(_, (_, score))| score.is_finite())
-            .map(|(index, (text, score))| CandidateToken {
-                index,
-                text: text.clone(),
-                score,
-            })
-            .collect();
-
-        if response.candidates.len() < n {
-            for candidate in self.convert(reading, &[], n) {
-                let surface = candidate.surface();
-                if !response.candidates.contains(&surface) {
-                    response.candidates.push(surface);
-                }
-                if response.candidates.len() == n {
-                    break;
-                }
             }
         }
         response
@@ -1026,19 +1016,30 @@ mod tests {
             eprintln!("skipped: no {}", path.display());
             return;
         }
-        let model = sweet_zenz::Zenz::load(path).unwrap();
+        let model = sweet_zenz::Zenz::load(&path).unwrap();
         let conv = conv.with_reranker(Box::new(sweet_zenz::ZenzReranker::new(model)));
         let request = r#"{"hiragana":"かんじ","num_candidates":5}"#;
         let (status, body) = route(&conv, "POST", "/api/kanji/convert", request.as_bytes());
         assert_eq!(status, 200);
         let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let (_, repeated) = route(&conv, "POST", "/api/kanji/convert", request.as_bytes());
+        assert_eq!(body, repeated);
         let candidates = response["candidates"].as_array().unwrap();
         let tokens = response["candidate_tokens"].as_array().unwrap();
         assert!(tokens.len() > 1, "{body}");
+        let reference = sweet_zenz::Zenz::load(path).unwrap();
+        let prompt = reference.prompt_for("かんじ", "");
+        let texts: Vec<_> = candidates
+            .iter()
+            .map(|text| text.as_str().unwrap().to_owned())
+            .collect();
+        let expected = reference.score(&prompt, &texts);
         for token in tokens {
             let index = token["index"].as_u64().unwrap() as usize;
             assert_eq!(token["text"], candidates[index]);
-            assert!(token["score"].as_f64().unwrap() <= 0.0);
+            let score = token["score"].as_f64().unwrap() as f32;
+            assert!(score.is_finite() && score <= 0.0);
+            assert!((score - expected[index]).abs() < 0.02, "{body}");
         }
     }
 
