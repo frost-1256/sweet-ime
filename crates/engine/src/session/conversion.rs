@@ -668,13 +668,16 @@ impl Session {
                 let stepwise = self.options.stepwise_transliteration;
                 let cv = self.conv.as_mut().unwrap();
                 let single = cv.segs.len() == 1;
+                let kana: String = cv.segs.iter().map(|s| s.reading.as_str()).collect();
+                let start: usize = cv.segs[..cv.focus].iter().map(|s| s.reading.len()).sum();
                 let s = &mut cv.segs[cv.focus];
                 let mut stages =
                     if single && cv.corrected && matches!(key, Key::ToFullAscii | Key::ToHalfAscii)
                     {
                         transliteration_stages(key, &self.comp.kana(), &raw, stepwise)
                     } else {
-                        let raw = if single { raw.as_str() } else { "" };
+                        let end = start + s.reading.len();
+                        let raw = raw_for_span(&raw, &kana, start, end);
                         transliteration_stages(key, &s.reading, raw, stepwise)
                     };
                 // The same key again moves on to its next stage.
@@ -702,6 +705,26 @@ impl Session {
             _ => true,
         }
     }
+}
+
+/// The keys typed for `kana[start..end]`, or an empty string unless `raw`
+/// spells all of `kana` and splits into keys for the text before, inside
+/// and after that span.
+fn raw_for_span<'a>(raw: &'a str, kana: &str, start: usize, end: usize) -> &'a str {
+    if romaji::to_hiragana(raw) != kana {
+        return "";
+    }
+    let cuts = || raw.char_indices().map(|(i, _)| i).chain([raw.len()]);
+    let spells = |keys: &str, text: &str| romaji::to_hiragana(keys) == text;
+    let Some(i) =
+        cuts().find(|&i| spells(&raw[..i], &kana[..start]) && spells(&raw[i..], &kana[start..]))
+    else {
+        return "";
+    };
+    cuts()
+        .filter(|&j| j >= i)
+        .find(|&j| spells(&raw[i..j], &kana[start..end]) && spells(&raw[j..], &kana[end..]))
+        .map_or("", |j| &raw[i..j])
 }
 
 fn is_symbol_or_width_char(c: char) -> bool {
@@ -804,5 +827,35 @@ fn segs_from(conv: Option<&Conversion>, kana: &str) -> Vec<SegState> {
             predicted: false,
             cloud: 0..0,
         }],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::raw_for_span;
+
+    #[test]
+    fn raw_for_span_splits_the_keys_at_segment_boundaries() {
+        let kana = "きょうはてんき";
+        let split = kana.find('て').unwrap();
+        assert_eq!(raw_for_span("kyouhatenki", kana, 0, split), "kyouha");
+        assert_eq!(
+            raw_for_span("kyouhatenki", kana, split, kana.len()),
+            "tenki"
+        );
+        assert_eq!(
+            raw_for_span("kyouhatenki", kana, 0, kana.len()),
+            "kyouhatenki"
+        );
+        // A doubled consonant and a final n belong to the kana they spell.
+        let kana = "がっこうかん";
+        let split = kana.find('か').unwrap();
+        assert_eq!(raw_for_span("gakkoukan", kana, 0, split), "gakkou");
+        assert_eq!(raw_for_span("gakkoukann", kana, split, kana.len()), "kann");
+        // A boundary inside the keys of っ has no clean split.
+        let split = kana.find('こ').unwrap();
+        assert_eq!(raw_for_span("gakkoukan", kana, 0, split), "");
+        // Keys that do not spell the reading (typo correction) give none.
+        assert_eq!(raw_for_span("kyouhatenji", "きょうはてんき", 0, 3), "");
     }
 }
