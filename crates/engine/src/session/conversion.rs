@@ -503,9 +503,9 @@ impl Session {
         if end - start == cur.len() {
             return;
         }
-        if end < kana.len() {
-            bounds.push(end);
-        }
+        // Keep the end even at the end of the text: without it the converter
+        // splits everything after the last boundary again.
+        bounds.push(end);
         let result = if !self.left_context.is_empty() && !conv.has_reranker() {
             conv.convert_best(&kana, &bounds, &self.left_context)
         } else {
