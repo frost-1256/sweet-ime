@@ -61,6 +61,8 @@ impl<'a> Node<'a> {
 }
 
 struct Lattice<'a> {
+    /// First byte offset whose outgoing nodes need their best costs recomputed.
+    dirty_from: usize,
     nodes: Vec<Node<'a>>,
     /// Intrusive singly-linked lists of node indices ending/starting at each byte position
     /// (stored in reverse insertion order).
@@ -1014,6 +1016,7 @@ impl Converter {
         begin_next.clear();
         begin_next.reserve(cap);
         let mut lat = Lattice {
+            dirty_from: 0,
             nodes: Vec::with_capacity(cap),
             end_head,
             end_next,
@@ -1350,12 +1353,160 @@ impl Converter {
         }
         lat.begin_next[EOS as usize] = lat.begin_head[len];
         lat.begin_head[len] = EOS;
+        if let Some(stats) = &self.stats
+            && boundaries.is_empty()
+            && text.len() <= 1024
+        {
+            // Require enough evidence on either side of a replacement.
+            let min_chars = if active_context_line(left_context).trim().is_empty() {
+                16
+            } else {
+                8
+            };
+            if text.chars().nth(min_chars - 1).is_some() {
+                self.weigh_context(&mut lat, stats, left_context);
+            }
+        }
         lat
     }
 
+    /// Trace incoming alternatives back to their first shared reading
+    /// boundary. Compare the changed span plus three characters on either
+    /// side (the dependency radius of a four-gram). Delay all updates until
+    /// every comparison has used the same unmodified dictionary path.
+    fn weigh_context(
+        &self,
+        lat: &mut Lattice<'_>,
+        stats: &super::context_stats::ContextStats,
+        left: &str,
+    ) {
+        use super::context_stats::append;
+        self.viterbi(lat);
+        let Some(path) = self.best_path(lat) else {
+            return;
+        };
+        const WINDOW: i32 = 4000;
+        if path.iter().any(|&id| {
+            matches!(
+                lat.nodes[id as usize].origin,
+                Some(Origin::Learned | Origin::User | Origin::External)
+            )
+        }) {
+            return;
+        }
+        let mut line = Vec::new();
+        let mut offsets = Vec::new();
+        let context = active_context_line(left);
+        let from = context.char_indices().rev().nth(7).map_or(0, |(i, _)| i);
+        append(&mut line, &context[from..]);
+        for &id in &path {
+            offsets.push(line.len());
+            append(&mut line, lat.nodes[id as usize].surface());
+        }
+        offsets.push(line.len());
+        let mut temp = Vec::new();
+        let mut changes = Vec::new();
+        let mut branch = Vec::with_capacity(6);
+        let mut outside = Vec::new();
+        for (i, &id) in path.iter().enumerate() {
+            let base = &lat.nodes[id as usize];
+            if base.origin.is_some() {
+                continue;
+            }
+            let next = &lat.nodes[path.get(i + 1).copied().unwrap_or(EOS) as usize];
+
+            let b = offsets[i + 1];
+            let end = (b + 3).min(line.len());
+            let mut old = [None; 5];
+
+            for alt in lat.ends_at(base.end) {
+                let node = &lat.nodes[alt as usize];
+                if node.origin.is_some() || alt == id {
+                    continue;
+                }
+                let delta = node
+                    .best
+                    .saturating_add(self.dict.connection(node.rid, next.lid))
+                    .saturating_sub(next.best.saturating_sub(next.wcost));
+                if delta > WINDOW {
+                    continue;
+                }
+                let mut start_word = i;
+                let mut pred = alt;
+                branch.clear();
+                loop {
+                    let other = &lat.nodes[pred as usize];
+                    branch.push(pred);
+                    if branch.len() > 5 || other.origin.is_some() {
+                        break;
+                    }
+                    let left = other.start;
+                    while start_word > 0 && lat.nodes[path[start_word] as usize].start > left {
+                        start_word -= 1;
+                    }
+                    if i - start_word >= old.len() {
+                        break;
+                    }
+                    if lat.nodes[path[start_word] as usize].start == left {
+                        if path[start_word..=i]
+                            .iter()
+                            .any(|&k| lat.nodes[k as usize].origin.is_some())
+                        {
+                            break;
+                        }
+                        let a = offsets[start_word];
+                        temp.clear();
+                        temp.extend_from_slice(&line[a.saturating_sub(3)..a]);
+                        let start = temp.len();
+                        for &k in branch.iter().rev() {
+                            append(&mut temp, lat.nodes[k as usize].surface());
+                        }
+                        let last = temp.len();
+                        if temp[start..] == line[a..b] {
+                            break;
+                        }
+                        let kanji = |s: &[u16]| s.iter().any(|c| (0x4e00..=0x9fff).contains(c));
+                        if !kanji(&temp[start..]) || !kanji(&line[a..b]) {
+                            break;
+                        }
+                        temp.extend_from_slice(&line[b..end]);
+                        let new = stats.score(&temp, start);
+                        outside.clear();
+                        outside.extend_from_slice(&line[a.saturating_sub(15)..a.saturating_sub(1)]);
+                        if b + 1 < line.len() {
+                            outside.extend_from_slice(&line[b + 1..(b + 15).min(line.len())]);
+                        }
+                        let orig = *old[i - start_word].get_or_insert_with(|| {
+                            stats.score(&line[..end], a) + stats.connection(&line[a..b], &outside)
+                        });
+                        let gain =
+                            new + stats.connection(&temp[start..last], &outside) - orig - 0.5;
+                        if gain > 0.0 {
+                            changes.push((alt, (240.0 * gain).min(WINDOW as f32) as i32));
+                        }
+                        break;
+                    }
+                    pred = other.best_prev;
+                    if pred == BOS || pred == NONE {
+                        break;
+                    }
+                }
+            }
+        }
+        for (id, gain) in changes {
+            let node = &mut lat.nodes[id as usize];
+            node.wcost = node.wcost.saturating_sub(gain);
+            lat.dirty_from = lat.dirty_from.min(node.start);
+        }
+    }
+
     fn viterbi(&self, lat: &mut Lattice<'_>) {
+        if lat.dirty_from >= lat.begin_head.len() {
+            return;
+        }
         with_viterbi_scratch(|scratch| {
             self.viterbi_with_scratch(lat, scratch);
+            lat.dirty_from = lat.begin_head.len();
         });
     }
 
@@ -1372,7 +1523,7 @@ impl Converter {
             successors,
             ..
         } = scratch;
-        for pos in 0..=len {
+        for pos in lat.dirty_from..=len {
             if lat.begin_head[pos] == NONE || lat.end_head[pos] == NONE {
                 continue;
             }
@@ -2483,6 +2634,78 @@ impl Converter {
         res
     }
 
+    /// Build drafts around independent joins on the dictionary spine. Each
+    /// alternative arrives at the join via its own optimal prefix and shares
+    /// the suffix. A cheap ambiguity early in a sentence cannot multiply the
+    /// work at later joins. The language model can still propose joint edits.
+    pub(super) fn join_drafts(
+        &self,
+        text: &str,
+        left_context: &str,
+        limit: usize,
+    ) -> Vec<Conversion> {
+        let extras = self.extras_in_context(text, left_context);
+        let mut lat = self.build_lattice_in_context(text, &[], &extras, left_context);
+        self.viterbi(&mut lat);
+        let Some(spine) = self.best_path(&lat) else {
+            return Vec::new();
+        };
+        let best_cost = lat.nodes[EOS as usize].best;
+        let mut edges = Vec::new();
+        for (join, &winner) in spine.iter().enumerate() {
+            let next = spine.get(join + 1).copied().unwrap_or(EOS);
+            let node = &lat.nodes[next as usize];
+            for id in lat.ends_at(node.start) {
+                let prev = &lat.nodes[id as usize];
+                if id == winner || prev.best == i32::MAX {
+                    continue;
+                }
+                let cost = prev
+                    .best
+                    .saturating_add(self.dict.connection(prev.rid, node.lid))
+                    .saturating_add(node.wcost);
+                let delta = cost.saturating_sub(node.best);
+                if delta <= 3200 {
+                    edges.push((delta, join, Reverse(id)));
+                }
+            }
+        }
+        edges.sort_unstable();
+        let mut out = Vec::with_capacity(limit);
+        let mut seen = Vec::with_capacity(limit);
+        let mut path = Vec::with_capacity(spine.len());
+        let mut surface = String::with_capacity(text.len());
+        let mut add = |path: &[u32], cost| {
+            surface.clear();
+            for &id in path {
+                surface.push_str(lat.nodes[id as usize].surface());
+            }
+            if seen.contains(&surface) {
+                return false;
+            }
+            let segments = self.segment(self.to_words(&lat, text, path), &[]);
+            seen.push(surface.clone());
+            out.push(Conversion { segments, cost });
+            seen.len() >= limit
+        };
+        if add(&spine, best_cost) {
+            return out;
+        }
+        for (delta, join, Reverse(mut id)) in edges.into_iter().take(limit * 4) {
+            path.clear();
+            while id != BOS {
+                path.push(id);
+                id = lat.nodes[id as usize].best_prev;
+            }
+            path.reverse();
+            path.extend_from_slice(&spine[join + 1..]);
+            if add(&path, best_cost.saturating_add(delta)) {
+                break;
+            }
+        }
+        out
+    }
+
     /// Like [`Converter::convert_pool_in_context`], returning unsegmented
     /// `(cost, surface, words)` candidates so `diverse()` can filter a large
     /// reranker pool before allocating bunsetsu [`Segment`]s for discarded items.
@@ -2920,6 +3143,53 @@ mod tests {
     fn converter() -> Option<Converter> {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/system.dict");
         crate::Dictionary::open(path).ok().map(Converter::new)
+    }
+
+    #[test]
+    fn suffix_repair_matches_recomputing_every_node() {
+        let Some(conv) = converter() else { return };
+        let mut lat = conv.build_lattice("みんなでえいがをみた", &[], &[]);
+        conv.viterbi(&mut lat);
+        let path = conv.best_path(&lat).unwrap();
+        let last = *path.last().unwrap() as usize;
+        assert!(lat.nodes[last].start > 0);
+        lat.nodes[last].wcost -= 2000;
+        lat.dirty_from = lat.nodes[last].start;
+        let before = lat.nodes[EOS as usize].best;
+        conv.viterbi(&mut lat);
+        assert_eq!(lat.nodes[EOS as usize].best, before - 2000);
+        let snapshot = |lat: &Lattice<'_>| {
+            lat.nodes
+                .iter()
+                .map(|n| (n.best, n.best_prev))
+                .collect::<Vec<_>>()
+        };
+        let repaired = snapshot(&lat);
+        lat.dirty_from = 0;
+        conv.viterbi(&mut lat);
+        assert_eq!(repaired, snapshot(&lat));
+    }
+
+    #[test]
+    fn join_drafts_are_unique_spelled_paths_with_the_best_anchor() {
+        let Some(conv) = converter() else { return };
+        let text = "こうざをかいせつした";
+        for ctx in ["", "先ほど"] {
+            let drafts = conv.join_drafts(text, ctx, 12);
+            let best = conv.convert_pool_in_context(text, &[], ctx, 1, false);
+            assert_eq!(drafts.first(), best.first());
+            assert!((2..=12).contains(&drafts.len()));
+            assert!(drafts.windows(2).all(|w| w[0].cost <= w[1].cost));
+            let mut seen = HashSet::new();
+            for c in drafts {
+                let surface = c.surface();
+                let reading: String = c.segments.iter().map(|s| s.reading.as_str()).collect();
+                assert_eq!(reading, text);
+                assert!(seen.insert(surface.clone()));
+                let spelled = conv.spell_in_context(text, &surface, ctx).unwrap();
+                assert!(spelled.cost <= c.cost);
+            }
+        }
     }
 
     /// External words the system dictionary already has for the same

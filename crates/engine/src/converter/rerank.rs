@@ -11,6 +11,10 @@ use super::{Conversion, Converter, Word};
 pub enum FastDecision {
     /// Pick candidate `index` from `candidates` and skip `choose` / `generate_spelled`.
     Pick(usize),
+    /// Like Pick, with the preferred order of non-anchor candidate indices.
+    RankedPick { index: usize, order: Vec<usize> },
+    /// Like Generated, with the preferred order of non-anchor candidate indices.
+    RankedGenerated { surface: String, order: Vec<usize> },
     /// Use this generated surface directly and skip `choose` / `generate_spelled`.
     Generated(String),
     /// Generation already ran and did not yield a direct winner: fall back to
@@ -21,6 +25,31 @@ pub enum FastDecision {
     /// candidate indices (starting with `0`) whose upper bounds were not
     /// eliminated during draft verification.
     FallbackSubset(Vec<usize>),
+}
+
+impl FastDecision {
+    /// Keep the anchor at index zero and remap a selected index after
+    /// applying the order. Ignore duplicate and out-of-range suggestions.
+    fn apply_order(self, candidates: &mut [Conversion]) -> Option<Self> {
+        let (decision, order) = match self {
+            Self::RankedPick { index, order } => (Self::Pick(index), order),
+            Self::RankedGenerated { surface, order } => (Self::Generated(surface), order),
+            other => return Some(other),
+        };
+        let mut indices: Vec<_> = (0..candidates.len()).collect();
+        let mut to = 1;
+        for from in order {
+            if let Some(pos) = (to..candidates.len()).find(|&i| indices[i] == from) {
+                candidates.swap(to, pos);
+                indices.swap(to, pos);
+                to += 1;
+            }
+        }
+        match decision {
+            Self::Pick(i) => indices.iter().position(|&x| x == i).map(Self::Pick),
+            other => Some(other),
+        }
+    }
 }
 
 /// Picks the best whole-sentence candidate (e.g. with a neural LM).
@@ -76,6 +105,11 @@ pub trait Reranker: Send + Sync {
     /// [`Reranker::fast_decide`] is expected to handle this reading.
     fn fast_candidates_for(&self, _reading: &str, _left_context: &str) -> Option<usize> {
         None
+    }
+    /// Request independent prefix joins for the fast pool. A reranker
+    /// can opt in when it can score branches against a shared anchor.
+    fn join_prefixes(&self, _left_context: &str) -> bool {
+        false
     }
     /// Optional combined fast path that can select a candidate or generate a
     /// surface directly before falling back to [`Reranker::choose`] and
@@ -195,11 +229,11 @@ fn diff_spans(words: &[Word], best: &[(usize, usize, &str)]) -> Vec<(usize, usiz
     out
 }
 
-/// Combines two or more disjoint single-region edits onto `base` by taking each
+/// Combines disjoint single-region edits onto `base` by taking each
 /// edit's words inside its byte span and `base`'s words everywhere else.
 /// Returns `None` if any spans overlap or fail to align on word boundaries.
 fn crossover_multi_words(base: &[Word], edits: &[(&[Word], (usize, usize))]) -> Option<Vec<Word>> {
-    if edits.len() < 2 {
+    if edits.is_empty() {
         return None;
     }
     let mut ordered: Vec<(&[Word], (usize, usize))> = edits.to_vec();
@@ -580,6 +614,84 @@ const RERANK_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
 const RERANK_CACHE: usize = 16;
 
 impl Converter {
+    /// Recombine the neural and dictionary paths only at shared reading
+    /// boundaries. Undo one contiguous change at a time so an unrelated
+    /// miss need not discard a useful correction elsewhere.
+    fn bridge_edits(&self, res: &mut Vec<Conversion>, bos_rid: u16, text: &str) {
+        if res.len() < 2 {
+            return;
+        }
+        let base = word_spans(&res[1]);
+        let words: Vec<_> = spans(&res[0]).map(|(_, _, w)| w.clone()).collect();
+        let edits = diff_spans(&words, &base);
+        if !(2..=5).contains(&edits.len()) {
+            return;
+        }
+        let dict: Vec<_> = spans(&res[1]).map(|(_, _, w)| w.clone()).collect();
+        let mut added = 0;
+        let mut restore = Vec::new();
+        let cost_of = |parts: &[Word]| {
+            let mut cost = 0i32;
+            let mut rid = bos_rid;
+            for w in parts {
+                cost = cost
+                    .saturating_add(self.dict.connection(rid, w.lid))
+                    .saturating_add(w.cost);
+                rid = w.rid;
+            }
+            cost.saturating_add(self.dict.connection(rid, 0))
+        };
+        let joint = cost_of(&words);
+        for edit in edits {
+            let Some(parts) = crossover_multi_words(&words, &[(&dict, edit)]) else {
+                continue;
+            };
+            let cost = cost_of(&parts);
+            let kanji = |src: &[Word]| {
+                words_iter(src)
+                    .filter(|(s, e, _)| *s >= edit.0 && *e <= edit.1)
+                    .flat_map(|(_, _, w)| w.surface.chars())
+                    .filter(|ch| matches!(ch, '一'..='鿿'))
+                    .count()
+            };
+            let loss = joint.saturating_sub(cost);
+            // Undo expensive substitutions independently, except when
+            // resolving a fragmented kana reading to a more specific spelling.
+            if loss > 2000 && kanji(&words) <= kanji(&dict) {
+                restore.push((dict.as_slice(), edit));
+            }
+            let surface: String = parts.iter().map(|w| w.surface.as_str()).collect();
+            if let Some(i) = res.iter().position(|c| has_surface(c, &surface)) {
+                if i < 2 + added {
+                    continue;
+                }
+                let c = res.remove(i);
+                res.insert(2 + added, c);
+            } else {
+                let c = Conversion {
+                    segments: self.segment(parts, &[]),
+                    cost,
+                };
+                if cost > res[1].cost.saturating_add(4500) {
+                    continue;
+                }
+                res.insert(2 + added, c);
+            }
+            added += 1;
+        }
+        if !restore.is_empty()
+            && let Some(parts) = crossover_multi_words(&words, &restore)
+        {
+            let surface: String = parts.iter().map(|w| w.surface.as_str()).collect();
+            if let Some(i) = res.iter().position(|c| has_surface(c, &surface))
+                && !super::negative_adverb::lacks_negation(text, &res[i])
+            {
+                let c = res.remove(i);
+                res.insert(0, c);
+            }
+        }
+    }
+
     pub fn with_reranker(mut self, r: Box<dyn Reranker>) -> Self {
         self.rerank = RerankState::default();
         self.reranker = Some(r);
@@ -606,8 +718,15 @@ impl Converter {
         }
     }
 
+    /// Return dictionary alternatives using the same left context as convert_best.
+    pub fn lattice_candidates(&self, text: &str, left_context: &str, n: usize) -> Vec<Conversion> {
+        let mut result = self.convert_pool_in_context(text, &[], left_context, n, false);
+        widen_conversions_for_context(text, left_context, &mut result);
+        result
+    }
+
     /// Best conversion: lattice N-best refined by the reranker if present.
-    /// The chosen candidate is first; the rest follow in lattice order.
+    /// The chosen candidate is first. A reranker can reorder alternatives.
     pub fn convert_best(
         &self,
         text: &str,
@@ -676,10 +795,20 @@ impl Converter {
                 })
                 .collect::<Vec<_>>()
         };
+        let use_joins = fast_n.is_some_and(|k| k <= 20)
+            && !text.contains('ー')
+            && self
+                .reranker
+                .as_ref()
+                .is_some_and(|r| r.join_prefixes(left_context));
         let mut used_fast_pool = false;
         let mut res = if let Some(k) = fast_n {
             used_fast_pool = true;
-            build_candidates(k, 3)
+            if !use_joins {
+                build_candidates(k, 3)
+            } else {
+                self.join_drafts(text, left_context, k)
+            }
         } else if full_n > 1 {
             build_candidates(full_n, RERANK_POOL)
         } else {
@@ -727,6 +856,7 @@ impl Converter {
                 if !still_needed() {
                     return Vec::new();
                 }
+                let decision = decision.and_then(|d| d.apply_order(&mut res));
                 match decision {
                     Some(FastDecision::Pick(i))
                         if i < res.len()
@@ -812,7 +942,12 @@ impl Converter {
                                             let listed = res.remove(i);
                                             res.insert(0, listed);
                                         }
-                                        None => res.insert(0, generated),
+                                        None => {
+                                            res.insert(0, generated);
+                                            if use_joins {
+                                                self.bridge_edits(&mut res, bos_rid, text);
+                                            }
+                                        }
                                     }
                                     return res;
                                 }
@@ -823,7 +958,7 @@ impl Converter {
                     Some(FastDecision::FallbackChooseOnly) => {
                         skip_generate_if_unchanged = true;
                     }
-                    Some(FastDecision::FallbackSubset(indices)) if !used_fast_pool => {
+                    Some(FastDecision::FallbackSubset(indices)) if !used_fast_pool || use_joins => {
                         let valid: Vec<usize> =
                             indices.into_iter().filter(|&idx| idx < res.len()).collect();
                         if valid.len() <= 1 {
@@ -1849,6 +1984,55 @@ mod tests {
     }
 
     #[test]
+    fn bridge_keeps_each_local_edit_once() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/system.dict");
+        let Ok(dict) = crate::Dictionary::open(path) else {
+            return;
+        };
+        let conv = Converter::new(dict);
+        let text = "こうざをかいせつした";
+        // Force common boundaries. A real dictionary may also encode the
+        // entire phrase as one indivisible word.
+        let path = |noun: &str, verb: &str| {
+            let words = [
+                ("こうざ", noun),
+                ("を", "を"),
+                ("かいせつ", verb),
+                ("した", "した"),
+            ]
+            .map(|(reading, surface)| Word {
+                reading: reading.into(),
+                surface: surface.into(),
+                lid: 0,
+                rid: 0,
+                cost: 0,
+                learned: false,
+                user: false,
+            });
+            Conversion {
+                segments: conv.segment(words.to_vec(), &[]),
+                cost: conv.dict.connection(0, 0) * 5,
+            }
+        };
+        let mut results = vec![
+            path("口座", "開設"),
+            path("講座", "解説"),
+            path("口座", "解説"),
+        ];
+        conv.bridge_edits(&mut results, 0, text);
+        let mut surfaces: Vec<_> = results.iter().map(Conversion::surface).collect();
+        surfaces.sort();
+        let mut expected = [
+            "口座を開設した",
+            "講座を解説した",
+            "口座を解説した",
+            "講座を開設した",
+        ];
+        expected.sort();
+        assert_eq!(surfaces, expected);
+    }
+
+    #[test]
     fn diverse_synthesizes_crossover_when_combined_path_is_outside_pool() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/system.dict");
         let Ok(dict) = crate::Dictionary::open(path) else {
@@ -1903,6 +2087,23 @@ mod tests {
                 .iter()
                 .map(Conversion::surface)
                 .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn ordering_keeps_the_anchor_and_tracks_the_winner() {
+        let mut candidates = ["a", "b", "c", "d"].map(|s| sample_conversion(s, 0, 0));
+        let choice = FastDecision::RankedPick {
+            index: 1,
+            order: vec![0, 2, 2, 99, 3, 1],
+        };
+        assert_eq!(
+            choice.apply_order(&mut candidates),
+            Some(FastDecision::Pick(3))
+        );
+        assert_eq!(
+            candidates.each_ref().map(Conversion::surface),
+            ["a", "c", "d", "b"]
         );
     }
 

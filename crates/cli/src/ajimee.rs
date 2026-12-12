@@ -88,6 +88,12 @@ pub fn eval(conv: &Converter, path: &str) -> Result<()> {
     ensure!(!items.is_empty(), "AJIMEE-Bench data has no items");
     let (mut total, mut no_context, mut with_context) =
         (Scores::default(), Scores::default(), Scores::default());
+    let lattice = std::env::var_os("SWEET_LATTICE_ORACLE").is_some();
+    ensure!(
+        !lattice || !conv.has_reranker(),
+        "unset SWEET_ZENZ for SWEET_LATTICE_ORACLE"
+    );
+    let mut oracle = [0usize; 2];
     let verbose = std::env::var_os("SWEET_VERBOSE").is_some();
     // Also converts every prefix of each reading, as live conversion does
     // while the reading is typed, and reports the latency per keystroke.
@@ -109,11 +115,22 @@ pub fn eval(conv: &Converter, path: &str) -> Result<()> {
             }
         }
         let start = Instant::now();
-        let output = conv
-            .convert_best(&input, &[], &item.context_text)
+        let candidates = if lattice {
+            conv.lattice_candidates(&input, &item.context_text, 10)
+        } else {
+            conv.convert_best(&input, &[], &item.context_text)
+        };
+        let output = candidates
             .first()
             .map_or_else(String::new, |candidate| candidate.surface());
         let elapsed = start.elapsed();
+        let surfaces: Vec<_> = candidates.iter().take(10).map(|c| c.surface()).collect();
+        let rank = surfaces
+            .iter()
+            .position(|s| item.expected_output.contains(s));
+        for (hits, k) in oracle.iter_mut().zip([5, 10]) {
+            *hits += usize::from(rank.is_some_and(|i| i < k));
+        }
         let correct = item.expected_output.contains(&output);
         let min_cer = item
             .expected_output
@@ -132,6 +149,7 @@ pub fn eval(conv: &Converter, path: &str) -> Result<()> {
                     "input": item.input,
                     "expected": item.expected_output,
                     "output": output,
+                    "candidates": surfaces,
                     "correct": correct,
                     "min_cer": min_cer,
                     "ms": elapsed.as_secs_f64() * 1000.0,
@@ -159,6 +177,13 @@ pub fn eval(conv: &Converter, path: &str) -> Result<()> {
         );
     }
     total.print("all");
+    for (hits, k) in oracle.into_iter().zip([5, 10]) {
+        let n = total.elapsed.len();
+        println!(
+            "returned Oracle@{k}: {hits}/{n} ({:.2}%)",
+            100.0 * hits as f64 / n as f64
+        );
+    }
     no_context.print("without context");
     with_context.print("with context");
     Ok(())
