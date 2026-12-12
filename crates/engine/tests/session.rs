@@ -959,6 +959,38 @@ fn resize_segment() {
     assert!(!s.take_commit().is_empty());
 }
 
+fn extend_to_the_end(s: &mut Session, c: &Converter) {
+    for _ in 0..20 {
+        s.handle(c, Key::ExtendSegment);
+    }
+}
+
+#[test]
+fn extending_the_first_segment_to_the_end_makes_one_segment() {
+    let Some(c) = converter() else { return };
+    let mut s = plain();
+    type_str(&mut s, &c, "aiueokaki");
+    assert!(s.handle(&c, Key::Space));
+    assert!(s.preedit().spans.len() >= 2, "{:?}", s.preedit());
+    extend_to_the_end(&mut s, &c);
+    let p = s.preedit();
+    assert_eq!(p.spans.len(), 1, "{p:?}");
+}
+
+#[test]
+fn extending_a_later_segment_to_the_end_joins_the_rest() {
+    let Some(c) = converter() else { return };
+    let mut s = plain();
+    type_str(&mut s, &c, "kyouhatenkigayoidesune");
+    assert!(s.handle(&c, Key::Space));
+    let before = s.preedit().spans.len();
+    assert!(before >= 3, "{:?}", s.preedit());
+    assert!(s.handle(&c, Key::Right));
+    extend_to_the_end(&mut s, &c);
+    let p = s.preedit();
+    assert_eq!(p.spans.len(), 2, "{p:?}");
+}
+
 #[test]
 fn caret_editing_and_escape() {
     let Some(c) = converter() else { return };
