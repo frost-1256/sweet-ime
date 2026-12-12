@@ -1831,6 +1831,22 @@ impl ZenzReranker {
         }
     }
 
+    fn generated_edit_mix(&self, len: usize, mid: bool, best: &str, generated: &str) -> f32 {
+        let mix = self.generation_mix(len, mid);
+        if mid || self.lattice_weight(len) == 1.0 {
+            return mix;
+        }
+        // Trust a local correction more than a rewrite that changes
+        // several spans and the number of characters at the same time.
+        if !separate_edits(best, generated) {
+            mix * 0.75
+        } else if best.chars().count() != generated.chars().count() {
+            mix * 1.25
+        } else {
+            mix
+        }
+    }
+
     fn effective_override(&self, reading_chars: usize, mid_sentence: bool) -> f32 {
         if mid_sentence {
             0.0
@@ -2344,7 +2360,12 @@ impl sweet_engine::Reranker for ZenzReranker {
         // when the model strongly prefers it.
         let margin = match spelled_cost(&generated) {
             Some(cost) => {
-                let mix = self.generation_mix(reading_chars, is_mid_sentence(left_context));
+                let mix = self.generated_edit_mix(
+                    reading_chars,
+                    is_mid_sentence(left_context),
+                    &best_surface,
+                    &generated,
+                );
                 (mix * (cost - best.cost) as f32 / 500.0).max(spelled_margin) + oov_guard
             }
             // A short reading has few ambiguous spans, and the dictionary
@@ -2634,7 +2655,8 @@ impl sweet_engine::Reranker for ZenzReranker {
         }
         let margin = match spelled_cost(&generated) {
             Some(cost) => {
-                (self.generation_mix(reading_chars, mid_sentence) * (cost - first.cost) as f32
+                (self.generated_edit_mix(reading_chars, mid_sentence, &best_surface, &generated)
+                    * (cost - first.cost) as f32
                     / 500.0)
                     .max(spelled_margin)
                     + oov_guard
@@ -2902,6 +2924,12 @@ mod tests {
         assert_eq!(reranker.fast_candidates_for(&long.repeat(10), ""), None);
         assert_eq!(reranker.effective_mix(10, false), reranker.mix);
         assert_eq!(reranker.effective_mix(20, false), reranker.mix * 0.5);
+        let edit = |len, mid, surface| reranker.generated_edit_mix(len, mid, "青い花", surface);
+        assert_eq!(edit(19, false, "赤い花"), reranker.mix);
+        assert_eq!(edit(20, true, "赤い花"), reranker.generation_mix(20, true));
+        assert_eq!(edit(20, false, "赤い花"), reranker.mix * 0.75);
+        assert_eq!(edit(20, false, "赤い鳥"), reranker.mix);
+        assert_eq!(edit(20, false, "赤い小鳥"), reranker.mix * 1.25);
         assert_eq!(reranker.candidates_for(long, "　"), 10);
         assert_eq!(reranker.candidates_for(&format!("{long}{long}"), "　"), 20);
         assert_eq!(
