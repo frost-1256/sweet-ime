@@ -1785,6 +1785,26 @@ impl ZenzReranker {
         Some(eligible[best])
     }
 
+    fn is_xsmall(&self) -> bool {
+        let cfg = &self.zenz.model.cfg;
+        matches!(
+            (cfg.arch, cfg.n_layer, cfg.n_embd, cfg.vocab_size),
+            (model::Arch::Gpt2, 6, 512, 6000)
+        )
+    }
+
+    // Xsmall needs strong dictionary priors on isolated words. Once the
+    // reading supplies sentence context, relax those priors for alternatives
+    // supported by the lattice. Keep the full margins for generated text
+    // outside the candidate pool.
+    fn lattice_weight(&self, reading_chars: usize) -> f32 {
+        if reading_chars >= 20 && self.is_xsmall() {
+            0.5
+        } else {
+            1.0
+        }
+    }
+
     fn effective_mix(&self, reading_chars: usize, mid_sentence: bool) -> f32 {
         if mid_sentence {
             self.mix.min(0.20)
@@ -1793,15 +1813,15 @@ impl ZenzReranker {
         } else if reading_chars <= 5 {
             self.mix.max(0.55)
         } else {
-            self.mix
+            self.mix * self.lattice_weight(reading_chars)
         }
     }
 
-    fn effective_override(&self, _reading_chars: usize, mid_sentence: bool) -> f32 {
+    fn effective_override(&self, reading_chars: usize, mid_sentence: bool) -> f32 {
         if mid_sentence {
             0.0
         } else {
-            self.override_margin
+            self.override_margin * self.lattice_weight(reading_chars)
         }
     }
 
@@ -1881,6 +1901,7 @@ fn respells(lattice: &str, other: &str) -> bool {
 /// Readings shorter than this, in characters, rarely hold more than one
 /// ambiguous span.
 const SHORT_READING_CHARS: usize = 16;
+const VERY_LONG_READING_CHARS: usize = 24;
 
 /// Whether `generated` writes kanji where it departs from `best`.
 fn changes_kanji(best: &str, generated: &str) -> bool {
@@ -2006,7 +2027,6 @@ impl sweet_engine::Reranker for ZenzReranker {
     fn candidates_for(&self, reading: &str, left_context: &str) -> usize {
         // Longer readings can have several independent ambiguous spans.
         const LONG_READING_CHARS: usize = 16;
-        const VERY_LONG_READING_CHARS: usize = 24;
         if reading.chars().nth(VERY_LONG_READING_CHARS - 1).is_some() {
             return self.n_very_long;
         }
@@ -2058,7 +2078,6 @@ impl sweet_engine::Reranker for ZenzReranker {
         best: &sweet_engine::Conversion,
         spelled_cost: &dyn Fn(&str) -> Option<i32>,
     ) -> Option<String> {
-        const LONG_READING_CHARS: usize = 24;
         let reading_chars = reading.chars().count();
         // Long readings combine several ambiguous spans, so the model's own
         // conversion often beats every lattice candidate. On short readings
@@ -2083,7 +2102,7 @@ impl sweet_engine::Reranker for ZenzReranker {
         if prompt_ids.is_empty() {
             return None;
         }
-        let generate_margin = if reading_chars >= LONG_READING_CHARS {
+        let generate_margin = if reading_chars >= VERY_LONG_READING_CHARS {
             self.generate_margin_long
         } else {
             self.generate_margin
@@ -2296,6 +2315,18 @@ impl sweet_engine::Reranker for ZenzReranker {
         }
     }
 
+    fn fast_candidates_for(&self, reading: &str, _left_context: &str) -> Option<usize> {
+        // Verify a small set of drafts first. The converter rebuilds the
+        // full pool if decoding declines or requests fallback scoring.
+        if !self.is_xsmall() || self.n_very_long <= 6 {
+            return None;
+        }
+        let len = reading.chars().count();
+        (len >= VERY_LONG_READING_CHARS
+            && (self.generate_min_chars..=self.generate_max_chars).contains(&len))
+        .then_some(6)
+    }
+
     fn fast_decide(
         &self,
         reading: &str,
@@ -2305,7 +2336,6 @@ impl sweet_engine::Reranker for ZenzReranker {
     ) -> Option<sweet_engine::FastDecision> {
         use sweet_engine::FastDecision;
 
-        const LONG_READING_CHARS: usize = 24;
         let first = cands.first()?;
         let reading_chars = reading.chars().count();
         let has_ascii_or_digit = reading
@@ -2333,7 +2363,7 @@ impl sweet_engine::Reranker for ZenzReranker {
         let effective_mix = self.effective_mix(reading_chars, mid_sentence);
         let effective_override = self.effective_override(reading_chars, mid_sentence);
         let spelled_margin = self.effective_spelled_margin(reading_chars);
-        let generate_margin = if reading_chars >= LONG_READING_CHARS {
+        let generate_margin = if reading_chars >= VERY_LONG_READING_CHARS {
             self.generate_margin_long
         } else {
             self.generate_margin
@@ -2797,6 +2827,11 @@ mod tests {
         };
         let reranker = ZenzReranker::new(model);
         let long = "きしゃのきしゃがきしゃできしゃした";
+        assert_eq!(reranker.fast_candidates_for(long, ""), None);
+        assert_eq!(reranker.fast_candidates_for(&long.repeat(2), ""), Some(6));
+        assert_eq!(reranker.fast_candidates_for(&long.repeat(10), ""), None);
+        assert_eq!(reranker.effective_mix(10, false), reranker.mix);
+        assert_eq!(reranker.effective_mix(20, false), reranker.mix * 0.5);
         assert_eq!(reranker.candidates_for(long, "　"), 10);
         assert_eq!(reranker.candidates_for(&format!("{long}{long}"), "　"), 20);
         assert_eq!(
