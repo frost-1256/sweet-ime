@@ -197,4 +197,70 @@ mod tests {
         drop(stats);
         std::fs::remove_file(file).unwrap();
     }
+
+    /// Write a table whose only counts are unigram counts for `common`.
+    fn unigram_table(name: &str, common: char) -> std::path::PathBuf {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let file = std::env::temp_dir().join(format!("sweet-{name}-{}.ctx", std::process::id()));
+        let mut out = std::fs::File::create(&file).unwrap();
+        out.set_len(FILE_BYTES as u64).unwrap();
+        out.write_all(b"SWCTX001").unwrap();
+        out.seek(SeekFrom::Start(8 + 4 * common as u64)).unwrap();
+        out.write_all(&1_000_000_000u32.to_le_bytes()).unwrap();
+        out.seek(SeekFrom::Start(NGRAM_BYTES as u64)).unwrap();
+        out.write_all(b"SWPAIR01").unwrap();
+        file
+    }
+
+    #[test]
+    fn supported_replacements_become_cheaper_and_unsupported_ones_do_not() {
+        use crate::dict::{self, Dictionary, SourceEntry};
+
+        let entry = |reading: &str, surface: &str, cost| SourceEntry {
+            reading: reading.into(),
+            lid: 0,
+            rid: 0,
+            cost,
+            surface: surface.into(),
+        };
+        let mut bytes = Vec::new();
+        dict::build(
+            &mut bytes,
+            vec![
+                entry("あ", "あ", 100),
+                entry("か", "火", 100),
+                entry("か", "科", 200),
+            ],
+            &["名詞,一般,*,*,*,*,*".into()],
+            &[0i16],
+        )
+        .unwrap();
+        let path = std::env::temp_dir().join(format!("sweet-weigh-{}.dict", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let text = format!("{}か", "あ".repeat(16));
+        let convert = |stats: Option<&std::path::Path>| {
+            let mut conv = Converter::new(Dictionary::open(&path).unwrap());
+            if let Some(stats) = stats {
+                conv = conv.with_context_stats(stats).unwrap();
+            }
+            conv.convert(&text, &[], 1)[0].surface()
+        };
+        assert!(convert(None).ends_with('火'));
+        // The table supports 科, so the dictionary's second choice wins.
+        let supported = unigram_table("weigh-supported", '科');
+        assert!(convert(Some(&supported)).ends_with('科'));
+        // A table that supports the dictionary's choice changes nothing.
+        let unsupported = unigram_table("weigh-unsupported", '火');
+        assert!(convert(Some(&unsupported)).ends_with('火'));
+        // Too short to give evidence on both sides of the replacement.
+        let short = Converter::new(Dictionary::open(&path).unwrap())
+            .with_context_stats(&supported)
+            .unwrap();
+        assert!(short.convert("あか", &[], 1)[0].surface().ends_with('火'));
+        drop(short);
+        for file in [supported, unsupported, path] {
+            std::fs::remove_file(file).unwrap();
+        }
+    }
 }
