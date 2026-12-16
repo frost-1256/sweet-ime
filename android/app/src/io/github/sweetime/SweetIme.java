@@ -482,12 +482,33 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
      * visible insets drop to 0 but the IME still draws its bar over the
      * bottom row, so its size counts too.
      */
-    private static int bottomInset(android.view.WindowInsets insets) {
+    private int bottomInset(android.view.WindowInsets insets) {
         if (android.os.Build.VERSION.SDK_INT < 30) return insets.getSystemWindowInsetBottom();
         int bars = android.view.WindowInsets.Type.systemBars()
                 | android.view.WindowInsets.Type.tappableElement();
-        return Math.max(insets.getInsets(bars).bottom,
+        int inset = Math.max(insets.getInsets(bars).bottom,
                 insets.getInsetsIgnoringVisibility(android.view.WindowInsets.Type.navigationBars()).bottom);
+        return Math.max(inset, gestureImeBarHeight());
+    }
+
+    /**
+     * Height of the bar that holds the IME's back and switch buttons in
+     * gesture navigation, or 0 with button navigation. Some devices (One UI)
+     * report only the thin gesture handle in the insets while the buttons
+     * use the full bar, so the bottom row would sit under them.
+     */
+    private int gestureImeBarHeight() {
+        // The app resources include the overlay that selects the navigation mode.
+        android.content.res.Resources res = getResources();
+        int mode = res.getIdentifier("config_navBarInteractionMode", "integer", "android");
+        // NAV_BAR_MODE_GESTURAL
+        if (mode == 0 || res.getInteger(mode) != 2) return 0;
+        int frame = res.getIdentifier("navigation_bar_frame_height", "dimen", "android");
+        if (frame != 0) {
+            int height = res.getDimensionPixelSize(frame);
+            if (height > 0) return height;
+        }
+        return Math.round(48 * res.getDisplayMetrics().density);
     }
 
     private View createHardwareCandidates() {
