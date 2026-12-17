@@ -486,8 +486,11 @@ public final class SweetIme extends InputMethodService implements KeyboardView.L
         if (android.os.Build.VERSION.SDK_INT < 30) return insets.getSystemWindowInsetBottom();
         int bars = android.view.WindowInsets.Type.systemBars()
                 | android.view.WindowInsets.Type.tappableElement();
-        int inset = Math.max(insets.getInsets(bars).bottom,
-                insets.getInsetsIgnoringVisibility(android.view.WindowInsets.Type.navigationBars()).bottom);
+        android.graphics.Insets nav = insets.getInsetsIgnoringVisibility(
+                android.view.WindowInsets.Type.navigationBars());
+        int inset = Math.max(insets.getInsets(bars).bottom, nav.bottom);
+        // In landscape the navigation bar can move to a side edge.
+        if (nav.left > 0 || nav.right > 0) return inset;
         return Math.max(inset, gestureImeBarHeight());
     }
 
