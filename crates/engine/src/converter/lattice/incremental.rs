@@ -43,7 +43,8 @@ fn is_after_sensitive_for_safe(text: &str, pos: usize, safe: usize) -> bool {
     // Only the specific readings in `context.rs` that inspect `after`:
     match c {
         'い' => {
-            (rem <= 21 && (rest.starts_with("いち") || rest == "い"))
+            (rem <= 15 && rest.starts_with("いか"))
+                || (rem <= 21 && (rest.starts_with("いち") || rest == "い"))
                 || (rem <= 27 && (rest.starts_with("いじ") || rest == "い"))
         }
         'し' => {
@@ -57,12 +58,17 @@ fn is_after_sensitive_for_safe(text: &str, pos: usize, safe: usize) -> bool {
             (rem <= 18 && (rest.starts_with("かみ") || rest.starts_with("かぜ") || rest == "か"))
                 || (rem <= 30 && (rest.starts_with("かん") || rest == "か"))
         }
+        'や' => rem <= 9 && rest.starts_with("やま"),
+        'ね' => rem <= 15 && rest.starts_with("ねん"),
+        'く' => rem <= 12 && rest.starts_with("くる"),
+        'つ' => rem <= 10 && rest.starts_with("つく"),
+        'た' => rem <= 12 && (rest.starts_with("たち") || rest.starts_with("たな")),
         'は' => rem <= 18 && (rest.starts_with("はし") || rest == "は"),
         'き' => {
             (rem <= 24 && (rest.starts_with("きか") || rest == "き"))
-                || (rem <= 27 && (rest.starts_with("きょ") || rest == "き"))
+                || (rem <= 30 && (rest.starts_with("きょ") || rest == "き"))
         }
-        'こ' => rem <= 24 && (rest.starts_with("こう") || rest == "こ"),
+        'こ' => rem <= 30 && (rest.starts_with("こう") || rest == "こ"),
         'じ' => {
             (rem <= 18 && (rest.starts_with("じむ") || rest == "じ"))
                 || (rem <= 24 && (rest.starts_with("じし") || rest == "じ"))
@@ -89,8 +95,8 @@ struct CachedNode {
     wcost: i32,
     best: i32,
     best_prev: u32,
-    /// Exact tie-break key monotonically equivalent to full `build_for_search` node id.
-    order: u64,
+    // Dictionary offsets remain valid while same_env matches dict_id.
+    in_dictionary: bool,
     surf_off: u32,
     surf_len: u16,
     origin: Option<Origin>,
@@ -127,10 +133,10 @@ pub(super) struct LivePrefixCache {
     surf_buf: Vec<u8>,
     /// For each byte offset `pos < text.len()`, where the FST prefix walk stopped.
     stops: Vec<u32>,
-    /// Deduplicated predecessor frontier `(rid, best_cost, best_node_id, best_order)`
+    /// Deduplicated predecessor frontier `(rid, best_cost, best_node_id)`
     /// ending at each byte position `pos` (`preds[offsets[pos]..offsets[pos + 1]]`).
     preds_offsets: Vec<u32>,
-    preds: Vec<(u16, i32, u32, u64)>,
+    preds: Vec<(u16, i32, u32)>,
     extras: Vec<CachedExtraKey>,
     // Reusable per-step scratch buffers for incremental scoring.
     new_begin_head: Vec<u32>,
@@ -138,7 +144,6 @@ pub(super) struct LivePrefixCache {
     new_end_head: Vec<u32>,
     new_end_next: Vec<u32>,
     cur_extras: Vec<CachedExtraKey>,
-    step_preds: Vec<(u16, i32, u32, u64)>,
 }
 
 impl LivePrefixCache {
@@ -168,14 +173,17 @@ impl LivePrefixCache {
     }
 
     #[inline]
-    fn preds_at(&self, pos: usize) -> &[(u16, i32, u32, u64)] {
+    fn preds_at(&self, pos: usize) -> &[(u16, i32, u32)] {
         let s = self.preds_offsets[pos] as usize;
         let e = self.preds_offsets[pos + 1] as usize;
         &self.preds[s..e]
     }
 
     #[inline]
-    fn node_surface(&self, n: &CachedNode) -> &[u8] {
+    fn node_surface<'a>(&'a self, dict: &'a crate::Dictionary, n: &CachedNode) -> &'a [u8] {
+        if n.in_dictionary {
+            return dict.surface_at(n.surf_off, n.surf_len);
+        }
         let s = n.surf_off as usize;
         &self.surf_buf[s..s + n.surf_len as usize]
     }
@@ -189,15 +197,18 @@ impl LivePrefixCache {
         lid: u16,
         rid: u16,
         wcost: i32,
-        order: u64,
         surface_bytes: &[u8],
+        dictionary_offset: Option<u32>,
         origin: Option<Origin>,
     ) -> u32 {
         let id = self.nodes.len() as u32;
-        let surf_off = self.surf_buf.len() as u32;
         let surf_len = surface_bytes.len().min(u16::MAX as usize) as u16;
-        self.surf_buf
-            .extend_from_slice(&surface_bytes[..surf_len as usize]);
+        let surf_off = dictionary_offset.unwrap_or_else(|| {
+            let offset = self.surf_buf.len() as u32;
+            self.surf_buf
+                .extend_from_slice(&surface_bytes[..surf_len as usize]);
+            offset
+        });
         self.nodes.push(CachedNode {
             start: start as u32,
             end: end as u32,
@@ -206,71 +217,12 @@ impl LivePrefixCache {
             wcost,
             best: i32::MAX,
             best_prev: NONE,
-            order,
+            in_dictionary: dictionary_offset.is_some(),
             surf_off,
             surf_len,
             origin,
         });
         id
-    }
-}
-
-#[inline]
-fn dict_order(start: usize, end: usize, entry_idx: usize) -> u64 {
-    ((start as u64) << 36) | ((end as u64) << 16) | (entry_idx as u64 & 0xffff)
-}
-
-#[inline]
-fn unk_order(start: usize) -> u64 {
-    ((start as u64) << 36) | 0x000f_ffff_ffff
-}
-
-#[inline]
-fn extra_order(idx: usize) -> u64 {
-    (1u64 << 63) | (idx as u64)
-}
-
-#[inline]
-fn has_context_rule_at(before: &str, c: char, rest: &str) -> bool {
-    match c {
-        'え' => rest.starts_with("えん"),
-        'お' => before.ends_with('を'),
-        'か' => {
-            rest.starts_with("かみ")
-                || rest.starts_with("かぜ")
-                || rest.starts_with("かいせつ")
-                || rest.starts_with("かんじ")
-        }
-        'は' => rest.starts_with("はし") || rest.starts_with("はか"),
-        'わ' => rest.starts_with("わた"),
-        'つ' => rest.starts_with("つく") || rest.starts_with("つい"),
-        'い' => {
-            rest.starts_with("いれ") || rest.starts_with("いじょう") || rest.starts_with("いち")
-        }
-        'き' => {
-            before.ends_with(['が', 'も', 'は', 'を'])
-                || rest.starts_with("きかい")
-                || rest.starts_with("きょうかい")
-        }
-        'ま' => rest.starts_with("まんしゃ"),
-        'こ' => rest.starts_with("こうざ") || rest.starts_with("こたえ"),
-        'し' => {
-            rest.starts_with("しよう")
-                || rest.starts_with("しゅうしゅう")
-                || rest.starts_with("しんにん")
-        }
-        'せ' => {
-            rest.starts_with("せいど")
-                || rest.starts_with("せいさん")
-                || rest.starts_with("せいかく")
-        }
-        'け' => rest.starts_with("けんとう"),
-        'ほ' => rest.starts_with("ほうてい"),
-        'も' => rest.starts_with("もと"),
-        'ふ' | 'や' => before.ends_with('が'),
-        'と' => before.ends_with('を'),
-        'じ' => before.ends_with('い') || rest.starts_with("じしん") || rest.starts_with("じむ"),
-        _ => false,
     }
 }
 
@@ -542,14 +494,14 @@ impl Converter {
                 wcost: 0,
                 best: 0,
                 best_prev: NONE,
-                order: 0,
+                in_dictionary: false,
                 surf_off: 0,
                 surf_len: 0,
                 origin: None,
             });
             cache.node_watermarks.push((1, 0));
             cache.preds_offsets.push(0);
-            cache.preds.push((bos_rid, 0, BOS, 0));
+            cache.preds.push((bos_rid, 0, BOS));
             cache.preds_offsets.push(1);
         }
 
@@ -596,8 +548,8 @@ impl Converter {
                         lid,
                         rid,
                         wcost,
-                        dict_order(pos, e, 0),
                         &text.as_bytes()[pos..e],
+                        None,
                         None,
                     );
                 }
@@ -648,7 +600,7 @@ impl Converter {
                     0
                 };
                 let before = if pos == 0 { active_ctx } else { &text[..pos] };
-                let has_context_rule = has_context_rule_at(before, c, rest);
+                let has_context_rule = super::has_context_rule_at(before, c, rest);
                 let compact = !has_context_rule
                     && !is_shi_input
                     && !repeated_vowel
@@ -661,17 +613,11 @@ impl Converter {
                             &rest[..cl],
                             PosClass::Functional,
                         ) != 0);
-                let mut cur_len = 0usize;
-                let mut entry_idx = 0usize;
                 let read = self.dict.common_prefix_indexed_after(
                     rest,
                     skip,
                     compact.then_some(&self.kana_index),
                     |l, e| {
-                        if l != cur_len {
-                            cur_len = l;
-                            entry_idx = 0;
-                        }
                         if starts_with_nimodo
                             && l >= "にもど".len()
                             && e.surface_bytes().starts_with("に戻".as_bytes())
@@ -735,11 +681,10 @@ impl Converter {
                             e.lid,
                             e.rid,
                             wcost,
-                            dict_order(pos, end, entry_idx),
                             e.surface_bytes(),
+                            Some(e.surface_offset),
                             None,
                         );
-                        entry_idx += 1;
                         if emit_arabic_counters
                             && (6..=9).contains(&e.surface_len())
                             && matches!(e.surface_bytes().first(), Some(0xe4 | 0xe5))
@@ -754,11 +699,10 @@ impl Converter {
                                 e.lid,
                                 e.rid,
                                 i32::from(e.cost) + super::super::extras::NUMBER_ARABIC_EXTRA,
-                                dict_order(pos, end, entry_idx),
                                 arabic.as_bytes(),
+                                None,
                                 Some(Origin::Number),
                             );
-                            entry_idx += 1;
                         }
                     },
                 );
@@ -771,8 +715,8 @@ impl Converter {
                     unk,
                     unk,
                     UNKNOWN_CHAR_COST,
-                    unk_order(pos),
                     &text.as_bytes()[pos..pos + cl],
+                    None,
                     None,
                 );
             }
@@ -803,7 +747,7 @@ impl Converter {
                     wcost,
                     best: i32::MAX,
                     best_prev: NONE,
-                    order: extra_order(idx),
+                    in_dictionary: false,
                     surf_off,
                     surf_len,
                     origin: Some(origin),
@@ -853,28 +797,37 @@ impl Converter {
             let tag = first_tag + pos as u32;
             if pos > safe {
                 // Collect deduplicated predecessor frontier ending at `pos`.
-                cache.step_preds.clear();
+                // Append directly to the cached frontier. Outgoing indices
+                // are relative to this position and fit in u16 even when
+                // the accumulated frontier spans many positions.
+                let base = cache.preds.len();
                 let mut local = cache.new_end_head[pos];
                 while local != NONE {
                     let id = (new_nodes_start + local as usize) as u32;
                     let prev = &cache.nodes[id as usize];
                     if prev.best != i32::MAX {
                         let entry = &mut outgoing[prev.rid as usize];
-                        if entry.0 == tag {
-                            let pred = &mut cache.step_preds[entry.1 as usize];
-                            if prev.best < pred.1 || (prev.best == pred.1 && prev.order > pred.3) {
+                        if let Some(pred) = cache
+                            .preds
+                            .get_mut(base + *entry as usize)
+                            .filter(|pred| pred.0 == prev.rid)
+                        {
+                            // All nodes with the same end are retained or
+                            // regenerated together. Within that batch the order
+                            // matches a full build (increasing starts, then
+                            // extras). End links visit larger ids first, so a
+                            // strict comparison preserves the winner on ties.
+                            if prev.best < pred.1 {
                                 pred.1 = prev.best;
                                 pred.2 = id;
-                                pred.3 = prev.order;
                             }
                         } else {
-                            *entry = (tag, cache.step_preds.len() as u32);
-                            cache.step_preds.push((prev.rid, prev.best, id, prev.order));
+                            *entry = (cache.preds.len() - base) as u16;
+                            cache.preds.push((prev.rid, prev.best, id));
                         }
                     }
                     local = cache.new_end_next[local as usize];
                 }
-                cache.preds.extend_from_slice(&cache.step_preds);
                 cache.preds_offsets.push(cache.preds.len() as u32);
             }
 
@@ -888,7 +841,7 @@ impl Converter {
             }
             let preds = &cache.preds[p_start..p_end];
 
-            if let &[(rid, cost, prev_id, _)] = preds
+            if let &[(rid, cost, prev_id)] = preds
                 && let Some(row) = self.dict.connection_row_le(rid)
             {
                 let mut local = cache.new_begin_head[pos];
@@ -919,16 +872,12 @@ impl Converter {
                 local = cache.new_begin_next[local as usize];
             }
 
-            for &(rid, cost, prev_id, prev_order) in preds {
+            for &(rid, cost, prev_id) in preds {
                 if let Some(row) = self.dict.connection_row_le(rid) {
                     for &lid in successors.iter() {
                         let c = cost.saturating_add(i32::from(row[lid as usize]));
                         let entry = &mut incoming[lid as usize];
-                        if c < entry.1
-                            || (c == entry.1
-                                && (entry.2 == NONE
-                                    || prev_order > cache.nodes[entry.2 as usize].order))
-                        {
+                        if c < entry.1 || (c == entry.1 && (entry.2 == NONE || prev_id > entry.2)) {
                             entry.1 = c;
                             entry.2 = prev_id;
                         }
@@ -937,11 +886,7 @@ impl Converter {
                     for &lid in successors.iter() {
                         let c = cost.saturating_add(self.dict.connection(rid, lid));
                         let entry = &mut incoming[lid as usize];
-                        if c < entry.1
-                            || (c == entry.1
-                                && (entry.2 == NONE
-                                    || prev_order > cache.nodes[entry.2 as usize].order))
-                        {
+                        if c < entry.1 || (c == entry.1 && (entry.2 == NONE || prev_id > entry.2)) {
                             entry.1 = c;
                             entry.2 = prev_id;
                         }
@@ -994,13 +939,11 @@ impl Converter {
         let preds = cache.preds_at(len);
         let mut eos_best = i32::MAX;
         let mut eos_prev = NONE;
-        let mut eos_order = 0u64;
-        for &(rid, cost, prev_id, prev_order) in preds {
+        for &(rid, cost, prev_id) in preds {
             let c = cost.saturating_add(self.dict.connection(rid, 0));
-            if c < eos_best || (c == eos_best && (eos_prev == NONE || prev_order > eos_order)) {
+            if c < eos_best || (c == eos_best && (eos_prev == NONE || prev_id > eos_prev)) {
                 eos_best = c;
                 eos_prev = prev_id;
-                eos_order = prev_order;
             }
         }
         if eos_best == i32::MAX || eos_prev == NONE {
@@ -1041,7 +984,8 @@ impl Converter {
             let n = &cache.nodes[id as usize];
             let s = n.start as usize;
             let e = n.end as usize;
-            let surface_str = std::str::from_utf8(cache.node_surface(n)).unwrap_or(&text[s..e]);
+            let surface_str =
+                std::str::from_utf8(cache.node_surface(&self.dict, n)).unwrap_or(&text[s..e]);
             let word = Word {
                 reading: text[s..e].to_string(),
                 surface: surface_str.to_string(),
