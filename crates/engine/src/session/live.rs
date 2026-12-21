@@ -226,6 +226,8 @@ impl Session {
     /// Recomputes live conversion and suggestions after a composing edit.
     pub(super) fn refresh(&mut self, conv: &dyn ConverterApi) {
         let restricted = self.is_restricted();
+        let english_phrase =
+            self.options.live_conversion && self.conv.is_none() && self.continuing_english(conv);
         let c = &mut self.comp;
         let previous_typo = c.live_typo.take();
         let prev_live = c.live.take();
@@ -252,6 +254,15 @@ impl Session {
             return;
         }
         let settled = format!("{}{}", c.before, c.composer.kana());
+        if english_phrase {
+            c.live = Some(LiveConversion {
+                reading: settled,
+                surface: c.raw.clone(),
+                last_segment_start_byte: None,
+            });
+            c.live_english = true;
+            return;
+        }
         let live = self.options.live_conversion
             && !c.live_off
             && c.after.is_empty()

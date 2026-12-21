@@ -39,7 +39,7 @@ use crate::romaji::{self, Composer};
 pub const EDIT_PENALTY: i32 = 2500;
 
 /// QWERTY neighbours (same row and the rows above / below).
-fn neighbours(c: char) -> &'static str {
+pub(crate) fn neighbours(c: char) -> &'static str {
     match c {
         'q' => "wa",
         'w' => "qeas",

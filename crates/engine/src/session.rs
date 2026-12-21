@@ -1182,6 +1182,27 @@ impl Session {
         {
             return self.handle_key(conv, key);
         }
+        if self.conv.is_none()
+            && matches!(key, Key::Space | Key::Enter)
+            && self.continuing_english(conv)
+        {
+            // Preserve the original spelling for undo. Only Space asks
+            // for a correction; Enter accepts the text as displayed.
+            let mut before = self.commit_snapshot();
+            before.literal = true;
+            before.kana.clone_from(&self.comp.raw);
+            let fixed = (key == Key::Space)
+                .then(|| english::phrase_correction(&self.comp.raw))
+                .flatten();
+            self.commit
+                .push_str(fixed.as_deref().unwrap_or(&self.comp.raw));
+            if key == Key::Space {
+                self.commit.push(' ');
+            }
+            self.reset();
+            self.remember_commit(before);
+            return true;
+        }
         let before = self.commit_snapshot();
         let consumed = self.handle_key(conv, key);
         self.remember_commit(before);
@@ -1416,6 +1437,18 @@ impl Session {
             self.comp.raw.push(ch);
         }
         true
+    }
+
+    fn continuing_english(&self, conv: &dyn ConverterApi) -> bool {
+        self.options.english_words
+            && self.options.shift_one_word
+            && !self.comp.live_off
+            && self.comp.before.is_empty()
+            && self.comp.after.is_empty()
+            && self.left_context.ends_with(' ')
+            && conv.english_words_enabled()
+            && english::continues_phrase(&self.left_context, &self.comp.raw)
+            && self.comp.raw_spells(&self.comp.kana())
     }
 
     fn handle_composing(&mut self, conv: &dyn ConverterApi, key: Key) -> bool {

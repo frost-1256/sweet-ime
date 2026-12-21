@@ -112,6 +112,144 @@ pub fn is_known_word(word: &str) -> bool {
     canonical_spelling(word).is_some() || in_word_list(&word.to_ascii_lowercase())
 }
 
+// The bundled spelling list starts at four letters. Short function words
+// are evidence of English only within a phrase, never in isolation.
+fn function_word(word: &str) -> bool {
+    const WORDS: &str = "a an the at in as of on out up by per via for to off no not nor so if or and but yet \
+        i me my we us our you he his him she her it its one all any few who why how now then this that \
+        these those here there will would could should can may might must do did does is am are was were \
+        be has had have let please what where when";
+    WORDS
+        .split_ascii_whitespace()
+        .any(|w| w.eq_ignore_ascii_case(word))
+}
+
+/// A space after a Shift-started word may separate English words.
+/// Check both sides of the space. A lone product name must not swallow
+/// the following Japanese particle.
+pub(crate) fn continues_phrase(left: &str, raw: &str) -> bool {
+    let Some(prefix) = left.strip_suffix(' ') else {
+        return false;
+    };
+    let token = raw.trim_end_matches(['.', ',', '?', '!', ':', ';']);
+    if token.is_empty()
+        || token.len() > 64
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'\'' | b'-'))
+    {
+        return false;
+    }
+    let mut words = prefix.rsplit([' ', '\r', '\n']);
+    let last = words
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches([',', ':', ';']);
+    let english_word = |s: &str| {
+        !s.is_empty()
+            && s.bytes().any(|b| b.is_ascii_alphabetic())
+            && s.bytes()
+                .all(|b| b.is_ascii_alphabetic() || matches!(b, b'\'' | b'-'))
+    };
+    let previous = words
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches([',', ':', ';']);
+    let established = english_word(previous);
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !english_word(last) && !(established && number(last)) {
+        return false;
+    }
+    if !established && !last.starts_with(|c: char| c.is_ascii_uppercase()) {
+        return false;
+    }
+    let sentence = established || function_word(last);
+    let title_case = last.as_bytes()[0].is_ascii_uppercase()
+        && last.as_bytes()[1..].iter().all(u8::is_ascii_lowercase);
+    let lexical_start = title_case && in_word_list(&last.to_ascii_lowercase());
+    if number(token) {
+        return sentence;
+    }
+    if token.len() <= 3 && !sentence && !lexical_start {
+        return false;
+    }
+    if is_known_word(token) || ((sentence || lexical_start) && function_word(token)) {
+        return true;
+    }
+    // Preserve unlisted spellings when romaji leaves unresolved letters.
+    // Require a known preceding word at the beginning of a phrase.
+    (sentence || is_known_word(last))
+        && (token.contains('\'')
+            || crate::romaji::to_hiragana(token)
+                .bytes()
+                .any(|b| b.is_ascii_alphabetic()))
+}
+
+/// Only correct an unlisted lowercase word with one unambiguous
+/// keyboard repair. Never change a prefix of a longer known spelling.
+pub(crate) fn phrase_correction(raw: &str) -> Option<String> {
+    let word = raw.trim_end_matches(['.', ',', '?', '!', ':', ';']);
+    if !(5..=24).contains(&word.len())
+        || !word.bytes().all(|b| b.is_ascii_lowercase())
+        || is_known_word(word)
+        || starts_spelling(word)
+    {
+        return None;
+    }
+    // Keep regular inflections of words missing from the small list.
+    if ["s", "es", "ed", "ing", "ly"]
+        .iter()
+        .any(|suffix| word.strip_suffix(suffix).is_some_and(in_word_list))
+    {
+        return None;
+    }
+    let mut winner: Option<String> = None;
+    let mut candidate = String::with_capacity(word.len());
+    for (i, b) in word.bytes().enumerate() {
+        let mut check = |edit: &str, skip: usize| {
+            candidate.clear();
+            candidate.push_str(&word[..i]);
+            candidate.push_str(edit);
+            candidate.push_str(&word[i + skip..]);
+            if !in_word_list(&candidate) {
+                return true;
+            }
+            if let Some(prev) = &winner {
+                return prev == &candidate;
+            }
+            winner = Some(candidate.clone());
+            true
+        };
+        // A missing internal letter or an extra key. Do not guess at
+        // suffixes of names by adding or removing a final character.
+        if i > 0 {
+            for insert in 'a'..='z' {
+                if !check(insert.encode_utf8(&mut [0; 4]), 0) {
+                    return None;
+                }
+            }
+        }
+        let c = char::from(b);
+        if let Some(&next) = word.as_bytes().get(i + 1) {
+            if i > 0 && !check("", 1) {
+                return None;
+            }
+            if b != next && !check(std::str::from_utf8(&[next, b]).ok()?, 2) {
+                return None;
+            }
+        }
+        for replacement in crate::typo::neighbours(c).chars() {
+            if !check(replacement.encode_utf8(&mut [0; 4]), 1) {
+                return None;
+            }
+        }
+    }
+    winner.map(|mut fixed| {
+        fixed.push_str(&raw[word.len()..]);
+        fixed
+    })
+}
+
 type Spelling = (&'static str, Option<&'static str>);
 
 /// Keep spellings in file order, including ones with an optional leading
