@@ -983,7 +983,6 @@ pub(crate) unsafe fn project_gelu_tiles(
                         break;
                     }
                     let end = (first + q_step).min(groups);
-                    let len = (end - first) * GROUP;
                     unsafe {
                         quantized::matmul_q8_0_cols_single(
                             &product,
@@ -992,21 +991,16 @@ pub(crate) unsafe fn project_gelu_tiles(
                             fp,
                             first * GROUP..end * GROUP,
                         );
-                        for row in 0..p.rows {
-                            let g = row * groups + first;
-                            let src = std::slice::from_raw_parts(fp.add(g * GROUP), len);
-                            let dst = std::slice::from_raw_parts_mut(qp.add(g * GROUP), len);
-                            let scales = std::slice::from_raw_parts_mut(sp.add(g), end - first);
-                            quantize_gelu_group_range_avx2(
-                                src,
-                                len,
-                                dst,
-                                scales,
-                                0,
-                                end - first,
-                                shift,
-                            );
-                        }
+                        quantize_gelu_tile_rows_avx2(
+                            fp,
+                            qp,
+                            sp,
+                            p.rows,
+                            groups,
+                            first,
+                            end - first,
+                            shift,
+                        );
                     }
                 }
             });
@@ -1022,7 +1016,6 @@ pub(crate) unsafe fn project_gelu_tiles(
                         break;
                     }
                     let end = (first + q_step).min(groups);
-                    let len = (end - first) * GROUP;
                     unsafe {
                         quantized::matmul_iq4xs_cols_single(
                             &product,
@@ -1031,21 +1024,16 @@ pub(crate) unsafe fn project_gelu_tiles(
                             fp,
                             first * GROUP..end * GROUP,
                         );
-                        for row in 0..p.rows {
-                            let g = row * groups + first;
-                            let src = std::slice::from_raw_parts(fp.add(g * GROUP), len);
-                            let dst = std::slice::from_raw_parts_mut(qp.add(g * GROUP), len);
-                            let scales = std::slice::from_raw_parts_mut(sp.add(g), end - first);
-                            quantize_gelu_group_range_avx2(
-                                src,
-                                len,
-                                dst,
-                                scales,
-                                0,
-                                end - first,
-                                shift,
-                            );
-                        }
+                        quantize_gelu_tile_rows_avx2(
+                            fp,
+                            qp,
+                            sp,
+                            p.rows,
+                            groups,
+                            first,
+                            end - first,
+                            shift,
+                        );
                     }
                 }
             });
