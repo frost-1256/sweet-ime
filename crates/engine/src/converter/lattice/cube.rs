@@ -9,7 +9,7 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use crate::dict::PosClass;
+use crate::dict::{META_DOUSHI, META_FUKUSHI_KANOU, META_KEIYOUSHI, META_NOUN_HIJIRITSU, PosClass};
 
 use super::super::Converter;
 use super::super::context_stats::{ContextStats, append};
@@ -690,15 +690,25 @@ impl Converter {
                     break;
                 }
                 if !old_has_kanji && new_has_kanji {
-                    let introduces_functional_kanji = cs.cand_path[ci..c_lim].iter().any(|&id| {
+                    let introduces_non_content_kanji = cs.cand_path[ci..c_lim].iter().any(|&id| {
                         let nd = &lat.nodes[id as usize];
-                        self.dict.pos_class(nd.lid) == PosClass::Functional
+                        let class = self.dict.pos_class(nd.lid);
+                        let meta = self.dict.pos_meta_bits(nd.lid);
+                        let is_functional_or_adverb = class == PosClass::Functional
+                            || (class == PosClass::Content
+                                && (meta
+                                    & (META_DOUSHI
+                                        | META_KEIYOUSHI
+                                        | META_FUKUSHI_KANOU
+                                        | META_NOUN_HIJIRITSU))
+                                    == 0);
+                        is_functional_or_adverb
                             && nd
                                 .surface()
                                 .chars()
                                 .any(|c| matches!(c, '\u{4e00}'..='\u{9fff}'))
                     });
-                    if introduces_functional_kanji {
+                    if introduces_non_content_kanji {
                         valid_diffs = false;
                         break;
                     }
