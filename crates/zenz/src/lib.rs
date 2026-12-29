@@ -41,9 +41,14 @@ enum CachedGreedy {
     Exited { prefix: Vec<u32>, prefix_score: f32 },
 }
 
-// Keep one bounded result with its KV state. Generation replaces both so a
-// hit always has the corresponding greedy trace and draft scores available.
+// Retain a few recent scoring passes for edits without duplicating their KV
+// tensors. Only the newest pass can supply a greedy trace. Generation and
+// explicit release invalidate the whole history.
+const SCORE_HISTORY: usize = 4;
+
 struct ScoreSnapshot {
+    ids: Vec<u32>,
+    prompt_len: usize,
     candidates: Vec<Vec<u32>>,
     mode: (bool, bool, bool),
     scores: Vec<f32>,
@@ -73,7 +78,7 @@ impl ScoredTrie {
 const PRESSURE_KV_BYTES: usize = 1024 * 1024;
 
 struct PrefixCache {
-    snapshot: Option<ScoreSnapshot>,
+    history: std::collections::VecDeque<ScoreSnapshot>,
     tokens: Vec<u32>,
     /// Number of leading tokens in `tokens` that belong to the prompt itself
     /// (up to and including `OUTPUT_TAG`). Any trailing tokens in `tokens` are
@@ -1626,7 +1631,7 @@ impl Zenz {
             }
             self.store_prefix(PrefixCache {
                 tokens: cached_tokens,
-                snapshot: None,
+                history: Default::default(),
                 prompt_len: prompt_cache_len,
                 kv: cache,
                 next_greedy: (track_score && initial_prefix.is_none())
@@ -1714,7 +1719,7 @@ impl Zenz {
                 .compact_prefix(self.model.cfg.kv_dim(), PRESSURE_KV_BYTES);
             entry.tokens.truncate(entry.kv.len());
             entry.tokens.shrink_to_fit();
-            entry.snapshot = None;
+            entry.history = Default::default();
             entry.cached_greedy = None;
             entry.cand_scores = Vec::new();
             if entry.tokens.len() < entry.prompt_len {
@@ -1831,30 +1836,40 @@ impl Zenz {
         let cached = {
             let mut slot = self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = slot.as_ref()
-                && entry.prompt_len == prompt_len
-                && entry.tokens == ids
-                && let Some(last) = &entry.snapshot
-                && last.mode == mode
+                && !entry.history.is_empty()
                 && !sweet_engine::cancel::is_cancelled()
                 && !sweet_engine::system_load::state().high_memory
             {
-                if last.candidates == toks {
-                    return (last.scores.clone(), last.offset);
-                }
-                // A greedy trace depends on which branches were offered. Never
-                // answer a changed greedy request from a different trie.
-                if let Some(trie) = &last.trie
-                    && toks.len() <= 32
-                {
-                    reused.extend(toks.iter().map(|t| trie.lookup(&t[shared..])));
-                    if reused.iter().all(Option::is_some) {
-                        return (reused.into_iter().flatten().collect(), last.offset);
+                for (age, last) in entry.history.iter().enumerate() {
+                    // Greedy scoring also populates metadata tied to the current
+                    // KV state. Older entries are useful for scores only.
+                    if check_greedy && age != 0 {
+                        break;
+                    }
+                    if last.prompt_len != prompt_len || last.mode != mode || last.ids != ids {
+                        continue;
+                    }
+                    if last.candidates == toks {
+                        return (last.scores.clone(), last.offset);
+                    }
+                    if let Some(trie) = &last.trie
+                        && toks.len() <= 32
+                    {
+                        reused.resize(toks.len(), None);
+                        for (score, t) in reused.iter_mut().zip(toks) {
+                            if score.is_none() {
+                                *score = trie.lookup(&t[shared..]);
+                            }
+                        }
+                        if reused.iter().all(Option::is_some) {
+                            return (reused.into_iter().flatten().collect(), last.offset);
+                        }
                     }
                 }
             }
             slot.take()
         };
-        let (mut cache, reuse) = match cached {
+        let (mut cache, reuse, mut history) = match cached {
             Some(mut entry) => {
                 let common = entry
                     .tokens
@@ -1863,9 +1878,9 @@ impl Zenz {
                     .take_while(|(a, b)| a == b)
                     .count();
                 entry.kv.truncate(common);
-                (entry.kv, common)
+                (entry.kv, common, entry.history)
             }
-            None => (self.model.new_cache(), 0),
+            None => (self.model.new_cache(), 0, Default::default()),
         };
         // Suffix of the prompt+shared chain that is not in `cache` yet.
         let tail_p = p - reuse;
@@ -2046,19 +2061,26 @@ impl Zenz {
             cache.truncate(cached_len);
             cache.trim_excess(self.model.cfg.kv_dim());
             let has_full_prompt = cached_len >= prompt_len;
-            let snapshot = (cached_len == p && snapshot_ok).then(|| ScoreSnapshot {
-                candidates: toks.to_vec(),
-                mode,
-                scores: scores.clone(),
-                offset: shared_lp,
-                trie: stopping_scores.map(|scores| ScoredTrie {
-                    root: tail_p - 1,
-                    children,
-                    scores,
-                }),
-            });
+            if cached_len == p && snapshot_ok && p <= 1024 {
+                history.truncate(SCORE_HISTORY - 1);
+                history.push_front(ScoreSnapshot {
+                    ids: ids.clone(),
+                    prompt_len,
+                    candidates: toks.to_vec(),
+                    mode,
+                    scores: scores.clone(),
+                    offset: shared_lp,
+                    trie: stopping_scores.map(|scores| ScoredTrie {
+                        root: tail_p - 1,
+                        children,
+                        scores,
+                    }),
+                });
+            } else {
+                history.clear();
+            }
             self.store_prefix(PrefixCache {
-                snapshot,
+                history,
                 tokens: ids[..cached_len].to_vec(),
                 prompt_len,
                 kv: cache,
@@ -3802,6 +3824,64 @@ mod tests {
         let want = fresh.score_candidates(&p2, &c2, true);
         for (i, (g, w)) in got.iter().zip(&want).enumerate() {
             assert!((g - w).abs() < 1e-3, "cand {i}: cached={g} vs fresh={w}");
+        }
+    }
+
+    #[test]
+    fn editing_reuses_scores_without_replacing_the_latest_kv_or_greedy_trace() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../data/zenz-v3.1-xsmall.swz"
+        );
+        let Ok(z) = Zenz::load(path) else { return };
+        let a = z.encode_prompt(&Zenz::prompt("きょう", ""));
+        let b = z.encode_prompt(&Zenz::prompt("きょうは", ""));
+        let candidates = vec![vec![300, 301], vec![302]];
+        let original = z.score_tokens(a.clone(), &candidates, false, false);
+        let mut expanded = candidates.clone();
+        expanded.push(vec![303]);
+        z.score_tokens(a.clone(), &expanded, false, false);
+        z.score_tokens(b.clone(), &candidates, false, true);
+        let history_len = || {
+            z.prefix_cache
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map_or(0, |e| e.history.len())
+        };
+        if history_len() != 3 {
+            // Pressure can disable history independently of model availability.
+            assert!(sweet_engine::system_load::state().high_memory);
+            return;
+        }
+        assert_eq!(
+            z.score_tokens(a.clone(), &candidates, false, false),
+            original
+        );
+        // Assemble a response from two different passes without another forward.
+        let mixed = vec![vec![303], vec![300]];
+        let got = z.score_tokens(a.clone(), &mixed, false, false);
+        assert_eq!(history_len(), 3);
+        {
+            let guard = z.prefix_cache.lock().unwrap();
+            let entry = guard.as_ref().unwrap();
+            assert_eq!(entry.tokens, b);
+            assert!(entry.cached_greedy.is_some());
+        }
+        // A greedy request must update the current KV and trace even on a
+        // matching older greedy snapshot.
+        for ids in [&a, &b, &a] {
+            z.score_tokens(ids.clone(), &candidates, false, true);
+            let guard = z.prefix_cache.lock().unwrap();
+            let entry = guard.as_ref().unwrap();
+            assert_eq!(&entry.tokens, ids);
+            assert!(entry.history.len() <= super::SCORE_HISTORY);
+        }
+        z.release_memory();
+        assert_eq!(history_len(), 0);
+        let fresh = z.score_tokens(a, &mixed, false, false);
+        for (x, y) in got.iter().zip(fresh) {
+            assert!((x - y).abs() < 1e-3);
         }
     }
 
