@@ -413,16 +413,37 @@ impl Tokenizer {
         });
     }
 
+    // UTF-8 replacement characters and non-ASCII bytes both break a run.
+    // Inspect the original bytes so runs spanning tokens need no String.
+    pub(crate) fn has_ascii_run(&self, ids: &[u32], min: usize) -> bool {
+        let mut run = 0;
+        for &id in ids {
+            for b in self.piece_bytes(id) {
+                if b.is_ascii_alphabetic() {
+                    run += 1;
+                    if run >= min {
+                        return true;
+                    }
+                } else {
+                    run = 0;
+                }
+            }
+        }
+        false
+    }
+
+    pub(crate) fn piece_bytes(&self, id: u32) -> &[u8] {
+        let i = id as usize;
+        if i >= self.vocab_size() {
+            return &[];
+        }
+        &self.decoder_bytes[self.decoder_offs[i] as usize..self.decoder_offs[i + 1] as usize]
+    }
+
     pub fn decode(&self, ids: &[u32]) -> String {
         let mut bytes = Vec::with_capacity(ids.len() * 4);
-        let max_id = self.vocab_size();
         for &id in ids {
-            let idx = id as usize;
-            if idx < max_id {
-                let s = self.decoder_offs[idx] as usize;
-                let e = self.decoder_offs[idx + 1] as usize;
-                bytes.extend_from_slice(&self.decoder_bytes[s..e]);
-            }
+            bytes.extend_from_slice(self.piece_bytes(id));
         }
         String::from_utf8(bytes)
             .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
@@ -432,6 +453,21 @@ impl Tokenizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ascii_runs_cross_token_boundaries_and_stop_at_nonletters() {
+        let t = Tokenizer::from_strings(r#"{"Ab":0,"cDe":1,"1":2,"é":3}"#, "").unwrap();
+        assert!(t.has_ascii_run(&[0, 1], 5));
+        assert!(!t.has_ascii_run(&[0, 0], 5));
+        for ids in [&[0, 2, 1], &[1, 3, 0], &[1, u32::MAX, 0]] {
+            let decoded = t.decode(ids);
+            let expected = decoded
+                .as_bytes()
+                .split(|b| !b.is_ascii_alphabetic())
+                .any(|w| w.len() >= 5);
+            assert_eq!(t.has_ascii_run(ids, 5), expected);
+        }
+    }
 
     #[test]
     fn rejects_token_ids_outside_the_model_vocabulary() {

@@ -1168,14 +1168,15 @@ impl Model {
                                 fc2_counter,
                             );
                         }
-                        if tid == 0 && li + 1 < n_layers {
-                            let is_canc = in_pool_with(
-                                cancel_token.clone(),
-                                sweet_engine::cancel::is_cancelled,
-                            );
-                            if is_canc {
-                                team_cancelled.store(true, Ordering::Relaxed);
-                            }
+                        // Read the initiating request's flag directly. A worker's
+                        // thread-local flag may belong to unrelated work.
+                        if tid == 0
+                            && li + 1 < n_layers
+                            && cancel_token
+                                .as_ref()
+                                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                        {
+                            team_cancelled.store(true, Ordering::Relaxed);
                         }
                         barrier.wait();
                     }

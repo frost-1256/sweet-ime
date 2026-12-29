@@ -168,6 +168,8 @@ struct DraftDecode<'a> {
     /// The candidate checked in batches (see [`Zenz::generate_with_draft`]).
     draft_ids: &'a [u32],
     alt_drafts: &'a [Vec<u32>],
+    /// Lattice tail outside the scoring window, needed only for resynchronization.
+    deferred_drafts: &'a [sweet_engine::Conversion],
     /// Sum the output's log-probability.
     track_score: bool,
     /// The draft's score when an earlier decode already found it.
@@ -524,6 +526,7 @@ impl Zenz {
             max_tokens,
             draft_ids,
             alt_drafts,
+            deferred_drafts,
             track_score,
             known_draft_score,
             min_margin,
@@ -1256,12 +1259,26 @@ impl Zenz {
             }
             offs
         };
-        // A complete prefill or EOS needs no resynchronization tables.
+        // A draft already below the acceptance floor exits at the top of
+        // the loop. Avoid allocating offsets for all its alternatives.
         let mut all_drafts = Vec::new();
-        if !prefill_done && next != eos && out.len() < max_tokens {
-            all_drafts.reserve(1 + alt_drafts.len());
+        let mut deferred_ids = Vec::new();
+        if !prefill_done
+            && next != eos
+            && out.len() < max_tokens
+            && !score_floor.is_some_and(|floor| total_score + next_lp <= floor)
+        {
+            let mut parts = Vec::new();
+            for candidate in deferred_drafts {
+                let surface = candidate.surface();
+                let mut tokens = Vec::with_capacity(surface.len() / 2 + 2);
+                self.tokenizer
+                    .encode_into(&normalize(&surface), &mut tokens, &mut parts);
+                deferred_ids.push(tokens);
+            }
+            all_drafts.reserve(1 + alt_drafts.len() + deferred_ids.len());
             all_drafts.push((draft_ids, build_offs(draft_ids)));
-            for alt in alt_drafts {
+            for alt in alt_drafts.iter().chain(&deferred_ids) {
                 all_drafts.push((alt.as_slice(), build_offs(alt)));
             }
         }
@@ -1274,12 +1291,7 @@ impl Zenz {
         let draft_has_long_ascii = !all_drafts.is_empty()
             && max_chars.is_some()
             && !draft_ids.is_empty()
-            && self
-                .tokenizer
-                .decode(draft_ids)
-                .as_bytes()
-                .split(|b| !b.is_ascii_alphabetic())
-                .any(|w| w.len() >= 5);
+            && self.tokenizer.has_ascii_run(draft_ids, 5);
         let mut unsynced_ascii_steps = 0usize;
         let mut consecutive_full_resyncs = 0usize;
 
@@ -1342,6 +1354,9 @@ impl Zenz {
                         for pos in 1..d.len() {
                             if d[pos - 1] == prev && d[pos] == next {
                                 let dist = offs[pos].abs_diff(expected_chars);
+                                if dist == 0 {
+                                    return Some((di, pos));
+                                }
                                 if dist <= 16 && best_hit.is_none_or(|(bd, _, _)| dist < bd) {
                                     best_hit = Some((dist, di, pos));
                                 }
@@ -1363,6 +1378,9 @@ impl Zenz {
                             if d[pos] == next {
                                 let dist = offs[pos].abs_diff(expected_chars);
                                 let key = (dist, usize::from(di != cur_di));
+                                if key == (0, 0) {
+                                    return Some((di, pos));
+                                }
                                 if dist <= max_dist && best_hit.is_none_or(|(bk, _, _)| key < bk) {
                                     best_hit = Some((key, di, pos));
                                 }
@@ -1388,8 +1406,8 @@ impl Zenz {
                 &cur_draft[at..cur_draft.len().min(at + chunk)]
             } else {
                 let next_ascii_steps = if max_chars.is_some() && !draft_has_long_ascii {
-                    let piece = self.tokenizer.decode(&[next]);
-                    if !piece.is_empty() && piece.bytes().all(|b| b.is_ascii_alphabetic()) {
+                    let piece = self.tokenizer.piece_bytes(next);
+                    if !piece.is_empty() && piece.iter().all(u8::is_ascii_alphabetic) {
                         unsynced_ascii_steps + piece.len()
                     } else if unsynced_ascii_steps >= 5 {
                         out.push(next);
@@ -3382,8 +3400,15 @@ impl sweet_engine::Reranker for ZenzReranker {
         let mut alt_drafts: Vec<Vec<u32>> = Vec::new();
         let mut alt_branches: Vec<(usize, u32, f32)> = Vec::new();
         let mut req_alt = f32::INFINITY;
-        for (idx, c) in cands.iter().enumerate().skip(1) {
-            let is_elig = c.cost <= first.cost.saturating_add(cost_window);
+        // Preserve lattice order even if costs are not sorted. Candidates
+        // beyond the last eligible branch are only used after a mismatch.
+        let cutoff = first.cost.saturating_add(cost_window);
+        let eager_end = cands.iter().rposition(|c| c.cost <= cutoff).unwrap_or(0) + 1;
+        let deferred_drafts = cands
+            .get(eager_end..cands.len().min(25))
+            .unwrap_or_default();
+        for (idx, c) in cands[..eager_end].iter().enumerate().skip(1) {
+            let is_elig = c.cost <= cutoff;
             if !is_elig && alt_drafts.len() >= 24 {
                 continue;
             }
@@ -3441,6 +3466,7 @@ impl sweet_engine::Reranker for ZenzReranker {
                 max_tokens,
                 draft_ids: &draft_ids,
                 alt_drafts: &alt_drafts,
+                deferred_drafts,
                 min_margin: Some(prune_margin),
                 max_chars: Some(reading_chars + 2),
                 alt_branches: (!alt_branches.is_empty()).then_some(alt_branches.as_slice()),
