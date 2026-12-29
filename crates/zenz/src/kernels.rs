@@ -1340,9 +1340,14 @@ unsafe fn store_quantized_group_avx2(
         let i1 = cvt(v1);
         let i2 = cvt(v2);
         let i3 = cvt(v3);
-        let s01 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(i0, i1));
-        let s23 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(i2, i3));
-        let b0123 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi16(s01, s23));
+        // Both packs operate independently in the two 128-bit lanes.
+        // Interleave their four-byte groups once after narrowing.
+        let s01 = _mm256_packs_epi32(i0, i1);
+        let s23 = _mm256_packs_epi32(i2, i3);
+        let b0123 = _mm256_permutevar8x32_epi32(
+            _mm256_packs_epi16(s01, s23),
+            _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7),
+        );
         _mm256_storeu_si256(qp as *mut __m256i, _mm256_add_epi8(b0123, bias_vec));
     }
 }
