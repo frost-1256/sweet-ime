@@ -124,6 +124,10 @@ fn symbol_readings_offer_symbols_when_typing_and_converting() {
         ("さんかく", &["△", "▲", "▽", "▼"]),
         ("しかく", &["□", "■", "◇", "◆"]),
         ("やじるし", &["→", "←"]),
+        ("みぎ", &["→", "⇒"]),
+        ("ひだり", &["←", "⇐"]),
+        ("うえ", &["↑", "⇑"]),
+        ("した", &["↓", "⇓"]),
         ("きごう", &["※", "☆"]),
         ("けいせん", &["─", "│"]),
         ("にじゅうけいせん", &["═", "║"]),
@@ -3921,6 +3925,42 @@ fn symbols_default_to_fullwidth_and_offer_both_widths_on_space() {
             cands.iter().any(|item| item == full),
             "expected full-width {full:?} in candidates for {typed:?}, got {cands:?}"
         );
+    }
+
+    // Brackets and Japanese punctuation offer related symbol pairs on Space (#423).
+    for (typed, expected) in [
+        ("()", &["「」", "【】", "『』"][..]),
+        ("（）", &["「」", "【】", "『』"]),
+        ("(", &["「", "【", "『"]),
+        (")", &["」", "】", "』"]),
+        (",", &["・", "，"]),
+        ("、", &["・", "，"]),
+        (".", &["．", "・"]),
+        ("。", &["．", "・"]),
+    ] {
+        let mut s = plain();
+        type_str(&mut s, &c, typed);
+        assert!(s.handle(&c, Key::Space));
+        assert!(s.handle(&c, Key::Space));
+        let cands = &s.candidates().unwrap().items;
+        for sym in expected {
+            assert!(
+                cands.iter().any(|item| item == sym),
+                "expected {sym:?} in candidates for {typed:?}, got {cands:?}"
+            );
+        }
+    }
+
+    // Directional readings still keep their normal top conversion first while offering arrows (#423).
+    for (reading, expected) in [
+        ("migi", "右"),
+        ("hidari", "左"),
+        ("ue", "上"),
+        ("shita", "した"),
+    ] {
+        let mut s = plain();
+        type_and_convert(&mut s, &c, reading);
+        assert_eq!(s.preedit().text, expected);
     }
 
     // halfwidth_symbols = true: ASCII symbols enter as half-width and Space
