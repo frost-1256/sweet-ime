@@ -579,7 +579,7 @@ fn q8_shifted_kernels_match_generic() {
     if !has_avx2_fma() {
         return;
     }
-    for m in (1..=15).chain([25, 49]) {
+    for m in (1..=15).chain([25, 26, 49]) {
         for (k, n) in [(64, 37), (128, 64), (768, 48), (2051, 17), (3072, 32)] {
             let (x, w, b) = test_matrix(m, k, n);
             let q = Q8Matrix::from_f32(&w, k, n);

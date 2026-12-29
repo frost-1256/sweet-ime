@@ -737,20 +737,8 @@ fn quantize_layer_norm_rows(
     let groups = k_pad / GROUP;
     #[cfg(target_arch = "x86_64")]
     if has_avx2_fma() {
-        for r in 0..rm {
-            unsafe {
-                let xr = &x[r * e..(r + 1) * e];
-                quantize_layer_norm_row_avx2(
-                    xr,
-                    w,
-                    b,
-                    eps,
-                    k_pad,
-                    &mut qc[r * k_pad..(r + 1) * k_pad],
-                    &mut sc[r * groups..(r + 1) * groups],
-                    shift,
-                );
-            }
+        unsafe {
+            quantize_layer_norm_rows_avx2(x, w, b, eps, k_pad, qc, sc, rm, shift);
         }
         return;
     }
@@ -967,26 +955,20 @@ pub(crate) unsafe fn project_gelu_tiles(
                     break;
                 }
                 let end = (first + step).min(groups);
-                let len = (end - first) * GROUP;
                 // Two 16-column blocks per quantization group. Each claim owns
                 // these columns for every row of all three buffers.
                 unsafe {
                     matmul_q8_blocks(&product, fp, first * 2..end * 2);
-                    for row in 0..p.rows {
-                        let g = row * groups + first;
-                        let src = std::slice::from_raw_parts(fp.add(g * GROUP), len);
-                        let dst = std::slice::from_raw_parts_mut(qp.add(g * GROUP), len);
-                        let scales = std::slice::from_raw_parts_mut(sp.add(g), end - first);
-                        quantize_gelu_group_range_avx2(
-                            src,
-                            len,
-                            dst,
-                            scales,
-                            0,
-                            end - first,
-                            shift,
-                        );
-                    }
+                    quantize_gelu_tile_rows_avx2(
+                        fp,
+                        qp,
+                        sp,
+                        p.rows,
+                        groups,
+                        first,
+                        end - first,
+                        shift,
+                    );
                 }
             }
             true
