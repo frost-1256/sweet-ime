@@ -48,7 +48,29 @@ struct ScoreSnapshot {
     mode: (bool, bool, bool),
     scores: Vec<f32>,
     offset: f32,
+    trie: Option<ScoredTrie>,
 }
+
+/// Scores for every stopping point in a previously evaluated candidate trie.
+/// Only valid under the exact prompt and shared trunk. The root is the last
+/// prompt/trunk node, and the scores include EOS even at internal nodes.
+struct ScoredTrie {
+    root: usize,
+    children: tokenizer::PairMap<(u32, u32), usize>,
+    scores: Vec<f32>,
+}
+
+impl ScoredTrie {
+    fn lookup(&self, suffix: &[u32]) -> Option<f32> {
+        let mut node = self.root;
+        for &token in suffix {
+            node = *self.children.get(&(node as u32, token))?;
+        }
+        Some(self.scores[node - self.root])
+    }
+}
+
+const PRESSURE_KV_BYTES: usize = 1024 * 1024;
 
 struct PrefixCache {
     snapshot: Option<ScoreSnapshot>,
@@ -1584,11 +1606,7 @@ impl Zenz {
                 break;
             }
         }
-        // A cancelled pass leaves the cache incomplete; under memory pressure,
-        // release the KV cache instead of keeping it resident.
-        if sweet_engine::system_load::state().high_memory {
-            *self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        } else if prompt_cache_len > 0 && cache.len() >= prompt_cache_len && !cancelled() {
+        if prompt_cache_len > 0 && cache.len() >= prompt_cache_len && !cancelled() {
             let keep_out = (cache.len() - prompt_cache_len).min(out.len()).min(96);
             cache.truncate(prompt_cache_len + keep_out);
             cache.trim_excess(self.model.cfg.kv_dim());
@@ -1606,7 +1624,7 @@ impl Zenz {
                     cand_scores.push((out.clone(), total_score));
                 }
             }
-            *self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(PrefixCache {
+            self.store_prefix(PrefixCache {
                 tokens: cached_tokens,
                 snapshot: None,
                 prompt_len: prompt_cache_len,
@@ -1687,6 +1705,24 @@ impl Zenz {
             .map(|(toks, _)| toks.clone())
             .collect();
         (cg, ds, alt_drafts)
+    }
+
+    fn store_prefix(&self, mut entry: PrefixCache) {
+        if sweet_engine::system_load::state().high_memory {
+            entry
+                .kv
+                .compact_prefix(self.model.cfg.kv_dim(), PRESSURE_KV_BYTES);
+            entry.tokens.truncate(entry.kv.len());
+            entry.tokens.shrink_to_fit();
+            entry.snapshot = None;
+            entry.cached_greedy = None;
+            entry.cand_scores = Vec::new();
+            if entry.tokens.len() < entry.prompt_len {
+                entry.next_greedy = None;
+            }
+        }
+        *self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            (!entry.kv.is_empty()).then_some(entry);
     }
 
     /// Counts raw non-UTF-8 byte-fallback tokens in `tokens`.
@@ -1791,6 +1827,7 @@ impl Zenz {
             p - 1
         };
         let mode = (relative, check_greedy, export_scores);
+        let mut reused = Vec::new();
         let cached = {
             let mut slot = self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = slot.as_ref()
@@ -1798,11 +1835,22 @@ impl Zenz {
                 && entry.tokens == ids
                 && let Some(last) = &entry.snapshot
                 && last.mode == mode
-                && last.candidates == toks
                 && !sweet_engine::cancel::is_cancelled()
                 && !sweet_engine::system_load::state().high_memory
             {
-                return (last.scores.clone(), last.offset);
+                if last.candidates == toks {
+                    return (last.scores.clone(), last.offset);
+                }
+                // A greedy trace depends on which branches were offered. Never
+                // answer a changed greedy request from a different trie.
+                if let Some(trie) = &last.trie
+                    && toks.len() <= 32
+                {
+                    reused.extend(toks.iter().map(|t| trie.lookup(&t[shared..])));
+                    if reused.iter().all(Option::is_some) {
+                        return (reused.into_iter().flatten().collect(), last.offset);
+                    }
+                }
             }
             slot.take()
         };
@@ -1828,8 +1876,16 @@ impl Zenz {
         parents.extend((0..tail_p).map(|i| i.checked_sub(1)));
         let mut children: tokenizer::PairMap<(u32, u32), usize> =
             tokenizer::PairMap::with_capacity_and_hasher(cand_cap, Default::default());
-        let mut ends: Vec<Option<usize>> = Vec::with_capacity(toks.len());
-        for t in toks {
+        enum End {
+            Cached(f32),
+            Node(usize),
+        }
+        let mut ends = Vec::with_capacity(toks.len());
+        for (index, t) in toks.iter().enumerate() {
+            if let Some(&Some(score)) = reused.get(index) {
+                ends.push(End::Cached(score));
+                continue;
+            }
             let mut cur: Option<usize> = tail_p.checked_sub(1);
             for &tok in &t[shared..] {
                 let key = (cur.map_or(u32::MAX, |c| c as u32), tok);
@@ -1840,7 +1896,7 @@ impl Zenz {
                 });
                 cur = Some(next);
             }
-            ends.push(cur);
+            ends.push(End::Node(cur.expect("non-empty prompt")));
         }
         let save_kv_prefix = cacheable_len.saturating_sub(reuse);
         let v = self.model.cfg.vocab_size;
@@ -1856,6 +1912,12 @@ impl Zenz {
             tail_p - 1
         };
         let capture_first_greedy = check_greedy || (shared == 0 && p == prompt_len);
+        let pressure = sweet_engine::system_load::state().high_memory;
+        let snapshot_ok = !pressure
+            && toks.len() <= 32
+            && cand_cap <= 1024
+            && toks.iter().map(Vec::len).sum::<usize>() <= 1024;
+        let mut stopping_scores = None;
         let (scores, next_greedy, cached_greedy, cand_scores, shared_lp) =
             self.model.forward_tree_caching_with(
                 &nodes,
@@ -1899,11 +1961,18 @@ impl Zenz {
                         let par = parents[i].expect("candidate nodes have a parent");
                         cum[i] = cum[par] + log_prob(par, nodes[i] as usize);
                     }
+                    if snapshot_ok && !check_greedy {
+                        stopping_scores = Some(
+                            (tail_p - 1..nodes.len())
+                                .map(|i| cum[i] + log_prob(i, eos))
+                                .collect(),
+                        );
+                    }
                     let scores: Vec<f32> = ends
                         .iter()
-                        .map(|&end| {
-                            let end = end.expect("non-empty prompt");
-                            cum[end] + log_prob(end, eos)
+                        .map(|end| match *end {
+                            End::Cached(score) => score,
+                            End::Node(i) => cum[i] + log_prob(i, eos),
                         })
                         .collect();
                     // When `check_greedy` is set, trace the single greedy path
@@ -1972,23 +2041,23 @@ impl Zenz {
                     (scores, first_greedy, cached_greedy, cand_scores, shared_lp)
                 },
             );
-        if sweet_engine::system_load::state().high_memory {
-            *self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        } else if !cache.is_empty() && !sweet_engine::cancel::is_cancelled() {
+        if !cache.is_empty() && !sweet_engine::cancel::is_cancelled() {
             let cached_len = cache.len().min(p);
             cache.truncate(cached_len);
             cache.trim_excess(self.model.cfg.kv_dim());
             let has_full_prompt = cached_len >= prompt_len;
-            let snapshot = (cached_len == p
-                && toks.len() <= 32
-                && toks.iter().map(Vec::len).sum::<usize>() <= 1024)
-                .then(|| ScoreSnapshot {
-                    candidates: toks.to_vec(),
-                    mode,
-                    scores: scores.clone(),
-                    offset: shared_lp,
-                });
-            *self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(PrefixCache {
+            let snapshot = (cached_len == p && snapshot_ok).then(|| ScoreSnapshot {
+                candidates: toks.to_vec(),
+                mode,
+                scores: scores.clone(),
+                offset: shared_lp,
+                trie: stopping_scores.map(|scores| ScoredTrie {
+                    root: tail_p - 1,
+                    children,
+                    scores,
+                }),
+            });
+            self.store_prefix(PrefixCache {
                 snapshot,
                 tokens: ids[..cached_len].to_vec(),
                 prompt_len,
@@ -3733,6 +3802,37 @@ mod tests {
         let want = fresh.score_candidates(&p2, &c2, true);
         for (i, (g, w)) in got.iter().zip(&want).enumerate() {
             assert!((g - w).abs() < 1e-3, "cand {i}: cached={g} vs fresh={w}");
+        }
+    }
+
+    #[test]
+    fn cached_stopping_scores_cover_shortened_and_mixed_candidates() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../data/zenz-v3.1-xsmall.swz"
+        );
+        let Ok(z) = Zenz::load(path) else { return };
+        let prompt = z.encode_prompt(&Zenz::prompt("きょうは", "先ほど"));
+        let original = vec![vec![300, 301, 302], vec![300, 303]];
+        let mixed = vec![vec![300, 301], vec![304], vec![300, 303], vec![300, 301]];
+        let first = z.score_tokens(prompt.clone(), &original, false, false);
+        let got = z.score_tokens(prompt.clone(), &mixed, false, false);
+        assert_eq!(got[0], got[3]);
+        assert_eq!(got[2], first[1]);
+        z.release_memory();
+        let fresh = z.score_tokens(prompt.clone(), &mixed, false, false);
+        for (a, b) in got.iter().zip(fresh) {
+            assert!((a - b).abs() < 1e-3, "{a} vs {b}");
+        }
+        // Relative scores omit the common trunk. A longer common trunk
+        // changes the origin and must invalidate the old stopping scores.
+        z.score_tokens(prompt.clone(), &original, true, false);
+        let longer = vec![vec![300, 301], vec![300, 301, 302]];
+        let got = z.score_tokens(prompt.clone(), &longer, true, false);
+        z.release_memory();
+        let fresh = z.score_tokens(prompt, &longer, true, false);
+        for (a, b) in got.iter().zip(fresh) {
+            assert!((a - b).abs() < 1e-3);
         }
     }
 

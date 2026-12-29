@@ -298,6 +298,20 @@ impl KvCache {
         }
     }
 
+    /// Keep a short causal prefix during memory pressure, including spare
+    /// capacity in the budget. Oversized models can opt out entirely.
+    pub(crate) fn compact_prefix(&mut self, width: usize, budget: usize) {
+        let row_bytes = self.k.len().saturating_mul(width).saturating_mul(8);
+        let rows = budget.checked_div(row_bytes).unwrap_or(0);
+        self.truncate(rows);
+        for buf in self.k.iter_mut().chain(&mut self.v) {
+            let cap = rows.saturating_mul(width);
+            if buf.capacity() > cap {
+                buf.shrink_to(cap);
+            }
+        }
+    }
+
     pub(crate) fn trim_excess(&mut self, width: usize) {
         // Shrink only after a substantial drop in prefix length. A small
         // margin avoids reallocating on the next keystroke.
@@ -1310,6 +1324,23 @@ mod tests {
         assert_eq!(cache.v[0], [2.0; 32]);
         assert!(cache.k[0].capacity() < 128 * 4);
         assert!(cache.v[0].capacity() < 128 * 4);
+    }
+
+    #[test]
+    fn compact_prefix_budgets_keys_and_values_across_layers() {
+        let mut cache = KvCache {
+            k: vec![vec![1.; 256]; 2],
+            v: vec![vec![2.; 256]; 2],
+            len: 64,
+        };
+        cache.compact_prefix(4, 128);
+        assert_eq!(cache.len(), 2);
+        for buf in cache.k.iter().chain(&cache.v) {
+            assert_eq!(buf.len(), 8);
+            assert!(buf.capacity() <= 8);
+        }
+        cache.compact_prefix(4, 63);
+        assert!(cache.is_empty());
     }
 
     #[test]
