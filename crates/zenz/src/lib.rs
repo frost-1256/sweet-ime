@@ -118,6 +118,29 @@ pub struct Zenz {
     tag_seqs: [Vec<u32>; 3],
 }
 
+/// Fill just the unverified rows in the draft's preallocated buffer. Each
+/// row is independent, but the caller still sums scores in token order.
+fn finish_draft_norms(
+    norms: &mut Vec<(f32, f32)>,
+    rows: usize,
+    normalize: impl Fn(usize) -> (f32, f32) + Sync,
+) {
+    let start = norms.len();
+    if start == rows {
+        return;
+    }
+    if rows - start < 8 {
+        norms.extend((start..rows).map(normalize));
+    } else {
+        use rayon::prelude::*;
+        norms.resize(rows, (0., 0.));
+        norms[start..]
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(i, slot)| *slot = normalize(start + i));
+    }
+}
+
 /// Text on the current line before the composition. Line breaks start a new
 /// paragraph/line, so earlier lines do not merge directly into the reading.
 fn active_line(left_context: &str) -> &str {
@@ -818,7 +841,6 @@ impl Zenz {
                                 sc += lp;
                             }
                         }
-                        let matched_alt = mismatch.map_or(n_a, |(i, _, _, _, _, _)| i);
                         let (end_tok, _end_mx, end_ls) = if mismatch.is_none() && n_a < max_tokens {
                             let (t, mx, ls) = greedy_with_norm(row_at(tail_p - 1 + n_a));
                             (Some(t), mx, ls)
@@ -828,44 +850,11 @@ impl Zenz {
                         // Score full `spec_draft` using either shared trunk norms (`<= lcp`) or its branch (`> lcp`).
                         let (full_draft_lp, surv_vec) = {
                             if !norms.is_empty() {
-                                let rem_start = norms.len();
-                                if n_d + 1 > rem_start {
-                                    let mut par_norms: Vec<(f32, f32)> = if n_d + 1 - rem_start >= 8
-                                    {
-                                        use rayon::prelude::*;
-                                        (rem_start..=n_d)
-                                            .into_par_iter()
-                                            .map(|pos| {
-                                                if pos == matched_alt
-                                                    && pos <= lcp
-                                                    && let Some((_, _, _, _, mx, ls)) = mismatch
-                                                {
-                                                    (mx, ls)
-                                                } else {
-                                                    model::log_normalizer(row_at(draft_pred_node(
-                                                        pos,
-                                                    )))
-                                                }
-                                            })
-                                            .collect()
-                                    } else {
-                                        (rem_start..=n_d)
-                                            .map(|pos| {
-                                                if pos == matched_alt
-                                                    && pos <= lcp
-                                                    && let Some((_, _, _, _, mx, ls)) = mismatch
-                                                {
-                                                    (mx, ls)
-                                                } else {
-                                                    model::log_normalizer(row_at(draft_pred_node(
-                                                        pos,
-                                                    )))
-                                                }
-                                            })
-                                            .collect()
-                                    };
-                                    norms.append(&mut par_norms);
-                                }
+                                // Greedy verification saved all shared rows up to
+                                // and including the first divergent prediction.
+                                finish_draft_norms(&mut norms, n_d + 1, |i| {
+                                    model::log_normalizer(row_at(draft_pred_node(i)))
+                                });
                                 let mut cum = Vec::with_capacity(n_d + 1);
                                 cum.push(0.0f32);
                                 for j in 0..n_d {
@@ -1052,55 +1041,18 @@ impl Zenz {
                                     let prev = cum[j];
                                     cum.push(prev - norms[j].1);
                                 }
-                                let rem_start = matched;
-                                let extra_norms: Vec<(f32, f32)> = if n + 1 - rem_start >= 8 {
-                                    use rayon::prelude::*;
-                                    rows[rem_start * v..(n + 1) * v]
-                                        .par_chunks_exact(v)
-                                        .enumerate()
-                                        .map(|(off, row)| {
-                                            let i = rem_start + off;
-                                            if i == n && end_tok.is_some() {
-                                                (end_mx, end_ls)
-                                            } else if let Some((mi, _, _, _, mx, ls)) = mismatch
-                                                && i == mi
-                                            {
-                                                (mx, ls)
-                                            } else {
-                                                model::log_normalizer(row)
-                                            }
-                                        })
-                                        .collect()
-                                } else {
-                                    rows[rem_start * v..(n + 1) * v]
-                                        .chunks_exact(v)
-                                        .enumerate()
-                                        .map(|(off, row)| {
-                                            let i = rem_start + off;
-                                            if i == n && end_tok.is_some() {
-                                                (end_mx, end_ls)
-                                            } else if let Some((mi, _, _, _, mx, ls)) = mismatch
-                                                && i == mi
-                                            {
-                                                (mx, ls)
-                                            } else {
-                                                model::log_normalizer(row)
-                                            }
-                                        })
-                                        .collect()
-                                };
-                                for (off, (mx, ls)) in extra_norms.into_iter().enumerate() {
-                                    let i = rem_start + off;
-                                    if i < n {
-                                        if i >= norms.len() {
-                                            norms.push((mx, ls));
-                                        }
-                                        let row = &rows[i * v..(i + 1) * v];
-                                        let prev = cum[i];
-                                        cum.push(prev + (row[spec[i] as usize] - mx - ls));
-                                    } else {
-                                        norms.push((mx, ls));
-                                    }
+                                // On a mismatch its row is already in norms. A
+                                // complete match may also have predicted EOS.
+                                if end_tok.is_some() {
+                                    norms.push((end_mx, end_ls));
+                                }
+                                finish_draft_norms(&mut norms, n + 1, |i| {
+                                    model::log_normalizer(&rows[i * v..(i + 1) * v])
+                                });
+                                for i in matched..n {
+                                    let (mx, ls) = norms[i];
+                                    let row = &rows[i * v..(i + 1) * v];
+                                    cum.push(cum[i] + (row[spec[i] as usize] - mx - ls));
                                 }
                                 let end_row = &rows[n * v..(n + 1) * v];
                                 let (emx, els) = norms[n];
@@ -3778,6 +3730,22 @@ impl sweet_engine::Reranker for ZenzReranker {
 mod tests {
     use super::{DraftDecode, Zenz, ZenzReranker, changes_kanji, is_mid_sentence, respells};
     use sweet_engine::{Converter, Dictionary, Reranker};
+
+    #[test]
+    fn draft_normalization_only_fills_missing_rows_in_order() {
+        for remaining in [0, 1, 7, 8, 24] {
+            let mut norms = vec![(1., 2.); 3];
+            super::finish_draft_norms(&mut norms, 3 + remaining, |i| {
+                assert!(i >= 3);
+                (i as f32, -(i as f32))
+            });
+            assert_eq!(&norms[..3], &[(1., 2.); 3]);
+            assert_eq!(norms.len(), 3 + remaining);
+            for (i, &pair) in norms.iter().enumerate().skip(3) {
+                assert_eq!(pair, (i as f32, -(i as f32)));
+            }
+        }
+    }
 
     #[test]
     fn mid_sentence_distinguishes_sentence_boundaries() {
