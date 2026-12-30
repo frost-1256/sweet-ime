@@ -1264,33 +1264,27 @@ unsafe fn micro_q8_avx2_1x32_shifted_reg(
             let mut i1 = _mm256_sub_epi32(_mm256_setzero_si256(), bias1);
             let mut i2 = _mm256_sub_epi32(_mm256_setzero_si256(), bias2);
             let mut i3 = _mm256_sub_epi32(_mm256_setzero_si256(), bias3);
+            // Each weight vector is consumed once. Fold its load into the dot
+            // product, keeping the same pairability check and accumulation order.
             if g < 128 && (pair0[g / 32] & pair1[g / 32]) & (1 << (g % 32)) != 0 {
                 std::arch::asm!(
                     ".irp off, 0, 8, 16, 24",
                     r"vpbroadcastd ymm5, dword ptr [{x0} + \off]",
                     r"vpbroadcastd ymm6, dword ptr [{x0} + \off + 4]",
-                    r"vmovdqu ymm7, [{w0} + 16 * \off]",
-                    r"vmovdqu ymm8, [{w0} + 16 * \off + 64]",
-                    r"vmovdqu ymm9, [{w1} + 16 * \off]",
-                    r"vmovdqu ymm10, [{w1} + 16 * \off + 64]",
-                    "vpmaddubsw ymm7, ymm5, ymm7",
-                    "vpmaddubsw ymm8, ymm6, ymm8",
-                    "vpmaddubsw ymm9, ymm5, ymm9",
-                    "vpmaddubsw ymm10, ymm6, ymm10",
+                    r"vpmaddubsw ymm7, ymm5, ymmword ptr [{w0} + 16 * \off]",
+                    r"vpmaddubsw ymm8, ymm6, ymmword ptr [{w0} + 16 * \off + 64]",
+                    r"vpmaddubsw ymm9, ymm5, ymmword ptr [{w1} + 16 * \off]",
+                    r"vpmaddubsw ymm10, ymm6, ymmword ptr [{w1} + 16 * \off + 64]",
                     "vpaddw ymm7, ymm7, ymm8",
                     "vpaddw ymm9, ymm9, ymm10",
                     "vpmaddwd ymm7, ymm7, ymm4",
                     "vpmaddwd ymm9, ymm9, ymm4",
                     "vpaddd ymm0, ymm0, ymm7",
                     "vpaddd ymm2, ymm2, ymm9",
-                    r"vmovdqu ymm7, [{w0} + 16 * \off + 32]",
-                    r"vmovdqu ymm8, [{w0} + 16 * \off + 96]",
-                    r"vmovdqu ymm9, [{w1} + 16 * \off + 32]",
-                    r"vmovdqu ymm10, [{w1} + 16 * \off + 96]",
-                    "vpmaddubsw ymm7, ymm5, ymm7",
-                    "vpmaddubsw ymm8, ymm6, ymm8",
-                    "vpmaddubsw ymm9, ymm5, ymm9",
-                    "vpmaddubsw ymm10, ymm6, ymm10",
+                    r"vpmaddubsw ymm7, ymm5, ymmword ptr [{w0} + 16 * \off + 32]",
+                    r"vpmaddubsw ymm8, ymm6, ymmword ptr [{w0} + 16 * \off + 96]",
+                    r"vpmaddubsw ymm9, ymm5, ymmword ptr [{w1} + 16 * \off + 32]",
+                    r"vpmaddubsw ymm10, ymm6, ymmword ptr [{w1} + 16 * \off + 96]",
                     "vpaddw ymm7, ymm7, ymm8",
                     "vpaddw ymm9, ymm9, ymm10",
                     "vpmaddwd ymm7, ymm7, ymm4",

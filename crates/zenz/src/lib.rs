@@ -2071,6 +2071,9 @@ impl Zenz {
 /// N-best sentences and mixes in the lattice cost.
 pub struct ZenzReranker {
     pub zenz: Zenz,
+    /// Opt in to the experimental single-word agreement classifier.
+    /// Can change the winning conversion on unseen readings.
+    pub adaptive_skip: bool,
     /// Number of lattice candidates to offer in ordinary conversions.
     pub n: usize,
     /// Number of lattice candidates to offer for a long reading without context.
@@ -2124,6 +2127,7 @@ impl ZenzReranker {
             };
         Self {
             zenz,
+            adaptive_skip: std::env::var("SWEET_ZENZ_ADAPTIVE_SKIP").as_deref() == Ok("1"),
             n: 8,
             n_without_context: 10,
             n_very_long: 20,
@@ -2145,7 +2149,7 @@ impl ZenzReranker {
         left_context: &str,
         cands: &[sweet_engine::Conversion],
     ) -> bool {
-        is_confident_lattice_candidates(reading, left_context, cands)
+        is_confident_lattice_candidates(reading, left_context, cands, self.adaptive_skip)
     }
 
     fn choose_inner(
@@ -2554,6 +2558,7 @@ fn is_confident_lattice_candidates(
     reading: &str,
     left_context: &str,
     cands: &[sweet_engine::Conversion],
+    adaptive_skip: bool,
 ) -> bool {
     if sweet_engine::rerank_scores::enabled() || cands.len() < 2 || is_mid_sentence(left_context) {
         return false;
@@ -2587,15 +2592,34 @@ fn is_confident_lattice_candidates(
     if delta >= gate {
         return true;
     }
-    // A low-cost word covering the complete isolated reading needs less
-    // separation than a path assembled from several ambiguous fragments.
-    delta >= 600
-        && (4..=9).contains(&reading_chars)
-        && left_context.is_empty()
-        && !reading_has_digit
-        && first.segments.len() == 1
-        && matches!(first.segments[0].words.as_slice(), [word]
-            if word.reading == reading && word.cost <= 3500 && !is_protected_word(word))
+    if delta < 400
+        || (!adaptive_skip && delta < 600)
+        || !(4..=9).contains(&reading_chars)
+        || !left_context.is_empty()
+        || reading_has_digit
+        || first.segments.len() != 1
+    {
+        return false;
+    }
+    let [word] = first.segments[0].words.as_slice() else {
+        return false;
+    };
+    if word.reading != reading || is_protected_word(word) {
+        return false;
+    }
+    if delta >= 600 && word.cost <= 3500 {
+        return true;
+    }
+    // Retain only the unanimous training leaf of a shallow decision tree
+    // predicting agreement with both v3.1 models on synthetic Mozc readings.
+    // The path also requires gap >= 400 and a single word (checked above).
+    // Short surfaces can hide ambiguous two-kanji names and inflections.
+    adaptive_skip
+        && reading_chars < 6
+        && (6300..8200).contains(&first.cost)
+        && !word.learned
+        && !word.user
+        && word.surface.chars().nth(2).is_some()
 }
 
 /// Conservative check for disjoint changes at aligned character positions.
@@ -4552,7 +4576,9 @@ mod tests {
             }],
             cost,
         };
-        let gate = super::is_confident_lattice_candidates;
+        let gate = |reading: &str, context: &str, cands: &[Conversion]| {
+            super::is_confident_lattice_candidates(reading, context, cands, false)
+        };
         let single = make(&[("ひまわり", "向日葵", 3500)], 4000);
         let alt = make(&[("ひまわり", "ひまわり", 3900)], 4600);
         assert!(gate("ひまわり", "", &[single.clone(), alt.clone()]));
@@ -4561,6 +4587,31 @@ mod tests {
             "ひまわり",
             "",
             &[single, Conversion { cost: 4599, ..alt }]
+        ));
+        let classify = |cost, gap, surface: &str| {
+            super::is_confident_lattice_candidates(
+                "あめあがり",
+                "",
+                &[
+                    make(&[("あめあがり", surface, 4000)], cost),
+                    make(&[("あめあがり", "雨後", 4200)], cost + gap),
+                ],
+                true,
+            )
+        };
+        assert!(classify(6300, 400, "雨上がり"));
+        assert!(classify(8199, 400, "雨上がり"));
+        assert!(!classify(8200, 400, "雨上がり"));
+        assert!(!classify(6299, 400, "雨上がり"));
+        assert!(!classify(6300, 399, "雨上がり"));
+        assert!(!classify(6300, 400, "雨後"));
+        assert!(!gate(
+            "あめあがり",
+            "",
+            &[
+                make(&[("あめあがり", "雨上がり", 4000)], 6300),
+                make(&[("あめあがり", "雨後", 4200)], 6700),
+            ]
         ));
         // Short multi-word paths still require delta >= 900.
         let c0 = make(

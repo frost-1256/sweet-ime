@@ -656,6 +656,7 @@ fn q8_shifted_1x32_matches_generic_and_f32_ref() {
         (65, 48),
         (128, 63),
         (768, 80),
+        (3072, 96),
         (4128, 37),
     ] {
         let (x, w, b) = test_matrix(1, k, n);
