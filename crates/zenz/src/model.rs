@@ -13,6 +13,8 @@ use crate::kernels::{
     quantize_rms_norm_team, quantize_swiglu_team, run_team, team_threads,
 };
 
+#[cfg(test)]
+mod early_exit;
 mod gguf;
 mod q8cache;
 mod weights;
@@ -801,6 +803,12 @@ impl Model {
                                 }
                             }
                         }
+                    }
+                    // In the head-only probe the first layer's barrier is absent.
+                    // Output rows may belong to a different embedding worker.
+                    #[cfg(test)]
+                    if n_layers == 0 {
+                        barrier.wait();
                     }
                     let mut att_stack = [0.0f32; 1024];
                     let mut att_heap = Vec::new();
