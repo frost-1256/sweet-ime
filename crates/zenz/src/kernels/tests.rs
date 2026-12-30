@@ -865,7 +865,7 @@ fn drop_prefix_rows_matches_tail_quantization() {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn argmax_with_max_preserves_ties_and_edges() {
-    for len in [0usize, 1, 7, 8, 15, 16, 17, 31, 32, 33, 6000] {
+    for len in [0usize, 1, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 6000] {
         let mut data: Vec<f32> = (0..len).map(|i| -10.0 + (i % 19) as f32).collect();
         let expected = |s: &[f32]| -> (usize, f32) {
             let Some(&first) = s.first() else {
@@ -882,6 +882,19 @@ fn argmax_with_max_preserves_ties_and_edges() {
             (best, best_val)
         };
         assert_eq!(argmax_with_max_f32(&data), expected(&data), "len={len}");
+        if len >= 32 {
+            data.fill(-1.0);
+            data[0] = -0.0;
+            data[16] = 0.0;
+            let (idx, value) = argmax_with_max_f32(&data);
+            assert_eq!(idx, 0);
+            assert_eq!(value.to_bits(), (-0.0f32).to_bits());
+            data.fill(-1.0);
+            data[len - 1] = -0.0;
+            let (idx, value) = argmax_with_max_f32(&data);
+            assert_eq!(idx, len - 1);
+            assert_eq!(value.to_bits(), (-0.0f32).to_bits());
+        }
         if len >= 20 {
             // Tie across low/high lanes and across 16-element boundaries.
             data[3] = 99.0;

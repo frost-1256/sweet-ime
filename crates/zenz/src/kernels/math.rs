@@ -1060,14 +1060,16 @@ unsafe fn argmax_with_max_avx2(logits: &[f32]) -> (usize, f32) {
             let mut vmax1 = _mm256_set1_ps(f32::NEG_INFINITY);
             let mut vidx0 = cur0;
             let mut vidx1 = cur1;
+            // MAXPS keeps its second operand for ties and unordered pairs,
+            // matching the strict comparison used for the winning index.
             while i + 16 <= len {
                 let v0 = _mm256_loadu_ps(ptr.add(i));
                 let gt0 = _mm256_cmp_ps::<_CMP_GT_OQ>(v0, vmax0);
-                vmax0 = _mm256_blendv_ps(vmax0, v0, gt0);
+                vmax0 = _mm256_max_ps(v0, vmax0);
                 vidx0 = _mm256_blendv_epi8(vidx0, cur0, _mm256_castps_si256(gt0));
                 let v1 = _mm256_loadu_ps(ptr.add(i + 8));
                 let gt1 = _mm256_cmp_ps::<_CMP_GT_OQ>(v1, vmax1);
-                vmax1 = _mm256_blendv_ps(vmax1, v1, gt1);
+                vmax1 = _mm256_max_ps(v1, vmax1);
                 vidx1 = _mm256_blendv_epi8(vidx1, cur1, _mm256_castps_si256(gt1));
                 cur0 = _mm256_add_epi32(cur0, step16);
                 cur1 = _mm256_add_epi32(cur1, step16);
@@ -1076,7 +1078,7 @@ unsafe fn argmax_with_max_avx2(logits: &[f32]) -> (usize, f32) {
             if i + 8 <= len {
                 let v0 = _mm256_loadu_ps(ptr.add(i));
                 let gt0 = _mm256_cmp_ps::<_CMP_GT_OQ>(v0, vmax0);
-                vmax0 = _mm256_blendv_ps(vmax0, v0, gt0);
+                vmax0 = _mm256_max_ps(v0, vmax0);
                 vidx0 = _mm256_blendv_epi8(vidx0, cur0, _mm256_castps_si256(gt0));
                 i += 8;
             }
