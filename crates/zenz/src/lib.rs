@@ -2569,6 +2569,31 @@ fn is_confident_lattice_candidates(
         return false;
     }
     let reading_has_digit = reading.bytes().any(|b| b.is_ascii_digit());
+    let Some(second_cost) = cands[1..].iter().map(|c| c.cost).min() else {
+        return false;
+    };
+    let delta = second_cost.saturating_sub(first.cost);
+    // Short kana words can have expensive sentence-boundary transitions
+    // even when the dictionary word itself is cheap. Use its intrinsic cost
+    // only for an exact kana match. Beyond the 2000 cost window the
+    // scorer already skips inference for isolated three-character words.
+    if adaptive_skip
+        && left_context.is_empty()
+        && reading_chars == 3
+        && (400..=2000).contains(&delta)
+        && first.segments.len() == 1
+        && let [word] = first.segments[0].words.as_slice()
+        && word.cost < 5000
+        && (delta >= 900 || word.cost <= 3500)
+        && !word.user
+        && !word.learned
+        && word.reading == reading
+        && word.surface == reading
+        && reading.chars().all(|c| ('ぁ'..='ん').contains(&c))
+        && !is_protected_word(word)
+    {
+        return true;
+    }
     if first.cost > (reading_chars as i32).saturating_mul(1_900) {
         return false;
     }
@@ -2578,10 +2603,6 @@ fn is_confident_lattice_candidates(
             return false;
         }
     }
-    let Some(second_cost) = cands[1..].iter().map(|c| c.cost).min() else {
-        return false;
-    };
-    let delta = second_cost.saturating_sub(first.cost);
     let gate = if reading_chars >= SHORT_READING_CHARS {
         1_800
     } else if reading_chars <= 9 {
@@ -4588,6 +4609,24 @@ mod tests {
             "",
             &[single, Conversion { cost: 4599, ..alt }]
         ));
+        // The extra short-kana path can tolerate a large boundary cost,
+        // but only for isolated, unlearned dictionary entries.
+        let kana = |reading: &str, cost, gap, context: &str, enabled| {
+            let first = make(&[(reading, reading, cost)], 8500);
+            let other = make(&[(reading, "別", 4200)], 8500 + gap);
+            super::is_confident_lattice_candidates(reading, context, &[first, other], enabled)
+        };
+        assert!(kana("ところ", 3500, 400, "", true));
+        assert!(kana("ところ", 4999, 900, "", true));
+        assert!(!kana("ところ", 3501, 899, "", true));
+        assert!(!kana("ところ", 3500, 399, "", true));
+        assert!(!kana("ところ", 5000, 900, "", true));
+        assert!(!kana("ところ", 3500, 400, "", false));
+        assert!(!kana("ところ", 3500, 400, "。", true));
+        assert!(!kana("トコロ", 3500, 400, "", true));
+        assert!(!kana("そこ", 3500, 400, "", true));
+        assert!(!kana("たとえば", 4999, 900, "", true));
+        assert!(!kana("たとえば", 4999, 899, "", true));
         let classify = |cost, gap, surface: &str| {
             super::is_confident_lattice_candidates(
                 "あめあがり",
