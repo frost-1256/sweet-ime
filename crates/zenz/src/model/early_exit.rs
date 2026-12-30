@@ -3,6 +3,8 @@
 //! cargo test --release -p sweet-zenz --lib probe_early_exit -- --ignored --nocapture
 //! Set SWEET_PROBE_HEAD_ONLY=1 in a separate run to estimate scoring overhead
 //! including embeddings, normalization, the vocabulary projection and softmax.
+//! SWEET_PROBE_SKIP instead selects layer ablations. Example: "0,5,6,5+6"
+//! compares the full model (0), two single skips and a pair (one-based).
 //! The mixed rank omits generation, trie pruning and spelling-specific overrides.
 use crate::{Zenz, ZenzReranker, is_mid_sentence};
 use serde_json::{Value, json};
@@ -18,6 +20,7 @@ use sweet_engine::{Converter, Dictionary, Reranker};
 #[ignore = "requires a local small model, dictionary and evaluation set"]
 fn probe_early_exit() {
     let path = |key| env::var(key).unwrap();
+    let variants = probe_variants();
     let model = path("SWEET_ZENZ");
     let conv = Converter::new(Dictionary::open(path("SWEET_IME_DICT")).unwrap());
     let full = ZenzReranker::new(Zenz::load(&model).unwrap());
@@ -73,17 +76,15 @@ fn probe_early_exit() {
     assert!(!cases.is_empty());
     drop(full);
     let mut out = BufWriter::new(File::create(path("SWEET_PROBE_OUT")).unwrap());
-    let depths = if env::var("SWEET_PROBE_HEAD_ONLY").as_deref() == Ok("1") {
-        0..=0
-    } else {
-        1..=12
-    };
-    for depth in depths {
-        // A fresh model keeps prompt and score caches independent across depths.
-        // Reuse the original final normalization and LM head, with no training.
+    for skipped in variants {
+        // Remove corresponding parameters in descending order so indices
+        // always refer to the original model. Never reuse KV caches across masks.
         let mut z = Zenz::load(&model).unwrap();
-        z.model.layers.truncate(depth);
-        z.model.weight_layers.truncate(depth);
+        for &layer in skipped.iter().rev() {
+            z.model.layers.remove(layer - 1);
+            z.model.weight_layers.remove(layer - 1);
+        }
+        let depth = z.model.layers.len();
         z.model.cfg.n_layer = depth;
         let mut elapsed = 0.;
         for (index, prompt, surfaces, penalties, correct) in &cases {
@@ -95,16 +96,53 @@ fn probe_early_exit() {
             assert!(scores.iter().all(|v| v.is_finite()));
             let mixed: Vec<_> = scores.iter().zip(penalties).map(|(s, p)| s - p).collect();
             let record = json!({
-                "index": index, "depth": depth, "ms": ms,
+                "index": index, "depth": depth, "skipped": skipped, "ms": ms,
                 "scores": scores, "mixed": mixed, "correct": correct,
             });
             writeln!(out, "{record}").unwrap();
         }
         out.flush().unwrap();
         eprintln!(
-            "depth {depth} cases {} mean {:.3} ms",
+            "depth {depth} skipped {skipped:?} cases {} mean {:.3} ms",
             cases.len(),
             elapsed / cases.len() as f64
         );
     }
+}
+
+fn probe_variants() -> Vec<Vec<usize>> {
+    if let Ok(spec) = env::var("SWEET_PROBE_SKIP") {
+        return parse_skips(&spec);
+    }
+    if env::var("SWEET_PROBE_HEAD_ONLY").as_deref() == Ok("1") {
+        return vec![(1..=12).collect()];
+    }
+    (1..=12).map(|depth| (depth + 1..=12).collect()).collect()
+}
+
+fn parse_skips(spec: &str) -> Vec<Vec<usize>> {
+    spec.split(',')
+        .map(|part| {
+            if part == "0" {
+                return Vec::new();
+            }
+            let mut layers: Vec<usize> = part.split('+').map(|v| v.parse().unwrap()).collect();
+            layers.sort_unstable();
+            assert!(layers.iter().all(|l| (1..=12).contains(l)));
+            assert!(layers.windows(2).all(|w| w[0] != w[1]));
+            assert!(layers.len() < 12);
+            layers
+        })
+        .collect()
+}
+
+#[test]
+fn skips_reference_original_one_based_layers() {
+    assert_eq!(parse_skips("0,12,9+5"), [vec![], vec![12], vec![5, 9]]);
+}
+
+#[test]
+#[should_panic]
+fn duplicate_layers_are_not_removed_twice() {
+    parse_skips("5+5");
 }
