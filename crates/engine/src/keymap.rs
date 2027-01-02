@@ -103,6 +103,18 @@ pub const KEYS: &[(&str, &str, u16)] = &[
     ("F10", "F10", 0x79),
     ("F11", "F11", 0x7A),
     ("F12", "F12", 0x7B),
+    ("F13", "F13", 0x7C),
+    ("F14", "F14", 0x7D),
+    ("F15", "F15", 0x7E),
+    ("F16", "F16", 0x7F),
+    ("F17", "F17", 0x80),
+    ("F18", "F18", 0x81),
+    ("F19", "F19", 0x82),
+    ("F20", "F20", 0x83),
+    ("F21", "F21", 0x84),
+    ("F22", "F22", 0x85),
+    ("F23", "F23", 0x86),
+    ("F24", "F24", 0x87),
     ("A", "A", 0x41),
     ("B", "B", 0x42),
     ("C", "C", 0x43),
@@ -1129,6 +1141,79 @@ Ctrl+Shift+A ime_toggle
         assert_eq!(
             atok.lookup_in(Chord::key(0x2D), true, true),
             Some(Action::Key(Key::Escape))
+        );
+    }
+
+    #[test]
+    fn extended_function_keys_f13_to_f24_parse_round_trip_and_match() {
+        for n in 13u16..=24 {
+            let name = format!("F{n}");
+            let vk = 0x70 + (n - 1);
+            assert_eq!(key_name(vk), Some(name.as_str()));
+            assert_eq!(key_label(vk), name);
+            assert_eq!(Chord::parse(&name), Some(Chord::key(vk)));
+            assert_eq!(
+                Chord::parse(&name.to_ascii_lowercase()),
+                Some(Chord::key(vk))
+            );
+            assert_eq!(Chord::parse(&format!("0x{vk:02X}")), Some(Chord::key(vk)));
+            assert!(!is_ime_key(vk));
+            assert!(!is_character_key(vk));
+            assert_eq!(
+                Keymap::default().lookup_in(Chord::key(vk), false, false),
+                None
+            );
+        }
+
+        let text = format!("#! version {KEYMAP_VERSION}\nF13 ime_toggle\nF24 ime_on\n");
+        let map = Keymap::parse(&text);
+        assert_eq!(
+            map.lookup_in(Chord::key(0x7C), false, false),
+            Some(Action::ImeToggle)
+        );
+        assert_eq!(
+            map.lookup_in(Chord::key(0x7C), true, true),
+            Some(Action::ImeToggle)
+        );
+        // Shift falls back on non-character keys, while Alt does not on non-IME keys.
+        assert_eq!(
+            map.lookup_in(Chord::shift(0x7C), false, false),
+            Some(Action::ImeToggle)
+        );
+        assert_eq!(map.lookup_in(Chord::alt(0x7C), false, false), None);
+        assert_eq!(
+            map.lookup_in(Chord::key(0x87), false, false),
+            Some(Action::ImeOn)
+        );
+        assert_eq!(Keymap::parse(&map.to_text()), map);
+
+        let table = crate::config_toml::keymap_to_table(&map);
+        assert_eq!(table["bindings"][0]["key"].as_str(), Some("F13"));
+        assert_eq!(table["bindings"][1]["key"].as_str(), Some("F24"));
+        assert_eq!(crate::config_toml::keymap_from_table(&table), map);
+
+        // Plain F13 goes through the key event sink; Ctrl/Alt+F13 are preserved.
+        assert!(super::preserved_toggles(&map).is_empty());
+        let chorded = Keymap {
+            bindings: vec![
+                Binding {
+                    chord: Chord::ctrl(0x7C),
+                    action: Action::ImeToggle,
+                    when: When::Always,
+                },
+                Binding {
+                    chord: Chord::alt(0x7C),
+                    action: Action::ImeOff,
+                    when: When::Always,
+                },
+            ],
+        };
+        assert_eq!(
+            super::preserved_toggles(&chorded),
+            vec![
+                (Chord::ctrl(0x7C), Action::ImeToggle),
+                (Chord::alt(0x7C), Action::ImeOff),
+            ]
         );
     }
 }

@@ -80,6 +80,16 @@ pub fn translate(
         shift: down(VK_SHIFT.0),
         alt: alt_down(lparam),
     };
+    translate_chord(keymap, chord, lparam, composing, converting)
+}
+
+fn translate_chord(
+    keymap: &Keymap,
+    chord: Chord,
+    lparam: isize,
+    composing: bool,
+    converting: bool,
+) -> Option<Input> {
     if let Some(action) = keymap.lookup_in(chord, composing, converting) {
         return Some(action_input(action));
     }
@@ -91,7 +101,7 @@ pub fn translate(
     let scan = ((lparam >> 16) & 0xff) as u32;
     let mut buf = [0u16; 4];
     // Flag 0x4: do not change the keyboard (dead key) state.
-    let n = unsafe { ToUnicode(vk, scan, Some(&state), &mut buf, 0x4) };
+    let n = unsafe { ToUnicode(chord.vk as u32, scan, Some(&state), &mut buf, 0x4) };
     if n != 1 {
         return None;
     }
@@ -121,6 +131,49 @@ mod tests {
             assert!(matches!(
                 translate(&map, vk, alt_context, false, false),
                 Some(Input::Toggle(Toggle::Toggle))
+            ));
+        }
+    }
+
+    #[test]
+    fn f13_to_f24_translate_when_bound_to_ime_toggle() {
+        use sweet_engine::keymap::{Binding, When};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            VK_F13, VK_F14, VK_F15, VK_F16, VK_F17, VK_F18, VK_F19, VK_F20, VK_F21, VK_F22, VK_F23,
+            VK_F24,
+        };
+        let vks = [
+            VK_F13, VK_F14, VK_F15, VK_F16, VK_F17, VK_F18, VK_F19, VK_F20, VK_F21, VK_F22, VK_F23,
+            VK_F24,
+        ];
+        for (i, vk) in vks.into_iter().enumerate() {
+            assert_eq!(vk.0, 0x7C + i as u16);
+        }
+        assert!(
+            translate_chord(&Keymap::default(), Chord::key(VK_F13.0), 0, false, false).is_none()
+        );
+        let map = Keymap {
+            bindings: vec![
+                Binding {
+                    chord: Chord::key(VK_F13.0),
+                    action: Action::ImeToggle,
+                    when: When::Always,
+                },
+                Binding {
+                    chord: Chord::key(VK_F24.0),
+                    action: Action::ImeOn,
+                    when: When::Always,
+                },
+            ],
+        };
+        for (composing, converting) in [(false, false), (true, false), (true, true)] {
+            assert!(matches!(
+                translate_chord(&map, Chord::key(VK_F13.0), 0, composing, converting),
+                Some(Input::Toggle(Toggle::Toggle))
+            ));
+            assert!(matches!(
+                translate_chord(&map, Chord::key(VK_F24.0), 0, composing, converting),
+                Some(Input::Toggle(Toggle::On))
             ));
         }
     }
