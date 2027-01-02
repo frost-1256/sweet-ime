@@ -265,10 +265,12 @@ impl LiveConversionWorker {
             };
             let result = catch_unwind(AssertUnwindSafe(|| {
                 crate::cancel::with_flag(&job.cancel, || {
-                    job.converter
-                        .convert_best_while(&job.reading, &[], &job.left_context, &still_needed)
-                        .into_iter()
-                        .next()
+                    job.converter.convert_first_while(
+                        &job.reading,
+                        &[],
+                        &job.left_context,
+                        &still_needed,
+                    )
                 })
             }));
             self.pending

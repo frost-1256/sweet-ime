@@ -220,13 +220,13 @@ impl Converter {
             return;
         }
         let base = word_spans(&res[1]);
-        let words: Vec<_> = spans(&res[0]).map(|(_, _, w)| w.clone()).collect();
+        let words: Vec<&Word> = spans(&res[0]).map(|(_, _, w)| w).collect();
         let edits = diff_spans(&words, &base);
         if !(1..=6).contains(&edits.len()) {
             return;
         }
-        let dict: Vec<_> = spans(&res[1]).map(|(_, _, w)| w.clone()).collect();
-        let cost_of = |parts: &[Word]| {
+        let dict: Vec<&Word> = spans(&res[1]).map(|(_, _, w)| w).collect();
+        let cost_of = |parts: &[&Word]| {
             let mut cost = 0i32;
             let mut rid = bos_rid;
             for w in parts {
@@ -238,7 +238,7 @@ impl Converter {
             cost.saturating_add(self.dict.connection(rid, 0))
         };
         let joint = cost_of(&words);
-        let kanji = |src: &[Word], edit: (usize, usize)| {
+        let kanji = |src: &[&Word], edit: (usize, usize)| {
             words_iter(src)
                 .filter(|(s, e, _)| *s >= edit.0 && *e <= edit.1)
                 .flat_map(|(_, _, w)| w.surface.chars())
@@ -288,8 +288,9 @@ impl Converter {
             }
             return;
         }
-        let mut added = 0;
+        let base_cost = res[1].cost;
         let mut restore = Vec::new();
+        let mut pending: Vec<(Option<Conversion>, String)> = Vec::new();
         for edit in edits {
             let Some(parts) = crossover_multi_words(&words, &[(&dict, edit)]) else {
                 continue;
@@ -305,37 +306,57 @@ impl Converter {
                 restore.push((dict.as_slice(), edit));
             }
             let surface: String = parts.iter().map(|w| w.surface.as_str()).collect();
+            if res.iter().any(|c| has_surface(c, &surface)) {
+                pending.push((None, surface));
+            } else {
+                if cost > base_cost.saturating_add(4500) {
+                    continue;
+                }
+                let owned: Vec<Word> = parts.into_iter().cloned().collect();
+                let c = Conversion {
+                    segments: self.segment(owned, &[]),
+                    cost,
+                };
+                pending.push((Some(c), surface));
+            }
+        }
+        let restored_plan = if !restore.is_empty()
+            && let Some(parts) = crossover_multi_words(&words, &restore)
+        {
+            let restored_cost = cost_of(&parts);
+            let surface: String = parts.iter().map(|w| w.surface.as_str()).collect();
+            let owned: Vec<Word> = parts.into_iter().cloned().collect();
+            Some((
+                surface,
+                Conversion {
+                    segments: self.segment(owned, &[]),
+                    cost: restored_cost,
+                },
+                restored_cost,
+            ))
+        } else {
+            None
+        };
+        drop(words);
+        drop(dict);
+        let mut added = 0;
+        for (new_conv, surface) in pending {
             if let Some(i) = res.iter().position(|c| has_surface(c, &surface)) {
                 if i < 2 + added {
                     continue;
                 }
                 let c = res.remove(i);
                 res.insert(2 + added, c);
-            } else {
-                let c = Conversion {
-                    segments: self.segment(parts, &[]),
-                    cost,
-                };
-                if cost > res[1].cost.saturating_add(4500) {
-                    continue;
-                }
+            } else if let Some(c) = new_conv {
                 res.insert(2 + added, c);
+            } else {
+                continue;
             }
             added += 1;
         }
-        if !restore.is_empty()
-            && let Some(parts) = crossover_multi_words(&words, &restore)
-        {
-            let restored_cost = cost_of(&parts);
-            let surface: String = parts.iter().map(|w| w.surface.as_str()).collect();
+        if let Some((surface, created, restored_cost)) = restored_plan {
             let existing = res.iter().position(|c| has_surface(c, &surface));
-            let restored = existing.map_or_else(
-                || Conversion {
-                    segments: self.segment(parts, &[]),
-                    cost: restored_cost,
-                },
-                |i| res[i].clone(),
-            );
+            let restored = existing.map_or(created, |i| res[i].clone());
             if !super::negative_adverb::lacks_negation(text, &restored) {
                 let mut gen_scored = res[0].clone();
                 gen_scored.cost = joint;

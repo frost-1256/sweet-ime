@@ -982,7 +982,7 @@ fn quantize_gelu_rows(
 /// Claim complete Q8 output groups and consume each tile before moving on.
 /// The caller provides disjoint output storage and waits for all workers
 /// before the down projection. Returns false if the split path is needed.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(test, target_arch = "x86_64"))]
 pub(crate) unsafe fn project_gelu_tiles(
     p: Product<WeightMatrix>,
     fp: *mut f32,
@@ -990,6 +990,23 @@ pub(crate) unsafe fn project_gelu_tiles(
     sp: *mut f32,
     shift: bool,
     counter: &std::sync::atomic::AtomicUsize,
+) -> bool {
+    unsafe { project_gelu_tiles_with_scales_t(p, fp, qp, sp, shift, counter, None, None) }
+}
+
+/// Like [`project_gelu_tiles`], optionally reusing or filling a shared
+/// group-major `scales_t` matrix for `IQ4_XS` projections.
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn project_gelu_tiles_with_scales_t(
+    p: Product<WeightMatrix>,
+    fp: *mut f32,
+    qp: *mut i8,
+    sp: *mut f32,
+    shift: bool,
+    counter: &std::sync::atomic::AtomicUsize,
+    pretransposed: Option<(&[f32], usize)>,
+    out_scales_t: Option<(*mut f32, usize)>,
 ) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     if !has_avx2_fma() {
@@ -1026,6 +1043,16 @@ pub(crate) unsafe fn project_gelu_tiles(
                         end - first,
                         shift,
                     );
+                    if let Some((out_st, out_pad)) = out_scales_t {
+                        quantized::fill_scales_t_groups(
+                            sp,
+                            p.rows,
+                            groups,
+                            first..end,
+                            out_st,
+                            out_pad,
+                        );
+                    }
                 }
             }
             true
@@ -1051,6 +1078,16 @@ pub(crate) unsafe fn project_gelu_tiles(
                         end - first,
                         shift,
                     );
+                    if let Some((out_st, out_pad)) = out_scales_t {
+                        quantized::fill_scales_t_groups(
+                            sp,
+                            p.rows,
+                            groups,
+                            first..end,
+                            out_st,
+                            out_pad,
+                        );
+                    }
                 }
             }
             true
@@ -1058,34 +1095,51 @@ pub(crate) unsafe fn project_gelu_tiles(
         WeightMatrix::Iq4Xs(w) => {
             let product = p.with(w);
             let q_step = 4;
-            quantized::with_scales_t(&p.act, p.rows, |scales_t, m_pad| {
-                loop {
-                    let first = counter.fetch_add(q_step, Relaxed);
-                    if first >= groups {
-                        break;
-                    }
-                    let end = (first + q_step).min(groups);
-                    unsafe {
-                        quantized::matmul_iq4xs_cols_single(
-                            &product,
-                            scales_t,
-                            m_pad,
-                            fp,
-                            first * GROUP..end * GROUP,
-                        );
-                        quantize_gelu_tile_rows_avx2(
-                            fp,
-                            qp,
+            let run = |scales_t: &[f32], m_pad: usize| loop {
+                let first = counter.fetch_add(q_step, Relaxed);
+                if first >= groups {
+                    break;
+                }
+                let end = (first + q_step).min(groups);
+                unsafe {
+                    quantized::matmul_iq4xs_cols_single(
+                        &product,
+                        scales_t,
+                        m_pad,
+                        fp,
+                        first * GROUP..end * GROUP,
+                    );
+                    quantize_gelu_tile_rows_avx2(
+                        fp,
+                        qp,
+                        sp,
+                        p.rows,
+                        groups,
+                        first,
+                        end - first,
+                        shift,
+                    );
+                    if let Some((out_st, out_pad)) = out_scales_t {
+                        quantized::fill_scales_t_groups(
                             sp,
                             p.rows,
                             groups,
-                            first,
-                            end - first,
-                            shift,
+                            first..end,
+                            out_st,
+                            out_pad,
                         );
                     }
                 }
-            });
+            };
+            if let Some((scales_t, m_pad)) = pretransposed
+                && p.rows >= 3
+                && m_pad >= p.rows
+                && scales_t.len() >= p.act.groups * m_pad
+            {
+                run(scales_t, m_pad);
+            } else {
+                quantized::with_scales_t(&p.act, p.rows, run);
+            }
             true
         }
     }

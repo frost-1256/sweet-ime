@@ -732,6 +732,21 @@ pub(crate) unsafe fn matmul_weight_team_blocks(
     threads: usize,
     next_counter: &std::sync::atomic::AtomicUsize,
 ) {
+    unsafe {
+        matmul_weight_team_blocks_with_scales_t(p, y, blocks, threads, next_counter, None);
+    }
+}
+
+/// Like [`matmul_weight_team_blocks`], reusing a team-transposed `scales_t`
+/// matrix for `IQ4_XS` projections when supplied.
+pub(crate) unsafe fn matmul_weight_team_blocks_with_scales_t(
+    p: Product<WeightMatrix>,
+    y: *mut f32,
+    blocks: Range<usize>,
+    threads: usize,
+    next_counter: &std::sync::atomic::AtomicUsize,
+    pretransposed: Option<(&[f32], usize)>,
+) {
     let Product {
         act, w, rows: m, ..
     } = p;
@@ -755,19 +770,26 @@ pub(crate) unsafe fn matmul_weight_team_blocks(
             } else {
                 ((active_cols / (threads * 3)).clamp(16, 128) + 7) & !7
             };
-            with_scales_t(&act, m, |scales_t, m_pad| {
-                loop {
-                    let off = next_counter.fetch_add(step, std::sync::atomic::Ordering::Relaxed);
-                    let c0 = c_start + off;
-                    if c0 >= c_end {
-                        break;
-                    }
-                    let c1 = (c0 + step).min(c_end);
-                    unsafe {
-                        matmul_iq4xs_dispatch(&p.with(iq4), scales_t, m_pad, y, c0..c1);
-                    }
+            let run = |scales_t: &[f32], m_pad: usize| loop {
+                let off = next_counter.fetch_add(step, std::sync::atomic::Ordering::Relaxed);
+                let c0 = c_start + off;
+                if c0 >= c_end {
+                    break;
                 }
-            });
+                let c1 = (c0 + step).min(c_end);
+                unsafe {
+                    matmul_iq4xs_dispatch(&p.with(iq4), scales_t, m_pad, y, c0..c1);
+                }
+            };
+            if let Some((scales_t, m_pad)) = pretransposed
+                && m >= 3
+                && m_pad >= m
+                && scales_t.len() >= act.groups * m_pad
+            {
+                run(scales_t, m_pad);
+            } else {
+                with_scales_t(&act, m, run);
+            }
         }
         WeightMatrix::Q8_0(q80) => {
             #[cfg(target_arch = "x86_64")]
@@ -838,6 +860,69 @@ fn fill_scales_t(act: &QuantizedRowsView<'_>, m: usize, out: &mut [f32], m_pad: 
         let (_, xs) = act.row(i);
         for g in 0..groups {
             out[g * m_pad + i] = xs[g];
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn scales_t_padded_rows(m: usize) -> usize {
+    if m < 3 {
+        0
+    } else if m <= 4 {
+        4
+    } else {
+        m.div_ceil(8) * 8
+    }
+}
+
+/// Cooperatively transposes `act.scales[r0..r1, 0..groups]` into row-padded
+/// group-major `out[0..groups, 0..m_pad]`. Caller must synchronize workers
+/// before reading `out`; pass `zero_tail = true` on exactly one worker.
+pub(crate) unsafe fn fill_scales_t_rows(
+    act: &QuantizedRowsView<'_>,
+    m: usize,
+    r0: usize,
+    r1: usize,
+    out: *mut f32,
+    m_pad: usize,
+    zero_tail: bool,
+) {
+    let groups = act.groups;
+    for i in r0..r1.min(m) {
+        let (_, xs) = act.row(i);
+        for (g, &x) in xs.iter().enumerate() {
+            unsafe { *out.add(g * m_pad + i) = x };
+        }
+    }
+    if zero_tail && m < m_pad {
+        for g in 0..groups {
+            for i in m..m_pad {
+                unsafe { *out.add(g * m_pad + i) = 0.0 };
+            }
+        }
+    }
+}
+
+/// Transposes owned output group columns `group_range` across all rows
+/// `0..m` from row-major `scales[m, groups]` into `out[groups, m_pad]`.
+pub(crate) unsafe fn fill_scales_t_groups(
+    scales: *const f32,
+    m: usize,
+    groups: usize,
+    group_range: Range<usize>,
+    out: *mut f32,
+    m_pad: usize,
+) {
+    if m < 3 || m_pad < m {
+        return;
+    }
+    for g in group_range {
+        let base = g * m_pad;
+        for i in 0..m {
+            unsafe { *out.add(base + i) = *scales.add(i * groups + g) };
+        }
+        for i in m..m_pad {
+            unsafe { *out.add(base + i) = 0.0 };
         }
     }
 }

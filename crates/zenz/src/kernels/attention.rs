@@ -99,15 +99,50 @@ impl Attention<'_> {
         groups: usize,
         shift: bool,
     ) {
+        unsafe {
+            self.head_range_quantized(
+                i,
+                0..self.nh,
+                anc_i,
+                row_scores,
+                qp,
+                sp,
+                rel,
+                k_pad,
+                groups,
+                shift,
+            );
+        }
+    }
+
+    /// Computes heads `heads` of batch row `i` and quantizes directly into
+    /// their disjoint slices of `(qp, sp)`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub unsafe fn head_range_quantized(
+        &self,
+        i: usize,
+        heads: std::ops::Range<usize>,
+        anc_i: &[usize],
+        row_scores: &mut [f32],
+        qp: *mut i8,
+        sp: *mut f32,
+        rel: usize,
+        k_pad: usize,
+        groups: usize,
+        shift: bool,
+    ) {
         #[cfg(target_arch = "x86_64")]
         unsafe {
-            attention_row64_quantized_avx2(
-                self, i, anc_i, row_scores, qp, sp, rel, k_pad, groups, shift,
+            attention_head_range64_quantized_avx2(
+                self, i, heads, anc_i, row_scores, qp, sp, rel, k_pad, groups, shift,
             );
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
-            let _ = (i, anc_i, row_scores, qp, sp, rel, k_pad, groups, shift);
+            let _ = (
+                i, heads, anc_i, row_scores, qp, sp, rel, k_pad, groups, shift,
+            );
             unreachable!();
         }
     }
@@ -413,9 +448,10 @@ unsafe fn attention_head64_avx2(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn attention_row64_quantized_avx2(
+unsafe fn attention_head_range64_quantized_avx2(
     a: &Attention,
     i: usize,
+    heads: std::ops::Range<usize>,
     anc_i: &[usize],
     row_scores: &mut [f32],
     qp: *mut i8,
@@ -443,7 +479,7 @@ unsafe fn attention_row64_quantized_avx2(
     let bias_vec = _mm256_set1_epi8(if shift { 64 } else { 0 });
     let q_row = unsafe { qp.add(rel * k_pad) };
     let s_row = unsafe { sp_out.add(rel * groups) };
-    for hh in 0..a.nh {
+    for hh in heads.start..heads.end.min(a.nh) {
         unsafe {
             let [o0, o1, o2, o3, o4, o5, o6, o7] =
                 attention_head64_avx2(a, i, hh, anc_i, row_scores);

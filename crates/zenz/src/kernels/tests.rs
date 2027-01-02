@@ -1025,3 +1025,74 @@ fn attention_head64_matches_scalar_reference() {
     assert_eq!(out_q_row, out_q_row_b);
     assert_eq!(out_s_row, out_s_row_b);
 }
+
+#[test]
+fn thin_attention_head_split_is_bit_exact() {
+    if !has_avx2_fma() {
+        return;
+    }
+    let nh = 12;
+    let hd = 64;
+    let e = nh * hd;
+    let past = 20;
+    let batch = 3;
+    let qkv: Vec<f32> = (0..batch * 3 * e)
+        .map(|i| ((i as f32) * 0.017).sin() * 0.4)
+        .collect();
+    let kc: Vec<f32> = (0..past * e)
+        .map(|i| ((i as f32) * 0.023).cos() * 0.3)
+        .collect();
+    let vc: Vec<f32> = (0..past * e)
+        .map(|i| ((i as f32) * 0.031).sin() * 0.5)
+        .collect();
+    let att = Attention {
+        qkv: &qkv,
+        kc: &kc,
+        vc: &vc,
+        past,
+        e,
+        nh,
+        n_kv_head: nh,
+        hd,
+        scale: 1.0 / (hd as f32).sqrt(),
+    };
+    let anc = [0usize, 1, 2];
+    let mut scores = vec![0.0f32; past + anc.len()];
+    let mut ref_q = vec![0i8; e];
+    let mut ref_s = vec![0.0f32; e / GROUP];
+    let mut split_q = vec![0i8; e];
+    let mut split_s = vec![0.0f32; e / GROUP];
+    unsafe {
+        att.row_quantized(
+            2,
+            &anc,
+            &mut scores,
+            ref_q.as_mut_ptr(),
+            ref_s.as_mut_ptr(),
+            0,
+            e,
+            e / GROUP,
+            true,
+        );
+        for hh0 in (0..nh).step_by(2) {
+            let hh1 = (hh0 + 2).min(nh);
+            att.head_range_quantized(
+                2,
+                hh0..hh1,
+                &anc,
+                &mut scores,
+                split_q.as_mut_ptr(),
+                split_s.as_mut_ptr(),
+                0,
+                e,
+                e / GROUP,
+                true,
+            );
+        }
+    }
+    assert_eq!(split_q, ref_q);
+    assert_eq!(
+        split_s.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        ref_s.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+}

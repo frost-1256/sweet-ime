@@ -189,6 +189,15 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cancel_id: Option<u64>,
     },
+    ConvertFirst {
+        text: String,
+        boundaries: Vec<usize>,
+        left_context: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cancel_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        bunsetsu: bool,
+    },
     /// Requests cooperative cancellation of an in-flight `ConvertBest` with
     /// matching `cancel_id`. On `--serve` pipes/sockets this returns
     /// [`Response::Ok`]; on `--stdio` streams it is a one-way notification
@@ -271,6 +280,7 @@ pub enum Response {
     Bool(bool),
     Strings(Vec<String>),
     Conversions(Vec<Conversion>),
+    OptionalConversion(Option<Conversion>),
     Segments(Vec<Segment>),
     ConversionWithSpans(Option<Conversion>, Vec<(usize, usize)>),
     LiveStep {

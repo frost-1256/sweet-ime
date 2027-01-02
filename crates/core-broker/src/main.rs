@@ -126,6 +126,10 @@ mod win {
                         Request::ConvertBest {
                             cancel_id: Some(id),
                             ..
+                        }
+                        | Request::ConvertFirst {
+                            cancel_id: Some(id),
+                            ..
                         } => *id,
                         _ => 0,
                     };

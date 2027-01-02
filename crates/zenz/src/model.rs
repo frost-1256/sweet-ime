@@ -5,7 +5,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::kernels::Product;
-use crate::kernels::quantized::matmul_weight_team_blocks;
+use crate::kernels::quantized::{
+    fill_scales_t_rows, matmul_weight_team_blocks, matmul_weight_team_blocks_with_scales_t,
+    scales_t_padded_rows,
+};
 use crate::kernels::{
     Attention, GROUP, Q8_0Matrix, Q8Matrix, QuantizedRows, SendMutPtr, WeightMatrix,
     apply_rope_interleaved_f32, argmax_with_max_f32, find_max_index_f32, log_normalizer_f32,
@@ -34,6 +37,7 @@ impl<T> TeamCell<T> {
 struct ForwardScratch {
     x: Vec<f32>,
     projection: Vec<f32>,
+    scales_t: Vec<f32>,
     act: TeamCell<QuantizedRows>,
     ff_act: TeamCell<QuantizedRows>,
     anc_data: Vec<usize>,
@@ -43,11 +47,15 @@ struct ForwardScratch {
 
 impl ForwardScratch {
     fn trim(&mut self, e: usize, n_ff: usize, projection_width: usize) {
-        // Retain space for short conversions. Longer batches can use
-        // the full workspace until their final projection is consumed.
-        const RETAINED_ROWS: usize = 64;
+        // Retain high-water capacity for normal interactive conversions while
+        // keeping memory bounded under pressure or after unusually long batches.
+        let retained_rows: usize = if sweet_engine::system_load::state().high_memory {
+            64
+        } else {
+            128
+        };
         let trim_buf = |buf: &mut Vec<f32>, width: usize| {
-            let cap = RETAINED_ROWS * width;
+            let cap = retained_rows * width;
             if buf.capacity() > cap {
                 buf.truncate(cap);
                 buf.shrink_to(cap);
@@ -55,8 +63,9 @@ impl ForwardScratch {
         };
         trim_buf(&mut self.x, e);
         trim_buf(&mut self.projection, projection_width);
+        trim_buf(&mut self.scales_t, n_ff.div_ceil(GROUP));
         for (buffer, width) in [(&mut self.act, e), (&mut self.ff_act, n_ff)] {
-            let groups = RETAINED_ROWS * width.div_ceil(GROUP);
+            let groups = retained_rows * width.div_ceil(GROUP);
             buffer.0.get_mut().trim(groups * GROUP, groups);
         }
         if self.anc_data.capacity() > 4096 {
@@ -689,6 +698,7 @@ impl Model {
             let ForwardScratch {
                 x,
                 projection,
+                scales_t,
                 act,
                 ff_act,
                 anc_data,
@@ -786,6 +796,20 @@ impl Model {
                 act.0.get_mut().prepare_for_team(t, e, shift);
             let (raw_ff_qp, raw_ff_sp, ff_kpad, ff_groups) =
                 ff_act.0.get_mut().prepare_for_team(t, n_ff, shift);
+            let has_iq4xs = matches!(self.wte_t_w, WeightMatrix::Iq4Xs(_))
+                || self.weight_layers.iter().any(|ql| {
+                    [&ql.attn_w, &ql.proj_w, &ql.fc_w, &ql.fc2_w]
+                        .into_iter()
+                        .any(|w| matches!(w, WeightMatrix::Iq4Xs(_)))
+                });
+            let t_pad = scales_t_padded_rows(t);
+            let st_cap = if has_iq4xs && t_pad > 0 {
+                t_pad * e_groups.max(ff_groups)
+            } else {
+                0
+            };
+            let st_slice = scratch_prefix(scales_t, st_cap);
+            let stp = SendMutPtr(st_slice.as_mut_ptr());
             let act_qp = SendMutPtr(raw_act_qp);
             let act_sp = SendMutPtr(raw_act_sp);
             let ff_qp = SendMutPtr(raw_ff_qp);
@@ -819,7 +843,7 @@ impl Model {
                 run_team(max_threads, |tid, threads, barrier| {
                     let (xp, qkvp, ffp, logitsp) =
                         (xp, projection_ptr, projection_ptr, projection_ptr);
-                    let (act_qp, act_sp, ff_qp, ff_sp) = (act_qp, act_sp, ff_qp, ff_sp);
+                    let (act_qp, act_sp, ff_qp, ff_sp, stp) = (act_qp, act_sp, ff_qp, ff_sp, stp);
                     let mut c_idx = 0usize;
                     let split_rows = |n_rows: usize| -> (usize, usize) {
                         let r0 = tid * n_rows / threads;
@@ -888,17 +912,35 @@ impl Model {
                                     act_sp.0, er0, er1, shift,
                                 );
                             }
+                            if matches!(ql.attn_w, WeightMatrix::Iq4Xs(_)) && t_pad > 0 {
+                                fill_scales_t_rows(
+                                    &(*act_ref.get()).view(),
+                                    t,
+                                    er0,
+                                    er1,
+                                    stp.0,
+                                    t_pad,
+                                    tid == 0,
+                                );
+                            }
                         }
                         barrier.wait();
 
                         // 2) QKV projection.
+                        let attn_st = (matches!(ql.attn_w, WeightMatrix::Iq4Xs(_)) && t_pad > 0)
+                            .then(|| {
+                                (
+                                    unsafe { std::slice::from_raw_parts(stp.0, e_groups * t_pad) },
+                                    t_pad,
+                                )
+                            });
                         let attn_bias = (!is_llama).then_some(l.attn_b);
                         if start > 0 && e.is_multiple_of(16) && qkv_dim.is_multiple_of(16) {
                             let q_blocks = e / 16;
                             let kv_counter = &counters_ref[c_idx];
                             c_idx += 1;
                             unsafe {
-                                matmul_weight_team_blocks(
+                                matmul_weight_team_blocks_with_scales_t(
                                     Product {
                                         act: (*act_ref.get()).view(),
                                         w: &ql.attn_w,
@@ -910,6 +952,7 @@ impl Model {
                                     q_blocks..total_qkv_blocks,
                                     threads,
                                     kv_counter,
+                                    attn_st,
                                 );
                             }
                             let q_counter = &counters_ref[c_idx];
@@ -933,7 +976,7 @@ impl Model {
                             let qkv_counter = &counters_ref[c_idx];
                             c_idx += 1;
                             unsafe {
-                                matmul_weight_team_blocks(
+                                matmul_weight_team_blocks_with_scales_t(
                                     Product {
                                         act: (*act_ref.get()).view(),
                                         w: &ql.attn_w,
@@ -945,6 +988,7 @@ impl Model {
                                     0..total_qkv_blocks,
                                     threads,
                                     qkv_counter,
+                                    attn_st,
                                 );
                             }
                         }
@@ -1026,21 +1070,25 @@ impl Model {
                             &mut heap_scores
                         };
                         if attention.can_quantize_head64_direct(e_kpad) {
-                            let att_step = if active >= 48 { 2 } else { 1 };
-                            loop {
-                                let i0 = att_counter.fetch_add(att_step, Ordering::Relaxed);
-                                if i0 >= active {
-                                    break;
-                                }
-                                let i1 = (i0 + att_step).min(active);
-                                for idx in i0..i1 {
-                                    // Process longer-context rows first so heavy rows do not trail at the barrier.
+                            if active < threads && threads > 1 && max_ctx >= 16 {
+                                const HEAD_STEP: usize = 2;
+                                let chunks_per_row = nh.div_ceil(HEAD_STEP);
+                                let total_chunks = active * chunks_per_row;
+                                loop {
+                                    let chunk = att_counter.fetch_add(1, Ordering::Relaxed);
+                                    if chunk >= total_chunks {
+                                        break;
+                                    }
+                                    let idx = chunk / chunks_per_row;
                                     let rel = active - 1 - idx;
                                     let row_i = start + rel;
+                                    let hh0 = (chunk % chunks_per_row) * HEAD_STEP;
+                                    let hh1 = (hh0 + HEAD_STEP).min(nh);
                                     let (as_, ae) = anc_ranges_ref[row_i];
                                     unsafe {
-                                        attention.row_quantized(
+                                        attention.head_range_quantized(
                                             row_i,
+                                            hh0..hh1,
                                             &anc_data_ref[as_..ae],
                                             row_scores,
                                             act_qp.0,
@@ -1050,6 +1098,34 @@ impl Model {
                                             e_groups,
                                             shift,
                                         );
+                                    }
+                                }
+                            } else {
+                                let att_step = if active >= 48 { 2 } else { 1 };
+                                loop {
+                                    let i0 = att_counter.fetch_add(att_step, Ordering::Relaxed);
+                                    if i0 >= active {
+                                        break;
+                                    }
+                                    let i1 = (i0 + att_step).min(active);
+                                    for idx in i0..i1 {
+                                        // Process longer-context rows first so heavy rows do not trail at the barrier.
+                                        let rel = active - 1 - idx;
+                                        let row_i = start + rel;
+                                        let (as_, ae) = anc_ranges_ref[row_i];
+                                        unsafe {
+                                            attention.row_quantized(
+                                                row_i,
+                                                &anc_data_ref[as_..ae],
+                                                row_scores,
+                                                act_qp.0,
+                                                act_sp.0,
+                                                rel,
+                                                e_kpad,
+                                                e_groups,
+                                                shift,
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -1105,6 +1181,9 @@ impl Model {
 
                         // 6) LN2 / RMSNorm2 + int8 quantization of `x[start..t]` -> `act`.
                         let (ar0, ar1) = split_rows(active);
+                        let active_pad = scales_t_padded_rows(active);
+                        let fc1_uses_st =
+                            matches!(ql.fc_w, WeightMatrix::Iq4Xs(_)) && active_pad > 0;
                         unsafe {
                             if is_llama {
                                 quantize_rms_norm_team(
@@ -1136,10 +1215,29 @@ impl Model {
                                     shift,
                                 );
                             }
+                            if fc1_uses_st {
+                                fill_scales_t_rows(
+                                    &(*act_ref.get()).view(),
+                                    active,
+                                    ar0,
+                                    ar1,
+                                    stp.0,
+                                    active_pad,
+                                    tid == 0,
+                                );
+                            }
                         }
                         barrier.wait();
 
                         // 7) FFN up-projection (`fc_w`) + activation + quantization -> `ff_act`.
+                        let fc1_st = fc1_uses_st.then(|| {
+                            (
+                                unsafe { std::slice::from_raw_parts(stp.0, e_groups * active_pad) },
+                                active_pad,
+                            )
+                        });
+                        let fc2_uses_st =
+                            matches!(ql.fc2_w, WeightMatrix::Iq4Xs(_)) && active_pad > 0;
                         let fc1_counter = &counters_ref[c_idx];
                         c_idx += 1;
                         let up = Product {
@@ -1153,25 +1251,28 @@ impl Model {
                         let tiled = !is_llama
                             && n_ff == ff_kpad
                             && unsafe {
-                                crate::kernels::project_gelu_tiles(
+                                crate::kernels::project_gelu_tiles_with_scales_t(
                                     up,
                                     ffp.0,
                                     ff_qp.0,
                                     ff_sp.0,
                                     shift,
                                     fc1_counter,
+                                    fc1_st,
+                                    fc2_uses_st.then_some((stp.0, active_pad)),
                                 )
                             };
                         #[cfg(not(target_arch = "x86_64"))]
                         let tiled = false;
                         if !tiled {
                             unsafe {
-                                matmul_weight_team_blocks(
+                                matmul_weight_team_blocks_with_scales_t(
                                     up,
                                     ffp.0,
                                     0..total_fc_blocks,
                                     threads,
                                     fc1_counter,
+                                    fc1_st,
                                 );
                             }
                             barrier.wait();
@@ -1192,10 +1293,18 @@ impl Model {
                         barrier.wait();
 
                         // 8) FFN down-projection `fc2_w` -> `x[start..t]`.
+                        let fc2_st = (tiled && fc2_uses_st).then(|| {
+                            (
+                                unsafe {
+                                    std::slice::from_raw_parts(stp.0, ff_groups * active_pad)
+                                },
+                                active_pad,
+                            )
+                        });
                         let fc2_counter = &counters_ref[c_idx];
                         c_idx += 1;
                         unsafe {
-                            matmul_weight_team_blocks(
+                            matmul_weight_team_blocks_with_scales_t(
                                 Product {
                                     act: (*ff_act_ref.get()).view(),
                                     w: &ql.fc2_w,
@@ -1207,6 +1316,7 @@ impl Model {
                                 0..total_e_blocks,
                                 threads,
                                 fc2_counter,
+                                fc2_st,
                             );
                         }
                         // Read the initiating request's flag directly. A worker's
@@ -1225,6 +1335,9 @@ impl Model {
                     // Final norm + LM head projection on the requested `rows`.
                     if !team_cancelled.load(Ordering::Relaxed) {
                         let (lr0, lr1) = split_rows(rows);
+                        let rows_pad = scales_t_padded_rows(rows);
+                        let lm_uses_st =
+                            matches!(self.wte_t_w, WeightMatrix::Iq4Xs(_)) && rows_pad > 0;
                         let src_ptr = unsafe { xp.0.add((t - rows) * e) };
                         unsafe {
                             if is_llama {
@@ -1257,12 +1370,29 @@ impl Model {
                                     shift,
                                 );
                             }
+                            if lm_uses_st {
+                                fill_scales_t_rows(
+                                    &(*act_ref.get()).view(),
+                                    rows,
+                                    lr0,
+                                    lr1,
+                                    stp.0,
+                                    rows_pad,
+                                    tid == 0,
+                                );
+                            }
                         }
                         barrier.wait();
 
+                        let lm_st = lm_uses_st.then(|| {
+                            (
+                                unsafe { std::slice::from_raw_parts(stp.0, e_groups * rows_pad) },
+                                rows_pad,
+                            )
+                        });
                         let lm_counter = &counters_ref[c_idx];
                         unsafe {
-                            matmul_weight_team_blocks(
+                            matmul_weight_team_blocks_with_scales_t(
                                 Product {
                                     act: (*act_ref.get()).view(),
                                     w: &self.wte_t_w,
@@ -1274,6 +1404,7 @@ impl Model {
                                 0..total_v_blocks,
                                 threads,
                                 lm_counter,
+                                lm_st,
                             );
                         }
                     }
