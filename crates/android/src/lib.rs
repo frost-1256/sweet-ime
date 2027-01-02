@@ -588,20 +588,44 @@ impl Context {
             self.cloud.clear();
         }
         self.typed = self.typed_items();
+        self.cloud.retain(|item| !self.typed.contains(item));
         let p = self.session.preedit();
-        let u16_at = |byte: usize| p.text[..byte.min(p.text.len())].encode_utf16().count();
-        let (kind, selected, session_items) = match self.session.candidates() {
-            Some(list) => match list.kind {
-                ListKind::Conversion => (0u8, Some(list.selected), list.items),
-                ListKind::Suggestion => (1u8, None, list.items),
-            },
-            None => (1u8, None, Vec::new()),
+        let u16_offsets = if !p.text.is_ascii() && !p.spans.is_empty() {
+            let mut map = Vec::with_capacity(p.text.len() + 1);
+            let mut u16_len = 0usize;
+            for ch in p.text.chars() {
+                for _ in 0..ch.len_utf8() {
+                    map.push(u16_len);
+                }
+                u16_len += ch.len_utf16();
+            }
+            map.push(u16_len);
+            Some(map)
+        } else {
+            None
         };
+        let u16_at = |byte: usize| {
+            let clamped = byte.min(p.text.len());
+            if let Some(map) = &u16_offsets {
+                map[clamped]
+            } else if p.text.is_ascii() {
+                clamped
+            } else {
+                p.text[..clamped].encode_utf16().count()
+            }
+        };
+        let (kind, selected, session_items): (u8, Option<usize>, &[String]) =
+            match self.session.candidate_list() {
+                Some(list) => match list.kind {
+                    ListKind::Conversion => (0u8, Some(list.selected), list.items),
+                    ListKind::Suggestion => (1u8, None, list.items),
+                },
+                None => (1u8, None, &[]),
+            };
         self.listed.clear();
         self.listed.extend((0..session_items.len()).filter(|&i| {
             !self.typed.contains(&session_items[i]) && !self.cloud.contains(&session_items[i])
         }));
-        self.cloud.retain(|item| !self.typed.contains(item));
         let items: Vec<&String> = self
             .typed
             .iter()

@@ -225,11 +225,16 @@ impl RerankState {
             if !split(&mut st).1.contains(&key) || now >= deadline {
                 break;
             }
+            let slice = (deadline - now).min(std::time::Duration::from_millis(25));
             st = self
                 .done
-                .wait_timeout(st, deadline - now)
+                .wait_timeout(st, slice)
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
+            if crate::cancel::is_cancelled() {
+                drop(st);
+                return None;
+            }
         }
         split(&mut st).1.push(key.clone());
         drop(st);

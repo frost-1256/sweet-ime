@@ -33,6 +33,22 @@ fn mix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct PrehashedStem<'a> {
+    pub(super) stem: &'a str,
+    pub(super) hash: u64,
+    pub(super) multi: bool,
+}
+
+#[inline]
+pub(super) fn prehash_stem(stem: &str) -> PrehashedStem<'_> {
+    PrehashedStem {
+        stem,
+        hash: hash_str(stem),
+        multi: stem.chars().nth(1).is_some(),
+    }
+}
+
 #[inline]
 pub fn hash_str(s: &str) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -275,6 +291,53 @@ impl ContextStats {
     /// Symmetric clause-window PMI lift across content stems. Requires at
     /// least one stem in each pair to have 2+ characters to avoid noisy
     /// single-kanji collisions outside adjacent particle frames.
+    pub(super) fn window_word_lift_prehashed(
+        &self,
+        span_stems: &[&str],
+        outside: &[PrehashedStem<'_>],
+    ) -> f32 {
+        if !self.has_v2 || span_stems.is_empty() || outside.is_empty() {
+            return 0.0;
+        }
+        let mut total = 0.0f32;
+        let mut n = 0usize;
+        for &a in span_stems {
+            let a_multi = a.chars().nth(1).is_some();
+            let ha = hash_str(a);
+            let mut best = 0.0f32;
+            let mut worst = 0.0f32;
+            let mut sum = 0.0f32;
+            let mut m = 0usize;
+            for b in outside.iter().take(10) {
+                if a == b.stem || (!a_multi && !b.multi) {
+                    continue;
+                }
+                let h = word_pair_hash_ids(ha, b.hash);
+                if h == 0 {
+                    continue;
+                }
+                let lift = self
+                    .probe_u32(WRD_OFF + 8, WRD_BITS, h)
+                    .map_or(0.0, |v| v as i8 as f32 / 20.0);
+                best = best.max(lift);
+                worst = worst.min(lift);
+                sum += lift;
+                m += 1;
+            }
+            if m > 0 {
+                let avg = sum / m as f32;
+                total += 0.5 * (best + worst) + 0.5 * avg;
+                n += 1;
+            }
+        }
+        if n == 0 {
+            0.0
+        } else {
+            total / (n as f32).sqrt()
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn window_word_lift(&self, span_stems: &[&str], outside_stems: &[&str]) -> f32 {
         if !self.has_v2 || span_stems.is_empty() || outside_stems.is_empty() {
             return 0.0;

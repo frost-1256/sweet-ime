@@ -171,6 +171,7 @@ impl Session {
 
     pub(super) fn start_conversion(&mut self, conv: &dyn ConverterApi) {
         let kana = self.comp.kana();
+        self.retire_stale_live_except(&kana);
         if self.options.calculator {
             let cands = special::calculator_candidates(&kana);
             if !cands.is_empty() {

@@ -10,7 +10,9 @@
 
 use std::arch::x86_64::*;
 
-use super::{GROUP, Product, Q8Matrix, QuantizedRows, activation_qmax, store_tile};
+#[cfg(test)]
+use super::QuantizedRows;
+use super::{GROUP, Product, Q8Matrix, QuantizedRowsView, activation_qmax, store_tile};
 
 /// How the activation bytes reach `pmaddubsw`, whose first operand is
 /// unsigned.
@@ -190,7 +192,7 @@ fn widen(v: __m128i) -> [__m128i; 2] {
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn micro_q8_sse2<const R: usize>(
-    a: &QuantizedRows,
+    a: &QuantizedRowsView<'_>,
     strip: *const i8,
     scales: *const f32,
     bp: *const f32,
@@ -297,7 +299,7 @@ struct Tile<const R: usize>([[f32; 16]; R]);
 #[allow(clippy::too_many_arguments)]
 unsafe fn micro_q8<const R: usize, const MODE: u8, const WIDE: bool>(
     pair: &super::PairMask,
-    a: &QuantizedRows,
+    a: &QuantizedRowsView<'_>,
     strip: *const i8,
     sums: *const i16,
     scales: *const f32,
@@ -842,7 +844,7 @@ mod tests {
                 for (bias, accumulate) in [(None, false), (Some(&b[..]), true)] {
                     let mut want = vec![0.5f32; m * n];
                     let product = Product {
-                        act: &a,
+                        act: a.view(),
                         w: &q,
                         bias,
                         rows: m,
@@ -867,7 +869,7 @@ mod tests {
                             shifted: true,
                         };
                         let product = Product {
-                            act: &shifted,
+                            act: shifted.view(),
                             ..product
                         };
                         // Only the SSE4.1 and AVX kernels take biased bytes.

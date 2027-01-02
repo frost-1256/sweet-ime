@@ -166,6 +166,31 @@ impl LiveConversionWorker {
         drop(dropped);
     }
 
+    /// Cancels any active or queued live conversion belonging to `window`
+    /// unless it already targets `(reading, left_context)`.
+    pub fn cancel_window_if_changed(&self, window: isize, reading: &str, left_context: &str) {
+        let dropped = {
+            let mut state = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((running_window, run_reading, run_ctx, cancel)) = &state.running
+                && *running_window == Some(window)
+                && (run_reading != reading || run_ctx != left_context)
+            {
+                crate::cancel::signal(cancel);
+            }
+            if state.job.as_ref().is_some_and(|job| {
+                job.window == Some(window)
+                    && (job.reading != reading || job.left_context != left_context)
+            }) {
+                state.generation = state.generation.wrapping_add(1);
+                state.job.take()
+            } else {
+                None
+            }
+        };
+        self.ready.notify_one();
+        drop(dropped);
+    }
+
     fn enqueue(&'static self, job: Job) {
         let replaced = {
             let mut state = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -528,5 +553,67 @@ mod tests {
         assert!(cancelled_rx.recv_timeout(Duration::from_secs(5)).unwrap());
         let _ = done_rx.recv_timeout(Duration::from_secs(5));
         assert!(pending_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn cancel_window_if_changed_preserves_matching_job_and_cancels_mismatched() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/system.dict");
+        let Ok(dictionary) = Dictionary::open(path) else {
+            return;
+        };
+        struct HoldReranker {
+            started: std::sync::mpsc::Sender<()>,
+            release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            saw_cancelled: Mutex<Option<std::sync::mpsc::Sender<bool>>>,
+        }
+        impl crate::Reranker for HoldReranker {
+            fn candidates(&self) -> usize {
+                2
+            }
+            fn choose(&self, _: &str, _: &str, _: &[crate::Conversion]) -> Option<usize> {
+                let _ = self.started.send(());
+                if let Some(rx) = self.release.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+                if let Some(tx) = self.saw_cancelled.lock().unwrap().take() {
+                    let _ = tx.send(crate::cancel::is_cancelled());
+                }
+                None
+            }
+        }
+        let (started_tx, started_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        let (cancelled_tx, cancelled_rx) = channel();
+        static WORKER: LiveConversionWorker = LiveConversionWorker::new();
+        let converter = Box::leak(Box::new(Converter::new(dictionary).with_reranker(
+            Box::new(HoldReranker {
+                started: started_tx,
+                release: Mutex::new(Some(release_rx)),
+                saw_cancelled: Mutex::new(Some(cancelled_tx)),
+            }),
+        )));
+        let (done_tx, done_rx) = channel();
+        WORKER.submit_for_window(
+            9,
+            converter,
+            "こうえん".into(),
+            "左".into(),
+            Duration::ZERO,
+            move |reading, _| {
+                let _ = done_tx.send(reading);
+            },
+        );
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Matching `(reading, left_context)` must NOT be cancelled.
+        WORKER.cancel_window_if_changed(9, "こうえん", "左");
+        // Mismatched reading MUST cancel.
+        assert!(cancelled_rx.try_recv().is_err());
+        let state = WORKER.pending.lock().unwrap();
+        assert!(!state.running.as_ref().unwrap().3.load(Ordering::Acquire));
+        drop(state);
+        WORKER.cancel_window_if_changed(9, "こうえんに", "左");
+        release_tx.send(()).unwrap();
+        assert!(cancelled_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        let _ = done_rx.recv_timeout(Duration::from_secs(5));
     }
 }

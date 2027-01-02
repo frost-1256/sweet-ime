@@ -197,6 +197,37 @@ impl Converter {
     ) {
         let n_nodes = lat.nodes.len();
 
+        // Sound pre-check: cube refinement requires >= 2 positions with >= 2
+        // reachable non-origin kanji nodes. Skip the backward Viterbi sweep
+        // when the unfiltered lattice cannot even satisfy that precondition.
+        let mut possible_kanji_positions = 0usize;
+        for pos in 0..len {
+            let mut kanji_count = 0usize;
+            for id in lat.begin_head[pos].ids(&lat.extra_links) {
+                let nd = &lat.nodes[id as usize];
+                if nd.origin.is_some() || orig_best[id as usize] == i32::MAX {
+                    continue;
+                }
+                if nd
+                    .surface()
+                    .chars()
+                    .any(|c| matches!(c, '\u{4e00}'..='\u{9fff}'))
+                {
+                    kanji_count += 1;
+                    if kanji_count >= 2 {
+                        possible_kanji_positions += 1;
+                        break;
+                    }
+                }
+            }
+            if possible_kanji_positions >= 2 {
+                break;
+            }
+        }
+        if possible_kanji_positions < 2 {
+            return;
+        }
+
         // 1. POS-deduplicated backward Viterbi pass over unmodified dictionary costs.
         cs.bwd.clear();
         cs.bwd.resize(n_nodes, i32::MAX);

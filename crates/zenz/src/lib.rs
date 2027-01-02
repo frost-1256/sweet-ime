@@ -129,7 +129,7 @@ fn finish_draft_norms(
     if start == rows {
         return;
     }
-    if rows - start < 8 {
+    if rows - start < 4 {
         norms.extend((start..rows).map(normalize));
     } else {
         use rayon::prelude::*;
@@ -262,7 +262,9 @@ impl Zenz {
                 .is_ok()
                 && &magic == b"GGUF";
             if is_gguf {
-                Model::load_gguf(path)?
+                let (m, v, mg) = Model::load_gguf(path)?;
+                m.warm_inference_strips();
+                (m, v, mg)
             } else {
                 Model::load_packed(path, cache)?
             }
@@ -885,6 +887,20 @@ impl Zenz {
                                         .collect::<Vec<_>>()
                                 });
                                 (Some(dsc), surv)
+                            } else if n_d + 1 >= 4 {
+                                let mut norms = Vec::new();
+                                finish_draft_norms(&mut norms, n_d + 1, |i| {
+                                    model::log_normalizer(row_at(draft_pred_node(i)))
+                                });
+                                let mut dsc = 0.0f32;
+                                for (j, &tok) in spec_draft.iter().enumerate().take(n_d) {
+                                    let pn = draft_pred_node(j);
+                                    let (mx, ls) = norms[j];
+                                    dsc += row_at(pn)[tok as usize] - mx - ls;
+                                }
+                                let (emx, els) = norms[n_d];
+                                dsc += row_at(draft_pred_node(n_d))[eos as usize] - emx - els;
+                                (Some(dsc), None)
                             } else {
                                 let mut dsc = 0.0f32;
                                 for (j, &tok) in spec_draft.iter().enumerate().take(n_d) {
@@ -1075,6 +1091,29 @@ impl Zenz {
                                         .collect::<Vec<_>>()
                                 });
                                 (Some(dsc), surv)
+                            } else if n + 1 - matched >= 4 {
+                                let mut tail_norms = Vec::new();
+                                finish_draft_norms(&mut tail_norms, n + 1 - matched, |offset| {
+                                    let i = matched + offset;
+                                    if let Some((mi, _, _, _, mx, ls)) = mismatch
+                                        && i == mi
+                                    {
+                                        (mx, ls)
+                                    } else if end_tok.is_some() && i == n {
+                                        (end_mx, end_ls)
+                                    } else {
+                                        model::log_normalizer(&rows[i * v..(i + 1) * v])
+                                    }
+                                });
+                                let mut dsc = sc;
+                                for i in matched..n {
+                                    let (mx, ls) = tail_norms[i - matched];
+                                    let row = &rows[i * v..(i + 1) * v];
+                                    dsc += row[spec[i] as usize] - mx - ls;
+                                }
+                                let (emx, els) = tail_norms[n - matched];
+                                dsc += rows[n * v + eos as usize] - emx - els;
+                                (Some(dsc), None)
                             } else {
                                 let mut dsc = sc;
                                 for i in matched..n {
@@ -2171,7 +2210,7 @@ impl Zenz {
             }
             slot.take()
         };
-        let (mut cache, reuse, mut history) = match cached {
+        let (mut cache, reuse, mut history, prev_cand_scores) = match cached {
             Some(mut entry) => {
                 let common = entry
                     .tokens
@@ -2180,9 +2219,16 @@ impl Zenz {
                     .take_while(|(a, b)| a == b)
                     .count();
                 entry.kv.truncate(common);
-                (entry.kv, common, entry.history)
+                let prev_scores = if entry.prompt_len == prompt_len
+                    && entry.tokens.get(..prompt_len) == Some(&ids[..prompt_len])
+                {
+                    entry.cand_scores
+                } else {
+                    Vec::new()
+                };
+                (entry.kv, common, entry.history, prev_scores)
             }
-            None => (self.model.new_cache(), 0, Default::default()),
+            None => (self.model.new_cache(), 0, Default::default(), Vec::new()),
         };
         // Suffix of the prompt+shared chain that is not in `cache` yet.
         let tail_p = p - reuse;
@@ -2245,7 +2291,9 @@ impl Zenz {
                 |logits| {
                     let row = |i: usize| -> &[f32] { &logits[(i - from) * v..(i - from + 1) * v] };
                     // A branch can score several child tokens and EOS from the same logits.
-                    let normalizers: Vec<_> = if logits.len() >= 16 * v {
+                    let normalizers: Vec<_> = if logits.len() >= 16 * v
+                        && !sweet_engine::system_load::state().high_memory
+                    {
                         use rayon::prelude::*;
                         logits
                             .par_chunks_exact(v)
@@ -2256,8 +2304,8 @@ impl Zenz {
                     };
                     let greedy_at = |node_idx: usize| -> (u32, f32) {
                         let r = row(node_idx);
-                        let (tok, _) = model::argmax_with_max(r);
                         let (mx, log_sum) = normalizers[node_idx - from];
+                        let tok = model::find_max_index(r, mx);
                         (tok as u32, r[tok] - mx - log_sum)
                     };
                     let first_greedy = if capture_first_greedy
@@ -2381,6 +2429,20 @@ impl Zenz {
             } else {
                 history.clear();
             }
+            let merged_cand_scores = if has_full_prompt {
+                let mut merged = cand_scores;
+                for (toks, sc) in prev_cand_scores {
+                    if merged.len() >= 16 {
+                        break;
+                    }
+                    if !merged.iter().any(|(existing, _)| existing == &toks) {
+                        merged.push((toks, sc));
+                    }
+                }
+                merged
+            } else {
+                Vec::new()
+            };
             self.store_prefix(PrefixCache {
                 history,
                 tokens: ids[..cached_len].to_vec(),
@@ -2388,11 +2450,7 @@ impl Zenz {
                 kv: cache,
                 next_greedy: has_full_prompt.then_some(next_greedy).flatten(),
                 cached_greedy: has_full_prompt.then_some(cached_greedy).flatten(),
-                cand_scores: if has_full_prompt {
-                    cand_scores
-                } else {
-                    Vec::new()
-                },
+                cand_scores: merged_cand_scores,
             });
         }
         (scores, shared_lp)
@@ -2782,17 +2840,16 @@ impl ZenzReranker {
                 }
             }
             admitted.sort_unstable();
-            let mut kept_eligible = Vec::with_capacity(admitted.len());
-            let mut kept_surfaces = Vec::with_capacity(admitted.len());
-            let mut kept_toks = Vec::with_capacity(admitted.len());
-            for idx in admitted {
-                kept_eligible.push(eligible[idx]);
-                kept_surfaces.push(surfaces[idx].clone());
-                kept_toks.push(cand_toks[idx].clone());
+            let mut keep_idx = 0usize;
+            for &idx in &admitted {
+                eligible[keep_idx] = eligible[idx];
+                surfaces[keep_idx] = std::mem::take(&mut surfaces[idx]);
+                cand_toks[keep_idx] = std::mem::take(&mut cand_toks[idx]);
+                keep_idx += 1;
             }
-            eligible = kept_eligible;
-            surfaces = kept_surfaces;
-            cand_toks = kept_toks;
+            eligible.truncate(keep_idx);
+            surfaces.truncate(keep_idx);
+            cand_toks.truncate(keep_idx);
         }
         let check_greedy = allow_check_greedy
             && (self.generate_min_chars..=self.generate_max_chars).contains(&reading_chars)
@@ -2944,11 +3001,19 @@ impl ZenzReranker {
                     self.zenz
                         .tokenizer
                         .encode_into(&norm_j, &mut joint_toks, &mut parts_buf);
-                    let jscores = self
-                        .zenz
-                        .score_tokens(prompt_ids, &[joint_toks], false, false);
+                    let cached_abs = self.zenz.cached_cand_score(&prompt_ids, &joint_toks);
+                    let joint_abs_score = if let Some(sc) = cached_abs {
+                        Some(sc)
+                    } else {
+                        let jscores =
+                            self.zenz
+                                .score_tokens(prompt_ids, &[joint_toks], false, false);
+                        (!sweet_engine::cancel::is_cancelled())
+                            .then(|| jscores.first().copied())
+                            .flatten()
+                    };
                     if !sweet_engine::cancel::is_cancelled()
-                        && let [joint_abs_score] = jscores.as_slice()
+                        && let Some(joint_abs_score) = joint_abs_score
                     {
                         let joint_abs_rank =
                             joint_abs_score - effective_mix * joint_cost as f32 / 500.0;

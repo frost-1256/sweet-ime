@@ -267,6 +267,12 @@ pub enum Input {
     Key(Key),
 }
 
+impl Drop for SweetContext {
+    fn drop(&mut self) {
+        LIVE.cancel_window(self.window_id);
+    }
+}
+
 impl SweetContext {
     fn new() -> Self {
         let mut c = Self::bare();
@@ -276,9 +282,12 @@ impl SweetContext {
 
     /// Built-in settings, no files read.
     fn bare() -> Self {
+        let window_id = NEXT_WINDOW_ID.fetch_add(1, Ordering::Relaxed);
+        let mut session = Session::new();
+        session.set_live_window(&LIVE, window_id);
         Self {
-            window_id: NEXT_WINDOW_ID.fetch_add(1, Ordering::Relaxed),
-            session: Session::new(),
+            window_id,
+            session,
             keymap: Keymap::default(),
             modifier_tap: ModifierTap::default(),
             open: true,
@@ -655,9 +664,10 @@ impl SweetContext {
         let s = &mut self.snap;
         s.commit = cs(&commit);
         let p = self.session.preedit();
+        let text_has_nul = p.text.as_bytes().contains(&0);
         let map_offset = |off: usize| -> u32 {
             let clamped = off.min(p.text.len());
-            if !p.text.as_bytes().contains(&0) {
+            if !text_has_nul {
                 clamped as u32
             } else {
                 p.text.as_bytes()[..clamped]

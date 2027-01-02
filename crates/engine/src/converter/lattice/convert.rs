@@ -380,6 +380,7 @@ impl Converter {
     /// alternative arrives at the join via its own optimal prefix and shares
     /// the suffix. A cheap ambiguity early in a sentence cannot multiply the
     /// work at later joins. The language model can still propose joint edits.
+    #[cfg(test)]
     pub(in crate::converter) fn join_drafts(
         &self,
         text: &str,
@@ -389,7 +390,16 @@ impl Converter {
         let extras = self.extras_in_context(text, left_context);
         let mut lat = self.build_lattice_in_context(text, &[], &extras, left_context);
         self.viterbi(&mut lat);
-        let Some(spine) = self.best_path(&lat) else {
+        self.join_drafts_on_lattice(text, &lat, limit)
+    }
+
+    pub(in crate::converter) fn join_drafts_on_lattice(
+        &self,
+        text: &str,
+        lat: &Lattice<'_>,
+        limit: usize,
+    ) -> Vec<Conversion> {
+        let Some(spine) = self.best_path(lat) else {
             return Vec::new();
         };
         let best_cost = lat.nodes[EOS as usize].best;
@@ -425,7 +435,7 @@ impl Converter {
             if seen.contains(&surface) {
                 return false;
             }
-            let segments = self.segment(self.to_words(&lat, text, path), &[]);
+            let segments = self.segment(self.to_words(lat, text, path), &[]);
             seen.push(surface.clone());
             out.push(Conversion { segments, cost });
             seen.len() >= limit
@@ -490,11 +500,33 @@ impl Converter {
         let extras = self.extras_in_context(text, left_context);
         let mut lat = self.build_lattice_in_context(text, boundaries, &extras, left_context);
         self.viterbi(&mut lat);
+        self.convert_raw_pool_on_lattice(
+            text,
+            boundaries,
+            &lat,
+            n,
+            expand_homophones,
+            include_local_alts,
+        )
+    }
+
+    pub(in crate::converter) fn convert_raw_pool_on_lattice(
+        &self,
+        text: &str,
+        boundaries: &[usize],
+        lat: &Lattice<'_>,
+        n: usize,
+        expand_homophones: bool,
+        include_local_alts: bool,
+    ) -> RawPoolResult {
+        if text.is_empty() || n == 0 {
+            return (Vec::new(), 0);
+        }
         if n == 1 {
-            let Some(path) = self.best_path(&lat) else {
+            let Some(path) = self.best_path(lat) else {
                 return (Vec::new(), 0);
             };
-            let mut words = self.to_words(&lat, text, &path);
+            let mut words = self.to_words(lat, text, &path);
             ascii_hyphens(&mut words);
             let surface: String = words.iter().map(|w| w.surface.as_str()).collect();
             return (
@@ -523,7 +555,7 @@ impl Converter {
         // Share node strings until the final candidates have been selected.
         let mut cached = vec![None::<Rc<Word>>; lat.nodes.len()];
         let mut index = 0usize;
-        self.for_each_nbest_path(&lat, maximum.saturating_mul(3), |cost, path| {
+        self.for_each_nbest_path(lat, maximum.saturating_mul(3), |cost, path| {
             if index >= limit.saturating_mul(3) {
                 return false;
             }
@@ -544,7 +576,7 @@ impl Converter {
                 None => res.iter().any(|(_, surface, _)| surface == s),
             };
             let (words, surface) = if maybe_ascii_hyphen {
-                let mut words = self.to_words(&lat, text, path);
+                let mut words = self.to_words(lat, text, path);
                 ascii_hyphens(&mut words);
                 let surface: String = words.iter().map(|w| w.surface.as_str()).collect();
                 if duplicate(&surface) {
@@ -607,7 +639,7 @@ impl Converter {
             && n > 1
             && boundaries.is_empty()
             && !res.is_empty()
-            && let Some(spine) = self.best_path(&lat)
+            && let Some(spine) = self.best_path(lat)
         {
             let insert_at = diverse_len;
             let mut harvested: Vec<(i32, String, Vec<Rc<Word>>)> = Vec::new();
@@ -722,7 +754,7 @@ impl Converter {
                     None => res.iter().any(|(_, surface, _)| surface == s),
                 };
                 let (words, surface) = if maybe_ascii_hyphen {
-                    let mut words = self.to_words(&lat, text, &spliced);
+                    let mut words = self.to_words(lat, text, &spliced);
                     ascii_hyphens(&mut words);
                     let surface: String = words.iter().map(|w| w.surface.as_str()).collect();
                     if duplicate(&surface) {
@@ -985,6 +1017,17 @@ impl Converter {
         }
         let extras = self.extras_in_context(text, left_context);
         let lat = self.build_lattice_in_context(text, &[], &extras, left_context);
+        self.spell_automaton_on_lattice(text, &lat)
+    }
+
+    pub(in crate::converter) fn spell_automaton_on_lattice(
+        &self,
+        text: &str,
+        lat: &Lattice<'_>,
+    ) -> Option<SpellAutomaton> {
+        if text.is_empty() || text.len() > 256 {
+            return None;
+        }
         let mut auto = SpellAutomaton {
             reading_len: text.len() as u16,
             pos_root: vec![NONE; text.len()],
@@ -1019,6 +1062,7 @@ impl Converter {
         Some(auto)
     }
 
+    #[cfg(test)]
     pub(in crate::converter) fn spell_in_context(
         &self,
         text: &str,
@@ -1030,6 +1074,18 @@ impl Converter {
         }
         let extras = self.extras_in_context(text, left_context);
         let lat = self.build_lattice_in_context(text, &[], &extras, left_context);
+        self.spell_on_lattice(text, surface, &lat)
+    }
+
+    pub(in crate::converter) fn spell_on_lattice(
+        &self,
+        text: &str,
+        surface: &str,
+        lat: &Lattice<'_>,
+    ) -> Option<Conversion> {
+        if text.is_empty() || surface.is_empty() {
+            return None;
+        }
         // A state is a node and the length of `surface` spelled through it.
         let mut best: std::collections::HashMap<(u32, usize), (i32, (u32, usize))> =
             std::collections::HashMap::with_capacity(text.len() * 2);
