@@ -7,6 +7,77 @@ pub(in crate::converter) fn active_context_line(left_context: &str) -> &str {
     left_context.rsplit(['\n', '\r']).next().unwrap_or("")
 }
 
+/// True when `after` (within `incremental.rs`'s 24-byte lookahead window for
+/// `じゃっかん`) starts with a Japanese age expression such as `はたち`,
+/// `18さい`, `にじゅうさい`, or `じゅうはっさい`.
+fn is_age_after_jakkan(after: &str) -> bool {
+    let mut end = after.len().min(24);
+    while end > 0 && !after.is_char_boundary(end) {
+        end -= 1;
+    }
+    let head = &after[..end];
+    if head.starts_with("はたち") {
+        return true;
+    }
+    let is_digit = |ch: char| ch.is_ascii_digit() || ('０'..='９').contains(&ch);
+    let after_digits = head.trim_start_matches(is_digit);
+    if after_digits.len() != head.len() {
+        return after_digits.starts_with("さい");
+    }
+    let mut rest = head;
+    let mut has_num = false;
+    for tens_digit in ["に", "さん", "よん", "ご", "ろく", "なな", "はち", "きゅう"]
+    {
+        if let Some(after_digit) = rest.strip_prefix(tens_digit) {
+            if let Some(after_ten) = after_digit
+                .strip_prefix("じゅう")
+                .or_else(|| after_digit.strip_prefix("じゅっ"))
+                .or_else(|| after_digit.strip_prefix("じっ"))
+            {
+                rest = after_ten;
+                has_num = true;
+                if after_digit.starts_with("じゅっ") || after_digit.starts_with("じっ") {
+                    return rest.starts_with("さい");
+                }
+            }
+            break;
+        }
+    }
+    if !has_num {
+        if let Some(after_ten) = rest.strip_prefix("じゅう") {
+            rest = after_ten;
+            has_num = true;
+        } else if let Some(after_ten) = rest
+            .strip_prefix("じゅっ")
+            .or_else(|| rest.strip_prefix("じっ"))
+        {
+            return after_ten.starts_with("さい");
+        }
+    }
+    for ones in [
+        "いっ",
+        "いち",
+        "に",
+        "さん",
+        "よん",
+        "ご",
+        "ろっ",
+        "ろく",
+        "なな",
+        "しち",
+        "はっ",
+        "はち",
+        "きゅう",
+    ] {
+        if let Some(after_one) = rest.strip_prefix(ones) {
+            rest = after_one;
+            has_num = true;
+            break;
+        }
+    }
+    has_num && rest.starts_with("さい")
+}
+
 /// Prefer common homophones where the surrounding reading or committed left
 /// context already supplies unambiguous collocation context.
 pub(super) fn context_bonus(
@@ -376,24 +447,7 @@ pub(super) fn context_bonus(
         {
             2800
         }
-        '弱' if surface == "弱冠"
-            && reading == "じゃっかん"
-            && after.chars().next().is_some_and(|ch| {
-                is_digit(ch)
-                    || matches!(
-                        ch,
-                        'い' | 'に' | 'さ' | 'よ' | 'ご' | 'ろ' | 'な' | 'は' | 'き' | 'じ'
-                    )
-            })
-            && {
-                let mut end = after.len().min(24);
-                while end > 0 && !after.is_char_boundary(end) {
-                    end -= 1;
-                }
-                let head = &after[..end];
-                head.contains("さい") || head.starts_with("はたち")
-            } =>
-        {
+        '弱' if surface == "弱冠" && reading == "じゃっかん" && is_age_after_jakkan(after) => {
             3800
         }
         '昨' if surface == "昨日"

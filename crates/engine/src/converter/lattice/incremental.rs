@@ -26,7 +26,7 @@ const MAX_AFTER_LOOKAHEAD: usize = 39;
 /// `ka_suffix_penalty`, or `starts_with_nimodo`), AND its lookahead window can
 /// reach across `safe`.
 #[inline]
-fn is_after_sensitive_for_safe(text: &str, pos: usize, safe: usize) -> bool {
+pub(super) fn is_after_sensitive_for_safe(text: &str, pos: usize, safe: usize) -> bool {
     let rest = &text[pos..];
     let Some(c) = rest.chars().next() else {
         return false;
@@ -71,7 +71,7 @@ fn is_after_sensitive_for_safe(text: &str, pos: usize, safe: usize) -> bool {
             (rem <= 12 && rest.starts_with("くる"))
                 || (rem <= 15 && (rest.starts_with("くるま") || rest == "く"))
         }
-        'ら' => rem <= 24 && (rest.starts_with("らい") || rest == "ら"),
+        'ら' => rem <= 27 && (rest.starts_with("らい") || rest == "ら"),
         'つ' => rem <= 10 && rest.starts_with("つく"),
         'た' => rem <= 12 && (rest.starts_with("たち") || rest.starts_with("たな")),
         'は' => {
