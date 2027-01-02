@@ -1429,15 +1429,31 @@ impl Converter {
                     && hits[idx..end_idx]
                         .iter()
                         .any(|&(_, e)| h.context_affinity(local_prev, slice, &e.surface) > 0);
+                let learned_retention = |last_ms: u64, count: u32| -> f32 {
+                    const GRACE_MS: u64 = 48 * 3600 * 1000;
+                    let age_ms = if last_ms == 0 {
+                        0
+                    } else {
+                        now_ms.saturating_sub(last_ms)
+                    };
+                    if age_ms <= GRACE_MS {
+                        1.0
+                    } else {
+                        let days = (age_ms - GRACE_MS) as f32 / 86_400_000.0;
+                        let half_life = 14.0 * (1.0 + (count.max(1) as f32).ln());
+                        0.25 + 0.75 * (-days * std::f32::consts::LN_2 / half_life).exp()
+                    }
+                };
                 for (rank, &(_, e)) in hits[idx..end_idx].iter().enumerate() {
                     let bonus = if l < longest {
                         0.0
                     } else {
-                        let ctx_count = if local_prev.is_empty() {
-                            0
+                        let ctx_hit = if local_prev.is_empty() {
+                            None
                         } else {
-                            h.context_affinity(local_prev, slice, &e.surface)
+                            h.context_affinity_entry(local_prev, slice, &e.surface)
                         };
+                        let ctx_count = ctx_hit.map_or(0, |(c, _)| c);
                         let recency = if same_len_count >= 2 && (!any_ctx || ctx_count > 0) {
                             match rank {
                                 0 => 250.0,
@@ -1447,21 +1463,11 @@ impl Converter {
                         } else {
                             0.0
                         };
-                        const GRACE_MS: u64 = 48 * 3600 * 1000;
-                        let age_ms = if e.last == 0 {
-                            0
-                        } else {
-                            now_ms.saturating_sub(e.last)
-                        };
-                        let retention = if age_ms <= GRACE_MS {
-                            1.0
-                        } else {
-                            let days = (age_ms - GRACE_MS) as f32 / 86_400_000.0;
-                            let half_life = 14.0 * (1.0 + (e.count.saturating_sub(1) as f32).ln());
-                            0.25 + 0.75 * (-days * std::f32::consts::LN_2 / half_life).exp()
-                        };
-                        let ctx_bonus = if ctx_count > 0 {
-                            900.0 + 200.0 * (ctx_count as f32).ln()
+                        let retention = learned_retention(e.last, e.count);
+                        let ctx_bonus = if let Some((c, last)) = ctx_hit
+                            && c > 0
+                        {
+                            (900.0 + 200.0 * (c as f32).ln()) * learned_retention(last, c)
                         } else {
                             0.0
                         };

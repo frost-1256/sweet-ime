@@ -45,9 +45,56 @@ pub(super) fn lacks_negation(reading: &str, c: &Conversion) -> bool {
             continue;
         };
         let rest = reading.get(start + offset + READING.len()..).unwrap_or("");
-        if !NEGATIVES.iter().any(|negative| rest.contains(negative)) {
+        let clause_rest = rest
+            .split(['。', '．', '！', '!', '？', '?', '\n', '\r'])
+            .next()
+            .unwrap_or("");
+        if !NEGATIVES
+            .iter()
+            .any(|negative| clause_rest.contains(negative))
+        {
             return true;
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lacks_negation;
+    use crate::{Conversion, Segment, Word};
+
+    fn conv(reading: &str, surface: &str) -> Conversion {
+        Conversion {
+            segments: vec![Segment {
+                reading: reading.into(),
+                surface: surface.into(),
+                words: vec![Word {
+                    reading: reading.into(),
+                    surface: surface.into(),
+                    lid: 0,
+                    rid: 0,
+                    cost: 0,
+                    learned: false,
+                    user: false,
+                }],
+            }],
+            cost: 0,
+        }
+    }
+
+    #[test]
+    fn negation_in_a_later_sentence_does_not_license_adverb() {
+        let reading = "これにたいしてさんせいだ。もんだいはない。";
+        assert!(lacks_negation(
+            reading,
+            &conv(reading, "これ大して賛成だ。問題はない。")
+        ));
+        assert!(!lacks_negation(
+            reading,
+            &conv(reading, "これに対して賛成だ。問題はない。")
+        ));
+        let single = "たいしておもしろくない。";
+        assert!(!lacks_negation(single, &conv(single, "大して面白くない。")));
+    }
 }

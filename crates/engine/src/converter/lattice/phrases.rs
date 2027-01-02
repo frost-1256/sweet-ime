@@ -55,13 +55,17 @@ impl Converter {
                         && (self.dict.pos_meta_bits(e.lid) & META_DOUSHI_JIRITSU) != 0
                 });
                 if let (Some(left), Some(right)) = (left, right) {
+                    let internal = self
+                        .dict
+                        .connection(left.rid, particle_lid)
+                        .saturating_add(self.dict.connection(particle_rid, right.lid));
                     return Some(vec![
                         Word {
                             reading: left_reading.into(),
                             surface: left_surface.into(),
                             lid: left.lid,
                             rid: left.rid,
-                            cost: word.cost,
+                            cost: word.cost.saturating_sub(internal),
                             learned: false,
                             user: false,
                         },
