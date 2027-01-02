@@ -1,9 +1,34 @@
 use std::sync::OnceLock;
 
+// Rust can report the system CPU count even for a process pinned to two CPUs.
+// Oversubscribing a spinning barrier makes short inference batches much slower.
+#[cfg(windows)]
+fn affinity_limit() -> usize {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn GetProcessAffinityMask(
+            process: *mut std::ffi::c_void,
+            mask: *mut usize,
+            system: *mut usize,
+        ) -> i32;
+    }
+    let (mut mask, mut system) = (0, 0);
+    // SAFETY: the pseudo-handle is for this process and both outputs are writable.
+    let ok = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut mask, &mut system) };
+    if ok != 0 && mask != 0 {
+        mask.count_ones() as usize
+    } else {
+        usize::MAX
+    }
+}
+
 pub(crate) fn pool() -> &'static rayon::ThreadPool {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
     POOL.get_or_init(|| {
         let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
+        #[cfg(windows)]
+        let avail = avail.min(affinity_limit());
         // Leave headroom for OS/UI threads while allowing multi-row batches to
         // use enough hardware prefetch streams to saturate L3/DRAM bandwidth.
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]

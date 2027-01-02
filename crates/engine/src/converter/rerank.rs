@@ -203,12 +203,18 @@ impl Converter {
             let Some((_, _, first)) = iter.next() else {
                 return false;
             };
-            iter.next().is_none()
-                && first.cost < 9000
-                && !first
+            let is_long_katakana = first.surface.chars().count() >= 4
+                && first
                     .surface
                     .chars()
-                    .all(|ch| matches!(ch, 'ぁ'..='ゖ' | 'ァ'..='ヺ' | 'ー'))
+                    .all(|ch| matches!(ch, 'ァ'..='ヺ' | 'ー'));
+            iter.next().is_none()
+                && first.cost < 9000
+                && (is_long_katakana
+                    || !first
+                        .surface
+                        .chars()
+                        .all(|ch| matches!(ch, 'ぁ'..='ゖ' | 'ァ'..='ヺ' | 'ー')))
         };
         if edits.len() == 1 {
             let edit = edits[0];
@@ -217,8 +223,11 @@ impl Converter {
             };
             let cost = cost_of(&parts);
             let loss = joint.saturating_sub(cost);
-            if loss > 1800
-                && (kanji(&words, edit) <= kanji(&dict, edit) || dict_single_lexical(edit))
+            let pure_kana_downgrade =
+                loss > 400 && kanji(&words, edit) == 0 && kanji(&dict, edit) > 0;
+            if (pure_kana_downgrade
+                || (loss > 1800
+                    && (kanji(&words, edit) <= kanji(&dict, edit) || dict_single_lexical(edit))))
                 && !super::negative_adverb::lacks_negation(text, &res[1])
             {
                 let mut gen_scored = res[0].clone();
@@ -365,7 +374,7 @@ impl Converter {
     ) -> Vec<Conversion> {
         let mut res = self.convert_best_inner(text, boundaries, left_context, still_needed);
         if crate::engine_v2::enabled() && boundaries.is_empty() && res.len() > 1 {
-            reconcile_frame(text, &mut res);
+            reconcile_frame(left_context, text, &mut res);
         }
         widen_conversions_for_context(text, left_context, &mut res);
         res
@@ -741,11 +750,11 @@ impl Converter {
 /// Keep a supported homophone when the lowest-cost dictionary path and
 /// the model differ on that word alone. Never undo a personal choice,
 /// resegment the model output or override its other edits.
-fn reconcile_frame(text: &str, candidates: &mut [Conversion]) {
+fn reconcile_frame(left_context: &str, text: &str, candidates: &mut [Conversion]) {
     let Some((index, draft)) = candidates.iter().enumerate().min_by_key(|(_, c)| c.cost) else {
         return;
     };
-    if index == 0 || text.len() > 48 || super::lattice::frames::cue("", text).is_none() {
+    if index == 0 || text.len() > 144 {
         return;
     }
     let mut changed = false;
@@ -769,10 +778,17 @@ fn reconcile_frame(text: &str, candidates: &mut [Conversion]) {
         let Some((before, rest)) = text.split_at_checked(start) else {
             return;
         };
-        if changed
-            || !super::lattice::frames::cue(before, rest)
-                .is_some_and(|cue| cue.bonus(word.reading.len(), word.surface.as_bytes()) > 0)
-        {
+        let frame_hit = text.len() <= 48
+            && super::lattice::frames::cue(before, rest)
+                .is_some_and(|cue| cue.bonus(word.reading.len(), word.surface.as_bytes()) > 0);
+        let ctx_hit = super::lattice::strong_context_hint(
+            left_context,
+            before,
+            &word.reading,
+            &text[end..],
+            &word.surface,
+        );
+        if changed || !(frame_hit || ctx_hit) {
             return;
         }
         changed = true;

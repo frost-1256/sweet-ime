@@ -151,6 +151,7 @@ fn date_forms(t: DateTime) -> Vec<String> {
         format!("{}年{}月{}日", t.year, t.month, t.day),
         format!("{}月{}日({})", t.month, t.day, t.weekday()),
         format!("{}-{:02}-{:02}", t.year, t.month, t.day),
+        format!("{:04}{:02}{:02}", t.year, t.month, t.day),
     ];
     if let Some(r) = reiwa(t) {
         v.push(format!(
@@ -220,6 +221,10 @@ fn is_date_form(s: &str) -> bool {
         {
             return true;
         }
+    }
+    // YYYYMMDD
+    if is_ascii_digits(s, 8, 8) {
+        return true;
     }
     // YYYY年M月D日 or 令和(元|N)年M月D日
     if let Some((year, rest)) = s.split_once('年')
@@ -657,10 +662,18 @@ mod tests {
     #[test]
     fn dates_relative_to_today() {
         assert_eq!(
-            date_candidates("きょう", T)[..4],
-            ["今日", "2026/11/22", "2026年11月22日", "11月22日(日)"]
+            date_candidates("きょう", T),
+            [
+                "今日",
+                "2026/11/22",
+                "2026年11月22日",
+                "11月22日(日)",
+                "2026-11-22",
+                "20261122",
+                "令和8年11月22日",
+                "日曜日",
+            ]
         );
-        assert!(date_candidates("きょう", T).contains(&"令和8年11月22日".to_string()));
         assert_eq!(date_candidates("あした", T)[..2], ["明日", "2026/11/23"]);
         assert_eq!(
             date_candidates(
@@ -678,6 +691,117 @@ mod tests {
             ["今", "14:05", "14時5分", "午後2時5分"]
         );
         assert!(date_candidates("ねこ", T).is_empty());
+    }
+
+    #[test]
+    fn date_candidates_include_zero_padded_yyyymmdd() {
+        let jan5 = DateTime {
+            year: 2026,
+            month: 1,
+            day: 5,
+            hour: 9,
+            minute: 0,
+        };
+        assert_eq!(
+            date_candidates("きょう", jan5),
+            [
+                "今日",
+                "2026/01/05",
+                "2026年1月5日",
+                "1月5日(月)",
+                "2026-01-05",
+                "20260105",
+                "令和8年1月5日",
+                "月曜日",
+            ]
+        );
+        for (reading, expected_hyphen, expected_compact) in [
+            ("きょう", "2026-01-05", "20260105"),
+            ("ほんじつ", "2026-01-05", "20260105"),
+            ("ひづけ", "2026-01-05", "20260105"),
+            ("あした", "2026-01-06", "20260106"),
+            ("あす", "2026-01-06", "20260106"),
+            ("みょうにち", "2026-01-06", "20260106"),
+            ("あさって", "2026-01-07", "20260107"),
+            ("きのう", "2026-01-04", "20260104"),
+            ("さくじつ", "2026-01-04", "20260104"),
+            ("おととい", "2026-01-03", "20260103"),
+        ] {
+            let list = date_candidates(reading, jan5);
+            let hyphen_pos = list
+                .iter()
+                .position(|c| c == expected_hyphen)
+                .unwrap_or_else(|| panic!("{reading}: missing {expected_hyphen} in {list:?}"));
+            assert_eq!(
+                list.get(hyphen_pos + 1).map(String::as_str),
+                Some(expected_compact),
+                "{reading}: {list:?}"
+            );
+        }
+
+        let year_start = DateTime {
+            year: 2026,
+            month: 1,
+            day: 1,
+            hour: 0,
+            minute: 0,
+        };
+        assert_eq!(date_candidates("きのう", year_start)[5], "20251231");
+        assert_eq!(
+            date_candidates(
+                "おととい",
+                DateTime {
+                    day: 2,
+                    ..year_start
+                }
+            )[5],
+            "20251231"
+        );
+        assert_eq!(
+            date_candidates(
+                "あさって",
+                DateTime {
+                    month: 12,
+                    day: 30,
+                    ..year_start
+                }
+            )[5],
+            "20270101"
+        );
+        assert_eq!(
+            date_candidates(
+                "きのう",
+                DateTime {
+                    year: 2024,
+                    month: 3,
+                    day: 1,
+                    hour: 0,
+                    minute: 0,
+                }
+            )[5],
+            "20240229"
+        );
+        assert_eq!(
+            date_candidates(
+                "きょう",
+                DateTime {
+                    year: 2019,
+                    month: 4,
+                    day: 30,
+                    hour: 12,
+                    minute: 0,
+                }
+            ),
+            [
+                "今日",
+                "2019/04/30",
+                "2019年4月30日",
+                "4月30日(火)",
+                "2019-04-30",
+                "20190430",
+                "火曜日",
+            ]
+        );
     }
 
     #[test]
@@ -772,6 +896,9 @@ mod tests {
             assert!(is_ephemeral_candidate("いま", c), "いま (9:05) -> {c}");
         }
         assert!(is_ephemeral_candidate("ことし", "令和元年"));
+        assert!(is_ephemeral_candidate("きょう", "20260105"));
+        assert!(!is_ephemeral_candidate("きょう", "2026112"));
+        assert!(!is_ephemeral_candidate("きょう", "202611220"));
         assert!(!is_ephemeral_candidate("いま", "今"));
         assert!(!is_ephemeral_candidate("いま", "今が1番"));
         assert!(!is_ephemeral_candidate("ことし", "令和の時代"));

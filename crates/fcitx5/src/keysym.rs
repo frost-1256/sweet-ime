@@ -33,7 +33,7 @@ pub fn to_vk(sym: u32) -> Option<u16> {
         0xff55 | 0xff9a => 0x21,                           // Prior
         0xff56 | 0xff9b => 0x22,                           // Next
         0xff57 | 0xff9c => 0x23,                           // End
-        0xffbe..=0xffc9 => (0x70 + (sym - 0xffbe)) as u16, // F1..F12
+        0xffbe..=0xffd5 => (0x70 + (sym - 0xffbe)) as u16, // F1..F24
         0xffb0..=0xffb9 => (0x60 + (sym - 0xffb0)) as u16, // KP_0..KP_9
         0xffaa..=0xffaf => (0x6A + (sym - 0xffaa)) as u16, // KP_Multiply..KP_Divide
         0xffe1 => 0xA0,                                    // Shift_L
@@ -64,6 +64,10 @@ mod tests {
         assert_eq!(to_vk('7' as u32), Some(0x37));
         assert_eq!(to_vk(0xff0d), Some(0x0D));
         assert_eq!(to_vk(0xffc5), Some(0x77)); // F8
+        assert_eq!(to_vk(0xffc9), Some(0x7B)); // F12
+        assert_eq!(to_vk(0xffca), Some(0x7C)); // F13
+        assert_eq!(to_vk(0xffd5), Some(0x87)); // F24
+        assert_eq!(to_vk(0xffd6), None);
         assert_eq!(to_vk(0xff2a), Some(0x19));
         assert_eq!(to_vk(0xff51), Some(0x25));
         assert_eq!(to_vk(0x1234), None);

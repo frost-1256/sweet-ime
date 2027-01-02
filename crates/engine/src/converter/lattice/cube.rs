@@ -9,7 +9,7 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use crate::dict::PosClass;
+use crate::dict::{META_DOUSHI, META_FUKUSHI_KANOU, META_KEIYOUSHI, META_NOUN_HIJIRITSU, PosClass};
 
 use super::super::Converter;
 use super::super::context_stats::{ContextStats, append};
@@ -31,6 +31,7 @@ struct CubeHyp {
     score: f32,
     rid: u16,
     last3: [u16; 3],
+    last3_counts: [f32; 3],
     last3_len: u8,
     kanji: [u16; CUBE_MAX_KANJI],
     kanji_len: u8,
@@ -362,6 +363,7 @@ impl Converter {
             }
         }
 
+        let init_last3_counts = stats.suffix_counts(&init_last3[..init_last3_len]);
         let bos_rid = lat.nodes[BOS as usize].rid;
         cs.arena.clear();
         cs.hyp_next.clear();
@@ -371,6 +373,7 @@ impl Converter {
             score: 0.0,
             rid: bos_rid,
             last3: init_last3,
+            last3_counts: init_last3_counts,
             last3_len: init_last3_len as u8,
             kanji: init_kanji,
             kanji_len: init_kanji_len as u8,
@@ -448,10 +451,10 @@ impl Converter {
                 let (k_off, k_len) = cs.node_kanji_range[nid as usize];
                 let w_kanji = &cs.kanji_arena[k_off as usize..k_off as usize + k_len as usize];
 
-                let ngram_gain = if !w_u16.is_empty() {
-                    stats.score_step(&h.last3[..h.last3_len as usize], w_u16)
+                let (ngram_gain, new_last3_counts) = if !w_u16.is_empty() {
+                    stats.score_step_cached(&h.last3[..h.last3_len as usize], h.last3_counts, w_u16)
                 } else {
-                    0.0
+                    (0.0, h.last3_counts)
                 };
                 let pair_gain = if !w_kanji.is_empty() && h.kanji_len > 0 {
                     stats.connection_ids(w_kanji, &h.kanji[..h.kanji_len as usize])
@@ -496,6 +499,7 @@ impl Converter {
                     score: new_score,
                     rid: nd.rid,
                     last3: new_last3,
+                    last3_counts: new_last3_counts,
                     last3_len: new_last3_len as u8,
                     kanji: new_kanji,
                     kanji_len: new_kanji_len as u8,
@@ -690,15 +694,25 @@ impl Converter {
                     break;
                 }
                 if !old_has_kanji && new_has_kanji {
-                    let introduces_functional_kanji = cs.cand_path[ci..c_lim].iter().any(|&id| {
+                    let introduces_non_content_kanji = cs.cand_path[ci..c_lim].iter().any(|&id| {
                         let nd = &lat.nodes[id as usize];
-                        self.dict.pos_class(nd.lid) == PosClass::Functional
+                        let class = self.dict.pos_class(nd.lid);
+                        let meta = self.dict.pos_meta_bits(nd.lid);
+                        let is_functional_or_adverb = class == PosClass::Functional
+                            || (class == PosClass::Content
+                                && (meta
+                                    & (META_DOUSHI
+                                        | META_KEIYOUSHI
+                                        | META_FUKUSHI_KANOU
+                                        | META_NOUN_HIJIRITSU))
+                                    == 0);
+                        is_functional_or_adverb
                             && nd
                                 .surface()
                                 .chars()
                                 .any(|c| matches!(c, '\u{4e00}'..='\u{9fff}'))
                     });
-                    if introduces_functional_kanji {
+                    if introduces_non_content_kanji {
                         valid_diffs = false;
                         break;
                     }

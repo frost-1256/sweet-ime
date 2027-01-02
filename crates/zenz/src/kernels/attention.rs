@@ -288,7 +288,7 @@ unsafe fn attention_head64_avx2(
         let q6 = _mm256_mul_ps(_mm256_loadu_ps(qp.add(48)), vscale);
         let q7 = _mm256_mul_ps(_mm256_loadu_ps(qp.add(56)), vscale);
         let mut mx = f32::NEG_INFINITY;
-        let dot64 = |kp: *const f32| -> f32 {
+        let dot64_vec = |kp: *const f32| -> __m256 {
             let mut a0 = _mm256_mul_ps(q0, _mm256_loadu_ps(kp));
             let mut a1 = _mm256_mul_ps(q1, _mm256_loadu_ps(kp.add(8)));
             let mut a2 = _mm256_mul_ps(q2, _mm256_loadu_ps(kp.add(16)));
@@ -297,17 +297,56 @@ unsafe fn attention_head64_avx2(
             a1 = _mm256_fmadd_ps(q5, _mm256_loadu_ps(kp.add(40)), a1);
             a2 = _mm256_fmadd_ps(q6, _mm256_loadu_ps(kp.add(48)), a2);
             a3 = _mm256_fmadd_ps(q7, _mm256_loadu_ps(kp.add(56)), a3);
-            hsum256_ps(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)))
+            _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3))
         };
-        for j in 0..past {
+        let dot64 = |kp: *const f32| -> f32 { hsum256_ps(dot64_vec(kp)) };
+        let hsum4 = |v0: __m256, v1: __m256, v2: __m256, v3: __m256| -> __m128 {
+            let s0 = _mm_add_ps(_mm256_castps256_ps128(v0), _mm256_extractf128_ps(v0, 1));
+            let s1 = _mm_add_ps(_mm256_castps256_ps128(v1), _mm256_extractf128_ps(v1, 1));
+            let s2 = _mm_add_ps(_mm256_castps256_ps128(v2), _mm256_extractf128_ps(v2, 1));
+            let s3 = _mm_add_ps(_mm256_castps256_ps128(v3), _mm256_extractf128_ps(v3, 1));
+            _mm_hadd_ps(_mm_hadd_ps(s0, s1), _mm_hadd_ps(s2, s3))
+        };
+        let mut j = 0;
+        while j + 4 <= past {
+            let d = hsum4(
+                dot64_vec(kc_p.add(j * e + off)),
+                dot64_vec(kc_p.add((j + 1) * e + off)),
+                dot64_vec(kc_p.add((j + 2) * e + off)),
+                dot64_vec(kc_p.add((j + 3) * e + off)),
+            );
+            _mm_storeu_ps(sp.add(j), d);
+            let m2 = _mm_max_ps(d, _mm_movehl_ps(d, d));
+            let m1 = _mm_max_ss(m2, _mm_shuffle_ps(m2, m2, 1));
+            mx = mx.max(_mm_cvtss_f32(m1));
+            j += 4;
+        }
+        while j < past {
             let s = dot64(kc_p.add(j * e + off));
             *sp.add(j) = s;
             mx = mx.max(s);
+            j += 1;
         }
-        for (t, &anc) in anc_i.iter().enumerate() {
-            let s = dot64(qkv_p.add(anc * 3 * e + e + off));
+        let anc_len = anc_i.len();
+        let mut t = 0;
+        while t + 4 <= anc_len {
+            let d = hsum4(
+                dot64_vec(qkv_p.add(anc_i[t] * 3 * e + e + off)),
+                dot64_vec(qkv_p.add(anc_i[t + 1] * 3 * e + e + off)),
+                dot64_vec(qkv_p.add(anc_i[t + 2] * 3 * e + e + off)),
+                dot64_vec(qkv_p.add(anc_i[t + 3] * 3 * e + e + off)),
+            );
+            _mm_storeu_ps(sp.add(past + t), d);
+            let m2 = _mm_max_ps(d, _mm_movehl_ps(d, d));
+            let m1 = _mm_max_ss(m2, _mm_shuffle_ps(m2, m2, 1));
+            mx = mx.max(_mm_cvtss_f32(m1));
+            t += 4;
+        }
+        while t < anc_len {
+            let s = dot64(qkv_p.add(anc_i[t] * 3 * e + e + off));
             *sp.add(past + t) = s;
             mx = mx.max(s);
+            t += 1;
         }
         let vmx = _mm256_set1_ps(mx);
         let mut sum_vec = _mm256_setzero_ps();
