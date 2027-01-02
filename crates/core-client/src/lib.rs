@@ -717,6 +717,81 @@ impl ConverterApi for RemoteConverter {
         }
     }
 
+    fn convert_first_while(
+        &self,
+        text: &str,
+        boundaries: &[usize],
+        left_context: &str,
+        still_needed: &dyn Fn() -> bool,
+    ) -> Option<Conversion> {
+        if !still_needed() {
+            return None;
+        }
+        let cancel = sweet_engine::cancel::current();
+        if cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return None;
+        }
+        let cancel_id = cancel.as_ref().map(|_| sweet_core_ipc::random_cancel_id());
+        let request = Request::ConvertFirst {
+            text: text.to_string(),
+            boundaries: boundaries.to_vec(),
+            left_context: left_context.to_string(),
+            cancel_id,
+            bunsetsu: false,
+        };
+        let response = match (cancel_id, cancel.as_ref()) {
+            (Some(id), Some(flag)) => {
+                self.request_cancellable(&request, Some((id, Arc::clone(flag))))
+            }
+            _ => self.request(&request),
+        };
+        if !still_needed()
+            || cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return None;
+        }
+        match response {
+            Some(Response::OptionalConversion(item)) => item,
+            Some(Response::Error(_)) => self
+                .convert_best_while(text, boundaries, left_context, still_needed)
+                .into_iter()
+                .next(),
+            _ => None,
+        }
+    }
+
+    fn convert_first_bunsetsu(
+        &self,
+        text: &str,
+        boundaries: &[usize],
+        left_context: &str,
+    ) -> Option<Conversion> {
+        let request = Request::ConvertFirst {
+            text: text.to_string(),
+            boundaries: boundaries.to_vec(),
+            left_context: left_context.to_string(),
+            cancel_id: None,
+            bunsetsu: true,
+        };
+        match self.request(&request) {
+            Some(Response::OptionalConversion(item)) => item,
+            Some(Response::Error(_)) => self
+                .convert_best(text, boundaries, left_context)
+                .into_iter()
+                .next()
+                .map(|best| Conversion {
+                    segments: self.bunsetsu(&best),
+                    cost: best.cost,
+                }),
+            _ => None,
+        }
+    }
+
     fn bunsetsu(&self, c: &Conversion) -> Vec<Segment> {
         match self.request(&Request::Bunsetsu {
             conversion: c.clone(),
@@ -1240,6 +1315,51 @@ mod tests {
                     predictions: Some(vec!["今日は".into()]),
                 })
                 .unwrap();
+
+            let mut first_conn = server.accept().unwrap();
+            match first_conn.receive().unwrap() {
+                Request::ConvertFirst {
+                    text,
+                    boundaries,
+                    left_context,
+                    cancel_id,
+                    bunsetsu,
+                } => {
+                    assert_eq!(text, "きょうは");
+                    assert!(boundaries.is_empty());
+                    assert_eq!(left_context, "文脈");
+                    assert!(cancel_id.is_none());
+                    assert!(!bunsetsu);
+                }
+                other => panic!("expected ConvertFirst, got {other:?}"),
+            }
+            first_conn
+                .respond(&Response::OptionalConversion(None))
+                .unwrap();
+
+            let mut bunsetsu_conn = server.accept().unwrap();
+            match bunsetsu_conn.receive().unwrap() {
+                Request::ConvertFirst {
+                    text,
+                    boundaries,
+                    left_context,
+                    cancel_id,
+                    bunsetsu,
+                } => {
+                    assert_eq!(text, "あした");
+                    assert!(boundaries.is_empty());
+                    assert_eq!(left_context, "今日");
+                    assert!(cancel_id.is_none());
+                    assert!(bunsetsu);
+                }
+                other => panic!("expected ConvertFirst bunsetsu, got {other:?}"),
+            }
+            bunsetsu_conn
+                .respond(&Response::OptionalConversion(Some(Conversion {
+                    segments: Vec::new(),
+                    cost: 42,
+                })))
+                .unwrap();
         });
 
         let converter = RemoteConverter {
@@ -1269,6 +1389,16 @@ mod tests {
         assert!(spans.is_empty());
         assert_eq!(preds, Some(vec!["今日は".to_string()]));
         assert!(applied);
+
+        assert!(
+            converter
+                .convert_first_while("きょうは", &[], "文脈", &|| true)
+                .is_none()
+        );
+        let first_b = converter
+            .convert_first_bunsetsu("あした", &[], "今日")
+            .unwrap();
+        assert_eq!(first_b.cost, 42);
 
         server_thread.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);

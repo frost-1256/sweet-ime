@@ -144,6 +144,31 @@ pub trait ConverterApi: Send + Sync {
         left_context: &str,
         still_needed: &dyn Fn() -> bool,
     ) -> Vec<Conversion>;
+    fn convert_first_while(
+        &self,
+        text: &str,
+        boundaries: &[usize],
+        left_context: &str,
+        still_needed: &dyn Fn() -> bool,
+    ) -> Option<Conversion> {
+        self.convert_best_while(text, boundaries, left_context, still_needed)
+            .into_iter()
+            .next()
+    }
+    fn convert_first_bunsetsu(
+        &self,
+        text: &str,
+        boundaries: &[usize],
+        left_context: &str,
+    ) -> Option<Conversion> {
+        self.convert_best(text, boundaries, left_context)
+            .into_iter()
+            .next()
+            .map(|best| Conversion {
+                segments: self.bunsetsu(&best),
+                cost: best.cost,
+            })
+    }
     fn bunsetsu(&self, c: &Conversion) -> Vec<Segment>;
     fn segment_candidates(&self, reading: &str, n: usize) -> Vec<String>;
     fn append_exact_candidates(&self, reading: &str, candidates: &mut Vec<String>);

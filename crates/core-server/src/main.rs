@@ -761,6 +761,24 @@ fn sanitize_request(request: Request) -> Result<Request, &'static str> {
                 cancel_id,
             })
         }
+        Request::ConvertFirst {
+            text,
+            boundaries,
+            left_context,
+            cancel_id,
+            bunsetsu,
+        } => {
+            check_text(&text, MAX_TEXT_CHARS)?;
+            check_text(&left_context, MAX_CONTEXT_CHARS)?;
+            check_boundaries(&text, &boundaries)?;
+            Ok(Request::ConvertFirst {
+                text,
+                boundaries,
+                left_context,
+                cancel_id,
+                bunsetsu,
+            })
+        }
         Request::Bunsetsu { conversion } => {
             check_conversion(&conversion)?;
             Ok(Request::Bunsetsu { conversion })
@@ -945,6 +963,39 @@ fn handle(converter: &Arc<Converter>, cancels: &CancelRegistry, request: Request
             } else {
                 Response::Conversions(converter.convert_best(&text, &boundaries, &left_context))
             }
+        }
+        Request::ConvertFirst {
+            text,
+            boundaries,
+            left_context,
+            cancel_id,
+            bunsetsu,
+        } => {
+            let best = if let Some(id) = cancel_id {
+                let flag = cancels.register(id);
+                let _guard = CancelGuard { cancels, id };
+                if flag.load(Ordering::Relaxed) {
+                    return Response::OptionalConversion(None);
+                }
+                let still_needed = || !flag.load(Ordering::Relaxed);
+                sweet_engine::cancel::with_flag(&flag, || {
+                    converter.convert_first_while(&text, &boundaries, &left_context, &still_needed)
+                })
+            } else {
+                converter
+                    .convert_best(&text, &boundaries, &left_context)
+                    .into_iter()
+                    .next()
+            };
+            let out = if bunsetsu {
+                best.map(|best| sweet_engine::Conversion {
+                    segments: converter.bunsetsu(&best),
+                    cost: best.cost,
+                })
+            } else {
+                best
+            };
+            Response::OptionalConversion(out)
         }
         Request::Cancel { id } => {
             cancels.cancel(id);

@@ -2864,36 +2864,30 @@ impl ZenzReranker {
                 .iter()
                 .map(|t| self.zenz.cached_cand_score(&prompt_ids, t))
                 .collect();
-            if cached.iter().all(Option::is_some) {
+            let misses = cached.iter().filter(|s| s.is_none()).count();
+            if misses == 0 {
                 (cached.into_iter().map(Option::unwrap).collect(), 0.0)
-            } else if cand_toks.len() == 2
-                && let Some(s0) = cached[0]
+            } else if misses == 1
+                && cand_toks.len() >= 2
+                && let Some(miss_idx) = cached.iter().position(Option::is_none)
             {
                 let s = self.zenz.score_tokens(
                     prompt_ids.clone(),
-                    &[cand_toks[1].clone()],
+                    &[cand_toks[miss_idx].clone()],
                     false,
                     false,
                 );
                 if sweet_engine::cancel::is_cancelled() {
                     return None;
                 }
-                let [s1] = s.as_slice() else { return None };
-                (vec![s0, *s1], 0.0)
-            } else if cand_toks.len() == 2
-                && let Some(s1) = cached[1]
-            {
-                let s = self.zenz.score_tokens(
-                    prompt_ids.clone(),
-                    &[cand_toks[0].clone()],
-                    false,
-                    false,
-                );
-                if sweet_engine::cancel::is_cancelled() {
+                let [missed_score] = s.as_slice() else {
                     return None;
-                }
-                let [s0] = s.as_slice() else { return None };
-                (vec![*s0, s1], 0.0)
+                };
+                let scores = cached
+                    .into_iter()
+                    .map(|sc| sc.unwrap_or(*missed_score))
+                    .collect();
+                (scores, 0.0)
             } else {
                 self.zenz.score_tokens_with_offset(
                     prompt_ids.clone(),

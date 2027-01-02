@@ -804,11 +804,20 @@ impl Converter {
 }
 
 /// State tracking active byte-trie positions inside a [`SpellAutomaton`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct SpellState {
     active_nodes: Vec<u32>,
+    scratch: Vec<u32>,
     can_finish: bool,
 }
+
+impl PartialEq for SpellState {
+    fn eq(&self, other: &Self) -> bool {
+        self.can_finish == other.can_finish && self.active_nodes == other.active_nodes
+    }
+}
+
+impl Eq for SpellState {}
 
 impl SpellState {
     /// True iff the exact byte sequence fed so far spells a complete path
@@ -943,6 +952,7 @@ impl SpellAutomaton {
         }
         Some(SpellState {
             active_nodes: vec![root],
+            scratch: Vec::new(),
             can_finish: false,
         })
     }
@@ -970,12 +980,14 @@ impl SpellAutomaton {
             out.can_finish = false;
             return false;
         }
-        let mut cur = state.active_nodes.clone();
         let mut next = std::mem::take(&mut out.active_nodes);
+        let mut cur = std::mem::take(&mut out.scratch);
+        let mut final_finish = false;
         for (idx, &b) in piece.iter().enumerate() {
+            let src: &[u32] = if idx == 0 { &state.active_nodes } else { &cur };
             next.clear();
             let mut finish = false;
-            for &nid in &cur {
+            for &nid in src {
                 let Some(cid) = self.nodes[nid as usize].child(b) else {
                     continue;
                 };
@@ -994,16 +1006,19 @@ impl SpellAutomaton {
                 }
             }
             if next.is_empty() {
-                out.active_nodes.clear();
+                out.active_nodes = next;
+                out.scratch = cur;
                 out.can_finish = finish && idx + 1 == piece.len();
                 return out.can_finish;
             }
             next.sort_unstable();
             next.dedup();
+            final_finish = finish;
             std::mem::swap(&mut cur, &mut next);
-            out.can_finish = finish;
         }
+        out.can_finish = final_finish;
         out.active_nodes = cur;
+        out.scratch = next;
         !out.active_nodes.is_empty() || out.can_finish
     }
 }
