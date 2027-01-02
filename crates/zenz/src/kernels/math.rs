@@ -503,6 +503,72 @@ pub(super) unsafe fn quantize_gelu_group_range_avx2(
     }
 }
 
+/// Fused GELU + per-group INT8 quantization for `rows` strided rows over the
+/// same `count` contiguous groups starting at `first`, keeping the row loop
+/// inside AVX2+FMA to avoid per-row transitions and constant reloads.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn quantize_gelu_tile_rows_avx2(
+    fp: *const f32,
+    qp: *mut i8,
+    sp: *mut f32,
+    rows: usize,
+    groups: usize,
+    first: usize,
+    count: usize,
+    shift: bool,
+) {
+    use std::arch::x86_64::*;
+    const C: f32 = -1.595_769_2;
+    let c_vec = _mm256_set1_ps(C);
+    let k_vec = _mm256_set1_ps(0.044715);
+    let one = _mm256_set1_ps(1.0);
+    let two = _mm256_set1_ps(2.0);
+    let qmax = f32::from(activation_qmax());
+    let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
+    let pos_qmax = _mm256_set1_ps(qmax);
+    let neg_qmax = _mm256_set1_ps(-qmax);
+    let bias_vec = _mm256_set1_epi8(if shift { 64 } else { 0 });
+    for row in 0..rows {
+        let base_g = row * groups + first;
+        for off in 0..count {
+            let g = base_g + off;
+            let lo = g * GROUP;
+            unsafe {
+                let gelu8 = |p: *const f32| -> __m256 {
+                    let x = _mm256_loadu_ps(p);
+                    let x2 = _mm256_mul_ps(x, x);
+                    let inner = _mm256_fmadd_ps(k_vec, _mm256_mul_ps(x2, x), x);
+                    let exp_val = exp_ps_avx2(_mm256_mul_ps(c_vec, inner));
+                    let denom = _mm256_add_ps(one, exp_val);
+                    let r = _mm256_rcp_ps(denom);
+                    let r = _mm256_mul_ps(r, _mm256_fnmadd_ps(denom, r, two));
+                    _mm256_mul_ps(x, r)
+                };
+                let p = fp.add(lo);
+                let v0 = gelu8(p);
+                let v1 = gelu8(p.add(8));
+                let v2 = gelu8(p.add(16));
+                let v3 = gelu8(p.add(24));
+                store_quantized_group_avx2(
+                    v0,
+                    v1,
+                    v2,
+                    v3,
+                    qmax,
+                    abs_mask,
+                    pos_qmax,
+                    neg_qmax,
+                    bias_vec,
+                    sp.add(g),
+                    qp.add(lo),
+                );
+            }
+        }
+    }
+}
+
 /// Fused GELU + per-group INT8 quantization for one row on AVX2+FMA without
 /// writing intermediate GELU values back to `src`.
 #[cfg(target_arch = "x86_64")]
@@ -731,6 +797,39 @@ unsafe fn layer_stats_neon(row: &[f32], eps: f32) -> (f32, f32) {
         let inv = 1.0 / (var_sum * inv_e + eps).sqrt();
 
         (mean, inv)
+    }
+}
+
+/// Fused LayerNorm + per-group INT8 quantization for `rm` rows on AVX2+FMA.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn quantize_layer_norm_rows_avx2(
+    x: &[f32],
+    w: &[f32],
+    b: &[f32],
+    eps: f32,
+    k_pad: usize,
+    qc: &mut [i8],
+    sc: &mut [f32],
+    rm: usize,
+    shift: bool,
+) {
+    let e = w.len();
+    let groups = k_pad / GROUP;
+    for r in 0..rm {
+        unsafe {
+            quantize_layer_norm_row_avx2(
+                &x[r * e..(r + 1) * e],
+                w,
+                b,
+                eps,
+                k_pad,
+                &mut qc[r * k_pad..(r + 1) * k_pad],
+                &mut sc[r * groups..(r + 1) * groups],
+                shift,
+            );
+        }
     }
 }
 

@@ -138,6 +138,7 @@ fn main() -> Result<()> {
         entries.extend(added);
     }
     normalize_mozc_entries(&mut entries, &features);
+    add_missing_forms(&mut entries, &features);
     add_compounds(&mut entries, &matrix, dim, include_str!("compounds.tsv"))?;
     if let Some(noun) = features.iter().position(|f| f == "名詞,一般,*,*,*,*,*") {
         let noun = u16::try_from(noun).context("noun POS id overflow")?;
@@ -233,6 +234,57 @@ fn normalize_mozc_entries(entries: &mut [SourceEntry], features: &[String]) {
             e.cost = (e.cost as i32 + 900).clamp(0, i16::MAX as i32) as i16;
         }
     }
+}
+
+/// Synthesizes common inflected/POS forms omitted by Mozc OSS.
+fn add_missing_forms(entries: &mut Vec<SourceEntry>, features: &[String]) {
+    let mut added = Vec::new();
+    // Mozc has 沿う (五段) and 添える (一段) but omits the potential verb 沿える
+    // (ご要望に沿える, 期待に沿えない). Clone 添える's ichidan paradigms slightly
+    // more expensive so 添える remains default in neutral contexts.
+    let has_soeru = entries
+        .iter()
+        .any(|e| e.reading == "そえる" && e.surface == "沿える");
+    if !has_soeru {
+        for e in entries.iter() {
+            if e.reading.starts_with("そえ")
+                && let Some(tail) = e.surface.strip_prefix('添')
+                && features[usize::from(e.lid)].starts_with("動詞,自立,*,*,一段,")
+            {
+                added.push(SourceEntry {
+                    reading: e.reading.clone(),
+                    lid: e.lid,
+                    rid: e.rid,
+                    cost: (e.cost as i32 + 150).clamp(0, i16::MAX as i32) as i16,
+                    surface: format!("沿{tail}"),
+                });
+            }
+        }
+    }
+    // Mozc lists 寝落ち and 書き取り only as verb stems, not sahen nouns,
+    // causing compounds/objects such as 寝落ち通話 and 書き取りを to lose.
+    if let Some(sahen) = features
+        .iter()
+        .position(|f| f == "名詞,サ変接続,*,*,*,*,*")
+        .and_then(|id| u16::try_from(id).ok())
+    {
+        for (reading, surface, cost) in [("ねおち", "寝落ち", 5200), ("かきとり", "書き取り", 5100)]
+        {
+            if !entries
+                .iter()
+                .any(|e| e.reading == reading && e.surface == surface && e.lid == sahen)
+            {
+                added.push(SourceEntry {
+                    reading: reading.into(),
+                    lid: sahen,
+                    rid: sahen,
+                    cost,
+                    surface: surface.into(),
+                });
+            }
+        }
+    }
+    entries.extend(added);
 }
 
 /// Builds compounds using the outer connection IDs of the best component path.
@@ -423,5 +475,55 @@ mod tests {
         assert_eq!(entries[2].cost, 8782);
         assert_eq!(entries[3].cost, 7882);
         assert_eq!(entries[4].cost, 5000);
+    }
+
+    #[test]
+    fn synthesizes_soeru_and_missing_sahen_nouns() {
+        let features = [
+            "動詞,自立,*,*,一段,基本形,添える".to_string(),
+            "動詞,自立,*,*,一段,未然形,添える".to_string(),
+            "名詞,サ変接続,*,*,*,*,*".to_string(),
+        ];
+        let mut entries = vec![
+            SourceEntry {
+                reading: "そえる".into(),
+                lid: 0,
+                rid: 0,
+                cost: 4000,
+                surface: "添える".into(),
+            },
+            SourceEntry {
+                reading: "そえ".into(),
+                lid: 1,
+                rid: 1,
+                cost: 4100,
+                surface: "添え".into(),
+            },
+        ];
+        add_missing_forms(&mut entries, &features);
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.reading == "そえる" && e.surface == "沿える" && e.cost == 4150)
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.reading == "そえ" && e.surface == "沿え" && e.cost == 4250)
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.reading == "ねおち" && e.surface == "寝落ち" && e.lid == 2)
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.reading == "かきとり" && e.surface == "書き取り" && e.lid == 2)
+        );
+        // Running a second time does not duplicate synthesized entries.
+        let count = entries.len();
+        add_missing_forms(&mut entries, &features);
+        assert_eq!(entries.len(), count);
     }
 }

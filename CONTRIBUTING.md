@@ -80,8 +80,13 @@ bash macos/build.sh
 
 ### Android
 ```powershell
+# Windows
 powershell -ExecutionPolicy Bypass -File android/build.ps1 -Install
+
+# Linux（PowerShell 7 の pwsh が必要です。bash では動きません）
+pwsh android/build.ps1 -Install
 ```
+`ANDROID_HOME` を指定しないときは、Windows では `%LOCALAPPDATA%\Android\Sdk`、Linux では `~/Android/Sdk` を使います。
 Android SDK（`platforms;android-36`, `build-tools;36.0.0`, NDK）、JDK 17+、`cargo-ndk`、`aarch64-linux-android` / `x86_64-linux-android` ターゲットが必要です。
 
 ## テストする

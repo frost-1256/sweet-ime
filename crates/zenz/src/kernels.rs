@@ -737,20 +737,8 @@ fn quantize_layer_norm_rows(
     let groups = k_pad / GROUP;
     #[cfg(target_arch = "x86_64")]
     if has_avx2_fma() {
-        for r in 0..rm {
-            unsafe {
-                let xr = &x[r * e..(r + 1) * e];
-                quantize_layer_norm_row_avx2(
-                    xr,
-                    w,
-                    b,
-                    eps,
-                    k_pad,
-                    &mut qc[r * k_pad..(r + 1) * k_pad],
-                    &mut sc[r * groups..(r + 1) * groups],
-                    shift,
-                );
-            }
+        unsafe {
+            quantize_layer_norm_rows_avx2(x, w, b, eps, k_pad, qc, sc, rm, shift);
         }
         return;
     }
@@ -967,26 +955,20 @@ pub(crate) unsafe fn project_gelu_tiles(
                     break;
                 }
                 let end = (first + step).min(groups);
-                let len = (end - first) * GROUP;
                 // Two 16-column blocks per quantization group. Each claim owns
                 // these columns for every row of all three buffers.
                 unsafe {
                     matmul_q8_blocks(&product, fp, first * 2..end * 2);
-                    for row in 0..p.rows {
-                        let g = row * groups + first;
-                        let src = std::slice::from_raw_parts(fp.add(g * GROUP), len);
-                        let dst = std::slice::from_raw_parts_mut(qp.add(g * GROUP), len);
-                        let scales = std::slice::from_raw_parts_mut(sp.add(g), end - first);
-                        quantize_gelu_group_range_avx2(
-                            src,
-                            len,
-                            dst,
-                            scales,
-                            0,
-                            end - first,
-                            shift,
-                        );
-                    }
+                    quantize_gelu_tile_rows_avx2(
+                        fp,
+                        qp,
+                        sp,
+                        p.rows,
+                        groups,
+                        first,
+                        end - first,
+                        shift,
+                    );
                 }
             }
             true
@@ -1001,7 +983,6 @@ pub(crate) unsafe fn project_gelu_tiles(
                         break;
                     }
                     let end = (first + q_step).min(groups);
-                    let len = (end - first) * GROUP;
                     unsafe {
                         quantized::matmul_q8_0_cols_single(
                             &product,
@@ -1010,21 +991,16 @@ pub(crate) unsafe fn project_gelu_tiles(
                             fp,
                             first * GROUP..end * GROUP,
                         );
-                        for row in 0..p.rows {
-                            let g = row * groups + first;
-                            let src = std::slice::from_raw_parts(fp.add(g * GROUP), len);
-                            let dst = std::slice::from_raw_parts_mut(qp.add(g * GROUP), len);
-                            let scales = std::slice::from_raw_parts_mut(sp.add(g), end - first);
-                            quantize_gelu_group_range_avx2(
-                                src,
-                                len,
-                                dst,
-                                scales,
-                                0,
-                                end - first,
-                                shift,
-                            );
-                        }
+                        quantize_gelu_tile_rows_avx2(
+                            fp,
+                            qp,
+                            sp,
+                            p.rows,
+                            groups,
+                            first,
+                            end - first,
+                            shift,
+                        );
                     }
                 }
             });
@@ -1040,7 +1016,6 @@ pub(crate) unsafe fn project_gelu_tiles(
                         break;
                     }
                     let end = (first + q_step).min(groups);
-                    let len = (end - first) * GROUP;
                     unsafe {
                         quantized::matmul_iq4xs_cols_single(
                             &product,
@@ -1049,21 +1024,16 @@ pub(crate) unsafe fn project_gelu_tiles(
                             fp,
                             first * GROUP..end * GROUP,
                         );
-                        for row in 0..p.rows {
-                            let g = row * groups + first;
-                            let src = std::slice::from_raw_parts(fp.add(g * GROUP), len);
-                            let dst = std::slice::from_raw_parts_mut(qp.add(g * GROUP), len);
-                            let scales = std::slice::from_raw_parts_mut(sp.add(g), end - first);
-                            quantize_gelu_group_range_avx2(
-                                src,
-                                len,
-                                dst,
-                                scales,
-                                0,
-                                end - first,
-                                shift,
-                            );
-                        }
+                        quantize_gelu_tile_rows_avx2(
+                            fp,
+                            qp,
+                            sp,
+                            p.rows,
+                            groups,
+                            first,
+                            end - first,
+                            shift,
+                        );
                     }
                 }
             });
@@ -1340,9 +1310,14 @@ unsafe fn store_quantized_group_avx2(
         let i1 = cvt(v1);
         let i2 = cvt(v2);
         let i3 = cvt(v3);
-        let s01 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(i0, i1));
-        let s23 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(i2, i3));
-        let b0123 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi16(s01, s23));
+        // Both packs operate independently in the two 128-bit lanes.
+        // Interleave their four-byte groups once after narrowing.
+        let s01 = _mm256_packs_epi32(i0, i1);
+        let s23 = _mm256_packs_epi32(i2, i3);
+        let b0123 = _mm256_permutevar8x32_epi32(
+            _mm256_packs_epi16(s01, s23),
+            _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7),
+        );
         _mm256_storeu_si256(qp as *mut __m256i, _mm256_add_epi8(b0123, bias_vec));
     }
 }

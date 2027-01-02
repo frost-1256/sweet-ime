@@ -181,10 +181,11 @@ impl Q8Matrix {
     }
 }
 
-/// A down-projection strip spans 48 KiB at k=3072. Reuse each 12 KiB
-/// panel across up to 24 rows, without changing the floating-point sum
-/// order. Bias and output scales apply only after the last panel.
-/// Returns the first row still needing the small-batch kernel.
+/// A down-projection strip spans 48 KiB at k=3072 (larger than a 32 KiB L1d).
+/// Stream one 512-byte group at a time across up to 24 rows (plus any 1–2 row
+/// tail) so the weight working set stays 512 bytes in L1d and the hardware
+/// prefetcher runs continuously without SMT L1d thrashing. Floating-point sums
+/// still accumulate in strict `g = 0..a.groups` order, so output is bit-exact.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[inline(never)]
@@ -193,7 +194,7 @@ unsafe fn avx2_down_panels(
     pair: &PairMask,
     a: &QuantizedRows,
     strip: *const i8,
-    ws: *const i16,
+    ws_base: *const i16,
     sp: *const f32,
     bp: *const f32,
     y: *mut f32,
@@ -202,37 +203,250 @@ unsafe fn avx2_down_panels(
     n: usize,
     accumulate: bool,
 ) -> usize {
-    const PANEL: usize = 24;
-    let mut carry = [[0.0f32; 3 * 16]; 8];
-    let mut i = 0;
-    while i + 12 <= m {
-        let tiles = ((m - i) / 3).min(carry.len());
-        for g in (0..a.groups).step_by(PANEL) {
-            for (tile, sums) in carry[..tiles].iter_mut().enumerate() {
-                // Each tile holds three full rows of sixteen unscaled sums.
+    const CHUNK_TILES: usize = 8; // 24 rows per chunk (+ optional 1-2 row tail)
+    #[repr(align(32))]
+    struct Carry([[f32; 3 * 16]; CHUNK_TILES + 1]);
+
+    let ones = _mm256_set1_epi16(1);
+    let zero = _mm256_setzero_si256();
+    let mut carry = Carry([[0.0f32; 3 * 16]; CHUNK_TILES + 1]);
+    let mut row0 = 0;
+    while row0 < m {
+        let chunk_rows = (m - row0).min(CHUNK_TILES * 3);
+        let tiles = chunk_rows / 3;
+        let rem = chunk_rows % 3;
+        if row0 > 0 {
+            let slots = tiles + usize::from(rem > 0);
+            for slot in &mut carry.0[..slots] {
+                slot.fill(0.0);
+            }
+        }
+        for g in 0..a.groups {
+            let w_ptr = unsafe { strip.add(g * GROUP * 16) };
+            let ws = unsafe { ws_base.add(g * 16) };
+            let bias0 = _mm256_sub_epi32(
+                zero,
+                _mm256_slli_epi32::<6>(_mm256_cvtepi16_epi32(unsafe {
+                    _mm_loadu_si128(ws.cast())
+                })),
+            );
+            let bias1 = _mm256_sub_epi32(
+                zero,
+                _mm256_slli_epi32::<6>(_mm256_cvtepi16_epi32(unsafe {
+                    _mm_loadu_si128(ws.add(8).cast())
+                })),
+            );
+            let is_pair = g < 128 && pair[g / 32] & (1 << (g % 32)) != 0;
+            for (t, sums) in carry.0[..tiles].iter_mut().enumerate() {
+                let r = row0 + t * 3;
+                let xq0 = unsafe { a.q.as_ptr().add(r * a.k_pad + g * GROUP) };
+                let xq1 = unsafe { xq0.add(a.k_pad) };
+                let xq2 = unsafe { xq1.add(a.k_pad) };
+                let xs0 = unsafe { a.scales.as_ptr().add(r * a.groups + g) };
+                let xs1 = unsafe { xs0.add(a.groups) };
+                let xs2 = unsafe { xs1.add(a.groups) };
+                let mut i00 = bias0;
+                let mut i01 = bias1;
+                let mut i10 = bias0;
+                let mut i11 = bias1;
+                let mut i20 = bias0;
+                let mut i21 = bias1;
                 unsafe {
-                    micro_q8_avx2_3x16_shifted_reg::<true>(
-                        pair,
-                        a,
-                        strip,
-                        ws,
-                        sp,
-                        bp,
-                        y,
-                        i + tile * 3,
-                        j,
-                        n,
-                        accumulate,
-                        g,
-                        (g + PANEL).min(a.groups),
-                        sums.as_mut_ptr(),
+                    if is_pair {
+                        dot_3x16_paired_asm(
+                            w_ptr, xq0, xq1, xq2, ones, &mut i00, &mut i01, &mut i10, &mut i11,
+                            &mut i20, &mut i21,
+                        );
+                    } else {
+                        dot_3x16_unpaired_asm(
+                            w_ptr, xq0, xq1, xq2, ones, &mut i00, &mut i01, &mut i10, &mut i11,
+                            &mut i20, &mut i21,
+                        );
+                    }
+                    let tp = sums.as_mut_ptr();
+                    let sx0 = _mm256_set1_ps(*xs0);
+                    _mm256_store_ps(
+                        tp,
+                        _mm256_fmadd_ps(_mm256_cvtepi32_ps(i00), sx0, _mm256_load_ps(tp)),
+                    );
+                    _mm256_store_ps(
+                        tp.add(8),
+                        _mm256_fmadd_ps(_mm256_cvtepi32_ps(i01), sx0, _mm256_load_ps(tp.add(8))),
+                    );
+                    let sx1 = _mm256_set1_ps(*xs1);
+                    _mm256_store_ps(
+                        tp.add(16),
+                        _mm256_fmadd_ps(_mm256_cvtepi32_ps(i10), sx1, _mm256_load_ps(tp.add(16))),
+                    );
+                    _mm256_store_ps(
+                        tp.add(24),
+                        _mm256_fmadd_ps(_mm256_cvtepi32_ps(i11), sx1, _mm256_load_ps(tp.add(24))),
+                    );
+                    let sx2 = _mm256_set1_ps(*xs2);
+                    _mm256_store_ps(
+                        tp.add(32),
+                        _mm256_fmadd_ps(_mm256_cvtepi32_ps(i20), sx2, _mm256_load_ps(tp.add(32))),
+                    );
+                    _mm256_store_ps(
+                        tp.add(40),
+                        _mm256_fmadd_ps(_mm256_cvtepi32_ps(i21), sx2, _mm256_load_ps(tp.add(40))),
+                    );
+                }
+            }
+            if rem == 2 {
+                let r = row0 + tiles * 3;
+                let xq0 = unsafe { a.q.as_ptr().add(r * a.k_pad + g * GROUP) };
+                let xq1 = unsafe { xq0.add(a.k_pad) };
+                let xs0 = unsafe { a.scales.as_ptr().add(r * a.groups + g) };
+                let xs1 = unsafe { xs0.add(a.groups) };
+                let mut i00 = bias0;
+                let mut i01 = bias1;
+                let mut i10 = bias0;
+                let mut i11 = bias1;
+                unsafe {
+                    if is_pair {
+                        dot_2x16_paired_asm(
+                            w_ptr, xq0, xq1, ones, &mut i00, &mut i01, &mut i10, &mut i11,
+                        );
+                    } else {
+                        dot_2x16_unpaired_asm(
+                            w_ptr, xq0, xq1, ones, &mut i00, &mut i01, &mut i10, &mut i11,
+                        );
+                    }
+                    let tp = carry.0[tiles].as_mut_ptr();
+                    let sx0 = _mm256_set1_ps(*xs0);
+                    _mm256_store_ps(
+                        tp,
+                        _mm256_fmadd_ps(_mm256_cvtepi32_ps(i00), sx0, _mm256_load_ps(tp)),
+                    );
+                    _mm256_store_ps(
+                        tp.add(8),
+                        _mm256_fmadd_ps(_mm256_cvtepi32_ps(i01), sx0, _mm256_load_ps(tp.add(8))),
+                    );
+                    let sx1 = _mm256_set1_ps(*xs1);
+                    _mm256_store_ps(
+                        tp.add(16),
+                        _mm256_fmadd_ps(_mm256_cvtepi32_ps(i10), sx1, _mm256_load_ps(tp.add(16))),
+                    );
+                    _mm256_store_ps(
+                        tp.add(24),
+                        _mm256_fmadd_ps(_mm256_cvtepi32_ps(i11), sx1, _mm256_load_ps(tp.add(24))),
+                    );
+                }
+            } else if rem == 1 {
+                let r = row0 + tiles * 3;
+                let xq0 = unsafe { a.q.as_ptr().add(r * a.k_pad + g * GROUP) };
+                let xs0 = unsafe { a.scales.as_ptr().add(r * a.groups + g) };
+                let mut i0 = bias0;
+                let mut i1 = bias1;
+                unsafe {
+                    if is_pair {
+                        dot_1x16_paired_asm(w_ptr, xq0, ones, &mut i0, &mut i1);
+                    } else {
+                        dot_1x16_unpaired_asm(w_ptr, xq0, ones, &mut i0, &mut i1);
+                    }
+                    let tp = carry.0[tiles].as_mut_ptr();
+                    let sx0 = _mm256_set1_ps(*xs0);
+                    _mm256_store_ps(
+                        tp,
+                        _mm256_fmadd_ps(_mm256_cvtepi32_ps(i0), sx0, _mm256_load_ps(tp)),
+                    );
+                    _mm256_store_ps(
+                        tp.add(8),
+                        _mm256_fmadd_ps(_mm256_cvtepi32_ps(i1), sx0, _mm256_load_ps(tp.add(8))),
                     );
                 }
             }
         }
-        i += tiles * 3;
+        unsafe {
+            if j + 16 <= n {
+                let sc0 = _mm256_loadu_ps(sp.add(j));
+                let sc1 = _mm256_loadu_ps(sp.add(j + 8));
+                let (b0, b1) = if bp.is_null() {
+                    (_mm256_setzero_ps(), _mm256_setzero_ps())
+                } else {
+                    (_mm256_loadu_ps(bp.add(j)), _mm256_loadu_ps(bp.add(j + 8)))
+                };
+                for (t, sums) in carry.0[..tiles].iter().enumerate() {
+                    let tp = sums.as_ptr();
+                    let yp0 = y.add((row0 + t * 3) * n + j);
+                    store_reg_pair_avx2(
+                        _mm256_load_ps(tp),
+                        _mm256_load_ps(tp.add(8)),
+                        sc0,
+                        sc1,
+                        b0,
+                        b1,
+                        yp0,
+                        accumulate,
+                    );
+                    store_reg_pair_avx2(
+                        _mm256_load_ps(tp.add(16)),
+                        _mm256_load_ps(tp.add(24)),
+                        sc0,
+                        sc1,
+                        b0,
+                        b1,
+                        yp0.add(n),
+                        accumulate,
+                    );
+                    store_reg_pair_avx2(
+                        _mm256_load_ps(tp.add(32)),
+                        _mm256_load_ps(tp.add(40)),
+                        sc0,
+                        sc1,
+                        b0,
+                        b1,
+                        yp0.add(2 * n),
+                        accumulate,
+                    );
+                }
+                if rem > 0 {
+                    let tp = carry.0[tiles].as_ptr();
+                    let yp0 = y.add((row0 + tiles * 3) * n + j);
+                    store_reg_pair_avx2(
+                        _mm256_load_ps(tp),
+                        _mm256_load_ps(tp.add(8)),
+                        sc0,
+                        sc1,
+                        b0,
+                        b1,
+                        yp0,
+                        accumulate,
+                    );
+                    if rem == 2 {
+                        store_reg_pair_avx2(
+                            _mm256_load_ps(tp.add(16)),
+                            _mm256_load_ps(tp.add(24)),
+                            sc0,
+                            sc1,
+                            b0,
+                            b1,
+                            yp0.add(n),
+                            accumulate,
+                        );
+                    }
+                }
+            } else {
+                for (t, sums) in carry.0[..tiles].iter().enumerate() {
+                    let mut tile = [[0.0f32; 16]; 3];
+                    for (r, row) in tile.iter_mut().enumerate() {
+                        row.copy_from_slice(&sums[r * 16..(r + 1) * 16]);
+                    }
+                    store_tile(&tile, sp, bp, y, row0 + t * 3, j, n, accumulate);
+                }
+                if rem > 0 {
+                    let mut tile = [[0.0f32; 16]; 2];
+                    for (r, row) in tile[..rem].iter_mut().enumerate() {
+                        row.copy_from_slice(&carry.0[tiles][r * 16..(r + 1) * 16]);
+                    }
+                    store_tile(&tile[..rem], sp, bp, y, row0 + tiles * 3, j, n, accumulate);
+                }
+            }
+        }
+        row0 += chunk_rows;
     }
-    i
+    m
 }
 
 #[target_feature(enable = "avx2,fma")]
@@ -312,7 +526,7 @@ unsafe fn avx2_batch<const SHIFTED: bool>(
             } else {
                 &[0; 4]
             };
-            if a.groups >= 64 && m >= 12 {
+            if a.groups >= 64 && m >= 4 {
                 i = unsafe {
                     avx2_down_panels(pair, a, strip, ws, sp, bp, y, m, j, w.n, accumulate)
                 };
@@ -328,21 +542,8 @@ unsafe fn avx2_batch<const SHIFTED: bool>(
                         );
                         i += 4;
                     } else if rem >= 3 && rem != 4 {
-                        micro_q8_avx2_3x16_shifted_reg::<false>(
-                            pair,
-                            a,
-                            strip,
-                            ws,
-                            sp,
-                            bp,
-                            y,
-                            i,
-                            j,
-                            w.n,
-                            accumulate,
-                            0,
-                            a.groups,
-                            std::ptr::null_mut(),
+                        micro_q8_avx2_3x16_shifted_reg(
+                            pair, a, strip, ws, sp, bp, y, i, j, w.n, accumulate, 0, a.groups,
                         );
                         i += 3;
                     } else if rem >= 2 {
@@ -1178,6 +1379,362 @@ unsafe fn micro_q8_avx2_1x32_shifted_reg(
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn dot_1x16_paired_asm(
+    weights: *const i8,
+    x0: *const i8,
+    ones: __m256i,
+    i0: &mut __m256i,
+    i1: &mut __m256i,
+) {
+    unsafe {
+        std::arch::asm!(
+            ".irp off, 0, 8, 16, 24",
+            r"vpbroadcastd ymm3, dword ptr [{x0} + \off]",
+            r"vpbroadcastd ymm4, dword ptr [{x0} + \off + 4]",
+            r"vmovdqu ymm5, [{weights} + 16 * \off]",
+            r"vmovdqu ymm6, [{weights} + 16 * \off + 32]",
+            r"vmovdqu ymm7, [{weights} + 16 * \off + 64]",
+            r"vmovdqu ymm8, [{weights} + 16 * \off + 96]",
+            "vpmaddubsw ymm9, ymm3, ymm5",
+            "vpmaddubsw ymm10, ymm4, ymm7",
+            "vpaddw ymm9, ymm9, ymm10",
+            "vpmaddwd ymm9, ymm9, ymm2",
+            "vpaddd ymm0, ymm0, ymm9",
+            "vpmaddubsw ymm9, ymm3, ymm6",
+            "vpmaddubsw ymm10, ymm4, ymm8",
+            "vpaddw ymm9, ymm9, ymm10",
+            "vpmaddwd ymm9, ymm9, ymm2",
+            "vpaddd ymm1, ymm1, ymm9",
+            ".endr",
+            weights = in(reg) weights,
+            x0 = in(reg) x0,
+            in("ymm2") ones,
+            inout("ymm0") *i0,
+            inout("ymm1") *i1,
+            out("ymm3") _,
+            out("ymm4") _,
+            out("ymm5") _,
+            out("ymm6") _,
+            out("ymm7") _,
+            out("ymm8") _,
+            out("ymm9") _,
+            out("ymm10") _,
+            options(pure, readonly, nostack, preserves_flags),
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn dot_1x16_unpaired_asm(
+    weights: *const i8,
+    x0: *const i8,
+    ones: __m256i,
+    i0: &mut __m256i,
+    i1: &mut __m256i,
+) {
+    unsafe {
+        std::arch::asm!(
+            ".irp off, 0, 4, 8, 12, 16, 20, 24, 28",
+            r"vmovdqu ymm2, [{weights} + 16 * \off]",
+            r"vmovdqu ymm3, [{weights} + 16 * \off + 32]",
+            r"vpbroadcastd ymm4, dword ptr [{x0} + \off]",
+            "vpmaddubsw ymm5, ymm4, ymm2",
+            "vpmaddubsw ymm6, ymm4, ymm3",
+            "vpmaddwd ymm5, ymm5, {ones}",
+            "vpmaddwd ymm6, ymm6, {ones}",
+            "vpaddd ymm0, ymm0, ymm5",
+            "vpaddd ymm1, ymm1, ymm6",
+            ".endr",
+            weights = in(reg) weights,
+            x0 = in(reg) x0,
+            ones = in(ymm_reg) ones,
+            inout("ymm0") *i0,
+            inout("ymm1") *i1,
+            out("ymm2") _,
+            out("ymm3") _,
+            out("ymm4") _,
+            out("ymm5") _,
+            out("ymm6") _,
+            options(pure, readonly, nostack, preserves_flags),
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn dot_2x16_paired_asm(
+    weights: *const i8,
+    x0: *const i8,
+    x1: *const i8,
+    ones: __m256i,
+    i00: &mut __m256i,
+    i01: &mut __m256i,
+    i10: &mut __m256i,
+    i11: &mut __m256i,
+) {
+    // 12 YMM registers total (ymm0..ymm11), leaving ymm12..ymm15 free for the
+    // four float accumulators with zero stack spills across all groups.
+    unsafe {
+        std::arch::asm!(
+            ".irp off, 0, 8, 16, 24",
+            r"vmovdqu ymm5, [{weights} + 16 * \off]",
+            r"vmovdqu ymm6, [{weights} + 16 * \off + 64]",
+            r"vpbroadcastd ymm7, dword ptr [{x0} + \off]",
+            r"vpbroadcastd ymm8, dword ptr [{x0} + \off + 4]",
+            "vpmaddubsw ymm9, ymm7, ymm5",
+            "vpmaddubsw ymm10, ymm8, ymm6",
+            "vpaddw ymm9, ymm9, ymm10",
+            "vpmaddwd ymm9, ymm9, ymm4",
+            "vpaddd ymm0, ymm0, ymm9",
+            r"vpbroadcastd ymm9, dword ptr [{x1} + \off]",
+            r"vpbroadcastd ymm10, dword ptr [{x1} + \off + 4]",
+            "vpmaddubsw ymm5, ymm9, ymm5",
+            "vpmaddubsw ymm6, ymm10, ymm6",
+            "vpaddw ymm5, ymm5, ymm6",
+            "vpmaddwd ymm5, ymm5, ymm4",
+            "vpaddd ymm2, ymm2, ymm5",
+            r"vmovdqu ymm5, [{weights} + 16 * \off + 32]",
+            r"vmovdqu ymm6, [{weights} + 16 * \off + 96]",
+            "vpmaddubsw ymm11, ymm7, ymm5",
+            "vpmaddubsw ymm7, ymm8, ymm6",
+            "vpaddw ymm11, ymm11, ymm7",
+            "vpmaddwd ymm11, ymm11, ymm4",
+            "vpaddd ymm1, ymm1, ymm11",
+            "vpmaddubsw ymm5, ymm9, ymm5",
+            "vpmaddubsw ymm6, ymm10, ymm6",
+            "vpaddw ymm5, ymm5, ymm6",
+            "vpmaddwd ymm5, ymm5, ymm4",
+            "vpaddd ymm3, ymm3, ymm5",
+            ".endr",
+            weights = in(reg) weights,
+            x0 = in(reg) x0,
+            x1 = in(reg) x1,
+            in("ymm4") ones,
+            inout("ymm0") *i00,
+            inout("ymm1") *i01,
+            inout("ymm2") *i10,
+            inout("ymm3") *i11,
+            out("ymm5") _,
+            out("ymm6") _,
+            out("ymm7") _,
+            out("ymm8") _,
+            out("ymm9") _,
+            out("ymm10") _,
+            out("ymm11") _,
+            options(pure, readonly, nostack, preserves_flags),
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn dot_2x16_unpaired_asm(
+    weights: *const i8,
+    x0: *const i8,
+    x1: *const i8,
+    ones: __m256i,
+    i00: &mut __m256i,
+    i01: &mut __m256i,
+    i10: &mut __m256i,
+    i11: &mut __m256i,
+) {
+    unsafe {
+        std::arch::asm!(
+            ".irp off, 0, 4, 8, 12, 16, 20, 24, 28",
+            r"vmovdqu ymm5, [{weights} + 16 * \off]",
+            r"vmovdqu ymm6, [{weights} + 16 * \off + 32]",
+            r"vpbroadcastd ymm7, dword ptr [{x0} + \off]",
+            "vpmaddubsw ymm8, ymm7, ymm5",
+            "vpmaddubsw ymm9, ymm7, ymm6",
+            "vpmaddwd ymm8, ymm8, ymm4",
+            "vpmaddwd ymm9, ymm9, ymm4",
+            "vpaddd ymm0, ymm0, ymm8",
+            "vpaddd ymm1, ymm1, ymm9",
+            r"vpbroadcastd ymm7, dword ptr [{x1} + \off]",
+            "vpmaddubsw ymm8, ymm7, ymm5",
+            "vpmaddubsw ymm9, ymm7, ymm6",
+            "vpmaddwd ymm8, ymm8, ymm4",
+            "vpmaddwd ymm9, ymm9, ymm4",
+            "vpaddd ymm2, ymm2, ymm8",
+            "vpaddd ymm3, ymm3, ymm9",
+            ".endr",
+            weights = in(reg) weights,
+            x0 = in(reg) x0,
+            x1 = in(reg) x1,
+            in("ymm4") ones,
+            inout("ymm0") *i00,
+            inout("ymm1") *i01,
+            inout("ymm2") *i10,
+            inout("ymm3") *i11,
+            out("ymm5") _,
+            out("ymm6") _,
+            out("ymm7") _,
+            out("ymm8") _,
+            out("ymm9") _,
+            options(pure, readonly, nostack, preserves_flags),
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn dot_3x16_paired_asm(
+    weights: *const i8,
+    x0: *const i8,
+    x1: *const i8,
+    x2: *const i8,
+    ones: __m256i,
+    i00: &mut __m256i,
+    i01: &mut __m256i,
+    i10: &mut __m256i,
+    i11: &mut __m256i,
+    i20: &mut __m256i,
+    i21: &mut __m256i,
+) {
+    unsafe {
+        std::arch::asm!(
+            ".irp off, 0, 8, 16, 24",
+            r"vmovdqu ymm7, [{weights} + 16 * \off]",
+            r"vmovdqu ymm8, [{weights} + 16 * \off + 32]",
+            r"vmovdqu ymm9, [{weights} + 16 * \off + 64]",
+            r"vmovdqu ymm10, [{weights} + 16 * \off + 96]",
+            r"vpbroadcastd ymm11, dword ptr [{x0} + \off]",
+            r"vpbroadcastd ymm12, dword ptr [{x0} + \off + 4]",
+            "vpmaddubsw ymm13, ymm11, ymm7",
+            "vpmaddubsw ymm14, ymm12, ymm9",
+            "vpaddw ymm13, ymm13, ymm14",
+            "vpmaddwd ymm13, ymm13, ymm6",
+            "vpaddd ymm0, ymm0, ymm13",
+            "vpmaddubsw ymm13, ymm11, ymm8",
+            "vpmaddubsw ymm14, ymm12, ymm10",
+            "vpaddw ymm13, ymm13, ymm14",
+            "vpmaddwd ymm13, ymm13, ymm6",
+            "vpaddd ymm1, ymm1, ymm13",
+            r"vpbroadcastd ymm11, dword ptr [{x1} + \off]",
+            r"vpbroadcastd ymm12, dword ptr [{x1} + \off + 4]",
+            "vpmaddubsw ymm13, ymm11, ymm7",
+            "vpmaddubsw ymm14, ymm12, ymm9",
+            "vpaddw ymm13, ymm13, ymm14",
+            "vpmaddwd ymm13, ymm13, ymm6",
+            "vpaddd ymm2, ymm2, ymm13",
+            "vpmaddubsw ymm13, ymm11, ymm8",
+            "vpmaddubsw ymm14, ymm12, ymm10",
+            "vpaddw ymm13, ymm13, ymm14",
+            "vpmaddwd ymm13, ymm13, ymm6",
+            "vpaddd ymm3, ymm3, ymm13",
+            r"vpbroadcastd ymm11, dword ptr [{x2} + \off]",
+            r"vpbroadcastd ymm12, dword ptr [{x2} + \off + 4]",
+            "vpmaddubsw ymm13, ymm11, ymm7",
+            "vpmaddubsw ymm14, ymm12, ymm9",
+            "vpaddw ymm13, ymm13, ymm14",
+            "vpmaddwd ymm13, ymm13, ymm6",
+            "vpaddd ymm4, ymm4, ymm13",
+            "vpmaddubsw ymm13, ymm11, ymm8",
+            "vpmaddubsw ymm14, ymm12, ymm10",
+            "vpaddw ymm13, ymm13, ymm14",
+            "vpmaddwd ymm13, ymm13, ymm6",
+            "vpaddd ymm5, ymm5, ymm13",
+            ".endr",
+            weights = in(reg) weights,
+            x0 = in(reg) x0,
+            x1 = in(reg) x1,
+            x2 = in(reg) x2,
+            in("ymm6") ones,
+            inout("ymm0") *i00,
+            inout("ymm1") *i01,
+            inout("ymm2") *i10,
+            inout("ymm3") *i11,
+            inout("ymm4") *i20,
+            inout("ymm5") *i21,
+            out("ymm7") _,
+            out("ymm8") _,
+            out("ymm9") _,
+            out("ymm10") _,
+            out("ymm11") _,
+            out("ymm12") _,
+            out("ymm13") _,
+            out("ymm14") _,
+            options(pure, readonly, nostack, preserves_flags),
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn dot_3x16_unpaired_asm(
+    weights: *const i8,
+    x0: *const i8,
+    x1: *const i8,
+    x2: *const i8,
+    ones: __m256i,
+    i00: &mut __m256i,
+    i01: &mut __m256i,
+    i10: &mut __m256i,
+    i11: &mut __m256i,
+    i20: &mut __m256i,
+    i21: &mut __m256i,
+) {
+    unsafe {
+        std::arch::asm!(
+            ".irp off, 0, 4, 8, 12, 16, 20, 24, 28",
+            r"vmovdqu ymm7, [{weights} + 16 * \off]",
+            r"vmovdqu ymm8, [{weights} + 16 * \off + 32]",
+            r"vpbroadcastd ymm9, dword ptr [{x0} + \off]",
+            "vpmaddubsw ymm10, ymm9, ymm7",
+            "vpmaddubsw ymm11, ymm9, ymm8",
+            "vpmaddwd ymm10, ymm10, ymm6",
+            "vpmaddwd ymm11, ymm11, ymm6",
+            "vpaddd ymm0, ymm0, ymm10",
+            "vpaddd ymm1, ymm1, ymm11",
+            r"vpbroadcastd ymm9, dword ptr [{x1} + \off]",
+            "vpmaddubsw ymm10, ymm9, ymm7",
+            "vpmaddubsw ymm11, ymm9, ymm8",
+            "vpmaddwd ymm10, ymm10, ymm6",
+            "vpmaddwd ymm11, ymm11, ymm6",
+            "vpaddd ymm2, ymm2, ymm10",
+            "vpaddd ymm3, ymm3, ymm11",
+            r"vpbroadcastd ymm9, dword ptr [{x2} + \off]",
+            "vpmaddubsw ymm10, ymm9, ymm7",
+            "vpmaddubsw ymm11, ymm9, ymm8",
+            "vpmaddwd ymm10, ymm10, ymm6",
+            "vpmaddwd ymm11, ymm11, ymm6",
+            "vpaddd ymm4, ymm4, ymm10",
+            "vpaddd ymm5, ymm5, ymm11",
+            ".endr",
+            weights = in(reg) weights,
+            x0 = in(reg) x0,
+            x1 = in(reg) x1,
+            x2 = in(reg) x2,
+            in("ymm6") ones,
+            inout("ymm0") *i00,
+            inout("ymm1") *i01,
+            inout("ymm2") *i10,
+            inout("ymm3") *i11,
+            inout("ymm4") *i20,
+            inout("ymm5") *i21,
+            out("ymm7") _,
+            out("ymm8") _,
+            out("ymm9") _,
+            out("ymm10") _,
+            out("ymm11") _,
+            options(pure, readonly, nostack, preserves_flags),
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -1210,64 +1767,20 @@ unsafe fn micro_q8_avx2_1x16_shifted_reg(
             let mut i0 = _mm256_sub_epi32(_mm256_setzero_si256(), bias0);
             let mut i1 = _mm256_sub_epi32(_mm256_setzero_si256(), bias1);
             if g < 128 && pair[g / 32] & (1 << (g % 32)) != 0 {
-                std::arch::asm!(
-                    ".irp off, 0, 8, 16, 24",
-                    r"vpbroadcastd ymm3, dword ptr [{x0} + \off]",
-                    r"vpbroadcastd ymm4, dword ptr [{x0} + \off + 4]",
-                    r"vmovdqu ymm5, [{weights} + 16 * \off]",
-                    r"vmovdqu ymm6, [{weights} + 16 * \off + 32]",
-                    r"vmovdqu ymm7, [{weights} + 16 * \off + 64]",
-                    r"vmovdqu ymm8, [{weights} + 16 * \off + 96]",
-                    "vpmaddubsw ymm9, ymm3, ymm5",
-                    "vpmaddubsw ymm10, ymm4, ymm7",
-                    "vpaddw ymm9, ymm9, ymm10",
-                    "vpmaddwd ymm9, ymm9, ymm2",
-                    "vpaddd ymm0, ymm0, ymm9",
-                    "vpmaddubsw ymm9, ymm3, ymm6",
-                    "vpmaddubsw ymm10, ymm4, ymm8",
-                    "vpaddw ymm9, ymm9, ymm10",
-                    "vpmaddwd ymm9, ymm9, ymm2",
-                    "vpaddd ymm1, ymm1, ymm9",
-                    ".endr",
-                    weights = in(reg) strip.add(g * GROUP * 16),
-                    x0 = in(reg) xq0.add(g * GROUP),
-                    in("ymm2") ones,
-                    inout("ymm0") i0,
-                    inout("ymm1") i1,
-                    out("ymm3") _,
-                    out("ymm4") _,
-                    out("ymm5") _,
-                    out("ymm6") _,
-                    out("ymm7") _,
-                    out("ymm8") _,
-                    out("ymm9") _,
-                    out("ymm10") _,
-                    options(pure, readonly, nostack, preserves_flags),
+                dot_1x16_paired_asm(
+                    strip.add(g * GROUP * 16),
+                    xq0.add(g * GROUP),
+                    ones,
+                    &mut i0,
+                    &mut i1,
                 );
             } else {
-                std::arch::asm!(
-                    ".irp off, 0, 4, 8, 12, 16, 20, 24, 28",
-                    r"vmovdqu ymm2, [{weights} + 16 * \off]",
-                    r"vmovdqu ymm3, [{weights} + 16 * \off + 32]",
-                    r"vpbroadcastd ymm4, dword ptr [{x0} + \off]",
-                    "vpmaddubsw ymm5, ymm4, ymm2",
-                    "vpmaddubsw ymm6, ymm4, ymm3",
-                    "vpmaddwd ymm5, ymm5, {ones}",
-                    "vpmaddwd ymm6, ymm6, {ones}",
-                    "vpaddd ymm0, ymm0, ymm5",
-                    "vpaddd ymm1, ymm1, ymm6",
-                    ".endr",
-                    weights = in(reg) strip.add(g * GROUP * 16),
-                    x0 = in(reg) xq0.add(g * GROUP),
-                    ones = in(ymm_reg) ones,
-                    inout("ymm0") i0,
-                    inout("ymm1") i1,
-                    out("ymm2") _,
-                    out("ymm3") _,
-                    out("ymm4") _,
-                    out("ymm5") _,
-                    out("ymm6") _,
-                    options(pure, readonly, nostack, preserves_flags),
+                dot_1x16_unpaired_asm(
+                    strip.add(g * GROUP * 16),
+                    xq0.add(g * GROUP),
+                    ones,
+                    &mut i0,
+                    &mut i1,
                 );
             }
             let sx = _mm256_set1_ps(*xs0.add(g));
@@ -1331,65 +1844,26 @@ unsafe fn micro_q8_avx2_2x16_shifted_reg(
             let mut i10 = i00;
             let mut i11 = i01;
             if g < 128 && pair[g / 32] & (1 << (g % 32)) != 0 {
-                for offset in (0..GROUP).step_by(8) {
-                    let k = g * GROUP + offset;
-                    let wp = strip.add(k * 16);
-                    let wa = _mm256_loadu_si256(wp.cast());
-                    let wb = _mm256_loadu_si256(wp.add(32).cast());
-                    let wc = _mm256_loadu_si256(wp.add(64).cast());
-                    let wd = _mm256_loadu_si256(wp.add(96).cast());
-                    let step = |x: *const i8, lo: &mut __m256i, hi: &mut __m256i| {
-                        let x0 = _mm256_set1_epi32(x.add(k).cast::<i32>().read_unaligned());
-                        let x1 = _mm256_set1_epi32(x.add(k + 4).cast::<i32>().read_unaligned());
-                        let dot = |w0, w1| {
-                            _mm256_madd_epi16(
-                                _mm256_add_epi16(
-                                    _mm256_maddubs_epi16(x0, w0),
-                                    _mm256_maddubs_epi16(x1, w1),
-                                ),
-                                ones,
-                            )
-                        };
-                        *lo = _mm256_add_epi32(*lo, dot(wa, wc));
-                        *hi = _mm256_add_epi32(*hi, dot(wb, wd));
-                    };
-                    step(xq0, &mut i00, &mut i01);
-                    step(xq1, &mut i10, &mut i11);
-                }
+                dot_2x16_paired_asm(
+                    strip.add(g * GROUP * 16),
+                    xq0.add(g * GROUP),
+                    xq1.add(g * GROUP),
+                    ones,
+                    &mut i00,
+                    &mut i01,
+                    &mut i10,
+                    &mut i11,
+                );
             } else {
-                std::arch::asm!(
-                    ".irp off, 0, 4, 8, 12, 16, 20, 24, 28",
-                    r"vmovdqu ymm4, [{weights} + 16 * \off]",
-                    r"vmovdqu ymm5, [{weights} + 16 * \off + 32]",
-                    r"vpbroadcastd ymm6, dword ptr [{x0} + \off]",
-                    "vpmaddubsw ymm7, ymm6, ymm4",
-                    "vpmaddubsw ymm8, ymm6, ymm5",
-                    "vpmaddwd ymm7, ymm7, {ones}",
-                    "vpmaddwd ymm8, ymm8, {ones}",
-                    "vpaddd ymm0, ymm0, ymm7",
-                    "vpaddd ymm1, ymm1, ymm8",
-                    r"vpbroadcastd ymm6, dword ptr [{x1} + \off]",
-                    "vpmaddubsw ymm7, ymm6, ymm4",
-                    "vpmaddubsw ymm8, ymm6, ymm5",
-                    "vpmaddwd ymm7, ymm7, {ones}",
-                    "vpmaddwd ymm8, ymm8, {ones}",
-                    "vpaddd ymm2, ymm2, ymm7",
-                    "vpaddd ymm3, ymm3, ymm8",
-                    ".endr",
-                    weights = in(reg) strip.add(g * GROUP * 16),
-                    x0 = in(reg) xq0.add(g * GROUP),
-                    x1 = in(reg) xq1.add(g * GROUP),
-                    ones = in(ymm_reg) ones,
-                    inout("ymm0") i00,
-                    inout("ymm1") i01,
-                    inout("ymm2") i10,
-                    inout("ymm3") i11,
-                    out("ymm4") _,
-                    out("ymm5") _,
-                    out("ymm6") _,
-                    out("ymm7") _,
-                    out("ymm8") _,
-                    options(pure, readonly, nostack, preserves_flags),
+                dot_2x16_unpaired_asm(
+                    strip.add(g * GROUP * 16),
+                    xq0.add(g * GROUP),
+                    xq1.add(g * GROUP),
+                    ones,
+                    &mut i00,
+                    &mut i01,
+                    &mut i10,
+                    &mut i11,
                 );
             }
             let sx0 = _mm256_set1_ps(*xs0.add(g));
@@ -1425,7 +1899,7 @@ unsafe fn micro_q8_avx2_2x16_shifted_reg(
 #[target_feature(enable = "avx2,fma")]
 #[inline]
 #[allow(clippy::too_many_arguments)]
-unsafe fn micro_q8_avx2_3x16_shifted_reg<const PARTIAL: bool>(
+unsafe fn micro_q8_avx2_3x16_shifted_reg(
     pair: &PairMask,
     a: &QuantizedRows,
     strip: *const i8,
@@ -1439,7 +1913,6 @@ unsafe fn micro_q8_avx2_3x16_shifted_reg<const PARTIAL: bool>(
     accumulate: bool,
     g_start: usize,
     g_end: usize,
-    carry: *mut f32,
 ) {
     unsafe {
         let mut f00 = _mm256_setzero_ps();
@@ -1448,14 +1921,6 @@ unsafe fn micro_q8_avx2_3x16_shifted_reg<const PARTIAL: bool>(
         let mut f11 = _mm256_setzero_ps();
         let mut f20 = _mm256_setzero_ps();
         let mut f21 = _mm256_setzero_ps();
-        if PARTIAL && g_start != 0 {
-            f00 = _mm256_loadu_ps(carry);
-            f01 = _mm256_loadu_ps(carry.add(8));
-            f10 = _mm256_loadu_ps(carry.add(16));
-            f11 = _mm256_loadu_ps(carry.add(24));
-            f20 = _mm256_loadu_ps(carry.add(32));
-            f21 = _mm256_loadu_ps(carry.add(40));
-        }
         let xq0 = a.q.as_ptr().add(i * a.k_pad);
         let xq1 = xq0.add(a.k_pad);
         let xq2 = xq1.add(a.k_pad);
@@ -1595,15 +2060,6 @@ unsafe fn micro_q8_avx2_3x16_shifted_reg<const PARTIAL: bool>(
             let sx2 = _mm256_set1_ps(*xs2.add(g));
             f20 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i20), sx2, f20);
             f21 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i21), sx2, f21);
-        }
-        if PARTIAL && g_end < a.groups {
-            _mm256_storeu_ps(carry, f00);
-            _mm256_storeu_ps(carry.add(8), f01);
-            _mm256_storeu_ps(carry.add(16), f10);
-            _mm256_storeu_ps(carry.add(24), f11);
-            _mm256_storeu_ps(carry.add(32), f20);
-            _mm256_storeu_ps(carry.add(40), f21);
-            return;
         }
         if j + 16 <= n {
             let sc0 = _mm256_loadu_ps(scales.add(j));
