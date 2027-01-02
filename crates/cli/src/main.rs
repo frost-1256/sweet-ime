@@ -16,13 +16,14 @@ use sweet_engine::{Converter, Dictionary, romaji};
 mod ajimee;
 mod audit;
 mod bunsetsu;
+mod context_builder;
 mod practical;
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         bail!(
-            "usage: sweet-cli <dict> (repl | eval <tsv> | eval-ajimee <json> | eval-practical <jsonl> | dump-lattice [path] | bench | audit [readings] | eval-bunsetsu <tsv> | dump-bunsetsu <file>)"
+            "usage: sweet-cli <dict> (repl | eval <tsv> | eval-ajimee <json> | eval-practical <jsonl> | dump-lattice [path] | build-context-stats <output.ctx> | bench | audit [readings] | eval-bunsetsu <tsv> | dump-bunsetsu <file>)"
         );
     }
     // `eval` reads reports.tsv, which macOS and Linux encrypt with a key in
@@ -158,6 +159,27 @@ fn main() -> Result<()> {
             args.get(3).map(String::as_str),
             params_resolver.as_deref(),
         ),
+        "build-context-stats" => {
+            let Some(path) = args.get(3) else {
+                bail!(
+                    "usage: sweet-cli <dict> build-context-stats <output.ctx> [--base-v1 <base.ctx>]"
+                );
+            };
+            let base_v1 = match args.get(4).map(String::as_str) {
+                None => None,
+                Some("--base-v1") => {
+                    let Some(base) = args.get(5) else {
+                        bail!("--base-v1 requires a path");
+                    };
+                    if args.len() > 6 {
+                        bail!("unexpected argument {}", args[6]);
+                    }
+                    Some(std::path::Path::new(base.as_str()))
+                }
+                Some(other) => bail!("unexpected argument {other}"),
+            };
+            context_builder::build(&conv, std::path::Path::new(path), base_v1)
+        }
         "bench" => bench(&conv),
         "audit" => audit::audit(&conv, args.get(3).and_then(|n| n.parse().ok())),
         other => bail!("unknown command {other}"),

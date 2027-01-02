@@ -4,7 +4,9 @@ use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use crate::dict::{META_KEIYODOSHI_GOKAN, META_NOUN_SUFFIX, PosClass};
+use crate::dict::{
+    META_DOUSHI, META_JOSHI, META_KEIYODOSHI_GOKAN, META_KEIYOUSHI, META_NOUN_SUFFIX, PosClass,
+};
 
 use super::extras::{Extra, Origin};
 use super::{Converter, Word};
@@ -82,7 +84,7 @@ fn has_context_rule_at(before: &str, c: char, rest: &str) -> bool {
                 || rest.starts_with("かみ")
                 || rest.starts_with("かぜ")
                 || rest.starts_with("かわ")
-                || rest.starts_with("かいせつ")
+                || rest.starts_with("かい")
                 || rest.starts_with("かんじ")
         }
         'あ' => {
@@ -100,7 +102,7 @@ fn has_context_rule_at(before: &str, c: char, rest: &str) -> bool {
         'わ' => rest.starts_with("わた"),
         'つ' => rest.starts_with("つく") || rest.starts_with("つい"),
         'い' => {
-            rest.starts_with("いかなけれ")
+            rest.starts_with("いか")
                 || rest.starts_with("いれ")
                 || rest.starts_with("いじょう")
                 || rest.starts_with("いち")
@@ -109,10 +111,9 @@ fn has_context_rule_at(before: &str, c: char, rest: &str) -> bool {
             before.ends_with(['が', 'も', 'は', 'を', 'の'])
                 || rest.starts_with("きかい")
                 || rest.starts_with("きじ")
-                || rest.starts_with("きのう")
+                || rest.starts_with("きの")
                 || rest.starts_with("きみ")
-                || rest.starts_with("きょうかい")
-                || rest.starts_with("きょうきゅうりょうび")
+                || rest.starts_with("きょ")
         }
         'ま' => rest.starts_with("まんしゃ"),
         'み' => before.ends_with(['で', 'に']),
@@ -122,7 +123,7 @@ fn has_context_rule_at(before: &str, c: char, rest: &str) -> bool {
             rest.starts_with("こうせい") || rest.starts_with("こうざ") || rest.starts_with("こたえ")
         }
         'し' => {
-            rest.starts_with("しよう")
+            rest.starts_with("しよ")
                 || rest.starts_with("しゅうしゅう")
                 || rest.starts_with("しんにん")
                 || rest.starts_with("しちょう")
@@ -910,9 +911,12 @@ impl Converter {
         boundaries: &[usize],
         left_context: &str,
     ) -> Option<&super::context_stats::ContextStats> {
-        self.stats.as_deref().filter(|_| {
+        self.stats.as_deref().filter(|stats| {
             if !boundaries.is_empty() || text.len() > 1024 {
                 return false;
+            }
+            if stats.has_v2() && text.chars().nth(6).is_some() {
+                return true;
             }
             // A short homophone still has a usable history when the
             // preceding composition was already committed.
@@ -1371,6 +1375,34 @@ impl Converter {
         ws.line_kanji
             .extend(ws.line.iter().map(|&c| stats.kanji_id(c)));
 
+        let use_v2 = stats.has_v2();
+        let (left_ctx_stems, left_ctx_adj_stem, left_ctx_adj_pcode) = if use_v2 {
+            extract_left_context_stems(context)
+        } else {
+            (Vec::new(), None, None)
+        };
+        let path_lex: Vec<(Option<&str>, Option<u8>)> = if use_v2 {
+            path.iter()
+                .map(|&nid| {
+                    let nd = &lat.nodes[nid as usize];
+                    let meta = self.dict.pos_meta_bits(nd.lid);
+                    let surf = nd.surface();
+                    if (meta & META_JOSHI) != 0 {
+                        (None, super::context_stats::particle_code(surf))
+                    } else {
+                        let is_pred = (meta & (META_DOUSHI | META_KEIYOUSHI)) != 0;
+                        (super::context_stats::canonical_stem(surf, is_pred), None)
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut alt_lex: Vec<(Option<&str>, Option<u8>)> = Vec::new();
+        let mut span_stems_buf: Vec<&str> = Vec::new();
+        let mut orig_stems_buf: Vec<&str> = Vec::new();
+        let mut outside_stems_buf: Vec<&str> = Vec::new();
+
         for (i, &id) in path.iter().enumerate() {
             let base = &lat.nodes[id as usize];
             if base.origin.is_some() || base.hinted {
@@ -1462,8 +1494,116 @@ impl Converter {
                             false,
                         );
                         let d_ng = new_ng - orig_ng;
-                        let sum = d_ng + (new_pair - orig_pair);
-                        if sum >= min_sum && d_ng >= -1.5 {
+                        let (d_lex, d_frame) = if use_v2 {
+                            let d_uni = if start_word == i && ws.branch.len() == 1 {
+                                let orig_surf = lat.nodes[path[i] as usize].surface();
+                                let alt_surf = lat.nodes[ws.branch[0] as usize].surface();
+                                stats.uni_log_ratio(orig_surf, alt_surf)
+                            } else {
+                                0.0
+                            };
+                            // Immediate left stem + intervening particle (or from left_context).
+                            let (left_stem, left_pcode) = if start_word == 0 {
+                                (left_ctx_adj_stem, left_ctx_adj_pcode)
+                            } else {
+                                find_left_boundary(&path_lex[..start_word])
+                            };
+                            // Immediate right particle + stem after `i`.
+                            let (right_pcode, right_stem) = find_right_boundary(&path_lex[i + 1..]);
+                            // Surrounding content stems within ±8 words (+ left_context).
+                            outside_stems_buf.clear();
+                            let mut left_added = 0usize;
+                            for &(st, _) in path_lex[..start_word].iter().rev() {
+                                if let Some(s) = st {
+                                    outside_stems_buf.push(s);
+                                    left_added += 1;
+                                    if left_added >= 8 {
+                                        break;
+                                    }
+                                }
+                            }
+                            for &s in left_ctx_stems.iter().rev() {
+                                if left_added >= 8 {
+                                    break;
+                                }
+                                outside_stems_buf.push(s);
+                                left_added += 1;
+                            }
+                            let mut right_added = 0usize;
+                            for &(st, _) in &path_lex[i + 1..] {
+                                if let Some(s) = st {
+                                    outside_stems_buf.push(s);
+                                    right_added += 1;
+                                    if right_added >= 8 {
+                                        break;
+                                    }
+                                }
+                            }
+                            alt_lex.clear();
+                            for &k in ws.branch.iter().rev() {
+                                let nd = &lat.nodes[k as usize];
+                                let meta = self.dict.pos_meta_bits(nd.lid);
+                                let surf = nd.surface();
+                                if (meta & META_JOSHI) != 0 {
+                                    alt_lex.push((None, super::context_stats::particle_code(surf)));
+                                } else {
+                                    let is_pred = (meta & (META_DOUSHI | META_KEIYOUSHI)) != 0;
+                                    alt_lex.push((
+                                        super::context_stats::canonical_stem(surf, is_pred),
+                                        None,
+                                    ));
+                                }
+                            }
+                            let orig_slice = &path_lex[start_word..=i];
+                            orig_stems_buf.clear();
+                            for &(st, _) in orig_slice {
+                                if let Some(s) = st {
+                                    orig_stems_buf.push(s);
+                                }
+                            }
+                            span_stems_buf.clear();
+                            for &(st, _) in &alt_lex {
+                                if let Some(s) = st {
+                                    span_stems_buf.push(s);
+                                }
+                            }
+                            let orig_frame = span_frame_lift(
+                                stats,
+                                left_stem,
+                                left_pcode,
+                                orig_slice,
+                                right_pcode,
+                                right_stem,
+                            );
+                            let new_frame = span_frame_lift(
+                                stats,
+                                left_stem,
+                                left_pcode,
+                                &alt_lex,
+                                right_pcode,
+                                right_stem,
+                            );
+                            let d_frame = new_frame - orig_frame;
+                            let d_word = stats
+                                .window_word_lift(&span_stems_buf, &outside_stems_buf)
+                                - stats.window_word_lift(&orig_stems_buf, &outside_stems_buf);
+                            let ctx_lex = 0.85 * d_frame + 0.60 * d_word;
+                            let d_lex = if ctx_lex > 0.20 {
+                                ctx_lex + 0.20 * d_uni.clamp(-0.75, 0.75)
+                            } else {
+                                ctx_lex
+                            };
+                            (d_lex, d_frame)
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        let sum = d_ng + (new_pair - orig_pair) + d_lex;
+                        let ng_ok = d_ng >= -1.5
+                            || (start_word == i
+                                && ws.branch.len() == 1
+                                && d_frame >= 1.0
+                                && d_ng >= -2.5);
+                        if sum >= min_sum && ng_ok {
                             ws.changes
                                 .push((alt, (240.0 * (sum - 0.5)).min(WINDOW as f32) as i32));
                         }
@@ -2013,4 +2153,141 @@ pub(super) fn repeated_kanji_in_words(words: &[std::rc::Rc<Word>]) -> Option<(&s
         .into_iter()
         .filter(|(_, count)| *count >= 2)
         .max_by_key(|(_, count)| *count)
+}
+
+/// Extracts content stems from the active tail of `left_context` (after the
+/// last sentence break) for `SWCTX002` clause-window and left-boundary frame
+/// scoring.
+fn extract_left_context_stems(context: &str) -> (Vec<&str>, Option<&str>, Option<u8>) {
+    let clause = context
+        .rsplit(['。', '！', '？', '!', '?', '\t'])
+        .next()
+        .unwrap_or("");
+    let from = clause.char_indices().rev().nth(23).map_or(0, |(i, _)| i);
+    let tail = &clause[from..];
+    let mut stems = Vec::new();
+    let bytes = tail.as_bytes();
+    let mut pos = 0usize;
+    let mut last_stem_end = 0usize;
+    while pos < bytes.len() {
+        let ch = tail[pos..].chars().next().unwrap();
+        let is_k = super::context_stats::is_kanji_char(ch);
+        let is_kata = matches!(ch, 'ァ'..='ヺ' | 'ー');
+        if is_k || is_kata {
+            let start = pos;
+            pos += ch.len_utf8();
+            while pos < bytes.len() {
+                let next = tail[pos..].chars().next().unwrap();
+                if (is_k && super::context_stats::is_kanji_char(next))
+                    || (is_kata && matches!(next, 'ァ'..='ヺ' | 'ー'))
+                {
+                    pos += next.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let run = &tail[start..pos];
+            if is_k || run.chars().nth(1).is_some() {
+                stems.push(run);
+                last_stem_end = pos;
+            }
+        } else {
+            pos += ch.len_utf8();
+        }
+    }
+    if stems.len() > 8 {
+        stems.drain(..stems.len() - 8);
+    }
+    let after = &tail[last_stem_end..];
+    let (adj_stem, adj_pcode) = if let Some(&last) = stems.last() {
+        if after.is_empty() {
+            (Some(last), None)
+        } else if let Some(p) = super::context_stats::particle_code(after) {
+            (Some(last), Some(p))
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+    (stems, adj_stem, adj_pcode)
+}
+
+fn find_left_boundary<'a>(
+    prefix: &[(Option<&'a str>, Option<u8>)],
+) -> (Option<&'a str>, Option<u8>) {
+    let mut pcode = None;
+    for &(stem, pc) in prefix.iter().rev() {
+        if let Some(s) = stem {
+            return (Some(s), pcode);
+        }
+        if let Some(p) = pc {
+            if pcode.is_some() {
+                return (None, None);
+            }
+            pcode = Some(p);
+        } else {
+            return (None, None);
+        }
+    }
+    (None, None)
+}
+
+fn find_right_boundary<'a>(
+    suffix: &[(Option<&'a str>, Option<u8>)],
+) -> (Option<u8>, Option<&'a str>) {
+    let mut pcode = None;
+    for &(stem, pc) in suffix {
+        if let Some(s) = stem {
+            return (pcode, Some(s));
+        }
+        if let Some(p) = pc {
+            if pcode.is_some() {
+                return (None, None);
+            }
+            pcode = Some(p);
+        } else {
+            return (None, None);
+        }
+    }
+    (None, None)
+}
+
+fn span_frame_lift(
+    stats: &super::context_stats::ContextStats,
+    left_stem: Option<&str>,
+    left_pcode: Option<u8>,
+    span: &[(Option<&str>, Option<u8>)],
+    right_pcode: Option<u8>,
+    right_stem: Option<&str>,
+) -> f32 {
+    let mut total = 0.0f32;
+    let mut prev: Option<(&str, Option<u8>)> = left_stem.map(|s| (s, left_pcode));
+    for &(stem, pc) in span {
+        if let Some(s) = stem {
+            if let Some((ps, pp)) = prev {
+                total += stats.frame_lift(ps, pp.unwrap_or(0), s);
+            }
+            prev = Some((s, None));
+        } else if let Some(p) = pc {
+            prev = match prev {
+                Some((ps, None)) => Some((ps, Some(p))),
+                _ => None,
+            };
+        } else {
+            prev = None;
+        }
+    }
+    if let (Some((ps, pp)), Some(rs)) = (prev, right_stem) {
+        let p = match (pp, right_pcode) {
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => Some(0),
+            (Some(_), Some(_)) => None,
+        };
+        if let Some(code) = p {
+            total += stats.frame_lift(ps, code, rs);
+        }
+    }
+    total
 }

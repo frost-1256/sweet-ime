@@ -93,6 +93,25 @@ pub trait Reranker: Send + Sync {
     ) -> Option<usize> {
         self.choose(reading, left_context, candidates)
     }
+    /// Like [`Reranker::choose`], optionally returning a newly synthesized
+    /// joint conversion `(words, dict_cost)` assembled from disjoint winning
+    /// single-span edits discovered while scoring `candidates`.
+    #[allow(clippy::type_complexity)]
+    fn choose_recombined(
+        &self,
+        reading: &str,
+        left_context: &str,
+        candidates: &[Conversion],
+        allow_generate: bool,
+        _cost_of_words: &dyn Fn(&[Word]) -> i32,
+    ) -> Option<(usize, Option<(Vec<Word>, i32)>)> {
+        let idx = if allow_generate {
+            self.choose(reading, left_context, candidates)?
+        } else {
+            self.choose_without_generate(reading, left_context, candidates)?
+        };
+        Some((idx, None))
+    }
     /// False when both fast_decide and generate_spelled always return
     /// None for this reading. Avoid constructing their snapshots in that case.
     fn may_generate(&self, _reading: &str) -> bool {
@@ -442,8 +461,14 @@ impl Converter {
         expand: bool,
     ) -> Vec<Conversion> {
         let normal = target_n * pool_mult;
-        let pool = self.convert_raw_pool_in_context(text, boundaries, left_context, normal, expand);
-        let mut selected = diverse_raw(self, &pool[..normal.min(pool.len())], target_n, bos_rid);
+        let (pool, diverse_len) =
+            self.convert_raw_pool_for_rerank(text, boundaries, left_context, normal, expand);
+        let mut selected = diverse_raw(
+            self,
+            &pool[..diverse_len.min(pool.len())],
+            target_n,
+            bos_rid,
+        );
         if expand
             && let Some((reading, count)) = pool
                 .first()
@@ -623,8 +648,18 @@ impl Converter {
                                     i
                                 };
                                 if idx > 0 {
+                                    let anchor_cost = res[0].cost;
                                     let c = res.remove(idx);
                                     res.insert(0, c);
+                                    if res[0].cost > anchor_cost.saturating_add(2000) {
+                                        self.bridge_edits(
+                                            &mut res,
+                                            bos_rid,
+                                            text,
+                                            left_context,
+                                            r.as_ref(),
+                                        );
+                                    }
                                 }
                                 return res;
                             }
@@ -700,13 +735,28 @@ impl Converter {
                         }
                         let subset: Vec<Conversion> =
                             valid.iter().map(|&idx| res[idx].clone()).collect();
-                        if let Some(si) =
-                            self.rerank_index_opt(r.as_ref(), text, left_context, &subset, false)
-                            && let Some(&orig_i) = valid.get(si)
-                            && orig_i > 0
-                        {
-                            let c = res.remove(orig_i);
-                            res.insert(0, c);
+                        if let Some((si, joint)) = self.rerank_choice_opt(
+                            r.as_ref(),
+                            text,
+                            left_context,
+                            &subset,
+                            false,
+                            bos_rid,
+                        ) {
+                            if let Some(conv) = joint {
+                                let shown = conv.surface();
+                                if let Some(pos) = res.iter().position(|c| c.surface() == shown) {
+                                    let c = res.remove(pos);
+                                    res.insert(0, c);
+                                } else {
+                                    res.insert(0, conv);
+                                }
+                            } else if let Some(&orig_i) = valid.get(si)
+                                && orig_i > 0
+                            {
+                                let c = res.remove(orig_i);
+                                res.insert(0, c);
+                            }
                         }
                         return res;
                     }
@@ -723,22 +773,41 @@ impl Converter {
                 }
             }
             if skip_generate_if_unchanged {
-                if let Some(i) = self.rerank_index_opt(r.as_ref(), text, left_context, &res, false)
-                    && i > 0
+                if let Some((i, joint)) =
+                    self.rerank_choice_opt(r.as_ref(), text, left_context, &res, false, bos_rid)
                 {
-                    let c = res.remove(i);
-                    res.insert(0, c);
+                    if let Some(conv) = joint {
+                        let shown = conv.surface();
+                        if let Some(pos) = res.iter().position(|c| c.surface() == shown) {
+                            let c = res.remove(pos);
+                            res.insert(0, c);
+                        } else {
+                            res.insert(0, conv);
+                        }
+                    } else if i > 0 {
+                        let c = res.remove(i);
+                        res.insert(0, c);
+                    }
                 }
                 return res;
             }
             let can_generate =
                 boundaries.is_empty() && super::extras::casual_phrases(text).next().is_none();
-            if let Some(i) =
-                self.rerank_index_opt(r.as_ref(), text, left_context, &res, can_generate)
-                && i > 0
+            if let Some((i, joint)) =
+                self.rerank_choice_opt(r.as_ref(), text, left_context, &res, can_generate, bos_rid)
             {
-                let c = res.remove(i);
-                res.insert(0, c);
+                if let Some(conv) = joint {
+                    let shown = conv.surface();
+                    if let Some(pos) = res.iter().position(|c| c.surface() == shown) {
+                        let c = res.remove(pos);
+                        res.insert(0, c);
+                    } else {
+                        res.insert(0, conv);
+                    }
+                } else if i > 0 {
+                    let c = res.remove(i);
+                    res.insert(0, c);
+                }
             }
             let spelled = RefCell::new(None);
             if may_generate
@@ -811,8 +880,18 @@ impl Converter {
                     let shown = generated.surface();
                     match res.iter().position(|c| c.surface() == shown) {
                         Some(i) => {
+                            let anchor_cost = res[0].cost;
                             let listed = res.remove(i);
                             res.insert(0, listed);
+                            if i > 0 && res[0].cost > anchor_cost.saturating_add(2000) {
+                                self.bridge_edits(
+                                    &mut res,
+                                    bos_rid,
+                                    text,
+                                    left_context,
+                                    r.as_ref(),
+                                );
+                            }
                         }
                         None => {
                             res.insert(0, generated);
@@ -836,7 +915,7 @@ fn reconcile_frame(left_context: &str, text: &str, candidates: &mut [Conversion]
     if index == 0 || text.len() > 144 {
         return;
     }
-    let mut changed = false;
+    let mut changed = 0usize;
     let mut ai = spans(&candidates[0]);
     for (start, end, word) in spans(draft) {
         let Some((a, b, chosen)) = ai.next() else {
@@ -857,9 +936,8 @@ fn reconcile_frame(left_context: &str, text: &str, candidates: &mut [Conversion]
         let Some((before, rest)) = text.split_at_checked(start) else {
             return;
         };
-        let frame_hit = text.len() <= 48
-            && super::lattice::frames::cue(before, rest)
-                .is_some_and(|cue| cue.bonus(word.reading.len(), word.surface.as_bytes()) > 0);
+        let frame_hit = super::lattice::frames::cue(before, rest)
+            .is_some_and(|cue| cue.bonus(word.reading.len(), word.surface.as_bytes()) > 0);
         let ctx_hit = super::lattice::strong_context_hint(
             left_context,
             before,
@@ -867,12 +945,12 @@ fn reconcile_frame(left_context: &str, text: &str, candidates: &mut [Conversion]
             &text[end..],
             &word.surface,
         );
-        if changed || !(frame_hit || ctx_hit) {
+        if !(frame_hit || ctx_hit) || changed >= 2 {
             return;
         }
-        changed = true;
+        changed += 1;
     }
-    if changed && ai.next().is_none() {
+    if changed > 0 && ai.next().is_none() {
         drop(ai);
         candidates[..=index].rotate_right(1);
     }
@@ -1115,7 +1193,10 @@ impl Converter {
                 let gen_words: Vec<(usize, usize, &Word)> = spans(c).collect();
                 best_words.iter().any(|&(bs, be, bw)| {
                     let is_mixed_kanji = bw.surface.chars().any(is_kanji)
-                        && bw.surface.chars().any(|ch| matches!(ch, 'ぁ'..='ゖ'));
+                        && bw
+                            .surface
+                            .chars()
+                            .any(|ch| matches!(ch, 'ぁ'..='ゖ' | '0'..='9' | '０'..='９'));
                     let is_kanji_compound =
                         bw.surface.chars().nth(1).is_some() && bw.surface.chars().all(is_kanji);
                     bw.cost < 11_500 && (is_mixed_kanji || is_kanji_compound) && {
@@ -1141,14 +1222,15 @@ impl Converter {
         }
     }
 
-    fn rerank_index_opt(
+    fn rerank_choice_opt(
         &self,
         reranker: &dyn Reranker,
         reading: &str,
         context: &str,
         candidates: &[Conversion],
         allow_generate: bool,
-    ) -> Option<usize> {
+        bos_rid: u16,
+    ) -> Option<(usize, Option<Conversion>)> {
         if candidates.len() < 2 {
             return None;
         }
@@ -1166,7 +1248,14 @@ impl Converter {
             .map(|candidate| super::negative_adverb::lacks_negation(reading, candidate))
             .collect();
         if protected.is_empty() && !misused[1..].contains(&true) {
-            return self.choose_ranked(reranker, reading, context, candidates, allow_generate);
+            return self.choose_ranked(
+                reranker,
+                reading,
+                context,
+                candidates,
+                allow_generate,
+                bos_rid,
+            );
         }
         // The model can improve the rest of the sentence while the words
         // learned or registered by the user and casual phrases stay at their original offsets.
@@ -1182,8 +1271,15 @@ impl Converter {
         if eligible.len() < 2 {
             return None;
         }
-        self.choose_ranked(reranker, reading, context, &eligible, allow_generate)
-            .map(|index| indices[index])
+        let (index, joint) = self.choose_ranked(
+            reranker,
+            reading,
+            context,
+            &eligible,
+            allow_generate,
+            bos_rid,
+        )?;
+        Some((indices[index], joint))
     }
 
     fn choose_ranked(
@@ -1193,25 +1289,52 @@ impl Converter {
         context: &str,
         candidates: &[Conversion],
         allow_generate: bool,
-    ) -> Option<usize> {
+        bos_rid: u16,
+    ) -> Option<(usize, Option<Conversion>)> {
         if candidates.len() < 2 {
             return None;
         }
-        let index = self.rerank.cached_choice(
+        let cost_of_words = |parts: &[Word]| {
+            let mut cost = 0i32;
+            let mut rid = bos_rid;
+            for w in parts {
+                cost = cost
+                    .saturating_add(self.dict.connection(rid, w.lid))
+                    .saturating_add(w.cost);
+                rid = w.rid;
+            }
+            cost.saturating_add(self.dict.connection(rid, 0))
+        };
+        let (index, joint) = self.rerank.cached_choice_recombined(
             reranker,
             reading,
             context,
             candidates,
             allow_generate,
             !self.private_mode(),
+            &cost_of_words,
         )?;
+        if let Some((words, cost)) = joint {
+            let conv = Conversion {
+                segments: self.segment(words, &[]),
+                cost,
+            };
+            if !super::negative_adverb::lacks_negation(reading, &conv)
+                && keeps_personal_words(&conv, &personal_spans(&candidates[0]))
+            {
+                return Some((index, Some(conv)));
+            }
+        }
         let picked = candidates.get(index)?;
         if self.katakana_on.load(Relaxed) {
             // Preserve the lattice choice between spellings like best and ベスト.
             let key = english_key(picked);
-            return candidates.iter().position(|c| english_key(c) == key);
+            return candidates
+                .iter()
+                .position(|c| english_key(c) == key)
+                .map(|i| (i, None));
         }
-        Some(index)
+        Some((index, None))
     }
 }
 

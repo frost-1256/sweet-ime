@@ -9,7 +9,7 @@ use crate::dict::{Dictionary, PosClass};
 use crate::learning::UserHistory;
 use crate::user_dict::UserDictionary;
 
-mod context_stats;
+pub mod context_stats;
 mod extras;
 mod lattice;
 mod negative_adverb;

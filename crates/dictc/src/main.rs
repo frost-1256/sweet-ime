@@ -215,7 +215,8 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// Discourages bare generic prefixes (`今`, `耐`, `準`, `反`, ...) from gluing
+/// Discourages bare generic prefixes (`今`, `耐`, `準`, `反`, ...) and
+/// lexicalized temporal adverbial nouns (`今`, `今日`, ...) from gluing
 /// directly onto bare noun suffixes (`液`, `死`, `視`, `医`, ...) without a stem,
 /// and repairs Mozc's corrupted `名詞,副詞可能,*` -> `駅` transition penalty.
 fn normalize_connection_matrix(matrix: &mut [i16], features: &[String]) {
@@ -225,12 +226,35 @@ fn normalize_connection_matrix(matrix: &mut [i16], features: &[String]) {
         .position(|f| f == "接頭詞,名詞接続,*,*,*,*,*")
     {
         for (suf_id, feat) in features.iter().enumerate() {
-            if feat.starts_with("名詞,接尾,一般,") || feat.starts_with("名詞,接尾,サ変接続,")
+            if feat.starts_with("名詞,接尾,一般,")
+                || feat.starts_with("名詞,接尾,サ変接続,")
+                || feat.starts_with("名詞,接尾,地域,")
             {
                 let idx = prefix_id * dim + suf_id;
                 if let Some(cell) = matrix.get_mut(idx) {
                     *cell =
                         (i32::from(*cell) + 5000).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                }
+            }
+        }
+    }
+    let suf_ids: Vec<usize> = features
+        .iter()
+        .enumerate()
+        .filter_map(|(id, feat)| {
+            (feat.starts_with("名詞,接尾,一般,")
+                || feat.starts_with("名詞,接尾,サ変接続,")
+                || feat.starts_with("名詞,接尾,地域,"))
+            .then_some(id)
+        })
+        .collect();
+    for (adv_id, feat) in features.iter().enumerate() {
+        if feat.starts_with("名詞,副詞可能,") && !feat.ends_with(",*") {
+            for &suf_id in &suf_ids {
+                let idx = adv_id * dim + suf_id;
+                if let Some(cell) = matrix.get_mut(idx) {
+                    *cell =
+                        (i32::from(*cell) + 4000).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
                 }
             }
         }
@@ -242,7 +266,7 @@ fn normalize_connection_matrix(matrix: &mut [i16], features: &[String]) {
         let bos_diff = i32::from(matrix[eki_id]) - i32::from(matrix[noun_id]);
         let eki_offset = if bos_diff > 0 { bos_diff } else { 3717 };
         for (adv_id, feat) in features.iter().enumerate() {
-            if feat.starts_with("名詞,副詞可能,") {
+            if feat.starts_with("名詞,副詞可能,") && !feat.ends_with(",いま") {
                 let cap = (i32::from(matrix[adv_id * dim + noun_id]) + eki_offset)
                     .clamp(i16::MIN as i32, i16::MAX as i32) as i16;
                 let cell = &mut matrix[adv_id * dim + eki_id];
@@ -286,10 +310,16 @@ fn normalize_mozc_entries(entries: &mut [SourceEntry], features: &[String]) {
         // Cap bloated costs of productive prefixes on the generic prefix POS so
         // novel prefixed technical compounds (耐量子, 準同型, 脱炭素, ...) win.
         // Conversely, prefix 今 is normally read こん; いま before a noun is
-        // the temporal adverbial noun 今 (今|駅に|着いた).
+        // the temporal adverbial noun 今 (今|駅に|着いた). Likewise, prefix 共
+        // read きょう rarely precedes standalone 学校 (今日|学校に|行く).
         if feat == "接頭詞,名詞接続,*,*,*,*,*" {
-            if (e.reading.as_str(), e.surface.as_str()) == ("いま", "今") {
-                e.cost = (e.cost as i32 + 2600).clamp(0, i16::MAX as i32) as i16;
+            let prefix_penalty = match (e.reading.as_str(), e.surface.as_str()) {
+                ("いま", "今") => 2600,
+                ("きょう", "共") => 2500,
+                _ => 0,
+            };
+            if prefix_penalty > 0 {
+                e.cost = (e.cost as i32 + prefix_penalty).clamp(0, i16::MAX as i32) as i16;
             }
             let cap = match (e.reading.as_str(), e.surface.as_str()) {
                 ("たい", "耐") => Some(900),
@@ -731,6 +761,7 @@ mod tests {
             "名詞,接尾,サ変接続,*,*,*,死".to_string(),
             "名詞,副詞可能,*,*,*,*,今".to_string(),
             "名詞,一般,*,*,*,*,駅".to_string(),
+            "名詞,接尾,地域,*,*,*,駅".to_string(),
         ];
         let dim = features.len();
         let mut matrix = vec![100i16; dim * dim];
@@ -742,7 +773,12 @@ mod tests {
         assert_eq!(matrix[1], 5100);
         assert_eq!(matrix[2], 5100);
         assert_eq!(matrix[9], 5100);
+        assert_eq!(matrix[12], 5100);
         assert_eq!(matrix[4], 1066);
+        assert_eq!(matrix[10 * dim + 1], 4100);
+        assert_eq!(matrix[10 * dim + 2], 4100);
+        assert_eq!(matrix[10 * dim + 9], 4100);
+        assert_eq!(matrix[10 * dim + 12], 4100);
         assert_eq!(matrix[10 * dim + 11], 3260 + (4783 - 1066));
 
         let mut entries = vec![
@@ -795,6 +831,13 @@ mod tests {
                 cost: 3387,
                 surface: "今".into(),
             },
+            SourceEntry {
+                reading: "きょう".into(),
+                lid: 0,
+                rid: 0,
+                cost: 2505,
+                surface: "共".into(),
+            },
         ];
         normalize_mozc_entries(&mut entries, &features);
         assert_eq!(entries[0].cost, 2600);
@@ -803,6 +846,7 @@ mod tests {
         assert_eq!(entries[3].cost, 6000);
         assert_eq!(entries[4].cost, 900);
         assert_eq!(entries[6].cost, 5987);
+        assert_eq!(entries[7].cost, 5005);
 
         add_domain_terms(
             &mut entries,

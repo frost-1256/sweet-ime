@@ -2617,8 +2617,21 @@ impl ZenzReranker {
         cands: &[sweet_engine::Conversion],
         allow_check_greedy: bool,
     ) -> Option<usize> {
+        self.choose_with_recombine(reading, left_context, cands, allow_check_greedy, None)
+            .map(|(idx, _)| idx)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn choose_with_recombine(
+        &self,
+        reading: &str,
+        left_context: &str,
+        cands: &[sweet_engine::Conversion],
+        allow_check_greedy: bool,
+        cost_of_words: Option<&dyn Fn(&[sweet_engine::Word]) -> i32>,
+    ) -> Option<(usize, Option<(Vec<sweet_engine::Word>, i32)>)> {
         if self.is_confident_lattice(reading, left_context, cands) {
-            return Some(0);
+            return Some((0, None));
         }
         // Preserve dictionary spellings such as IME and UdonSharp when the model
         // prefers spelling them phonetically. Still rerank the surrounding text.
@@ -2681,7 +2694,7 @@ impl ZenzReranker {
             candidate.cost <= best_cost.saturating_add(window)
         });
         if eligible.len() == 1 {
-            return eligible.first().copied();
+            return eligible.first().copied().map(|i| (i, None));
         }
         let prompt = self.zenz.prompt_for(reading, left_context);
         let prompt_ids = self.zenz.encode_prompt(&prompt);
@@ -2701,15 +2714,13 @@ impl ZenzReranker {
             surfaces.push(surface);
             cand_toks.push(v);
         }
-        // Keep the candidate trie bounded on long sentences so early-branching
-        // paths cannot blow up into a 400+ node pass, while always keeping top
-        // candidates and admitting later candidates that share a long prefix.
-        // Fallback scoring after `fast_decide` already tested the greedy path,
-        // so a tighter trie budget caps tail latency without losing top options.
+        // Keep the candidate trie bounded on long sentences while admitting
+        // one representative per distinct divergence site first so early
+        // variants cannot starve late homophones out of the scoring pass.
         let (trie_min_chars, min_keep, max_trie_nodes, low_branch) = if allow_check_greedy {
-            (4usize, 4usize, 22usize, 2usize)
+            (4usize, 6usize, 56usize, 3usize)
         } else {
-            (4usize, 3usize, 18usize, 1usize)
+            (4usize, 5usize, 44usize, 2usize)
         };
         if repeated.is_none() && reading_chars >= trie_min_chars && eligible.len() > min_keep {
             let shared_prefix = cand_toks[0]
@@ -2717,17 +2728,32 @@ impl ZenzReranker {
                 .enumerate()
                 .take_while(|&(ti, tok)| cand_toks[1..].iter().all(|c| c.get(ti) == Some(tok)))
                 .count();
+            let mut seen_lcps: Vec<usize> = Vec::new();
+            let mut first_per_site: Vec<usize> = Vec::with_capacity(eligible.len());
+            let mut rest_order: Vec<usize> = Vec::with_capacity(eligible.len());
+            for (idx, toks) in cand_toks.iter().enumerate().skip(1) {
+                let lcp = cand_toks[0]
+                    .iter()
+                    .zip(toks)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                if !seen_lcps.contains(&lcp) {
+                    seen_lcps.push(lcp);
+                    first_per_site.push(idx);
+                } else {
+                    rest_order.push(idx);
+                }
+            }
+            let mut admission_order = Vec::with_capacity(eligible.len());
+            admission_order.push(0usize);
+            admission_order.extend(first_per_site);
+            admission_order.extend(rest_order);
+
             let mut children: tokenizer::PairMap<(u32, u32), usize> = Default::default();
             let mut next_node = 1usize;
-            let mut kept_eligible = Vec::with_capacity(eligible.len());
-            let mut kept_surfaces = Vec::with_capacity(surfaces.len());
-            let mut kept_toks = Vec::with_capacity(cand_toks.len());
-            for (idx, ((cand_i, surface), toks)) in eligible
-                .into_iter()
-                .zip(surfaces)
-                .zip(cand_toks)
-                .enumerate()
-            {
+            let mut admitted: Vec<usize> = Vec::with_capacity(eligible.len());
+            for (rank, idx) in admission_order.into_iter().enumerate() {
+                let toks = &cand_toks[idx];
                 let mut cur = 0u32;
                 let mut added = 0usize;
                 for &tok in &toks[shared_prefix..] {
@@ -2739,9 +2765,9 @@ impl ZenzReranker {
                     }
                 }
                 let current_nodes = next_node - 1;
-                if idx < min_keep
+                if rank < min_keep
                     || current_nodes + added <= max_trie_nodes
-                    || (added <= low_branch && current_nodes + added <= max_trie_nodes + 6)
+                    || (added <= low_branch && current_nodes + added <= max_trie_nodes + 8)
                 {
                     let mut cur = 0u32;
                     for &tok in &toks[shared_prefix..] {
@@ -2752,10 +2778,17 @@ impl ZenzReranker {
                         });
                         cur = next as u32;
                     }
-                    kept_eligible.push(cand_i);
-                    kept_surfaces.push(surface);
-                    kept_toks.push(toks);
+                    admitted.push(idx);
                 }
+            }
+            admitted.sort_unstable();
+            let mut kept_eligible = Vec::with_capacity(admitted.len());
+            let mut kept_surfaces = Vec::with_capacity(admitted.len());
+            let mut kept_toks = Vec::with_capacity(admitted.len());
+            for idx in admitted {
+                kept_eligible.push(eligible[idx]);
+                kept_surfaces.push(surfaces[idx].clone());
+                kept_toks.push(cand_toks[idx].clone());
             }
             eligible = kept_eligible;
             surfaces = kept_surfaces;
@@ -2767,6 +2800,8 @@ impl ZenzReranker {
                 .bytes()
                 .any(|b| b.is_ascii_alphabetic() || b.is_ascii_digit())
             && repeated.is_none();
+        let allow_recombine = cost_of_words.is_some() && eligible.len() >= 3 && repeated.is_none();
+        let need_offset = sweet_engine::rerank_scores::enabled() || allow_recombine;
         let (scores, offset) = if !allow_check_greedy && !sweet_engine::rerank_scores::enabled() {
             let cached: Vec<Option<f32>> = cand_toks
                 .iter()
@@ -2777,9 +2812,12 @@ impl ZenzReranker {
             } else if cand_toks.len() == 2
                 && let Some(s0) = cached[0]
             {
-                let s = self
-                    .zenz
-                    .score_tokens(prompt_ids, &[cand_toks[1].clone()], false, false);
+                let s = self.zenz.score_tokens(
+                    prompt_ids.clone(),
+                    &[cand_toks[1].clone()],
+                    false,
+                    false,
+                );
                 if sweet_engine::cancel::is_cancelled() {
                     return None;
                 }
@@ -2788,9 +2826,12 @@ impl ZenzReranker {
             } else if cand_toks.len() == 2
                 && let Some(s1) = cached[1]
             {
-                let s = self
-                    .zenz
-                    .score_tokens(prompt_ids, &[cand_toks[0].clone()], false, false);
+                let s = self.zenz.score_tokens(
+                    prompt_ids.clone(),
+                    &[cand_toks[0].clone()],
+                    false,
+                    false,
+                );
                 if sweet_engine::cancel::is_cancelled() {
                     return None;
                 }
@@ -2798,20 +2839,20 @@ impl ZenzReranker {
                 (vec![*s0, s1], 0.0)
             } else {
                 self.zenz.score_tokens_with_offset(
-                    prompt_ids,
+                    prompt_ids.clone(),
                     &cand_toks,
                     true,
                     check_greedy,
-                    false,
+                    need_offset,
                 )
             }
         } else {
             self.zenz.score_tokens_with_offset(
-                prompt_ids,
+                prompt_ids.clone(),
                 &cand_toks,
                 true,
                 check_greedy,
-                sweet_engine::rerank_scores::enabled(),
+                need_offset,
             )
         };
         if sweet_engine::cancel::is_cancelled() {
@@ -2882,10 +2923,56 @@ impl ZenzReranker {
                 .unwrap_or_else(|e| e.into_inner()) =
                 Some((reading.to_owned(), cand_toks[best].clone()));
         }
-        if best != 0 && ranks[best] < ranks[0] + effective_override {
-            return Some(eligible[0]);
+        if allow_recombine
+            && let Some(cost_of_words) = cost_of_words
+            && !sweet_engine::cancel::is_cancelled()
+            && let Some(joint_words) = recombine_winning_spans(
+                &cands[eligible[0]],
+                &eligible,
+                cands,
+                &surfaces,
+                &ranks,
+                effective_override,
+            )
+        {
+            let joint_surface: String = joint_words.iter().map(|w| w.surface.as_str()).collect();
+            if !surfaces.iter().any(|s| s == &joint_surface) {
+                let joint_cost = cost_of_words(&joint_words);
+                if joint_cost <= best_cost.saturating_add(cost_window.saturating_mul(2)) {
+                    let norm_j = normalize(&joint_surface);
+                    let mut joint_toks = Vec::with_capacity(norm_j.len() / 2 + 2);
+                    self.zenz
+                        .tokenizer
+                        .encode_into(&norm_j, &mut joint_toks, &mut parts_buf);
+                    let jscores = self
+                        .zenz
+                        .score_tokens(prompt_ids, &[joint_toks], false, false);
+                    if !sweet_engine::cancel::is_cancelled()
+                        && let [joint_abs_score] = jscores.as_slice()
+                    {
+                        let joint_abs_rank =
+                            joint_abs_score - effective_mix * joint_cost as f32 / 500.0;
+                        let best_abs_rank = ranks[best] + offset;
+                        let rank0_abs = ranks[0] + offset;
+                        let joint_override = effective_override
+                            + if respells(&surfaces[0], &joint_surface) {
+                                self.script_margin
+                            } else {
+                                0.0
+                            };
+                        if joint_abs_rank > best_abs_rank + 0.05
+                            && joint_abs_rank >= rank0_abs + joint_override
+                        {
+                            return Some((eligible[best], Some((joint_words, joint_cost))));
+                        }
+                    }
+                }
+            }
         }
-        Some(eligible[best])
+        if best != 0 && ranks[best] < ranks[0] + effective_override {
+            return Some((eligible[0], None));
+        }
+        Some((eligible[best], None))
     }
 
     // Xsmall needs strong dictionary priors on isolated words. Once the
@@ -3250,7 +3337,7 @@ fn unsplits_lexical_word(
                     cur = ge;
                     aligned = cur == end;
                 }
-                if aligned && pieces >= 2 && !all_kanji && !all_hira {
+                if aligned && pieces >= 2 && !all_hira && (!all_kanji || w.cost <= 4_800) {
                     return true;
                 }
             }
@@ -3462,6 +3549,24 @@ impl sweet_engine::Reranker for ZenzReranker {
         cands: &[sweet_engine::Conversion],
     ) -> Option<usize> {
         self.choose_inner(reading, left_context, cands, false)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn choose_recombined(
+        &self,
+        reading: &str,
+        left_context: &str,
+        cands: &[sweet_engine::Conversion],
+        allow_generate: bool,
+        cost_of_words: &dyn Fn(&[sweet_engine::Word]) -> i32,
+    ) -> Option<(usize, Option<(Vec<sweet_engine::Word>, i32)>)> {
+        self.choose_with_recombine(
+            reading,
+            left_context,
+            cands,
+            allow_generate,
+            Some(cost_of_words),
+        )
     }
 
     fn may_generate(&self, reading: &str) -> bool {
@@ -3820,7 +3925,20 @@ impl sweet_engine::Reranker for ZenzReranker {
                     &best_surface,
                     &generated,
                 );
-                (mix * (cost - best.cost) as f32 / 500.0).max(spelled_margin) + oov_guard
+                let after_comma = active_line(left_context).trim_end().ends_with(['、', '，']);
+                let comma_cliff = if (after_comma || left_context.is_empty())
+                    && cost.saturating_sub(best.cost) > 3200
+                    && changes_kanji(&best_surface, &generated)
+                    && best_surface.chars().count() == generated.chars().count()
+                    && !separate_edits(&best_surface, &generated)
+                {
+                    1.2
+                } else {
+                    0.0
+                };
+                (mix * (cost - best.cost) as f32 / 500.0).max(spelled_margin)
+                    + oov_guard
+                    + comma_cliff
             }
             // A short reading has few ambiguous spans, and the dictionary
             // knows the readings of the kanji a correct conversion uses. Kanji
@@ -3926,7 +4044,8 @@ impl sweet_engine::Reranker for ZenzReranker {
             self.effective_mix(reading_chars, mid_sentence)
         };
         let mut req = self.effective_override(reading_chars, mid_sentence)
-            + kanji_to_kana_margin(restored, generated);
+            + kanji_to_kana_margin(restored, generated)
+            + if unsplits { 1.5 } else { 0.0 };
         if respells(&restored_surface, &gen_surface) {
             req += self.script_margin;
         }
@@ -4337,6 +4456,17 @@ impl sweet_engine::Reranker for ZenzReranker {
             {
                 return None;
             }
+            let after_comma = active_line(left_context).trim_end().ends_with(['、', '，']);
+            let comma_cliff = if (after_comma || left_context.is_empty())
+                && gap > 3200
+                && changes_kanji(&best_surface, &c_surface)
+                && best_surface.chars().count() == c_surface.chars().count()
+                && !separate_edits(&best_surface, &c_surface)
+            {
+                1.2
+            } else {
+                0.0
+            };
             let margin =
                 (self.generated_edit_mix(reading_chars, mid_sentence, &best_surface, &c_surface)
                     * (cost - first.cost) as f32
@@ -4347,7 +4477,8 @@ impl sweet_engine::Reranker for ZenzReranker {
                     } else {
                         0.0
                     }
-                    + oov_guard;
+                    + oov_guard
+                    + comma_cliff;
             (c_score > best_score + margin).then_some(FastDecision::Generated(c_surface))
         };
         match pruned {
@@ -4552,6 +4683,17 @@ impl sweet_engine::Reranker for ZenzReranker {
                 {
                     return finish(FastDecision::Pick(0));
                 }
+                let after_comma = active_line(left_context).trim_end().ends_with(['、', '，']);
+                let comma_cliff = if (after_comma || left_context.is_empty())
+                    && gap > 3200
+                    && changes_kanji(&best_surface, &generated)
+                    && best_surface.chars().count() == generated.chars().count()
+                    && !separate_edits(&best_surface, &generated)
+                {
+                    1.2
+                } else {
+                    0.0
+                };
                 (self.generated_edit_mix(reading_chars, mid_sentence, &best_surface, &generated)
                     * (cost - first.cost) as f32
                     / 500.0)
@@ -4562,6 +4704,7 @@ impl sweet_engine::Reranker for ZenzReranker {
                         0.0
                     }
                     + oov_guard
+                    + comma_cliff
             }
             None if reading_chars < SHORT_READING_CHARS
                 && changes_kanji(&best_surface, &generated) =>
@@ -4588,6 +4731,124 @@ impl sweet_engine::Reranker for ZenzReranker {
             finish(keep0_or_fallback(generated_score, best_score))
         }
     }
+}
+
+/// Assembles up to 4 mutually disjoint single-span winning edits onto `base`
+/// so multi-clause sentences can combine late and early neural wins linearly
+/// without enumerating `2^k` whole-sentence combinations.
+fn recombine_winning_spans(
+    base: &sweet_engine::Conversion,
+    eligible: &[usize],
+    cands: &[sweet_engine::Conversion],
+    surfaces: &[String],
+    ranks: &[f32],
+    effective_override: f32,
+) -> Option<Vec<sweet_engine::Word>> {
+    let base_words: Vec<(usize, usize, &sweet_engine::Word)> = base
+        .segments
+        .iter()
+        .flat_map(|s| &s.words)
+        .scan(0usize, |pos, w| {
+            let start = *pos;
+            *pos += w.reading.len();
+            Some((start, *pos, w))
+        })
+        .collect();
+    let total_len = base_words.last().map_or(0, |&(_, e, _)| e);
+    let min_gain = effective_override.max(0.10);
+    let mut edits: Vec<(f32, usize, (usize, usize))> = Vec::new();
+    for i in 1..eligible.len() {
+        let gain = ranks[i] - ranks[0];
+        if gain <= min_gain || respells(&surfaces[0], &surfaces[i]) {
+            continue;
+        }
+        let mut diff: Vec<(usize, usize)> = Vec::new();
+        let mut pos = 0usize;
+        for w in cands[eligible[i]].segments.iter().flat_map(|s| &s.words) {
+            let end = pos + w.reading.len();
+            let same = base_words
+                .iter()
+                .any(|&(bs, be, bw)| bs == pos && be == end && bw.surface == w.surface);
+            if !same {
+                if let Some(last) = diff.last_mut()
+                    && last.1 == pos
+                {
+                    last.1 = end;
+                } else {
+                    diff.push((pos, end));
+                }
+            }
+            pos = end;
+        }
+        if diff.len() == 1 {
+            edits.push((gain, i, diff[0]));
+        }
+    }
+    if edits.len() < 2 {
+        return None;
+    }
+    edits.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut picked: Vec<(usize, (usize, usize))> = Vec::new();
+    for (_, i, span) in edits {
+        if picked.len() >= 4 {
+            break;
+        }
+        if picked.iter().all(|&(_, (a, b))| span.1 <= a || b <= span.0) {
+            picked.push((i, span));
+        }
+    }
+    if picked.len() < 2 {
+        return None;
+    }
+    picked.sort_unstable_by_key(|&(_, (s, _))| s);
+    let slice_into = |src: &[&sweet_engine::Word],
+                      from: usize,
+                      to: usize,
+                      out: &mut Vec<sweet_engine::Word>|
+     -> bool {
+        if from == to {
+            return true;
+        }
+        let mut pos = 0usize;
+        let mut cur = from;
+        for &w in src {
+            let end = pos + w.reading.len();
+            if end <= from {
+                pos = end;
+                continue;
+            }
+            if pos >= to {
+                break;
+            }
+            if pos != cur || end > to {
+                return false;
+            }
+            out.push(w.clone());
+            cur = end;
+            pos = end;
+        }
+        cur == to
+    };
+    let base_refs: Vec<&sweet_engine::Word> = base_words.iter().map(|&(_, _, w)| w).collect();
+    let mut out = Vec::with_capacity(base_refs.len());
+    let mut cursor = 0usize;
+    for (i, (start, end)) in picked {
+        let cand_refs: Vec<&sweet_engine::Word> = cands[eligible[i]]
+            .segments
+            .iter()
+            .flat_map(|s| &s.words)
+            .collect();
+        if !slice_into(&base_refs, cursor, start, &mut out)
+            || !slice_into(&cand_refs, start, end, &mut out)
+        {
+            return None;
+        }
+        cursor = end;
+    }
+    if !slice_into(&base_refs, cursor, total_len, &mut out) {
+        return None;
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -4688,6 +4949,14 @@ mod tests {
         assert!(!super::unsplits_lexical_word(
             &make(&[("かんげん", "還元", 4500)], 4500),
             &make(&[("かん", "乾", 5000), ("げん", "舷", 6000)], 11000),
+        ));
+        // Curated 4+-kanji low-cost compounds (cost <= 4800) must be protected.
+        assert!(super::unsplits_lexical_word(
+            &make(&[("じっこうそくど", "実効速度", 2600)], 2600),
+            &make(
+                &[("じっこう", "実行", 3434), ("そくど", "速度", 3000)],
+                6434
+            ),
         ));
         assert!(!super::unsplits_lexical_word(
             &make(&[("わかりやすかった", "分かりやすかった", 5000)], 5000),
@@ -5647,5 +5916,61 @@ mod tests {
             (score - want).abs() < 1e-3,
             "score={score} vs want={want} for {surface}"
         );
+    }
+
+    #[test]
+    fn recombine_winning_spans_merges_two_disjoint_edits() {
+        use sweet_engine::{Conversion, Segment, Word};
+        let make = |pairs: &[(&str, &str)]| Conversion {
+            segments: vec![Segment {
+                reading: pairs.iter().map(|(r, _)| *r).collect(),
+                surface: pairs.iter().map(|(_, s)| *s).collect(),
+                words: pairs
+                    .iter()
+                    .map(|&(r, s)| Word {
+                        reading: r.into(),
+                        surface: s.into(),
+                        lid: 0,
+                        rid: 0,
+                        cost: 1000,
+                        learned: false,
+                        user: false,
+                    })
+                    .collect(),
+            }],
+            cost: 4000,
+        };
+        let cands = [
+            make(&[
+                ("こうざ", "講座"),
+                ("を", "を"),
+                ("かいせつ", "解説"),
+                ("する", "する"),
+            ]),
+            make(&[
+                ("こうざ", "口座"),
+                ("を", "を"),
+                ("かいせつ", "解説"),
+                ("する", "する"),
+            ]),
+            make(&[
+                ("こうざ", "講座"),
+                ("を", "を"),
+                ("かいせつ", "開設"),
+                ("する", "する"),
+            ]),
+        ];
+        let surfaces: Vec<String> = cands.iter().map(Conversion::surface).collect();
+        let joined = super::recombine_winning_spans(
+            &cands[0],
+            &[0, 1, 2],
+            &cands,
+            &surfaces,
+            &[-3.0, -1.5, -1.2],
+            0.2,
+        )
+        .expect("expected disjoint edits to recombine");
+        let text: String = joined.iter().map(|w| w.surface.as_str()).collect();
+        assert_eq!(text, "口座を開設する");
     }
 }

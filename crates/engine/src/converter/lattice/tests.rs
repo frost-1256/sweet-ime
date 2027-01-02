@@ -20,6 +20,15 @@ fn pure_kana_cache_matches_fresh_search_after_typed_word() {
 }
 
 #[test]
+fn context_gate_allows_ikanakutemo() {
+    let Some(conv) = converter() else { return };
+    assert_eq!(
+        conv.convert("いかなくてもだいじょうぶです", &[], 1)[0].surface(),
+        "行かなくても大丈夫です"
+    );
+}
+
+#[test]
 fn repeated_best_respects_learning_boundaries_and_private_mode() {
     let Some(conv) = converter() else { return };
     let text = "きょうは";

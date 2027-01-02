@@ -35,7 +35,7 @@ mod word_keys;
 
 pub use converter::{
     Conversion, Converter, ConverterApi, FastDecision, LiveStepResult, Reranker, Segment,
-    SpellAutomaton, SpellState, Word,
+    SpellAutomaton, SpellState, Word, context_stats,
 };
 pub use dict::Dictionary;
 pub use keymap::{Keymap, KeymapPreset};

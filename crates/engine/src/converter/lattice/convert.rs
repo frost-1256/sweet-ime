@@ -14,6 +14,8 @@ use super::{
     ascii_hyphens, repeated_kanji_in_words, with_viterbi_scratch,
 };
 
+type RawPoolResult = (Vec<(i32, String, Vec<Rc<Word>>)>, usize);
+
 impl Converter {
     /// Returns kana byte ranges `(start, end)` on the Viterbi best path where
     /// `connection(prev, node) + node.wcost >= min_step_cost`, indicating a
@@ -449,6 +451,7 @@ impl Converter {
     /// Like [`Converter::convert_pool_in_context`], returning unsegmented
     /// `(cost, surface, words)` candidates so `diverse()` can filter a large
     /// reranker pool before allocating bunsetsu [`Segment`]s for discarded items.
+    #[cfg(test)]
     pub(in crate::converter) fn convert_raw_pool_in_context(
         &self,
         text: &str,
@@ -457,24 +460,51 @@ impl Converter {
         n: usize,
         expand_homophones: bool,
     ) -> Vec<(i32, String, Vec<Rc<Word>>)> {
+        self.convert_raw_pool_inner(text, boundaries, left_context, n, expand_homophones, false)
+            .0
+    }
+
+    pub(in crate::converter) fn convert_raw_pool_for_rerank(
+        &self,
+        text: &str,
+        boundaries: &[usize],
+        left_context: &str,
+        n: usize,
+        expand_homophones: bool,
+    ) -> RawPoolResult {
+        self.convert_raw_pool_inner(text, boundaries, left_context, n, expand_homophones, true)
+    }
+
+    fn convert_raw_pool_inner(
+        &self,
+        text: &str,
+        boundaries: &[usize],
+        left_context: &str,
+        n: usize,
+        expand_homophones: bool,
+        include_local_alts: bool,
+    ) -> RawPoolResult {
         if text.is_empty() || n == 0 {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         let extras = self.extras_in_context(text, left_context);
         let mut lat = self.build_lattice_in_context(text, boundaries, &extras, left_context);
         self.viterbi(&mut lat);
         if n == 1 {
             let Some(path) = self.best_path(&lat) else {
-                return Vec::new();
+                return (Vec::new(), 0);
             };
             let mut words = self.to_words(&lat, text, &path);
             ascii_hyphens(&mut words);
             let surface: String = words.iter().map(|w| w.surface.as_str()).collect();
-            return vec![(
-                lat.nodes[EOS as usize].best,
-                surface,
-                words.into_iter().map(Rc::new).collect(),
-            )];
+            return (
+                vec![(
+                    lat.nodes[EOS as usize].best,
+                    surface,
+                    words.into_iter().map(Rc::new).collect(),
+                )],
+                1,
+            );
         }
         let initial_cap = n.min(MAX_HOMOPHONE_CANDIDATES);
         // Small draft pools fit in a linear scan. Compare against the stored
@@ -568,7 +598,168 @@ impl Converter {
             }
             true
         });
-        res
+        // Harvest local spine confusion-set alternatives so multi-clause sentences
+        // cannot starve late homophones out of the candidate pool via early
+        // combinatorial explosion. Insert them right after `n` (before any
+        // repeated-homophone tail) so `diverse_raw` always considers them.
+        let mut diverse_len = n.min(res.len());
+        if include_local_alts
+            && n > 1
+            && boundaries.is_empty()
+            && !res.is_empty()
+            && let Some(spine) = self.best_path(&lat)
+        {
+            let insert_at = diverse_len;
+            let mut harvested: Vec<(i32, String, Vec<Rc<Word>>)> = Vec::new();
+            let best_cost = lat.nodes[EOS as usize].best;
+            let spine_starts: Vec<usize> = spine
+                .iter()
+                .map(|&id| lat.nodes[id as usize].start)
+                .collect();
+            let mut local_alts: Vec<(i32, usize, usize, [u32; 4], usize)> = Vec::new();
+            for join_idx in 0..spine.len() {
+                let winner = spine[join_idx];
+                let next_id = spine.get(join_idx + 1).copied().unwrap_or(EOS);
+                let next_node = &lat.nodes[next_id as usize];
+                let mut per_join: [(i32, usize, [u32; 4], usize); 2] =
+                    [(i32::MAX, 0, [0; 4], 0); 2];
+                let mut per_join_len = 0usize;
+                for alt_id in lat.ends_at(next_node.start) {
+                    if alt_id == winner {
+                        continue;
+                    }
+                    let alt_node = &lat.nodes[alt_id as usize];
+                    if alt_node.best == i32::MAX {
+                        continue;
+                    }
+                    let delta = alt_node
+                        .best
+                        .saturating_add(self.dict.connection(alt_node.rid, next_node.lid))
+                        .saturating_add(next_node.wcost)
+                        .saturating_sub(next_node.best);
+                    if !(0..=2800).contains(&delta) {
+                        continue;
+                    }
+                    if per_join_len == 2 && delta >= per_join[1].0 {
+                        continue;
+                    }
+                    let mut branch = [0u32; 4];
+                    let mut blen = 0usize;
+                    let mut cur_id = alt_id;
+                    let mut matched_s = None;
+                    while blen < 4 {
+                        let cnode = &lat.nodes[cur_id as usize];
+                        branch[blen] = cur_id;
+                        blen += 1;
+                        if cur_id == BOS {
+                            matched_s = None;
+                            break;
+                        }
+                        if let Ok(s_idx) = spine_starts[..=join_idx].binary_search(&cnode.start) {
+                            matched_s = Some(s_idx);
+                            break;
+                        }
+                        let prev = cnode.best_prev;
+                        if prev == NONE || prev == BOS {
+                            if prev == BOS && cnode.start == 0 {
+                                matched_s = Some(0);
+                            }
+                            break;
+                        }
+                        cur_id = prev;
+                    }
+                    let Some(s_idx) = matched_s else {
+                        continue;
+                    };
+                    if per_join_len == 0 {
+                        per_join[0] = (delta, s_idx, branch, blen);
+                        per_join_len = 1;
+                    } else if per_join_len == 1 {
+                        if delta < per_join[0].0 {
+                            per_join[1] = per_join[0];
+                            per_join[0] = (delta, s_idx, branch, blen);
+                        } else {
+                            per_join[1] = (delta, s_idx, branch, blen);
+                        }
+                        per_join_len = 2;
+                    } else if delta < per_join[0].0 {
+                        per_join[1] = per_join[0];
+                        per_join[0] = (delta, s_idx, branch, blen);
+                    } else {
+                        per_join[1] = (delta, s_idx, branch, blen);
+                    }
+                }
+                for &(delta, s_idx, branch, blen) in &per_join[..per_join_len] {
+                    local_alts.push((delta, join_idx, s_idx, branch, blen));
+                }
+            }
+            local_alts.sort_unstable_by_key(|&(delta, join_idx, _, _, _)| (delta, join_idx));
+            let mut spliced: Vec<u32> = Vec::with_capacity(spine.len() + 4);
+            let mut added_local = 0usize;
+            for (delta, join_idx, s_idx, branch, blen) in local_alts {
+                if added_local >= 24 {
+                    break;
+                }
+                spliced.clear();
+                spliced.extend_from_slice(&spine[..s_idx]);
+                for &bid in branch[..blen].iter().rev() {
+                    spliced.push(bid);
+                }
+                spliced.extend_from_slice(&spine[join_idx + 1..]);
+                surface_buf.clear();
+                for &id in &spliced {
+                    let nd = &lat.nodes[id as usize];
+                    surface_buf.push_str(
+                        std::str::from_utf8(nd.surface_bytes)
+                            .unwrap_or_else(|_| &text[nd.start..nd.end]),
+                    );
+                }
+                let maybe_ascii_hyphen = text_has_prolonged
+                    && surface_buf.contains('ー')
+                    && surface_buf.bytes().any(|b| b.is_ascii_alphanumeric());
+                let duplicate = |s: &str| match &seen {
+                    Some(set) => set.contains(s),
+                    None => res.iter().any(|(_, surface, _)| surface == s),
+                };
+                let (words, surface) = if maybe_ascii_hyphen {
+                    let mut words = self.to_words(&lat, text, &spliced);
+                    ascii_hyphens(&mut words);
+                    let surface: String = words.iter().map(|w| w.surface.as_str()).collect();
+                    if duplicate(&surface) {
+                        continue;
+                    }
+                    (words.into_iter().map(Rc::new).collect(), surface)
+                } else {
+                    if duplicate(&surface_buf) {
+                        continue;
+                    }
+                    let mut words = Vec::with_capacity(spliced.len());
+                    for &id in &spliced {
+                        let slot = &mut cached[id as usize];
+                        if let Some(word) = slot.as_ref() {
+                            words.push(Rc::clone(word));
+                            continue;
+                        }
+                        let word = lat.nodes[id as usize].to_word(text);
+                        if let Some(parts) = self.split_motion_compound(&word) {
+                            words.extend(parts.into_iter().map(Rc::new));
+                        } else {
+                            words.push(Rc::clone(slot.insert(Rc::new(word))));
+                        }
+                    }
+                    (words, surface_buf.clone())
+                };
+                if seen.as_mut().is_none_or(|set| set.insert(surface.clone())) {
+                    harvested.push((best_cost.saturating_add(delta), surface, words));
+                    added_local += 1;
+                }
+            }
+            diverse_len += harvested.len();
+            if !harvested.is_empty() {
+                res.splice(insert_at..insert_at, harvested);
+            }
+        }
+        (res, diverse_len)
     }
 
     /// The cheapest lattice path for `text` whose words spell `surface`, or
@@ -661,7 +852,7 @@ impl SpellAutomaton {
         let mut utf8_buf = [0u8; 4];
         let mut full_buf = [0u8; 4];
         for ch in surface.chars() {
-            let allow_full = frontier.len() <= 8 && (ch == ' ' || ch.is_ascii_digit());
+            let allow_full = frontier.len() <= 8 && (ch == ' ' || ch.is_ascii_alphanumeric());
             let primary = ch.encode_utf8(&mut utf8_buf).as_bytes();
             next_frontier.clear();
             for &nid in &frontier {
@@ -1111,16 +1302,16 @@ fn match_surface_prefix(target: &str, node: &str) -> Option<usize> {
     if target.starts_with(node) {
         return Some(node.len());
     }
-    if !node.bytes().any(|b| b.is_ascii_digit() || b == b' ') {
+    if !node.bytes().any(|b| b.is_ascii_alphanumeric() || b == b' ') {
         return None;
     }
     let mut t_chars = target.char_indices();
     let mut matched = 0;
     for nc in node.chars() {
         let (idx, tc) = t_chars.next()?;
-        let digit_eq = nc.is_ascii_digit() && u32::from(tc) == u32::from(nc) + 0xFEE0;
+        let alnum_eq = nc.is_ascii_alphanumeric() && u32::from(tc) == u32::from(nc) + 0xFEE0;
         let space_eq = nc == ' ' && tc == '\u{3000}';
-        if tc != nc && !digit_eq && !space_eq {
+        if tc != nc && !alnum_eq && !space_eq {
             return None;
         }
         matched = idx + tc.len_utf8();
@@ -1208,5 +1399,7 @@ mod spell_automaton_tests {
             Some("VS\u{3000}Code".len())
         );
         assert_eq!(match_surface_prefix("VS Code", "VS Code"), Some(7));
+        assert_eq!(match_surface_prefix("ＮＨＫ", "NHK"), Some("ＮＨＫ".len()));
+        assert_eq!(match_surface_prefix("ＩＣ", "IC"), Some("ＩＣ".len()));
     }
 }

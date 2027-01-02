@@ -289,6 +289,13 @@ pub(super) const RIGHT_FRAMES: &[RightFrameRule] = &[
         bonus: 2400,
     },
     RightFrameRule {
+        noun_reading: "ひ",
+        noun_surface: "日",
+        particle: "に",
+        pred_prefixes: &["あて", "あた"],
+        bonus: 2000,
+    },
+    RightFrameRule {
         noun_reading: "びん",
         noun_surface: "便",
         particle: "に",
