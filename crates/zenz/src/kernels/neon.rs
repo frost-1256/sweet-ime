@@ -51,7 +51,7 @@ pub(super) unsafe fn matmul_q8_dotprod(
 #[inline]
 #[allow(clippy::too_many_arguments)]
 unsafe fn micro_q8_dotprod_1x32(
-    a: &QuantizedRows,
+    a: &QuantizedRowsView<'_>,
     strip0: *const i8,
     strip1: *const i8,
     scales: *const f32,
@@ -138,7 +138,7 @@ unsafe fn micro_q8_dotprod_1x32(
 #[inline]
 #[allow(clippy::too_many_arguments)]
 unsafe fn micro_q8_dotprod<const R: usize>(
-    a: &QuantizedRows,
+    a: &QuantizedRowsView<'_>,
     strip: *const i8,
     scales: *const f32,
     bp: *const f32,
@@ -261,7 +261,7 @@ pub(super) unsafe fn matmul_q8_neon(
 #[inline]
 #[allow(clippy::too_many_arguments)]
 unsafe fn micro_q8_neon<const R: usize>(
-    a: &QuantizedRows,
+    a: &QuantizedRowsView<'_>,
     strip: *const i8,
     scales: *const f32,
     bp: *const f32,

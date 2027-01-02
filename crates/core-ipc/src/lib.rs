@@ -1020,15 +1020,26 @@ pub fn read_raw_frame<R: Read>(reader: &mut R) -> io::Result<Vec<u8>> {
 }
 
 pub fn write_json<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Result<()> {
-    let body =
-        serde_json::to_vec(value).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    if body.len() > MAX_FRAME {
+    let mut frame = Vec::with_capacity(256);
+    frame.extend_from_slice(&[0u8; 4]);
+    serde_json::to_writer(&mut frame, value)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let len = frame.len() - 4;
+    if len == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid core frame length",
+        ));
+    }
+    if len > MAX_FRAME {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "the core request is too large",
         ));
     }
-    write_raw_frame(writer, &body)
+    frame[..4].copy_from_slice(&(len as u32).to_le_bytes());
+    writer.write_all(&frame)?;
+    writer.flush()
 }
 
 pub fn decode_json<T: for<'de> Deserialize<'de>>(body: &[u8]) -> io::Result<T> {

@@ -246,9 +246,13 @@ impl Session {
             // keys of the next reading no longer spell it ("w" + "wr"), so a
             // later Backspace would not reopen its consonant.
             c.raw.clear();
+            self.retire_all_live();
             return;
         }
         if c.literal || self.conv.is_some() {
+            if c.literal && self.conv.is_none() {
+                self.retire_all_live();
+            }
             return;
         }
         let settled = format!("{}{}", c.before, c.composer.kana());
@@ -257,6 +261,15 @@ impl Session {
             && c.after.is_empty()
             && !settled.is_empty()
             && !is_plain_interjection(&settled);
+        // Retire obsolete background neural work before invoking any blocking
+        // converter RPC. Keep matching in-flight work when a pending consonant
+        // leaves the settled reading unchanged.
+        if !live {
+            self.retire_all_live();
+        } else if self.comp.composer.pending().is_empty() {
+            self.retire_stale_live_except(&settled);
+        }
+        let c = &mut self.comp;
         let min_suggest_chars = if self.options.always_show_suggestions {
             1
         } else {

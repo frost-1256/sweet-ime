@@ -168,6 +168,7 @@ impl TeamBarrier {
     }
 
     #[inline]
+    #[allow(dead_code)]
     pub(crate) fn sync_with(&self, tid: usize, setup: impl FnOnce()) {
         self.wait();
         if tid == 0 {

@@ -67,10 +67,15 @@ pub(crate) fn dll_path() -> Option<PathBuf> {
 /// The converter is shared by every text service instance in the process.
 /// The dictionary is memory-mapped, so pages are shared across processes too.
 static CONV: OnceLock<Option<Box<dyn ConverterApi + Send + Sync>>> = OnceLock::new();
+static CONV_IS_REMOTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The converter if it has been loaded, without loading it.
 pub(crate) fn loaded_converter() -> Option<&'static (dyn ConverterApi + Send + Sync)> {
     CONV.get()?.as_deref()
+}
+
+pub(crate) fn is_loaded_remote() -> bool {
+    CONV_IS_REMOTE.load(std::sync::atomic::Ordering::Acquire)
 }
 
 pub(crate) fn converter() -> Option<&'static (dyn ConverterApi + Send + Sync)> {
@@ -79,6 +84,7 @@ pub(crate) fn converter() -> Option<&'static (dyn ConverterApi + Send + Sync)> {
         if remote_core_enabled() {
             let remote = RemoteConverter::with_server_path(remote_core_server_path());
             if remote.is_available() {
+                CONV_IS_REMOTE.store(true, std::sync::atomic::Ordering::Release);
                 return Some(Box::new(remote) as Box<dyn ConverterApi + Send + Sync>);
             }
             if sweet_core_client::is_app_container() || elevated {

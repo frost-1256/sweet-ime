@@ -464,9 +464,10 @@ struct State {
     rows_style: RowStyle,
     rainbow_border: Option<RainbowBorder>,
     items: Vec<String>,
-    rows: Vec<Option<(IDWriteTextLayout, f32)>>,
+    rows: Vec<Option<(IDWriteTextLayout, f32, f32)>>,
     row_text_limit: f32,
     input: Option<(IDWriteTextLayout, DWRITE_TEXT_METRICS)>,
+    input_cache: Option<(String, f32)>,
     selected: usize,
     page_start: usize,
     page_len: usize,
@@ -1120,6 +1121,7 @@ impl CandidateWindow {
                 rows: Vec::new(),
                 row_text_limit: 0.0,
                 input: None,
+                input_cache: None,
                 selected: 0,
                 page_start: 0,
                 page_len: 0,
@@ -1226,6 +1228,13 @@ impl CandidateWindow {
             });
             st.last_anchor = Some(anchor);
             let dpi = GetDpiForWindow(hwnd);
+            let prev_scale = st.scale;
+            let prev_selected = st.selected;
+            let prev_page_start = st.page_start;
+            let prev_total = st.total;
+            let prev_suggest = st.suggest;
+            let prev_gaming_mode = st.gaming_mode;
+            let prev_rows_style = st.rows_style;
             st.scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
             let work = monitor_work_area(anchor);
             let width_limit = (work.right.saturating_sub(work.left) as f32 / st.scale).max(1.0);
@@ -1278,22 +1287,38 @@ impl CandidateWindow {
                 st.footer_cache = None;
             }
             let row_text_limit = (width_limit - st.padding() * 2.0 - INDEX_W - TEXT_PAD_R).max(1.0);
-            if font_changed
+            let rows_changed = font_changed
                 || st.items != items
                 || st.row_text_limit != row_text_limit
-                || st.rows.iter().any(Option::is_none)
-            {
+                || st.rows.iter().any(Option::is_none);
+            if rows_changed {
+                let can_reuse = !font_changed && st.row_text_limit == row_text_limit;
+                let prev_items = std::mem::take(&mut st.items);
+                let prev_rows = std::mem::take(&mut st.rows);
                 st.items = items.to_vec();
                 st.row_text_limit = row_text_limit;
                 let mut max_width: f32 = 0.0;
-                let ellipsis = st.dwrite.CreateEllipsisTrimmingSign(&st.format).ok();
+                let mut ellipsis = None;
+                let mut ellipsis_attempted = false;
                 let trim = DWRITE_TRIMMING {
                     granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
                     ..Default::default()
                 };
                 st.rows = items
                     .iter()
-                    .map(|item| {
+                    .enumerate()
+                    .map(|(idx, item)| {
+                        if can_reuse
+                            && prev_items.get(idx).map(String::as_str) == Some(item.as_str())
+                            && let Some(Some((layout, h, w))) = prev_rows.get(idx)
+                        {
+                            max_width = max_width.max(*w);
+                            return Some((layout.clone(), *h, *w));
+                        }
+                        if !ellipsis_attempted {
+                            ellipsis = st.dwrite.CreateEllipsisTrimmingSign(&st.format).ok();
+                            ellipsis_attempted = true;
+                        }
                         let layout = st
                             .dwrite
                             .CreateTextLayout(&wide(item), &st.format, row_text_limit, ROW_H)
@@ -1304,35 +1329,46 @@ impl CandidateWindow {
                         }
                         let mut metrics = DWRITE_TEXT_METRICS::default();
                         let _ = layout.GetMetrics(&mut metrics);
-                        max_width = max_width.max(metrics.widthIncludingTrailingWhitespace);
-                        Some((layout, metrics.height.min(ROW_H)))
+                        let w = metrics.widthIncludingTrailingWhitespace;
+                        max_width = max_width.max(w);
+                        Some((layout, metrics.height.min(ROW_H), w))
                     })
                     .collect();
                 st.width = (PAD * 2.0 + INDEX_W + max_width + TEXT_PAD_R)
                     .max(MIN_W)
                     .ceil();
             }
-            st.input = input.and_then(|text| {
-                let layout = st
-                    .dwrite
-                    .CreateTextLayout(
-                        &wide(text),
-                        &st.small,
-                        (width_limit - 2.0 * (st.padding() + INPUT_PAD)).clamp(1.0, INPUT_MAX_W),
-                        INPUT_H,
-                    )
-                    .ok()?;
-                layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP).ok()?;
-                let ellipsis = st.dwrite.CreateEllipsisTrimmingSign(&st.small).ok()?;
-                let trim = DWRITE_TRIMMING {
-                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                    ..Default::default()
-                };
-                layout.SetTrimming(&trim, &ellipsis).ok()?;
-                let mut metrics = DWRITE_TEXT_METRICS::default();
-                layout.GetMetrics(&mut metrics).ok()?;
-                Some((layout, metrics))
-            });
+            let input_limit =
+                (width_limit - 2.0 * (st.padding() + INPUT_PAD)).clamp(1.0, INPUT_MAX_W);
+            let input_changed = weight_changed
+                || st
+                    .input_cache
+                    .as_ref()
+                    .map(|(text, lim)| (text.as_str(), *lim))
+                    != input.map(|text| (text, input_limit));
+            if input_changed {
+                st.input = input.and_then(|text| {
+                    let layout = st
+                        .dwrite
+                        .CreateTextLayout(&wide(text), &st.small, input_limit, INPUT_H)
+                        .ok()?;
+                    layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP).ok()?;
+                    let ellipsis = st.dwrite.CreateEllipsisTrimmingSign(&st.small).ok()?;
+                    let trim = DWRITE_TRIMMING {
+                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                        ..Default::default()
+                    };
+                    layout.SetTrimming(&trim, &ellipsis).ok()?;
+                    let mut metrics = DWRITE_TEXT_METRICS::default();
+                    layout.GetMetrics(&mut metrics).ok()?;
+                    Some((layout, metrics))
+                });
+                st.input_cache = st
+                    .input
+                    .is_some()
+                    .then(|| input.map(|text| (text.to_owned(), input_limit)))
+                    .flatten();
+            }
             st.page_start = page_start;
             st.page_len = items.len();
             st.selected = selected;
@@ -1407,9 +1443,22 @@ impl CandidateWindow {
             let rect = placement.rect(w_px, h_px);
             let moved = !was_visible || st.placed_rect != Some(rect);
             st.last_rect = Some(rect);
-            (rect, moved, was_visible, st.pal.acrylic)
+            let visual_changed = !was_visible
+                || was_fading_out
+                || font_changed
+                || weight_changed
+                || rows_changed
+                || input_changed
+                || prev_selected != selected
+                || prev_page_start != page_start
+                || prev_total != total
+                || prev_suggest != suggest
+                || prev_gaming_mode != gaming_mode
+                || prev_rows_style != rows_style
+                || (prev_scale - st.scale).abs() > f32::EPSILON;
+            (rect, moved, was_visible, st.pal.acrylic, visual_changed)
         });
-        let Some(((x, y, w, h), moved, was_visible, acrylic)) = geom else {
+        let Some(((x, y, w, h), moved, was_visible, acrylic, visual_changed)) = geom else {
             crate::debug_log!("candidate window: no state for {:#x}", hwnd.0 as usize);
             return;
         };
@@ -1498,8 +1547,14 @@ impl CandidateWindow {
                 SetTimer(Some(self.hwnd), TIMER_ID, 8, None);
             }
             if !moved {
-                // Draw the new contents now rather than waiting for WM_PAINT.
-                let _ = with_state(self.hwnd, |st| render(self.hwnd, st));
+                // Draw the new contents now rather than waiting for WM_PAINT,
+                // skipping redundant full-bitmap uploads when nothing changed.
+                let _ = with_state(self.hwnd, |st| {
+                    if visual_changed || st.animating() || st.pending_size() || st.target.is_none()
+                    {
+                        let _ = render(self.hwnd, st);
+                    }
+                });
             }
         }
     }
@@ -1594,6 +1649,7 @@ fn finish_hide(hwnd: HWND) {
     let backdrop = with_state(hwnd, |st| {
         st.visible = false;
         st.input = None;
+        st.input_cache = None;
         st.fading_out = None;
         st.last_rect = None;
         st.placed_rect = None;
@@ -2080,7 +2136,7 @@ fn render(hwnd: HWND, st: &mut State) -> Result<()> {
                 };
                 rt.DrawTextLayout(origin, l, sub, Default::default());
             }
-            if let Some((layout, height)) = row {
+            if let Some((layout, height, _)) = row {
                 let origin = windows_numerics::Vector2 {
                     x: pad + INDEX_W,
                     y: y + (ROW_H - height) / 2.0,
@@ -2484,7 +2540,7 @@ mod tests {
         popup.show(Some(&candidates), None, anchor, &ListLook::default());
         let work = unsafe { monitor_work_area(anchor) };
         with_state(popup.hwnd, |state| {
-            let (layout, _) = state.rows[0].as_ref().unwrap();
+            let (layout, _, _) = state.rows[0].as_ref().unwrap();
             let mut metrics = DWRITE_TEXT_METRICS::default();
             unsafe { layout.GetMetrics(&mut metrics).unwrap() };
             assert_eq!(metrics.lineCount, 1);

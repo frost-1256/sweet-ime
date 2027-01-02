@@ -591,7 +591,7 @@ impl RemoteConverter {
             }
         }
         self.available.store(false, Ordering::Relaxed);
-        if matches!(request, Request::Shutdown)
+        if matches!(request, Request::Shutdown | Request::ReleaseMemory)
             || cancel
                 .as_ref()
                 .is_some_and(|(_, flag)| flag.load(Ordering::Acquire))

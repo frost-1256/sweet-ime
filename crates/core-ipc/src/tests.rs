@@ -514,3 +514,21 @@ fn check_server_image_caches_verified_peer_and_rejects_mismatched_path() {
     accept_twice.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn write_json_single_buffer_round_trips_and_enforces_max_frame() {
+    let mut buf = Vec::new();
+    let payload = Request::Status;
+    write_json(&mut buf, &payload).unwrap();
+    let len = u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize;
+    assert_eq!(len + 4, buf.len());
+    let decoded: Request = read_json(&mut buf.as_slice()).unwrap();
+    assert!(matches!(decoded, Request::Status));
+
+    let oversized = "a".repeat(MAX_FRAME + 1);
+    let mut out = Vec::new();
+    let err = write_json(&mut out, &oversized).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(err.to_string(), "the core request is too large");
+    assert!(out.is_empty());
+}

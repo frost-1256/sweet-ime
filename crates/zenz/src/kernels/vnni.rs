@@ -190,7 +190,7 @@ pub(super) unsafe fn matmul_q8_avx512vnni(
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn micro_q8_vnni_1x32<const AVX512: bool>(
-    a: &QuantizedRows,
+    a: &QuantizedRowsView<'_>,
     strip0: *const i8,
     strip1: *const i8,
     wsum0: *const i16,
@@ -298,7 +298,7 @@ unsafe fn micro_q8_vnni_1x32<const AVX512: bool>(
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn micro_q8_vnni<const R: usize>(
-    a: &QuantizedRows,
+    a: &QuantizedRowsView<'_>,
     strip: *const i8,
     wsum: *const i16,
     scales: *const f32,
@@ -462,7 +462,7 @@ pub(super) unsafe fn matmul_q8_avxvnni(
 #[inline]
 #[allow(clippy::too_many_arguments)]
 unsafe fn micro_q8_avxvnni_1x16(
-    a: &QuantizedRows,
+    a: &QuantizedRowsView<'_>,
     strip: *const i8,
     wsum: *const i16,
     scales: *const f32,
@@ -533,7 +533,7 @@ unsafe fn micro_q8_avxvnni_1x16(
 #[inline]
 #[allow(clippy::too_many_arguments)]
 unsafe fn micro_q8_avxvnni_2x16(
-    a: &QuantizedRows,
+    a: &QuantizedRowsView<'_>,
     strip: *const i8,
     wsum: *const i16,
     scales: *const f32,
@@ -628,7 +628,7 @@ unsafe fn micro_q8_avxvnni_2x16(
 #[inline]
 #[allow(clippy::too_many_arguments)]
 unsafe fn micro_q8_avxvnni<const R: usize>(
-    a: &QuantizedRows,
+    a: &QuantizedRowsView<'_>,
     strip: *const i8,
     wsum: *const i16,
     scales: *const f32,

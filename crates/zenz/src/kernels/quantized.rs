@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 #[cfg(target_arch = "x86_64")]
 use super::has_avx512vnni;
-use super::{GROUP, Product, Q8Matrix, QuantizedRows, SendPtr, parallel_run, pool};
+use super::{
+    GROUP, Product, Q8Matrix, QuantizedRows, QuantizedRowsView, SendPtr, parallel_run, pool,
+};
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use super::{has_avx2_fma, has_avxvnni};
 use crate::model::f16_to_f32;
@@ -125,12 +127,10 @@ impl Iq4XsMatrix {
 }
 
 /// Strip-packed `Q8_0` weights `[n_blocks, k / 4, 16, 4]` paired with
-/// per-group `f16` block scales (`[n_blocks, k / 32, 16]`) and precomputed
-/// weight sums (`[n_blocks, k / 32, 16]`), enabling `Q8Matrix`-speed
-/// outer-product AVX2 kernels with 100% exact `Q8_0` math.
+/// per-group `f16` block scales (`[n_blocks, k / 32, 16]`), precomputed
+/// weight sums (`[n_blocks, k / 32, 16]`), and precomputed AVX2 pairing masks,
+/// enabling `Q8Matrix`-speed outer-product AVX2 kernels with exact `Q8_0` math.
 pub(crate) struct Q8_0Strips {
-    #[cfg(target_arch = "x86_64")]
-    pairable: std::sync::OnceLock<Vec<std::sync::OnceLock<u32>>>,
     n_blocks: usize,
     k_pad: usize,
     groups: usize,
@@ -143,13 +143,65 @@ enum Q8_0StripData {
         q: Vec<i8>,
         d_f16: Vec<u16>,
         w_sum: Vec<i16>,
+        pair: Vec<u32>,
     },
     Mapped {
         map: Arc<memmap2::Mmap>,
         q: usize,
         d_f16: usize,
         w_sum: usize,
+        pair: usize,
     },
+}
+
+/// Returns whether this process's active SIMD backend consumes `Q8_0Strips`
+/// (shifted 7-bit AVX2+FMA+F16C without VNNI). Other backends read native
+/// `Q8_0` blocks directly and should skip building `.q80` caches.
+#[inline]
+pub(crate) fn can_consume_q8_0_strips() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        super::activation_qmax() == 63 && has_avx2_fma_f16c()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+pub(crate) fn pairable_group_portable(group: &[i8; GROUP * 16]) -> bool {
+    const { assert!(GROUP == 32) };
+    let limit = i32::from(i16::MAX / 127);
+    for pair in group.as_chunks::<128>().0 {
+        for even in (0..64).step_by(2) {
+            let a0 = i32::from(pair[even]);
+            let a1 = i32::from(pair[even + 1]);
+            let b0 = i32::from(pair[even + 64]);
+            let b1 = i32::from(pair[even + 65]);
+            let pos = a0.max(0) + a1.max(0) + b0.max(0) + b1.max(0);
+            let neg = (-a0).max(0) + (-a1).max(0) + (-b0).max(0) + (-b1).max(0);
+            if pos > limit || neg > limit {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[inline]
+fn pairable_group_dispatch(group: &[i8; GROUP * 16]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if super::has_avx2_fma() {
+        return unsafe { super::avx2::pairable_group(group) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        pairable_group_portable(group)
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        pairable_group_portable(group)
+    }
 }
 
 impl Q8_0Strips {
@@ -161,6 +213,11 @@ impl Q8_0Strips {
     #[inline]
     pub(crate) fn meta_len(&self) -> usize {
         self.n_blocks * self.groups * 16
+    }
+
+    #[inline]
+    pub(crate) fn pair_len(&self) -> usize {
+        self.n_blocks * self.groups.div_ceil(32)
     }
 
     #[inline]
@@ -199,16 +256,30 @@ impl Q8_0Strips {
         }
     }
 
-    pub(crate) fn packed_bytes(k: usize, n: usize) -> Option<(usize, usize, usize)> {
+    #[inline]
+    pub(crate) fn pair_words(&self) -> &[u32] {
+        match &self.data {
+            Q8_0StripData::Owned { pair, .. } => pair,
+            Q8_0StripData::Mapped { map, pair, .. } => {
+                let bytes = &map[*pair..*pair + self.pair_len() * 4];
+                // SAFETY: `mapped` checked bounds and 4-byte alignment.
+                unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const u32, self.pair_len()) }
+            }
+        }
+    }
+
+    pub(crate) fn packed_bytes(k: usize, n: usize) -> Option<(usize, usize, usize, usize)> {
         if k == 0 || !k.is_multiple_of(Q8_0_BLOCK_ELEMS) {
             return None;
         }
         let n_blocks = n.div_ceil(16);
         let groups = k / Q8_0_BLOCK_ELEMS;
+        let words = groups.div_ceil(32);
         Some((
             n_blocks.checked_mul(k)?.checked_mul(16)?,
             n_blocks.checked_mul(groups)?.checked_mul(16 * 2)?,
             n_blocks.checked_mul(groups)?.checked_mul(16 * 2)?,
+            n_blocks.checked_mul(words)?.checked_mul(4)?,
         ))
     }
 
@@ -219,18 +290,19 @@ impl Q8_0Strips {
         q: usize,
         d_f16: usize,
         w_sum: usize,
+        pair: usize,
     ) -> Option<Self> {
-        let (q_len, d_len, ws_len) = Self::packed_bytes(k, n)?;
+        let (q_len, d_len, ws_len, pair_len) = Self::packed_bytes(k, n)?;
         let fits =
             |off: usize, len: usize| off.checked_add(len).is_some_and(|end| end <= map.len());
         (fits(q, q_len)
             && fits(d_f16, d_len)
             && fits(w_sum, ws_len)
+            && fits(pair, pair_len)
             && (map.as_ptr() as usize + d_f16).is_multiple_of(std::mem::align_of::<u16>())
-            && (map.as_ptr() as usize + w_sum).is_multiple_of(std::mem::align_of::<i16>()))
+            && (map.as_ptr() as usize + w_sum).is_multiple_of(std::mem::align_of::<i16>())
+            && (map.as_ptr() as usize + pair).is_multiple_of(std::mem::align_of::<u32>()))
         .then(|| Self {
-            #[cfg(target_arch = "x86_64")]
-            pairable: std::sync::OnceLock::new(),
             n_blocks: n.div_ceil(16),
             k_pad: k,
             groups: k / Q8_0_BLOCK_ELEMS,
@@ -240,79 +312,85 @@ impl Q8_0Strips {
                 q,
                 d_f16,
                 w_sum,
+                pair,
             },
         })
     }
 
     #[cfg(target_arch = "x86_64")]
     #[inline]
-    pub(crate) fn pair_mask(
-        &self,
-        jb: usize,
-        check: impl Fn(&[i8; GROUP * 16]) -> bool,
-    ) -> [u32; 4] {
-        let len = self.k_pad * 16;
+    pub(crate) fn pair_mask(&self, jb: usize) -> [u32; 4] {
         let words = self.groups.div_ceil(32);
         let mut mask = [0; 4];
         if words > mask.len() {
             return mask;
         }
-        let flags = self.pairable.get_or_init(|| {
-            (0..self.n_blocks * words)
-                .map(|_| std::sync::OnceLock::new())
-                .collect()
-        });
-        let strip = &self.q()[jb * len..][..len];
-        for (word, chunk) in strip.as_chunks::<{ GROUP * 16 }>().0.chunks(32).enumerate() {
-            mask[word] = *flags[jb * words + word].get_or_init(|| {
-                let mut bits = 0;
-                for (g, group) in chunk.iter().enumerate() {
-                    if check(group) {
-                        bits |= 1 << g;
-                    }
-                }
-                bits
-            });
+        let base = jb * words;
+        mask[..words].copy_from_slice(&self.pair_words()[base..base + words]);
+        let rem = self.groups % 32;
+        if rem != 0 {
+            mask[words - 1] &= (1u32 << rem) - 1;
         }
         mask
     }
 
     pub(crate) fn from_q8_0(mat: &Q8_0Matrix) -> Self {
-        let k = mat.k;
-        let n = mat.n;
+        Self::from_raw_bytes(mat.k, mat.n, mat.bytes())
+    }
+
+    pub(crate) fn from_raw_bytes(k: usize, n: usize, raw: &[u8]) -> Self {
         let groups = k / Q8_0_BLOCK_ELEMS;
         let n_blocks = n.div_ceil(16);
-        let raw = mat.bytes();
-        let rb = mat.row_bytes;
+        let rb = groups * Q8_0_BLOCK_BYTES;
+        let words = groups.div_ceil(32);
+        assert!(raw.len() >= n.checked_mul(rb).expect("q8_0 raw len overflow"));
         let mut q = vec![0i8; n_blocks * k * 16];
         let mut d_f16 = vec![0u16; n_blocks * groups * 16];
         let mut w_sum = vec![0i16; n_blocks * groups * 16];
+        let mut pair = vec![0u32; n_blocks * words];
 
-        let pack_strip =
-            |jb: usize, q_strip: &mut [i8], d_strip: &mut [u16], ws_strip: &mut [i16]| {
-                let j_base = jb * 16;
-                let cols = (n - j_base).min(16);
-                for c in 0..cols {
-                    let col_bytes = &raw[(j_base + c) * rb..(j_base + c + 1) * rb];
-                    for (g, blk) in col_bytes
-                        .as_chunks::<Q8_0_BLOCK_BYTES>()
-                        .0
-                        .iter()
-                        .enumerate()
-                    {
-                        d_strip[g * 16 + c] = u16::from_le_bytes([blk[0], blk[1]]);
-                        let ws: i16 = blk[2..34].iter().map(|&b| i16::from(b as i8)).sum();
-                        ws_strip[g * 16 + c] = ws;
-                        for t4 in 0..8 {
-                            let dst = g * 512 + t4 * 64 + c * 4;
-                            let src = &blk[2 + t4 * 4..2 + t4 * 4 + 4];
-                            for b in 0..4 {
-                                q_strip[dst + b] = src[b] as i8;
-                            }
+        let pack_strip = |jb: usize,
+                          q_strip: &mut [i8],
+                          d_strip: &mut [u16],
+                          ws_strip: &mut [i16],
+                          pair_strip: &mut [u32]| {
+            let j_base = jb * 16;
+            let cols = (n - j_base).min(16);
+            for c in 0..cols {
+                let col_bytes = &raw[(j_base + c) * rb..(j_base + c + 1) * rb];
+                for (g, blk) in col_bytes
+                    .as_chunks::<Q8_0_BLOCK_BYTES>()
+                    .0
+                    .iter()
+                    .enumerate()
+                {
+                    d_strip[g * 16 + c] = u16::from_le_bytes([blk[0], blk[1]]);
+                    let ws: i16 = blk[2..34].iter().map(|&b| i16::from(b as i8)).sum();
+                    ws_strip[g * 16 + c] = ws;
+                    for t4 in 0..8 {
+                        let dst = g * 512 + t4 * 64 + c * 4;
+                        let src = &blk[2 + t4 * 4..2 + t4 * 4 + 4];
+                        for b in 0..4 {
+                            q_strip[dst + b] = src[b] as i8;
                         }
                     }
                 }
-            };
+            }
+            for (word, chunk) in q_strip
+                .as_chunks::<{ GROUP * 16 }>()
+                .0
+                .chunks(32)
+                .enumerate()
+            {
+                let mut bits = 0u32;
+                for (g, group) in chunk.iter().enumerate() {
+                    if pairable_group_dispatch(group) {
+                        bits |= 1 << g;
+                    }
+                }
+                pair_strip[word] = bits;
+            }
+        };
 
         if n_blocks >= 8 && k * n >= 65_536 {
             use rayon::prelude::*;
@@ -320,8 +398,9 @@ impl Q8_0Strips {
                 q.par_chunks_exact_mut(k * 16)
                     .zip(d_f16.par_chunks_exact_mut(groups * 16))
                     .zip(w_sum.par_chunks_exact_mut(groups * 16))
+                    .zip(pair.par_chunks_exact_mut(words))
                     .enumerate()
-                    .for_each(|(jb, ((qs, ds), ws))| pack_strip(jb, qs, ds, ws));
+                    .for_each(|(jb, (((qs, ds), ws), ps))| pack_strip(jb, qs, ds, ws, ps));
             });
         } else {
             for jb in 0..n_blocks {
@@ -330,19 +409,22 @@ impl Q8_0Strips {
                     &mut q[jb * k * 16..(jb + 1) * k * 16],
                     &mut d_f16[jb * groups * 16..(jb + 1) * groups * 16],
                     &mut w_sum[jb * groups * 16..(jb + 1) * groups * 16],
+                    &mut pair[jb * words..(jb + 1) * words],
                 );
             }
         }
 
-        let _ = n;
         Self {
-            #[cfg(target_arch = "x86_64")]
-            pairable: std::sync::OnceLock::new(),
             n_blocks,
             k_pad: k,
             groups,
             n,
-            data: Q8_0StripData::Owned { q, d_f16, w_sum },
+            data: Q8_0StripData::Owned {
+                q,
+                d_f16,
+                w_sum,
+                pair,
+            },
         }
     }
 
@@ -379,6 +461,13 @@ impl Q8_0Matrix {
 
     pub(crate) fn set_strips(&self, s: Q8_0Strips) {
         let _ = self.strips.set(s);
+    }
+
+    pub(crate) fn mapped_range(&self) -> Option<(usize, usize)> {
+        match &self.data {
+            RawBytes::Mapped { offset, len, .. } => Some((*offset, *len)),
+            RawBytes::Owned(_) => None,
+        }
     }
 
     pub fn k(&self) -> usize {
@@ -621,7 +710,7 @@ pub fn matmul_weight_prequantized(
     accumulate: bool,
 ) {
     let p = Product {
-        act,
+        act: act.view(),
         w,
         bias,
         rows: m,
@@ -666,7 +755,7 @@ pub(crate) unsafe fn matmul_weight_team_blocks(
             } else {
                 ((active_cols / (threads * 3)).clamp(16, 128) + 7) & !7
             };
-            with_scales_t(act, m, |scales_t, m_pad| {
+            with_scales_t(&act, m, |scales_t, m_pad| {
                 loop {
                     let off = next_counter.fetch_add(step, std::sync::atomic::Ordering::Relaxed);
                     let c0 = c_start + off;
@@ -743,7 +832,7 @@ pub(crate) unsafe fn matmul_weight_team_blocks(
 /// per-matmul heap allocations.
 const SCALES_T_STACK: usize = 4096;
 
-fn fill_scales_t(act: &QuantizedRows, m: usize, out: &mut [f32], m_pad: usize) {
+fn fill_scales_t(act: &QuantizedRowsView<'_>, m: usize, out: &mut [f32], m_pad: usize) {
     let groups = act.groups;
     for i in 0..m {
         let (_, xs) = act.row(i);
@@ -754,7 +843,7 @@ fn fill_scales_t(act: &QuantizedRows, m: usize, out: &mut [f32], m_pad: usize) {
 }
 
 pub(super) fn with_scales_t<R>(
-    act: &QuantizedRows,
+    act: &QuantizedRowsView<'_>,
     m: usize,
     f: impl FnOnce(&[f32], usize) -> R,
 ) -> R {
@@ -884,7 +973,7 @@ pub(crate) fn matmul_iq4xs_cols(p: Product<Iq4XsMatrix>, y: &mut [f32], cols: Ra
         "{m} rows requested from {} quantized rows",
         act.rows
     );
-    with_scales_t(act, m, |scales_t, m_pad| {
+    with_scales_t(&act, m, |scales_t, m_pad| {
         dispatch_cols(&p, (w.k, w.n), cols, y, &|c0, c1, yp| {
             // SAFETY: each task writes a disjoint column range [c0, c1) of y.
             unsafe { matmul_iq4xs_dispatch(&p, scales_t, m_pad, yp.0, c0..c1) };
@@ -3660,7 +3749,7 @@ mod tests {
             let mut y_simd = vec![0f32; m * n];
             matmul_iq4xs_cols(
                 Product {
-                    act: &act,
+                    act: act.view(),
                     w: &mat,
                     bias: Some(&bias),
                     rows: m,
@@ -3674,7 +3763,7 @@ mod tests {
             unsafe {
                 matmul_iq4xs_generic(
                     &Product {
-                        act: &act,
+                        act: act.view(),
                         w: &mat,
                         bias: Some(&bias),
                         rows: m,
@@ -3699,7 +3788,7 @@ mod tests {
             let mut y_part_gen = vec![-3.0f32; m * n];
             matmul_iq4xs_cols(
                 Product {
-                    act: &act,
+                    act: act.view(),
                     w: &mat,
                     bias: Some(&bias),
                     rows: m,
@@ -3711,7 +3800,7 @@ mod tests {
             unsafe {
                 matmul_iq4xs_generic(
                     &Product {
-                        act: &act,
+                        act: act.view(),
                         w: &mat,
                         bias: Some(&bias),
                         rows: m,
@@ -3780,7 +3869,7 @@ mod tests {
             let mut y_simd = vec![1.5f32; m * n];
             matmul_q8_0_cols(
                 Product {
-                    act: &act,
+                    act: act.view(),
                     w: &mat,
                     bias: None,
                     rows: m,
@@ -3794,7 +3883,7 @@ mod tests {
             unsafe {
                 matmul_q8_0_generic(
                     &Product {
-                        act: &act,
+                        act: act.view(),
                         w: &mat,
                         bias: None,
                         rows: m,
@@ -3885,7 +3974,7 @@ mod tests {
                     let mut y_simd = vec![init; m * n];
                     matmul_q8_0_cols(
                         Product {
-                            act: &act,
+                            act: act.view(),
                             w: &mat,
                             bias: Some(&bias),
                             rows: m,
@@ -3898,7 +3987,7 @@ mod tests {
                     unsafe {
                         matmul_q8_0_generic(
                             &Product {
-                                act: &act,
+                                act: act.view(),
                                 w: &mat,
                                 bias: Some(&bias),
                                 rows: m,
@@ -3972,11 +4061,11 @@ mod tests {
             let mut act = QuantizedRows::default();
             act.quantize(&x, m, k);
 
-            with_scales_t(&act, m, |scales_t, m_pad| {
+            with_scales_t(&act.view(), m, |scales_t, m_pad| {
                 let mut y_vnni = vec![0f32; m * n];
                 let mut y_gen = vec![0f32; m * n];
                 let p_q8 = Product {
-                    act: &act,
+                    act: act.view(),
                     w: &mat_q8,
                     bias: None,
                     rows: m,
@@ -3998,7 +4087,7 @@ mod tests {
                 let mut y_vnni = vec![0f32; m * n];
                 let mut y_gen = vec![0f32; m * n];
                 let p_iq4 = Product {
-                    act: &act,
+                    act: act.view(),
                     w: &mat_iq4,
                     bias: None,
                     rows: m,
@@ -4043,7 +4132,7 @@ mod tests {
             let mut y_vnni = vec![0f32; m * n];
             let mut y_gen = vec![0f32; m * n];
             let p_q8 = Product {
-                act: &act,
+                act: act.view(),
                 w: &mat_q8,
                 bias: None,
                 rows: m,
@@ -4061,6 +4150,80 @@ mod tests {
                     y_gen[idx]
                 );
             }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn pairable_group_portable_matches_avx2() {
+        if !super::super::has_avx2_fma() {
+            return;
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_byte = || -> i8 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 56) as u8 as i8
+        };
+        let mut cases = Vec::with_capacity(1024);
+        for c in 0..1020 {
+            let mut g = [0i8; GROUP * 16];
+            match c % 4 {
+                0 => {
+                    for x in &mut g {
+                        *x = next_byte();
+                    }
+                }
+                1 => {
+                    for x in &mut g {
+                        *x = (next_byte() & 63) - 32;
+                    }
+                }
+                2 => {
+                    g.fill(64);
+                    if c % 8 == 2 {
+                        g[0] = 67;
+                    }
+                }
+                _ => {
+                    for x in &mut g {
+                        *x = match next_byte() & 3 {
+                            0 => -128,
+                            1 => -64,
+                            2 => 64,
+                            _ => 127,
+                        };
+                    }
+                }
+            }
+            cases.push(g);
+        }
+        cases.push([64i8; GROUP * 16]);
+        let mut edge = [64i8; GROUP * 16];
+        edge[0] = 65;
+        edge[1] = 65;
+        edge[64] = 65;
+        edge[65] = 64;
+        cases.push(edge);
+        let mut neg_edge = [-64i8; GROUP * 16];
+        neg_edge[0] = -65;
+        neg_edge[1] = -65;
+        neg_edge[64] = -64;
+        neg_edge[65] = -64;
+        cases.push(neg_edge);
+        let mut neg_over = [-64i8; GROUP * 16];
+        neg_over[0] = -65;
+        neg_over[1] = -65;
+        neg_over[64] = -65;
+        neg_over[65] = -64;
+        cases.push(neg_over);
+        for (i, g) in cases.iter().enumerate() {
+            assert_eq!(
+                pairable_group_portable(g),
+                unsafe { super::super::avx2::pairable_group(g) },
+                "mismatch at case {i}"
+            );
         }
     }
 }

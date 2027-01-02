@@ -18,9 +18,10 @@ use crate::kernels::Q8Matrix;
 
 /// Bump the last byte when the quantization or the layout changes.
 const MAGIC: &[u8; 8] = b"SWZQ8\0\0\x04";
-const MAGIC_Q80: &[u8; 8] = b"SWZQ80\0\x01";
+const MAGIC_Q80: &[u8; 8] = b"SWZQ80\0\x02";
 const HEADER: usize = 24;
 const ENTRY: usize = 40;
+const ENTRY_Q80: usize = 48;
 const SAMPLES: usize = 64;
 const SAMPLE_LEN: usize = 4096;
 
@@ -105,11 +106,14 @@ pub(super) fn load_or_build(
 }
 
 /// Maps pre-packed `Q8_0Strips` for `mats` from a `.q80` cache file in `dir`,
-/// building and storing it atomically on first use.
+/// building and storing it atomically on first use. When `source_file` is
+/// supplied, each mapped matrix is packed through a short-lived view so the
+/// permanent `.swz` mapping does not stay faulted into the working set.
 pub(super) fn load_or_build_q8_0(
     dir: &Path,
     model: &Path,
     key: u64,
+    source_file: Option<&File>,
     mats: &[&crate::kernels::Q8_0Matrix],
 ) {
     let shapes: Vec<(usize, usize)> = mats.iter().map(|m| (m.k(), m.n())).collect();
@@ -120,7 +124,7 @@ pub(super) fn load_or_build_q8_0(
         }
         return;
     }
-    if store_q8_0(&path, key, mats).is_ok() {
+    if store_q8_0(&path, key, source_file, mats).is_ok() {
         remove_stale(dir, model, &path, ".q80");
         if let Some(loaded) = load_q8_0(&path, key, &shapes) {
             for (mat, strips) in mats.iter().zip(loaded) {
@@ -156,7 +160,7 @@ fn load_q8_0(
         .iter()
         .enumerate()
         .map(|(i, &(k, n))| {
-            let at = HEADER + i * ENTRY;
+            let at = HEADER + i * ENTRY_Q80;
             let field = |j: usize| read_u64(&map, at + j * 8).and_then(|v| usize::try_from(v).ok());
             if field(0)? != k || field(1)? != n {
                 return None;
@@ -168,12 +172,18 @@ fn load_q8_0(
                 field(2)?,
                 field(3)?,
                 field(4)?,
+                field(5)?,
             )
         })
         .collect()
 }
 
-fn store_q8_0(path: &Path, key: u64, mats: &[&crate::kernels::Q8_0Matrix]) -> io::Result<()> {
+fn store_q8_0(
+    path: &Path,
+    key: u64,
+    source_file: Option<&File>,
+    mats: &[&crate::kernels::Q8_0Matrix],
+) -> io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -191,25 +201,47 @@ fn store_q8_0(path: &Path, key: u64, mats: &[&crate::kernels::Q8_0Matrix]) -> io
             Err(e) => return Err(e),
         }
     };
-    let result = write_q8_0(file, key, mats).and_then(|()| std::fs::rename(&tmp, path));
+    let result =
+        write_q8_0(file, key, source_file, mats).and_then(|()| std::fs::rename(&tmp, path));
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     result
 }
 
-fn write_q8_0(file: File, key: u64, mats: &[&crate::kernels::Q8_0Matrix]) -> io::Result<()> {
+fn pack_q8_0_matrix(
+    source_file: Option<&File>,
+    m: &crate::kernels::Q8_0Matrix,
+) -> crate::kernels::quantized::Q8_0Strips {
+    if let (Some(file), Some((off, len))) = (source_file, m.mapped_range()) {
+        let mut view = memmap2::MmapOptions::new();
+        view.offset(off as u64).len(len);
+        // SAFETY: read-only source file whose validated byte range belongs to `m`.
+        if let Ok(mapped) = unsafe { view.map(file) } {
+            return crate::kernels::quantized::Q8_0Strips::from_raw_bytes(m.k(), m.n(), &mapped);
+        }
+    }
+    crate::kernels::quantized::Q8_0Strips::from_q8_0(m)
+}
+
+fn write_q8_0(
+    file: File,
+    key: u64,
+    source_file: Option<&File>,
+    mats: &[&crate::kernels::Q8_0Matrix],
+) -> io::Result<()> {
     let mut offsets = Vec::with_capacity(mats.len());
-    let mut end = align(HEADER + mats.len() * ENTRY);
+    let mut end = align(HEADER + mats.len() * ENTRY_Q80);
     for m in mats {
-        let (q_len, d_len, ws_len) =
+        let (q_len, d_len, ws_len, pair_len) =
             crate::kernels::quantized::Q8_0Strips::packed_bytes(m.k(), m.n())
                 .ok_or_else(|| io::Error::other("matrix size overflow"))?;
         let q = end;
         let d_f16 = align(q + q_len);
         let ws = align(d_f16 + d_len);
-        end = align(ws + ws_len);
-        offsets.push((q, d_f16, ws));
+        let pair = align(ws + ws_len);
+        end = align(pair + pair_len);
+        offsets.push((q, d_f16, ws, pair));
     }
     let mut w = Counted {
         w: BufWriter::with_capacity(256 * 1024, file),
@@ -218,46 +250,81 @@ fn write_q8_0(file: File, key: u64, mats: &[&crate::kernels::Q8_0Matrix]) -> io:
     w.put(MAGIC_Q80)?;
     w.put(&key.to_le_bytes())?;
     w.put(&(mats.len() as u64).to_le_bytes())?;
-    for (m, &(q, d_f16, ws)) in mats.iter().zip(&offsets) {
-        for v in [m.k(), m.n(), q, d_f16, ws] {
+    for (m, &(q, d_f16, ws, pair)) in mats.iter().zip(&offsets) {
+        for v in [m.k(), m.n(), q, d_f16, ws, pair] {
             w.put(&(v as u64).to_le_bytes())?;
         }
     }
-    for (m, (q, d_f16, ws)) in mats.iter().zip(offsets) {
-        let strips = crate::kernels::quantized::Q8_0Strips::from_q8_0(m);
-        w.pad_to(q)?;
-        let qs = strips.q();
-        // SAFETY: i8 has the size and alignment of u8.
-        w.put(unsafe { std::slice::from_raw_parts(qs.as_ptr() as *const u8, qs.len()) })?;
-        w.pad_to(d_f16)?;
-        #[cfg(target_endian = "little")]
-        {
-            let ds = strips.d_f16();
-            // SAFETY: u16 has no padding and the cache stores little-endian bytes.
-            w.put(unsafe {
-                std::slice::from_raw_parts(ds.as_ptr().cast(), std::mem::size_of_val(ds))
-            })?;
+    std::thread::scope(|scope| {
+        let (sender, receiver) =
+            std::sync::mpsc::sync_channel::<crate::kernels::quantized::Q8_0Strips>(0);
+        let writer = std::thread::Builder::new().spawn_scoped(scope, move || {
+            for (q, d_f16, ws, pair) in offsets {
+                let strips = receiver
+                    .recv()
+                    .map_err(|_| io::Error::other("packing interrupted"))?;
+                w.pad_to(q)?;
+                let qs = strips.q();
+                // SAFETY: i8 has the size and alignment of u8.
+                w.put(unsafe { std::slice::from_raw_parts(qs.as_ptr() as *const u8, qs.len()) })?;
+                w.pad_to(d_f16)?;
+                #[cfg(target_endian = "little")]
+                {
+                    let ds = strips.d_f16();
+                    // SAFETY: u16 has no padding and the cache stores little-endian bytes.
+                    w.put(unsafe {
+                        std::slice::from_raw_parts(ds.as_ptr().cast(), std::mem::size_of_val(ds))
+                    })?;
+                }
+                #[cfg(target_endian = "big")]
+                for d in strips.d_f16() {
+                    w.put(&d.to_le_bytes())?;
+                }
+                w.pad_to(ws)?;
+                #[cfg(target_endian = "little")]
+                {
+                    let sums = strips.w_sum();
+                    // SAFETY: i16 has no padding and the cache stores little-endian bytes.
+                    w.put(unsafe {
+                        std::slice::from_raw_parts(
+                            sums.as_ptr().cast(),
+                            std::mem::size_of_val(sums),
+                        )
+                    })?;
+                }
+                #[cfg(target_endian = "big")]
+                for s in strips.w_sum() {
+                    w.put(&s.to_le_bytes())?;
+                }
+                w.pad_to(pair)?;
+                #[cfg(target_endian = "little")]
+                {
+                    let masks = strips.pair_words();
+                    // SAFETY: u32 has no padding and the cache stores little-endian bytes.
+                    w.put(unsafe {
+                        std::slice::from_raw_parts(
+                            masks.as_ptr().cast(),
+                            std::mem::size_of_val(masks),
+                        )
+                    })?;
+                }
+                #[cfg(target_endian = "big")]
+                for mask in strips.pair_words() {
+                    w.put(&mask.to_le_bytes())?;
+                }
+            }
+            w.w.flush()?;
+            w.w.into_inner().map_err(|e| e.into_error())?.sync_all()
+        })?;
+        for m in mats {
+            if sender.send(pack_q8_0_matrix(source_file, m)).is_err() {
+                break;
+            }
         }
-        #[cfg(target_endian = "big")]
-        for d in strips.d_f16() {
-            w.put(&d.to_le_bytes())?;
-        }
-        w.pad_to(ws)?;
-        #[cfg(target_endian = "little")]
-        {
-            let sums = strips.w_sum();
-            // SAFETY: i16 has no padding and the cache stores little-endian bytes.
-            w.put(unsafe {
-                std::slice::from_raw_parts(sums.as_ptr().cast(), std::mem::size_of_val(sums))
-            })?;
-        }
-        #[cfg(target_endian = "big")]
-        for s in strips.w_sum() {
-            w.put(&s.to_le_bytes())?;
-        }
-    }
-    w.w.flush()?;
-    w.w.into_inner().map_err(|e| e.into_error())?.sync_all()
+        writer
+            .join()
+            .map_err(|_| io::Error::other("cache writer panicked"))?
+    })
 }
 
 fn read_u64(map: &[u8], at: usize) -> Option<u64> {
@@ -526,7 +593,7 @@ mod tests {
         let m0 = make(64, 19);
         let m1 = make(32, 33);
         let mats = [&m0, &m1];
-        load_or_build_q8_0(&dir, model, 42, &mats);
+        load_or_build_q8_0(&dir, model, 42, None, &mats);
         let fresh0 = make(64, 19);
         let fresh1 = make(32, 33);
         let loaded_path = cache_path_with(&dir, model, 42, MAGIC_Q80, "q80");
@@ -536,12 +603,17 @@ mod tests {
             assert_eq!(actual.q(), expected.q());
             assert_eq!(actual.d_f16(), expected.d_f16());
             assert_eq!(actual.w_sum(), expected.w_sum());
+            assert_eq!(actual.pair_words(), expected.pair_words());
         }
         let m0_reloaded = make(64, 19);
         let m1_reloaded = make(32, 33);
-        load_or_build_q8_0(&dir, model, 42, &[&m0_reloaded, &m1_reloaded]);
+        load_or_build_q8_0(&dir, model, 42, None, &[&m0_reloaded, &m1_reloaded]);
         assert_eq!(m0_reloaded.strips().q(), fresh0.strips().q());
         assert_eq!(m1_reloaded.strips().d_f16(), fresh1.strips().d_f16());
+        assert_eq!(
+            m0_reloaded.strips().pair_words(),
+            fresh0.strips().pair_words()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

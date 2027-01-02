@@ -1119,7 +1119,7 @@ impl Model {
         }
         let all_q80 =
             !weights.is_empty() && weights.iter().all(|w| matches!(w, WeightMatrix::Q8_0(_)));
-        if all_q80 {
+        if all_q80 && crate::kernels::can_consume_q8_0_strips() {
             let q80_mats: Vec<&Q8_0Matrix> = weights
                 .iter()
                 .filter_map(|w| match w {
@@ -1129,13 +1129,10 @@ impl Model {
                 .collect();
             if let Some(dir) = cache {
                 let key = q8cache::key(&file, &map, 16 + hl);
-                q8cache::load_or_build_q8_0(dir, path, key, &q80_mats);
+                q8cache::load_or_build_q8_0(dir, path, key, Some(&file), &q80_mats);
             } else {
-                #[cfg(target_arch = "x86_64")]
-                if crate::kernels::has_avx2_fma() && std::arch::is_x86_feature_detected!("f16c") {
-                    for m in q80_mats {
-                        let _ = m.strips();
-                    }
+                for m in q80_mats {
+                    let _ = m.strips();
                 }
             }
         }

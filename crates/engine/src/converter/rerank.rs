@@ -450,19 +450,15 @@ impl Converter {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_rerank_pool(
+    fn build_rerank_pool_from_raw(
         &self,
-        text: &str,
         boundaries: &[usize],
-        left_context: &str,
         bos_rid: u16,
         target_n: usize,
-        pool_mult: usize,
         expand: bool,
+        pool: Vec<(i32, String, Vec<std::rc::Rc<Word>>)>,
+        diverse_len: usize,
     ) -> Vec<Conversion> {
-        let normal = target_n * pool_mult;
-        let (pool, diverse_len) =
-            self.convert_raw_pool_for_rerank(text, boundaries, left_context, normal, expand);
         let mut selected = diverse_raw(
             self,
             &pool[..diverse_len.min(pool.len())],
@@ -493,6 +489,40 @@ impl Converter {
             .collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn build_rerank_pool(
+        &self,
+        text: &str,
+        boundaries: &[usize],
+        left_context: &str,
+        bos_rid: u16,
+        target_n: usize,
+        pool_mult: usize,
+        expand: bool,
+    ) -> Vec<Conversion> {
+        let normal = target_n * pool_mult;
+        let (pool, diverse_len) =
+            self.convert_raw_pool_for_rerank(text, boundaries, left_context, normal, expand);
+        self.build_rerank_pool_from_raw(boundaries, bos_rid, target_n, expand, pool, diverse_len)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_rerank_pool_on_lattice(
+        &self,
+        text: &str,
+        boundaries: &[usize],
+        bos_rid: u16,
+        target_n: usize,
+        pool_mult: usize,
+        expand: bool,
+        lat: &super::lattice::Lattice<'_>,
+    ) -> Vec<Conversion> {
+        let normal = target_n * pool_mult;
+        let (pool, diverse_len) =
+            self.convert_raw_pool_on_lattice(text, boundaries, lat, normal, expand, true);
+        self.build_rerank_pool_from_raw(boundaries, bos_rid, target_n, expand, pool, diverse_len)
+    }
+
     fn convert_best_inner(
         &self,
         text: &str,
@@ -517,16 +547,57 @@ impl Converter {
             .reranker
             .as_ref()
             .is_some_and(|r| r.repeated_homophones());
+        // Share one weighted empty-boundary lattice across pool, join,
+        // SpellAutomaton, and spelling checks within this request.
+        let shared_extras: std::cell::OnceCell<Vec<super::extras::Extra>> =
+            std::cell::OnceCell::new();
+        let shared_lat: std::cell::OnceCell<super::lattice::Lattice<'_>> =
+            std::cell::OnceCell::new();
+        let get_empty_bound_lattice = || {
+            shared_lat.get_or_init(|| {
+                let ex = shared_extras.get_or_init(|| self.extras_in_context(text, left_context));
+                let mut lat = self.build_lattice_in_context(text, &[], ex, left_context);
+                self.viterbi(&mut lat);
+                lat
+            })
+        };
+        let spell_memo: RefCell<std::collections::HashMap<String, Option<Conversion>>> =
+            RefCell::new(std::collections::HashMap::new());
+        let spell_cached = |surface: &str| -> Option<Conversion> {
+            if text.is_empty() || surface.is_empty() {
+                return None;
+            }
+            if let Some(hit) = spell_memo.borrow().get(surface) {
+                return hit.clone();
+            }
+            let conv = self.spell_on_lattice(text, surface, get_empty_bound_lattice());
+            spell_memo
+                .borrow_mut()
+                .insert(surface.to_owned(), conv.clone());
+            conv
+        };
         let build_candidates = |target_n: usize, pool_mult: usize| {
-            self.build_rerank_pool(
-                text,
-                boundaries,
-                left_context,
-                bos_rid,
-                target_n,
-                pool_mult,
-                expand_homophones,
-            )
+            if boundaries.is_empty() {
+                self.build_rerank_pool_on_lattice(
+                    text,
+                    boundaries,
+                    bos_rid,
+                    target_n,
+                    pool_mult,
+                    expand_homophones,
+                    get_empty_bound_lattice(),
+                )
+            } else {
+                self.build_rerank_pool(
+                    text,
+                    boundaries,
+                    left_context,
+                    bos_rid,
+                    target_n,
+                    pool_mult,
+                    expand_homophones,
+                )
+            }
         };
         let use_joins = fast_n.is_some_and(|k| k <= 20)
             && !text.contains('ー')
@@ -540,7 +611,7 @@ impl Converter {
             if !use_joins {
                 build_candidates(k, 3)
             } else {
-                self.join_drafts(text, left_context, k)
+                self.join_drafts_on_lattice(text, get_empty_bound_lattice(), k)
             }
         } else if full_n > 1 {
             build_candidates(full_n, RERANK_POOL)
@@ -584,7 +655,9 @@ impl Converter {
                 std::cell::OnceCell::new();
             let spell_automaton = || {
                 auto_cell
-                    .get_or_init(|| self.spell_automaton(text, left_context))
+                    .get_or_init(|| {
+                        self.spell_automaton_on_lattice(text, get_empty_bound_lattice())
+                    })
                     .as_ref()
             };
             if may_generate
@@ -600,7 +673,7 @@ impl Converter {
                     left_context,
                     &res,
                     &|surface| {
-                        let conversion = self.spell_in_context(text, surface, left_context);
+                        let conversion = spell_cached(surface);
                         let cost = conversion.as_ref().map(|c| c.cost);
                         *spelled.borrow_mut() = Some((surface.to_owned(), conversion));
                         cost
@@ -666,7 +739,7 @@ impl Converter {
                         } else {
                             let conversion = match spelled.into_inner() {
                                 Some((scored, conversion)) if scored == surface => conversion,
-                                _ => self.spell_in_context(text, &surface, left_context),
+                                _ => spell_cached(&surface),
                             };
                             let best_cost = res[0].cost;
                             if !conversion
@@ -820,7 +893,7 @@ impl Converter {
                     left_context,
                     best,
                     &|surface| {
-                        let conversion = self.spell_in_context(text, surface, left_context);
+                        let conversion = spell_cached(surface);
                         let cost = conversion.as_ref().map(|c| c.cost);
                         *spelled.borrow_mut() = Some((surface.to_owned(), conversion));
                         cost
@@ -834,7 +907,7 @@ impl Converter {
                 // It keeps the best candidate's cost, as before.
                 let conversion = match spelled.into_inner() {
                     Some((scored, conversion)) if scored == surface => conversion,
-                    _ => self.spell_in_context(text, &surface, left_context),
+                    _ => spell_cached(&surface),
                 };
                 let personal = personal_spans(best);
                 if (!personal.is_empty()

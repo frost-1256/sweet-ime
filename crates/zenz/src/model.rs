@@ -502,8 +502,7 @@ impl Model {
     /// Eagerly packs `Q8_0` inference matrices into 16-column AVX2 strips so
     /// the first timed inference call does not pay packing latency.
     pub(crate) fn warm_inference_strips(&self) {
-        #[cfg(target_arch = "x86_64")]
-        if crate::kernels::has_avx2_fma() && std::arch::is_x86_feature_detected!("f16c") {
+        if crate::kernels::can_consume_q8_0_strips() {
             let all_q80 = matches!(self.wte_t_w, WeightMatrix::Q8_0(_))
                 && self.weight_layers.iter().all(|l| {
                     [&l.attn_w, &l.proj_w, &l.fc_w, &l.fc2_w]
@@ -901,7 +900,7 @@ impl Model {
                             unsafe {
                                 matmul_weight_team_blocks(
                                     Product {
-                                        act: &*act_ref.get(),
+                                        act: (*act_ref.get()).view(),
                                         w: &ql.attn_w,
                                         bias: attn_bias,
                                         rows: t,
@@ -913,15 +912,12 @@ impl Model {
                                     kv_counter,
                                 );
                             }
-                            barrier.sync_with(tid, || unsafe {
-                                (*act_ref.get()).drop_prefix_rows(start);
-                            });
                             let q_counter = &counters_ref[c_idx];
                             c_idx += 1;
                             unsafe {
                                 matmul_weight_team_blocks(
                                     Product {
-                                        act: &*act_ref.get(),
+                                        act: (*act_ref.get()).slice_rows(start),
                                         w: &ql.attn_w,
                                         bias: attn_bias,
                                         rows: active,
@@ -939,7 +935,7 @@ impl Model {
                             unsafe {
                                 matmul_weight_team_blocks(
                                     Product {
-                                        act: &*act_ref.get(),
+                                        act: (*act_ref.get()).view(),
                                         w: &ql.attn_w,
                                         bias: attn_bias,
                                         rows: t,
@@ -1093,7 +1089,7 @@ impl Model {
                         unsafe {
                             matmul_weight_team_blocks(
                                 Product {
-                                    act: &*act_ref.get(),
+                                    act: (*act_ref.get()).view(),
                                     w: &ql.proj_w,
                                     bias: (!is_llama).then_some(l.proj_b),
                                     rows: active,
@@ -1147,7 +1143,7 @@ impl Model {
                         let fc1_counter = &counters_ref[c_idx];
                         c_idx += 1;
                         let up = Product {
-                            act: unsafe { &*act_ref.get() },
+                            act: unsafe { (*act_ref.get()).view() },
                             w: &ql.fc_w,
                             bias: (!is_llama).then_some(l.fc_b),
                             rows: active,
@@ -1201,7 +1197,7 @@ impl Model {
                         unsafe {
                             matmul_weight_team_blocks(
                                 Product {
-                                    act: &*ff_act_ref.get(),
+                                    act: (*ff_act_ref.get()).view(),
                                     w: &ql.fc2_w,
                                     bias: (!is_llama).then_some(l.fc2_b),
                                     rows: active,
@@ -1268,7 +1264,7 @@ impl Model {
                         unsafe {
                             matmul_weight_team_blocks(
                                 Product {
-                                    act: &*act_ref.get(),
+                                    act: (*act_ref.get()).view(),
                                     w: &self.wte_t_w,
                                     bias: None,
                                     rows,

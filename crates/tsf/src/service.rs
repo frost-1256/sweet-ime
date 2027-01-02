@@ -453,7 +453,11 @@ impl TextService {
             st.modifier_context = None;
             (st.composition.take(), st.ctx.clone(), st.tid)
         };
-        crate::candidate_window::hide_hwnd(self.window_hwnd.get());
+        let hwnd = self.window_hwnd.get();
+        if hwnd != 0 {
+            LIVE.cancel_window(hwnd);
+        }
+        crate::candidate_window::hide_hwnd(hwnd);
         let ind = self.indicator_hwnd.get();
         if ind != 0 {
             crate::mode_indicator::hide_hwnd(HWND(ind as *mut _));
@@ -1175,6 +1179,10 @@ impl TextService_Impl {
         };
         let ctx = pic.ok()?.clone();
         self.track_context(&ctx);
+        let hwnd = self.window_hwnd.get();
+        if hwnd != 0 {
+            self.st.borrow_mut().session.set_live_window(&LIVE, hwnd);
+        }
         let cloud_reading = self.st.borrow().session.simeji_conversion_reading(key);
         let consumed = self.st.borrow_mut().session.handle(conv, key);
         let report = self.st.borrow_mut().session.take_report();
@@ -1503,6 +1511,10 @@ fn windows_search() -> bool {
 
 impl TextService_Impl {
     fn cleanup_activation(&self) {
+        let hwnd = self.window_hwnd.get();
+        if hwnd != 0 {
+            LIVE.cancel_window(hwnd);
+        }
         let (
             button,
             tm,
@@ -2108,7 +2120,9 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
         let _ = crate::guard(|| {
             self.clear_field_cache();
             self.release_focus_sinks();
+            let mut was_restricted = false;
             if let Ok(mut st) = self.st.try_borrow_mut() {
+                was_restricted = st.private_gate || st.session.is_restricted();
                 st.thread_focused = false;
                 st.private_gate = false;
                 st.modifier_tap = ModifierTap::default();
@@ -2116,17 +2130,26 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
                 st.session.cancel_simeji();
                 st.session.set_left_context("");
             }
-            crate::candidate_window::hide_hwnd(self.window_hwnd.get());
+            let hwnd = self.window_hwnd.get();
+            if hwnd != 0 {
+                LIVE.cancel_window(hwnd);
+            }
+            crate::candidate_window::hide_hwnd(hwnd);
             let ind = self.indicator_hwnd.get();
             if ind != 0 {
                 crate::mode_indicator::hide_hwnd(HWND(ind as *mut _));
             }
-            if crate::lock_screen::blocked_now() {
+            let blocked = crate::lock_screen::blocked_now();
+            if blocked {
                 self.leave_private(None);
             }
-            // An application that is not in front keeps only the shared
-            // model weights, not the model's caches (about 10 MB).
-            if let Some(conv) = crate::loaded_converter() {
+            // In-process hosts release private caches on focus loss, and
+            // private/secure contexts always flush immediately. Ordinary focus
+            // switches on a shared remote core skip synchronous ReleaseMemory so
+            // they neither stall the UI thread nor wipe the next app's warm cache.
+            if (!crate::is_loaded_remote() || was_restricted || blocked)
+                && let Some(conv) = crate::loaded_converter()
+            {
                 conv.release_memory();
             }
             Ok(())

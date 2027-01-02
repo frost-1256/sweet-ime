@@ -613,6 +613,7 @@ pub struct Session {
     /// `UndoCommit` / `ReopenCommit`.
     pending_learned: Vec<(String, String, String)>,
     simeji_request: Option<u64>,
+    live_window: Option<(&'static crate::live::LiveConversionWorker, isize)>,
 }
 
 enum AutoCommitReading {
@@ -691,6 +692,31 @@ impl Session {
             pending_commit_edit: None,
             pending_learned: Vec::new(),
             simeji_request: None,
+            live_window: None,
+        }
+    }
+
+    /// Associates this session with its frontend's live worker and window ID
+    /// so obsolete neural refinements are cancelled before synchronous RPCs.
+    pub fn set_live_window(
+        &mut self,
+        worker: &'static crate::live::LiveConversionWorker,
+        window: isize,
+    ) {
+        self.live_window = Some((worker, window));
+    }
+
+    #[inline]
+    pub(super) fn retire_all_live(&self) {
+        if let Some((worker, window)) = self.live_window {
+            worker.cancel_window(window);
+        }
+    }
+
+    #[inline]
+    pub(super) fn retire_stale_live_except(&self, reading: &str) {
+        if let Some((worker, window)) = self.live_window {
+            worker.cancel_window_if_changed(window, reading, &self.left_context);
         }
     }
 
@@ -707,7 +733,7 @@ impl Session {
 
     /// Whether nothing typed may be learned, reported or sent anywhere: a
     /// password/private field, or the user's private mode.
-    fn is_restricted(&self) -> bool {
+    pub fn is_restricted(&self) -> bool {
         self.private || self.options.private_mode || self.comp.private
     }
 
@@ -783,6 +809,7 @@ impl Session {
     }
 
     pub fn reset(&mut self) {
+        self.retire_all_live();
         self.cancel_simeji();
         self.comp = Composing::default();
         self.conv = None;
@@ -1157,6 +1184,7 @@ impl Session {
                 return false;
             };
             if !last.private {
+                self.retire_all_live();
                 for (ctx, reading, surface) in &last.learned {
                     conv.unlearn(ctx, reading, surface, true);
                 }
@@ -1565,6 +1593,7 @@ impl Session {
                 true
             }
             Key::Enter => {
+                self.retire_all_live();
                 let text = self.enter_text(Some(conv));
                 self.commit.push_str(&text);
                 self.reset();

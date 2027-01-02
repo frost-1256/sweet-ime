@@ -303,7 +303,7 @@ impl Starts {
     }
 }
 
-struct Lattice<'a> {
+pub(in crate::converter) struct Lattice<'a> {
     /// First byte offset whose outgoing nodes need their best costs recomputed.
     dirty_from: usize,
     nodes: Vec<Node<'a>>,
@@ -870,7 +870,7 @@ impl Converter {
         self.build_lattice_in_context(text, boundaries, extras, "")
     }
 
-    fn build_lattice_in_context<'a>(
+    pub(in crate::converter) fn build_lattice_in_context<'a>(
         &'a self,
         text: &'a str,
         boundaries: &[usize],
@@ -1401,7 +1401,15 @@ impl Converter {
         let mut alt_lex: Vec<(Option<&str>, Option<u8>)> = Vec::new();
         let mut span_stems_buf: Vec<&str> = Vec::new();
         let mut orig_stems_buf: Vec<&str> = Vec::new();
-        let mut outside_stems_buf: Vec<&str> = Vec::new();
+        #[derive(Clone, Copy)]
+        struct OrigV2Span<'s> {
+            left_stem: Option<&'s str>,
+            left_pcode: Option<u8>,
+            orig_frame: f32,
+            orig_word: f32,
+            outside: [super::context_stats::PrehashedStem<'s>; 10],
+            outside_len: u8,
+        }
 
         for (i, &id) in path.iter().enumerate() {
             let base = &lat.nodes[id as usize];
@@ -1413,6 +1421,8 @@ impl Converter {
             let b = ws.offsets[i + 1];
             let end = (b + 3).min(ws.line.len());
             let mut old: [Option<(f32, f32, [f32; 3])>; 5] = [None; 5];
+            let mut old_v2: [Option<OrigV2Span<'_>>; 5] = [None; 5];
+            let right_bound = use_v2.then(|| find_right_boundary(&path_lex[i + 1..]));
 
             for alt in lat.ends_at(base.end) {
                 let node = &lat.nodes[alt as usize];
@@ -1502,43 +1512,84 @@ impl Converter {
                             } else {
                                 0.0
                             };
-                            // Immediate left stem + intervening particle (or from left_context).
-                            let (left_stem, left_pcode) = if start_word == 0 {
-                                (left_ctx_adj_stem, left_ctx_adj_pcode)
-                            } else {
-                                find_left_boundary(&path_lex[..start_word])
-                            };
-                            // Immediate right particle + stem after `i`.
-                            let (right_pcode, right_stem) = find_right_boundary(&path_lex[i + 1..]);
-                            // Surrounding content stems within ±8 words (+ left_context).
-                            outside_stems_buf.clear();
-                            let mut left_added = 0usize;
-                            for &(st, _) in path_lex[..start_word].iter().rev() {
-                                if let Some(s) = st {
-                                    outside_stems_buf.push(s);
+                            let (right_pcode, right_stem) = right_bound.unwrap_or((None, None));
+                            let orig_v2 = *old_v2[i - start_word].get_or_insert_with(|| {
+                                // Immediate left stem + intervening particle (or from left_context).
+                                let (left_stem, left_pcode) = if start_word == 0 {
+                                    (left_ctx_adj_stem, left_ctx_adj_pcode)
+                                } else {
+                                    find_left_boundary(&path_lex[..start_word])
+                                };
+                                // Preserve the exact left-first truncation (max 8 left, then right,
+                                // taking the first 10 stems consumed by `window_word_lift`).
+                                let mut outside =
+                                    [super::context_stats::PrehashedStem::default(); 10];
+                                let mut outside_len = 0usize;
+                                let mut left_added = 0usize;
+                                for &(st, _) in path_lex[..start_word].iter().rev() {
+                                    if let Some(s) = st {
+                                        if outside_len < outside.len() {
+                                            outside[outside_len] =
+                                                super::context_stats::prehash_stem(s);
+                                            outside_len += 1;
+                                        }
+                                        left_added += 1;
+                                        if left_added >= 8 || outside_len >= outside.len() {
+                                            break;
+                                        }
+                                    }
+                                }
+                                for &s in left_ctx_stems.iter().rev() {
+                                    if left_added >= 8 || outside_len >= outside.len() {
+                                        break;
+                                    }
+                                    outside[outside_len] = super::context_stats::prehash_stem(s);
+                                    outside_len += 1;
                                     left_added += 1;
-                                    if left_added >= 8 {
+                                }
+                                let mut right_added = 0usize;
+                                for &(st, _) in &path_lex[i + 1..] {
+                                    if outside_len >= outside.len() {
                                         break;
                                     }
-                                }
-                            }
-                            for &s in left_ctx_stems.iter().rev() {
-                                if left_added >= 8 {
-                                    break;
-                                }
-                                outside_stems_buf.push(s);
-                                left_added += 1;
-                            }
-                            let mut right_added = 0usize;
-                            for &(st, _) in &path_lex[i + 1..] {
-                                if let Some(s) = st {
-                                    outside_stems_buf.push(s);
-                                    right_added += 1;
-                                    if right_added >= 8 {
-                                        break;
+                                    if let Some(s) = st {
+                                        outside[outside_len] =
+                                            super::context_stats::prehash_stem(s);
+                                        outside_len += 1;
+                                        right_added += 1;
+                                        if right_added >= 8 {
+                                            break;
+                                        }
                                     }
                                 }
-                            }
+                                let orig_slice = &path_lex[start_word..=i];
+                                orig_stems_buf.clear();
+                                for &(st, _) in orig_slice {
+                                    if let Some(s) = st {
+                                        orig_stems_buf.push(s);
+                                    }
+                                }
+                                let orig_frame = span_frame_lift(
+                                    stats,
+                                    left_stem,
+                                    left_pcode,
+                                    orig_slice,
+                                    right_pcode,
+                                    right_stem,
+                                );
+                                let orig_word = stats.window_word_lift_prehashed(
+                                    &orig_stems_buf,
+                                    &outside[..outside_len],
+                                );
+                                OrigV2Span {
+                                    left_stem,
+                                    left_pcode,
+                                    orig_frame,
+                                    orig_word,
+                                    outside,
+                                    outside_len: outside_len as u8,
+                                }
+                            });
                             alt_lex.clear();
                             for &k in ws.branch.iter().rev() {
                                 let nd = &lat.nodes[k as usize];
@@ -1554,39 +1605,25 @@ impl Converter {
                                     ));
                                 }
                             }
-                            let orig_slice = &path_lex[start_word..=i];
-                            orig_stems_buf.clear();
-                            for &(st, _) in orig_slice {
-                                if let Some(s) = st {
-                                    orig_stems_buf.push(s);
-                                }
-                            }
                             span_stems_buf.clear();
                             for &(st, _) in &alt_lex {
                                 if let Some(s) = st {
                                     span_stems_buf.push(s);
                                 }
                             }
-                            let orig_frame = span_frame_lift(
-                                stats,
-                                left_stem,
-                                left_pcode,
-                                orig_slice,
-                                right_pcode,
-                                right_stem,
-                            );
                             let new_frame = span_frame_lift(
                                 stats,
-                                left_stem,
-                                left_pcode,
+                                orig_v2.left_stem,
+                                orig_v2.left_pcode,
                                 &alt_lex,
                                 right_pcode,
                                 right_stem,
                             );
-                            let d_frame = new_frame - orig_frame;
-                            let d_word = stats
-                                .window_word_lift(&span_stems_buf, &outside_stems_buf)
-                                - stats.window_word_lift(&orig_stems_buf, &outside_stems_buf);
+                            let d_frame = new_frame - orig_v2.orig_frame;
+                            let d_word = stats.window_word_lift_prehashed(
+                                &span_stems_buf,
+                                &orig_v2.outside[..orig_v2.outside_len as usize],
+                            ) - orig_v2.orig_word;
                             let ctx_lex = 0.85 * d_frame + 0.60 * d_word;
                             let d_lex = if ctx_lex > 0.20 {
                                 ctx_lex + 0.20 * d_uni.clamp(-0.75, 0.75)
@@ -1662,7 +1699,7 @@ impl Converter {
         with_viterbi_scratch(|scratch| scratch.weigh = ws);
     }
 
-    fn viterbi(&self, lat: &mut Lattice<'_>) {
+    pub(in crate::converter) fn viterbi(&self, lat: &mut Lattice<'_>) {
         if lat.dirty_from >= lat.begin_head.len() {
             return;
         }

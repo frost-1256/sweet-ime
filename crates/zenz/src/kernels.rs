@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 pub(crate) mod quantized;
 #[cfg(target_arch = "x86_64")]
 mod sse;
+pub(crate) use quantized::can_consume_q8_0_strips;
 pub use quantized::{
     IQ4_XS_BLOCK_BYTES, IQ4_XS_BLOCK_ELEMS, Iq4XsMatrix, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_ELEMS,
     Q8_0Matrix, WeightMatrix, matmul_weight_prequantized,
@@ -319,10 +320,66 @@ pub struct QuantizedRows {
     shifted: bool,
 }
 
+/// Read-only row-slice view over [`QuantizedRows`], allowing zero-copy tail
+/// projections (such as final-layer `Q` after full-sequence `K`/`V`).
+#[derive(Clone, Copy)]
+pub(crate) struct QuantizedRowsView<'a> {
+    pub q: &'a [i8],
+    pub scales: &'a [f32],
+    pub k_pad: usize,
+    pub groups: usize,
+    pub rows: usize,
+    pub qmax: u8,
+    pub shifted: bool,
+}
+
+impl<'a> QuantizedRowsView<'a> {
+    #[inline]
+    pub(crate) fn row(&self, i: usize) -> (&'a [i8], &'a [f32]) {
+        assert!(i < self.rows, "row {i} of {} quantized rows", self.rows);
+        (
+            &self.q[i * self.k_pad..(i + 1) * self.k_pad],
+            &self.scales[i * self.groups..(i + 1) * self.groups],
+        )
+    }
+}
+
 impl QuantizedRows {
+    #[inline]
+    pub(crate) fn view(&self) -> QuantizedRowsView<'_> {
+        QuantizedRowsView {
+            q: &self.q[..self.rows * self.k_pad],
+            scales: &self.scales[..self.rows * self.groups],
+            k_pad: self.k_pad,
+            groups: self.groups,
+            rows: self.rows,
+            qmax: self.qmax,
+            shifted: self.shifted,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn slice_rows(&self, start: usize) -> QuantizedRowsView<'_> {
+        assert!(
+            start <= self.rows,
+            "cannot slice {start} rows from {}",
+            self.rows
+        );
+        QuantizedRowsView {
+            q: &self.q[start * self.k_pad..self.rows * self.k_pad],
+            scales: &self.scales[start * self.groups..self.rows * self.groups],
+            k_pad: self.k_pad,
+            groups: self.groups,
+            rows: self.rows - start,
+            qmax: self.qmax,
+            shifted: self.shifted,
+        }
+    }
+
     /// Drops the first `start` quantized rows in place so callers can run a
     /// narrower projection on the tail rows without re-running normalization
     /// and quantization.
+    #[allow(dead_code)]
     pub fn drop_prefix_rows(&mut self, start: usize) {
         if start == 0 {
             return;
@@ -1001,7 +1058,7 @@ pub(crate) unsafe fn project_gelu_tiles(
         WeightMatrix::Iq4Xs(w) => {
             let product = p.with(w);
             let q_step = 4;
-            quantized::with_scales_t(p.act, p.rows, |scales_t, m_pad| {
+            quantized::with_scales_t(&p.act, p.rows, |scales_t, m_pad| {
                 loop {
                     let first = counter.fetch_add(q_step, Relaxed);
                     if first >= groups {
@@ -1473,7 +1530,7 @@ fn parallel_run(threads: usize, f: &(impl Fn() + Sync)) {
 /// One matrix product `y (+)= act @ w (+ bias)` over the first `rows`
 /// quantized activation rows, which the kernels compute in column ranges.
 pub(crate) struct Product<'a, W> {
-    pub act: &'a QuantizedRows,
+    pub act: QuantizedRowsView<'a>,
     pub w: &'a W,
     pub bias: Option<&'a [f32]>,
     pub rows: usize,
@@ -1493,9 +1550,9 @@ impl<'a, W> Product<'a, W> {
     /// The fields as the kernels use them, with the bias as a pointer
     /// (null without one).
     #[inline(always)]
-    pub fn parts(&self) -> (&'a QuantizedRows, &'a W, *const f32, usize, bool) {
+    pub fn parts(&self) -> (&QuantizedRowsView<'a>, &'a W, *const f32, usize, bool) {
         let bias = self.bias.map_or(std::ptr::null(), <[f32]>::as_ptr);
-        (self.act, self.w, bias, self.rows, self.accumulate)
+        (&self.act, self.w, bias, self.rows, self.accumulate)
     }
 
     /// The same product with other weights (one variant of an enum).
@@ -1520,7 +1577,7 @@ pub fn matmul_q8_prequantized(
     accumulate: bool,
 ) {
     let product = Product {
-        act,
+        act: act.view(),
         w,
         bias,
         rows: m,

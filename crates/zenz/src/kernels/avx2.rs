@@ -192,7 +192,7 @@ impl Q8Matrix {
 #[allow(clippy::too_many_arguments)]
 unsafe fn avx2_down_panels(
     pair: &PairMask,
-    a: &QuantizedRows,
+    a: &QuantizedRowsView<'_>,
     strip: *const i8,
     ws_base: *const i16,
     sp: *const f32,
@@ -452,7 +452,7 @@ unsafe fn avx2_down_panels(
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn avx2_batch<const SHIFTED: bool>(
-    a: &QuantizedRows,
+    a: &QuantizedRowsView<'_>,
     w: &Q8Matrix,
     bp: *const f32,
     y: *mut f32,
@@ -604,7 +604,7 @@ unsafe fn avx2_batch<const SHIFTED: bool>(
 #[inline]
 #[allow(clippy::too_many_arguments)]
 unsafe fn micro_q8_avx2_1x32(
-    a: &QuantizedRows,
+    a: &QuantizedRowsView<'_>,
     strip0: *const i8,
     strip1: *const i8,
     scales: *const f32,
@@ -755,7 +755,7 @@ unsafe fn micro_q8_avx2_1x32(
 #[inline]
 #[allow(clippy::too_many_arguments)]
 unsafe fn micro_q8_avx2_1x16(
-    a: &QuantizedRows,
+    a: &QuantizedRowsView<'_>,
     strip: *const i8,
     scales: *const f32,
     bp: *const f32,
@@ -863,7 +863,7 @@ unsafe fn micro_q8_avx2_1x16(
 #[inline]
 #[allow(clippy::too_many_arguments)]
 unsafe fn micro_q8_avx2_2x16(
-    a: &QuantizedRows,
+    a: &QuantizedRowsView<'_>,
     strip: *const i8,
     scales: *const f32,
     bp: *const f32,
@@ -1076,7 +1076,7 @@ unsafe fn dot_shifted_4x16(
 #[inline]
 #[allow(clippy::too_many_arguments)]
 unsafe fn micro_q8_avx2<const R: usize, const SHIFTED: bool>(
-    a: &QuantizedRows,
+    a: &QuantizedRowsView<'_>,
     strip: *const i8,
     sums: *const i16,
     scales: *const f32,
@@ -1227,7 +1227,7 @@ unsafe fn store_reg_pair_avx2(
 unsafe fn micro_q8_avx2_1x32_shifted_reg(
     pair0: &PairMask,
     pair1: &PairMask,
-    a: &QuantizedRows,
+    a: &QuantizedRowsView<'_>,
     strip0: *const i8,
     strip1: *const i8,
     sums0: *const i16,
@@ -1740,7 +1740,7 @@ unsafe fn dot_3x16_unpaired_asm(
 #[allow(clippy::too_many_arguments)]
 unsafe fn micro_q8_avx2_1x16_shifted_reg(
     pair: &PairMask,
-    a: &QuantizedRows,
+    a: &QuantizedRowsView<'_>,
     strip: *const i8,
     sums: *const i16,
     scales: *const f32,
@@ -1811,7 +1811,7 @@ unsafe fn micro_q8_avx2_1x16_shifted_reg(
 #[allow(clippy::too_many_arguments)]
 unsafe fn micro_q8_avx2_2x16_shifted_reg(
     pair: &PairMask,
-    a: &QuantizedRows,
+    a: &QuantizedRowsView<'_>,
     strip: *const i8,
     sums: *const i16,
     scales: *const f32,
@@ -1901,7 +1901,7 @@ unsafe fn micro_q8_avx2_2x16_shifted_reg(
 #[allow(clippy::too_many_arguments)]
 unsafe fn micro_q8_avx2_3x16_shifted_reg(
     pair: &PairMask,
-    a: &QuantizedRows,
+    a: &QuantizedRowsView<'_>,
     strip: *const i8,
     sums: *const i16,
     scales: *const f32,
@@ -2149,6 +2149,12 @@ unsafe fn store_q80_tail(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn pair_popcount(m: &PairMask) -> u32 {
+    m[0].count_ones() + m[1].count_ones() + m[2].count_ones() + m[3].count_ones()
+}
+
 /// Strip-packed `Q8_0` AVX2+FMA+F16C outer-product matmul for shifted 7-bit
 /// activations (`a.shifted && a.qmax <= 63`). Reuses the `Q8Matrix` inline
 /// assembly kernels while applying exact per-32 `f16` block scales inside the
@@ -2180,20 +2186,33 @@ pub(crate) unsafe fn matmul_q8_0_strips_avx2(
             let df0 = unsafe { dfp.add(j * a.groups) };
             let df1 = unsafe { dfp.add((j + 16) * a.groups) };
             let pair0 = if a.groups <= 128 {
-                strips.pair_mask(jb, |group| unsafe { pairable_group(group) })
+                strips.pair_mask(jb)
             } else {
                 [0; 4]
             };
             let pair1 = if a.groups <= 128 {
-                strips.pair_mask(jb + 1, |group| unsafe { pairable_group(group) })
+                strips.pair_mask(jb + 1)
             } else {
                 [0; 4]
             };
             unsafe {
-                micro_q80_avx2_1x32_shifted_reg(
-                    &pair0, &pair1, a, strip0, strip1, ws0, ws1, df0, df1, bp, y, 0, j, n,
-                    accumulate, 0, a.groups,
-                );
+                let both_pair = [
+                    pair0[0] & pair1[0],
+                    pair0[1] & pair1[1],
+                    pair0[2] & pair1[2],
+                    pair0[3] & pair1[3],
+                ];
+                if pair_popcount(&both_pair) <= 1 {
+                    micro_q80_avx2_1x32_unpaired_reg(
+                        a, strip0, strip1, ws0, ws1, df0, df1, bp, y, 0, j, n, accumulate, 0,
+                        a.groups,
+                    );
+                } else {
+                    micro_q80_avx2_1x32_shifted_reg(
+                        &pair0, &pair1, a, strip0, strip1, ws0, ws1, df0, df1, bp, y, 0, j, n,
+                        accumulate, 0, a.groups,
+                    );
+                }
             }
             jb += 2;
         }
@@ -2203,14 +2222,20 @@ pub(crate) unsafe fn matmul_q8_0_strips_avx2(
             let ws = unsafe { wsp.add(j * a.groups) };
             let df = unsafe { dfp.add(j * a.groups) };
             let pair = if a.groups <= 128 {
-                strips.pair_mask(jb, |group| unsafe { pairable_group(group) })
+                strips.pair_mask(jb)
             } else {
                 [0; 4]
             };
             unsafe {
-                micro_q80_avx2_1x16_shifted_reg(
-                    &pair, a, strip, ws, df, bp, y, 0, j, n, accumulate, 0, a.groups,
-                );
+                if pair_popcount(&pair) <= 1 {
+                    micro_q80_avx2_1x16_unpaired_reg(
+                        a, strip, ws, df, bp, y, 0, j, n, accumulate, 0, a.groups,
+                    );
+                } else {
+                    micro_q80_avx2_1x16_shifted_reg(
+                        &pair, a, strip, ws, df, bp, y, 0, j, n, accumulate, 0, a.groups,
+                    );
+                }
             }
             jb += 1;
         }
@@ -2234,14 +2259,14 @@ pub(crate) unsafe fn matmul_q8_0_strips_avx2(
                     let rows = (m - i).min(4);
                     unsafe {
                         match rows {
-                            1 => micro_q80_avx2_1x16_shifted_reg(
-                                &[0; 4], a, strip, ws, df, block_bp, y, i, j, n, block_acc, g0, g1,
+                            1 => micro_q80_avx2_1x16_unpaired_reg(
+                                a, strip, ws, df, block_bp, y, i, j, n, block_acc, g0, g1,
                             ),
-                            2 => micro_q80_avx2_2x16_shifted_reg(
-                                &[0; 4], a, strip, ws, df, block_bp, y, i, j, n, block_acc, g0, g1,
+                            2 => micro_q80_avx2_2x16_unpaired_reg(
+                                a, strip, ws, df, block_bp, y, i, j, n, block_acc, g0, g1,
                             ),
-                            3 => micro_q80_avx2_3x16_shifted_reg(
-                                &[0; 4], a, strip, ws, df, block_bp, y, i, j, n, block_acc, g0, g1,
+                            3 => micro_q80_avx2_3x16_unpaired_reg(
+                                a, strip, ws, df, block_bp, y, i, j, n, block_acc, g0, g1,
                             ),
                             _ => micro_q80_avx2_4x16_shifted(
                                 a, strip, ws, df, block_bp, y, i, j, n, block_acc, g0, g1,
@@ -2261,24 +2286,43 @@ pub(crate) unsafe fn matmul_q8_0_strips_avx2(
         let ws = unsafe { wsp.add(j * a.groups) };
         let df = unsafe { dfp.add(j * a.groups) };
         let pair = if m >= 2 && a.groups <= 128 {
-            strips.pair_mask(jb, |group| unsafe { pairable_group(group) })
+            strips.pair_mask(jb)
         } else {
             [0; 4]
         };
+        let sparse = pair_popcount(&pair) <= 1;
         let mut i = 0;
         if a.groups >= 64 && m >= 4 {
+            let panel_pair = if sparse { &[0; 4] } else { &pair };
             i = unsafe {
-                avx2_q80_down_panels(&pair, a, strip, ws, df, bp, y, m, j, n, accumulate)
+                avx2_q80_down_panels(panel_pair, a, strip, ws, df, bp, y, m, j, n, accumulate)
             };
         }
         while i < m {
             let rem = m - i;
             unsafe {
-                if rem == 4 && pair == [0; 4] {
-                    micro_q80_avx2_4x16_shifted(
-                        a, strip, ws, df, bp, y, i, j, n, accumulate, 0, a.groups,
-                    );
-                    i += 4;
+                if sparse {
+                    if rem == 4 {
+                        micro_q80_avx2_4x16_shifted(
+                            a, strip, ws, df, bp, y, i, j, n, accumulate, 0, a.groups,
+                        );
+                        i += 4;
+                    } else if rem >= 3 {
+                        micro_q80_avx2_3x16_unpaired_reg(
+                            a, strip, ws, df, bp, y, i, j, n, accumulate, 0, a.groups,
+                        );
+                        i += 3;
+                    } else if rem >= 2 {
+                        micro_q80_avx2_2x16_unpaired_reg(
+                            a, strip, ws, df, bp, y, i, j, n, accumulate, 0, a.groups,
+                        );
+                        i += 2;
+                    } else {
+                        micro_q80_avx2_1x16_unpaired_reg(
+                            a, strip, ws, df, bp, y, i, j, n, accumulate, 0, a.groups,
+                        );
+                        i += 1;
+                    }
                 } else if rem >= 3 && rem != 4 {
                     micro_q80_avx2_3x16_shifted_reg(
                         &pair, a, strip, ws, df, bp, y, i, j, n, accumulate, 0, a.groups,
@@ -2306,7 +2350,7 @@ pub(crate) unsafe fn matmul_q8_0_strips_avx2(
 #[allow(clippy::too_many_arguments)]
 unsafe fn avx2_q80_down_panels(
     pair: &PairMask,
-    a: &QuantizedRows,
+    a: &QuantizedRowsView<'_>,
     strip: *const i8,
     ws_base: *const i16,
     df_base: *const u16,
@@ -2607,7 +2651,7 @@ unsafe fn avx2_q80_down_panels(
 unsafe fn micro_q80_avx2_1x32_shifted_reg(
     pair0: &PairMask,
     pair1: &PairMask,
-    a: &QuantizedRows,
+    a: &QuantizedRowsView<'_>,
     strip0: *const i8,
     strip1: *const i8,
     sums0: *const i16,
@@ -2763,7 +2807,7 @@ unsafe fn micro_q80_avx2_1x32_shifted_reg(
 #[allow(clippy::too_many_arguments)]
 unsafe fn micro_q80_avx2_1x16_shifted_reg(
     pair: &PairMask,
-    a: &QuantizedRows,
+    a: &QuantizedRowsView<'_>,
     strip: *const i8,
     sums: *const i16,
     df: *const u16,
@@ -2833,7 +2877,7 @@ unsafe fn micro_q80_avx2_1x16_shifted_reg(
 #[allow(clippy::too_many_arguments)]
 unsafe fn micro_q80_avx2_2x16_shifted_reg(
     pair: &PairMask,
-    a: &QuantizedRows,
+    a: &QuantizedRowsView<'_>,
     strip: *const i8,
     sums: *const i16,
     df: *const u16,
@@ -2922,7 +2966,7 @@ unsafe fn micro_q80_avx2_2x16_shifted_reg(
 #[allow(clippy::too_many_arguments)]
 unsafe fn micro_q80_avx2_3x16_shifted_reg(
     pair: &PairMask,
-    a: &QuantizedRows,
+    a: &QuantizedRowsView<'_>,
     strip: *const i8,
     sums: *const i16,
     df: *const u16,
@@ -3027,8 +3071,335 @@ unsafe fn micro_q80_avx2_3x16_shifted_reg(
 #[target_feature(enable = "avx2,fma,f16c")]
 #[inline]
 #[allow(clippy::too_many_arguments)]
+unsafe fn micro_q80_avx2_1x32_unpaired_reg(
+    a: &QuantizedRowsView<'_>,
+    strip0: *const i8,
+    strip1: *const i8,
+    sums0: *const i16,
+    sums1: *const i16,
+    df0: *const u16,
+    df1: *const u16,
+    bp: *const f32,
+    y: *mut f32,
+    i: usize,
+    j: usize,
+    n: usize,
+    accumulate: bool,
+    g_start: usize,
+    g_end: usize,
+) {
+    debug_assert!(j + 32 <= n);
+    unsafe {
+        let ones = _mm256_set1_epi16(1);
+        let mut f0 = _mm256_setzero_ps();
+        let mut f1 = _mm256_setzero_ps();
+        let mut f2 = _mm256_setzero_ps();
+        let mut f3 = _mm256_setzero_ps();
+        let xq0 = a.q.as_ptr().add(i * a.k_pad);
+        let xs0 = a.scales.as_ptr().add(i * a.groups);
+        for g in g_start..g_end {
+            let ws0 = sums0.add(g * 16);
+            let ws1 = sums1.add(g * 16);
+            let bias0 = _mm256_slli_epi32::<6>(_mm256_cvtepi16_epi32(_mm_loadu_si128(ws0.cast())));
+            let bias1 =
+                _mm256_slli_epi32::<6>(_mm256_cvtepi16_epi32(_mm_loadu_si128(ws0.add(8).cast())));
+            let bias2 = _mm256_slli_epi32::<6>(_mm256_cvtepi16_epi32(_mm_loadu_si128(ws1.cast())));
+            let bias3 =
+                _mm256_slli_epi32::<6>(_mm256_cvtepi16_epi32(_mm_loadu_si128(ws1.add(8).cast())));
+            let mut i0 = _mm256_sub_epi32(_mm256_setzero_si256(), bias0);
+            let mut i1 = _mm256_sub_epi32(_mm256_setzero_si256(), bias1);
+            let mut i2 = _mm256_sub_epi32(_mm256_setzero_si256(), bias2);
+            let mut i3 = _mm256_sub_epi32(_mm256_setzero_si256(), bias3);
+            std::arch::asm!(
+                ".irp off, 0, 4, 8, 12, 16, 20, 24, 28",
+                r"vpbroadcastd ymm5, dword ptr [{x0} + \off]",
+                r"vpmaddubsw ymm6, ymm5, ymmword ptr [{w0} + 16 * \off]",
+                r"vpmaddubsw ymm7, ymm5, ymmword ptr [{w0} + 16 * \off + 32]",
+                r"vpmaddubsw ymm8, ymm5, ymmword ptr [{w1} + 16 * \off]",
+                r"vpmaddubsw ymm9, ymm5, ymmword ptr [{w1} + 16 * \off + 32]",
+                "vpmaddwd ymm6, ymm6, ymm4",
+                "vpmaddwd ymm7, ymm7, ymm4",
+                "vpmaddwd ymm8, ymm8, ymm4",
+                "vpmaddwd ymm9, ymm9, ymm4",
+                "vpaddd ymm0, ymm0, ymm6",
+                "vpaddd ymm1, ymm1, ymm7",
+                "vpaddd ymm2, ymm2, ymm8",
+                "vpaddd ymm3, ymm3, ymm9",
+                ".endr",
+                w0 = in(reg) strip0.add(g * GROUP * 16),
+                w1 = in(reg) strip1.add(g * GROUP * 16),
+                x0 = in(reg) xq0.add(g * GROUP),
+                in("ymm4") ones,
+                inout("ymm0") i0,
+                inout("ymm1") i1,
+                inout("ymm2") i2,
+                inout("ymm3") i3,
+                out("ymm5") _,
+                out("ymm6") _,
+                out("ymm7") _,
+                out("ymm8") _,
+                out("ymm9") _,
+                options(pure, readonly, nostack, preserves_flags),
+            );
+            let (d0, d1) = load_d_pair(df0.add(g * 16));
+            let (d2, d3) = load_d_pair(df1.add(g * 16));
+            let sx = _mm256_set1_ps(*xs0.add(g));
+            f0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i0), _mm256_mul_ps(d0, sx), f0);
+            f1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i1), _mm256_mul_ps(d1, sx), f1);
+            f2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i2), _mm256_mul_ps(d2, sx), f2);
+            f3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i3), _mm256_mul_ps(d3, sx), f3);
+        }
+        let (b0, b1, b2, b3) = if bp.is_null() {
+            (
+                _mm256_setzero_ps(),
+                _mm256_setzero_ps(),
+                _mm256_setzero_ps(),
+                _mm256_setzero_ps(),
+            )
+        } else {
+            (
+                _mm256_loadu_ps(bp.add(j)),
+                _mm256_loadu_ps(bp.add(j + 8)),
+                _mm256_loadu_ps(bp.add(j + 16)),
+                _mm256_loadu_ps(bp.add(j + 24)),
+            )
+        };
+        let yp = y.add(i * n + j);
+        store_q80_reg_pair_avx2(f0, f1, b0, b1, yp, accumulate);
+        store_q80_reg_pair_avx2(f2, f3, b2, b3, yp.add(16), accumulate);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn micro_q80_avx2_1x16_unpaired_reg(
+    a: &QuantizedRowsView<'_>,
+    strip: *const i8,
+    sums: *const i16,
+    df: *const u16,
+    bp: *const f32,
+    y: *mut f32,
+    i: usize,
+    j: usize,
+    n: usize,
+    accumulate: bool,
+    g_start: usize,
+    g_end: usize,
+) {
+    unsafe {
+        let ones = _mm256_set1_epi16(1);
+        let mut f0 = _mm256_setzero_ps();
+        let mut f1 = _mm256_setzero_ps();
+        let xq0 = a.q.as_ptr().add(i * a.k_pad);
+        let xs0 = a.scales.as_ptr().add(i * a.groups);
+        for g in g_start..g_end {
+            let ws = sums.add(g * 16);
+            let bias0 = _mm256_slli_epi32::<6>(_mm256_cvtepi16_epi32(_mm_loadu_si128(ws.cast())));
+            let bias1 =
+                _mm256_slli_epi32::<6>(_mm256_cvtepi16_epi32(_mm_loadu_si128(ws.add(8).cast())));
+            let mut i0 = _mm256_sub_epi32(_mm256_setzero_si256(), bias0);
+            let mut i1 = _mm256_sub_epi32(_mm256_setzero_si256(), bias1);
+            dot_1x16_unpaired_asm(
+                strip.add(g * GROUP * 16),
+                xq0.add(g * GROUP),
+                ones,
+                &mut i0,
+                &mut i1,
+            );
+            let (d0, d1) = load_d_pair(df.add(g * 16));
+            let sx = _mm256_set1_ps(*xs0.add(g));
+            f0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i0), _mm256_mul_ps(d0, sx), f0);
+            f1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i1), _mm256_mul_ps(d1, sx), f1);
+        }
+        if j + 16 <= n {
+            let (b0, b1) = if bp.is_null() {
+                (_mm256_setzero_ps(), _mm256_setzero_ps())
+            } else {
+                (_mm256_loadu_ps(bp.add(j)), _mm256_loadu_ps(bp.add(j + 8)))
+            };
+            store_q80_reg_pair_avx2(f0, f1, b0, b1, y.add(i * n + j), accumulate);
+        } else {
+            let mut tile = [[0f32; 16]; 1];
+            _mm256_storeu_ps(tile[0].as_mut_ptr(), f0);
+            _mm256_storeu_ps(tile[0].as_mut_ptr().add(8), f1);
+            store_q80_tail(&tile, bp, y, i, j, n, accumulate);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn micro_q80_avx2_2x16_unpaired_reg(
+    a: &QuantizedRowsView<'_>,
+    strip: *const i8,
+    sums: *const i16,
+    df: *const u16,
+    bp: *const f32,
+    y: *mut f32,
+    i: usize,
+    j: usize,
+    n: usize,
+    accumulate: bool,
+    g_start: usize,
+    g_end: usize,
+) {
+    unsafe {
+        let ones = _mm256_set1_epi16(1);
+        let mut f00 = _mm256_setzero_ps();
+        let mut f01 = _mm256_setzero_ps();
+        let mut f10 = _mm256_setzero_ps();
+        let mut f11 = _mm256_setzero_ps();
+        let xq0 = a.q.as_ptr().add(i * a.k_pad);
+        let xq1 = xq0.add(a.k_pad);
+        let xs0 = a.scales.as_ptr().add(i * a.groups);
+        let xs1 = xs0.add(a.groups);
+        for g in g_start..g_end {
+            let ws = sums.add(g * 16);
+            let bias0 = _mm256_slli_epi32::<6>(_mm256_cvtepi16_epi32(_mm_loadu_si128(ws.cast())));
+            let bias1 =
+                _mm256_slli_epi32::<6>(_mm256_cvtepi16_epi32(_mm_loadu_si128(ws.add(8).cast())));
+            let mut i00 = _mm256_sub_epi32(_mm256_setzero_si256(), bias0);
+            let mut i01 = _mm256_sub_epi32(_mm256_setzero_si256(), bias1);
+            let mut i10 = i00;
+            let mut i11 = i01;
+            dot_2x16_unpaired_asm(
+                strip.add(g * GROUP * 16),
+                xq0.add(g * GROUP),
+                xq1.add(g * GROUP),
+                ones,
+                &mut i00,
+                &mut i01,
+                &mut i10,
+                &mut i11,
+            );
+            let (d0, d1) = load_d_pair(df.add(g * 16));
+            let sx0 = _mm256_set1_ps(*xs0.add(g));
+            f00 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i00), _mm256_mul_ps(d0, sx0), f00);
+            f01 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i01), _mm256_mul_ps(d1, sx0), f01);
+            let sx1 = _mm256_set1_ps(*xs1.add(g));
+            f10 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i10), _mm256_mul_ps(d0, sx1), f10);
+            f11 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i11), _mm256_mul_ps(d1, sx1), f11);
+        }
+        if j + 16 <= n {
+            let (b0, b1) = if bp.is_null() {
+                (_mm256_setzero_ps(), _mm256_setzero_ps())
+            } else {
+                (_mm256_loadu_ps(bp.add(j)), _mm256_loadu_ps(bp.add(j + 8)))
+            };
+            let yp0 = y.add(i * n + j);
+            store_q80_reg_pair_avx2(f00, f01, b0, b1, yp0, accumulate);
+            store_q80_reg_pair_avx2(f10, f11, b0, b1, yp0.add(n), accumulate);
+        } else {
+            let mut tile = [[0f32; 16]; 2];
+            _mm256_storeu_ps(tile[0].as_mut_ptr(), f00);
+            _mm256_storeu_ps(tile[0].as_mut_ptr().add(8), f01);
+            _mm256_storeu_ps(tile[1].as_mut_ptr(), f10);
+            _mm256_storeu_ps(tile[1].as_mut_ptr().add(8), f11);
+            store_q80_tail(&tile, bp, y, i, j, n, accumulate);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn micro_q80_avx2_3x16_unpaired_reg(
+    a: &QuantizedRowsView<'_>,
+    strip: *const i8,
+    sums: *const i16,
+    df: *const u16,
+    bp: *const f32,
+    y: *mut f32,
+    i: usize,
+    j: usize,
+    n: usize,
+    accumulate: bool,
+    g_start: usize,
+    g_end: usize,
+) {
+    unsafe {
+        let ones = _mm256_set1_epi16(1);
+        let mut f00 = _mm256_setzero_ps();
+        let mut f01 = _mm256_setzero_ps();
+        let mut f10 = _mm256_setzero_ps();
+        let mut f11 = _mm256_setzero_ps();
+        let mut f20 = _mm256_setzero_ps();
+        let mut f21 = _mm256_setzero_ps();
+        let xq0 = a.q.as_ptr().add(i * a.k_pad);
+        let xq1 = xq0.add(a.k_pad);
+        let xq2 = xq1.add(a.k_pad);
+        let xs0 = a.scales.as_ptr().add(i * a.groups);
+        let xs1 = xs0.add(a.groups);
+        let xs2 = xs1.add(a.groups);
+        for g in g_start..g_end {
+            let ws = sums.add(g * 16);
+            let bias0 = _mm256_slli_epi32::<6>(_mm256_cvtepi16_epi32(_mm_loadu_si128(ws.cast())));
+            let bias1 =
+                _mm256_slli_epi32::<6>(_mm256_cvtepi16_epi32(_mm_loadu_si128(ws.add(8).cast())));
+            let mut i00 = _mm256_sub_epi32(_mm256_setzero_si256(), bias0);
+            let mut i01 = _mm256_sub_epi32(_mm256_setzero_si256(), bias1);
+            let mut i10 = i00;
+            let mut i11 = i01;
+            let mut i20 = i00;
+            let mut i21 = i01;
+            dot_3x16_unpaired_asm(
+                strip.add(g * GROUP * 16),
+                xq0.add(g * GROUP),
+                xq1.add(g * GROUP),
+                xq2.add(g * GROUP),
+                ones,
+                &mut i00,
+                &mut i01,
+                &mut i10,
+                &mut i11,
+                &mut i20,
+                &mut i21,
+            );
+            let (d0, d1) = load_d_pair(df.add(g * 16));
+            let sx0 = _mm256_set1_ps(*xs0.add(g));
+            f00 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i00), _mm256_mul_ps(d0, sx0), f00);
+            f01 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i01), _mm256_mul_ps(d1, sx0), f01);
+            let sx1 = _mm256_set1_ps(*xs1.add(g));
+            f10 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i10), _mm256_mul_ps(d0, sx1), f10);
+            f11 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i11), _mm256_mul_ps(d1, sx1), f11);
+            let sx2 = _mm256_set1_ps(*xs2.add(g));
+            f20 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i20), _mm256_mul_ps(d0, sx2), f20);
+            f21 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i21), _mm256_mul_ps(d1, sx2), f21);
+        }
+        if j + 16 <= n {
+            let (b0, b1) = if bp.is_null() {
+                (_mm256_setzero_ps(), _mm256_setzero_ps())
+            } else {
+                (_mm256_loadu_ps(bp.add(j)), _mm256_loadu_ps(bp.add(j + 8)))
+            };
+            let yp0 = y.add(i * n + j);
+            store_q80_reg_pair_avx2(f00, f01, b0, b1, yp0, accumulate);
+            store_q80_reg_pair_avx2(f10, f11, b0, b1, yp0.add(n), accumulate);
+            store_q80_reg_pair_avx2(f20, f21, b0, b1, yp0.add(2 * n), accumulate);
+        } else {
+            let mut tile = [[0f32; 16]; 3];
+            _mm256_storeu_ps(tile[0].as_mut_ptr(), f00);
+            _mm256_storeu_ps(tile[0].as_mut_ptr().add(8), f01);
+            _mm256_storeu_ps(tile[1].as_mut_ptr(), f10);
+            _mm256_storeu_ps(tile[1].as_mut_ptr().add(8), f11);
+            _mm256_storeu_ps(tile[2].as_mut_ptr(), f20);
+            _mm256_storeu_ps(tile[2].as_mut_ptr().add(8), f21);
+            store_q80_tail(&tile, bp, y, i, j, n, accumulate);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
 unsafe fn micro_q80_avx2_4x16_shifted(
-    a: &QuantizedRows,
+    a: &QuantizedRowsView<'_>,
     strip: *const i8,
     sums: *const i16,
     df: *const u16,

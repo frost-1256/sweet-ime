@@ -113,7 +113,7 @@ fn avx2_offset_cancels_at_extremes_across_group_blocks() {
     unsafe {
         matmul_q8_generic(
             &Product {
-                act: &a,
+                act: a.view(),
                 w: &q,
                 bias: None,
                 rows: m,
@@ -124,7 +124,7 @@ fn avx2_offset_cancels_at_extremes_across_group_blocks() {
         );
         matmul_q8_avx2(
             &Product {
-                act: &a,
+                act: a.view(),
                 w: &q,
                 bias: None,
                 rows: m,
@@ -141,7 +141,7 @@ fn avx2_offset_cancels_at_extremes_across_group_blocks() {
     unsafe {
         matmul_q8_avx2(
             &Product {
-                act: &a,
+                act: a.view(),
                 w: &q,
                 bias: None,
                 rows: 1,
@@ -162,7 +162,7 @@ fn avx2_offset_cancels_at_extremes_across_group_blocks() {
         unsafe {
             matmul_q8_avx2(
                 &Product {
-                    act: &a,
+                    act: a.view(),
                     w: &q,
                     bias: None,
                     rows,
@@ -199,7 +199,7 @@ fn q8_kernels_match_the_integer_reference() {
             let mut yb = vec![99.0f32; m * n];
             unsafe {
                 let product = Product {
-                    act: &a,
+                    act: a.view(),
                     w: &q,
                     bias: None,
                     rows: m,
@@ -255,7 +255,7 @@ fn check_tiled_projection(m: usize, shift: bool) {
     a.quantize(&x, m, k);
     let w = WeightMatrix::Q8(Q8Matrix::from_f32(&w, k, n));
     let p = Product {
-        act: &a,
+        act: a.view(),
         w: &w,
         bias: Some(&b),
         rows: m,
@@ -332,7 +332,7 @@ fn tiled_projection_matches_separate_for_q8_0_and_iq4xs() {
         a.quantize(&x, m, k);
         for (label, w) in [("q8_0", &q80), ("iq4xs", &iq4)] {
             let p = Product {
-                act: &a,
+                act: a.view(),
                 w,
                 bias: Some(&b),
                 rows: m,
@@ -457,7 +457,7 @@ fn wide_projections_match_avx2_bit_for_bit() {
             }
             for (bias, accumulate) in [(None, false), (Some(b.as_slice()), true)] {
                 let product = Product {
-                    act: &a,
+                    act: a.view(),
                     w: &w,
                     bias,
                     rows: m,
@@ -542,7 +542,7 @@ fn paired_dot_checks_each_lane_and_preserves_extreme_products() {
     unsafe {
         matmul_q8_generic(
             &Product {
-                act: &a,
+                act: a.view(),
                 w: &w,
                 bias: None,
                 rows: m,
@@ -556,7 +556,7 @@ fn paired_dot_checks_each_lane_and_preserves_extreme_products() {
     a.shifted = true;
     for rows in [2, m] {
         let product = Product {
-            act: &a,
+            act: a.view(),
             w: &w,
             bias: None,
             rows,
@@ -597,7 +597,7 @@ fn q8_shifted_kernels_match_generic() {
                     unsafe {
                         matmul_q8_generic(
                             &Product {
-                                act: &a,
+                                act: a.view(),
                                 w: &q,
                                 bias,
                                 rows: m,
@@ -614,7 +614,7 @@ fn q8_shifted_kernels_match_generic() {
                     unsafe {
                         matmul_q8_avx2(
                             &Product {
-                                act: &a,
+                                act: a.view(),
                                 w: &q,
                                 bias,
                                 rows: m,
@@ -674,7 +674,7 @@ fn q8_shifted_1x32_matches_generic_and_f32_ref() {
                 unsafe {
                     matmul_q8_generic(
                         &Product {
-                            act: &a,
+                            act: a.view(),
                             w: &q,
                             bias,
                             rows: 1,
@@ -691,7 +691,7 @@ fn q8_shifted_1x32_matches_generic_and_f32_ref() {
                 unsafe {
                     matmul_q8_avx2(
                         &Product {
-                            act: &a,
+                            act: a.view(),
                             w: &q,
                             bias,
                             rows: 1,
@@ -860,6 +860,33 @@ fn drop_prefix_rows_matches_tail_quantization() {
     for r in 0..tail.rows {
         assert_eq!(full.row(r), tail.row(r), "row {r}");
     }
+}
+
+#[test]
+fn slice_rows_matches_drop_prefix_rows() {
+    let (rows, k, start) = (6, 64, 2);
+    let x: Vec<f32> = (0..rows * k)
+        .map(|i| ((i * 13 % 29) as f32 - 14.0) * 0.1)
+        .collect();
+    let w: Vec<f32> = (0..k).map(|i| 0.5 + (i % 7) as f32 * 0.1).collect();
+    let b: Vec<f32> = (0..k).map(|i| -0.2 + (i % 5) as f32 * 0.05).collect();
+    let mut full = QuantizedRows::default();
+    full.quantize_layer_norm(&x, &w, &b, 1e-5, rows, k);
+    let view = full.slice_rows(start);
+    let mut dropped = QuantizedRows::default();
+    dropped.quantize_layer_norm(&x, &w, &b, 1e-5, rows, k);
+    dropped.drop_prefix_rows(start);
+
+    assert_eq!(view.rows, dropped.rows);
+    assert_eq!(view.k_pad, dropped.k_pad);
+    assert_eq!(view.groups, dropped.groups);
+    assert_eq!(view.qmax, dropped.qmax);
+    assert_eq!(view.shifted, dropped.shifted);
+    assert_eq!(view.q, &dropped.q[..dropped.rows * dropped.k_pad]);
+    assert_eq!(
+        view.scales,
+        &dropped.scales[..dropped.rows * dropped.groups]
+    );
 }
 
 #[cfg(target_arch = "x86_64")]
