@@ -232,7 +232,9 @@ pub(super) fn context_bonus(
         }
         '行' if surface == "行か"
             && reading == "いか"
-            && after.starts_with("なけれ")
+            && (after.starts_with("なけれ")
+                || after.starts_with("なくて")
+                || after.starts_with("ないで"))
             && (before.is_empty() && ctx.is_empty()
                 || prev_ends("に", "")
                 || prev_ends("へ", "")) =>
@@ -495,7 +497,15 @@ pub(super) fn context_bonus(
                 || after.starts_with("、")
                 || after.starts_with("のよる")
                 || after.starts_with("のあさ")
-                || after.starts_with("のばん")) =>
+                || after.starts_with("のばん")
+                || after.starts_with("とうきょう")
+                || after.starts_with("おおさか")
+                || after.starts_with("きょうと")
+                || after.starts_with("がっこう")
+                || after.starts_with("かいしゃ")
+                || after.starts_with("えき")
+                || after.starts_with("びょういん")
+                || after.starts_with("かみき")) =>
         {
             1600
         }
@@ -984,6 +994,23 @@ pub(super) fn context_bonus(
         {
             1600
         }
+        '買' if surface == "買い"
+            && reading == "かい"
+            && after.starts_with("たい")
+            && (prev_ends("すまほを", "スマホを")
+                || prev_ends("ぱそこんを", "パソコンを")
+                || prev_ends("ほんを", "本を")
+                || prev_ends("ふくを", "服を")
+                || prev_ends("くつを", "靴を")
+                || prev_ends("げーむを", "ゲームを")
+                || prev_ends("くるまを", "車を")
+                || prev_ends("かめらを", "カメラを")
+                || prev_ends("ちけっとを", "チケットを")
+                || prev_ends("あたらしいのを", "新しいのを")
+                || prev_contains("たんじょうびに", "誕生日に")) =>
+        {
+            2400
+        }
         '荒' if surface == "荒い"
             && reading == "あらい"
             && before.is_empty()
@@ -991,6 +1018,26 @@ pub(super) fn context_bonus(
             && after.starts_with("ながらも") =>
         {
             2600
+        }
+        'し' if surface == "しよ"
+            && reading == "しよ"
+            && after.starts_with('う')
+            && (prev_ends("かれーに", "カレーに")
+                || prev_ends("らーめんに", "ラーメンに")
+                || prev_ends("うどんに", "うどんに")
+                || prev_ends("そばに", "そばに")
+                || prev_ends("ぱすたに", "パスタに")
+                || prev_ends("ぴざに", "ピザに")
+                || prev_ends("すしに", "寿司に")
+                || prev_ends("ていしょくに", "定食に")
+                || prev_ends("べんとうに", "弁当に")
+                || ((prev_contains("ごはんは", "ご飯は")
+                    || prev_contains("ごはんは", "ごはんは")
+                    || prev_contains("ひるは", "昼は")
+                    || prev_contains("ばんは", "晩は"))
+                    && prev_ends("に", "に"))) =>
+        {
+            1200
         }
         _ => 0,
     }

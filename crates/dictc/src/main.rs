@@ -62,7 +62,7 @@ fn main() -> Result<()> {
     if n != dim {
         bail!("matrix dim {n} != id.def count {dim}");
     }
-    let matrix: Vec<i16> = it
+    let mut matrix: Vec<i16> = it
         .map(|l| {
             l.trim()
                 .parse::<i32>()
@@ -137,6 +137,7 @@ fn main() -> Result<()> {
         }
         entries.extend(added);
     }
+    normalize_connection_matrix(&mut matrix, &features);
     normalize_mozc_entries(&mut entries, &features);
     add_missing_forms(&mut entries, &features);
     add_compounds(&mut entries, &matrix, dim, include_str!("compounds.tsv"))?;
@@ -192,6 +193,7 @@ fn main() -> Result<()> {
             }
         }
     }
+    add_domain_terms(&mut entries, &features, include_str!("domain_terms.tsv"))?;
     if let Some(dir) = args.get(3) {
         let added = sudachi::words(Path::new(dir), &features, &entries)?;
         eprintln!("{} words from SudachiDict", added.len());
@@ -213,6 +215,45 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// Discourages bare generic prefixes (`今`, `耐`, `準`, `反`, ...) from gluing
+/// directly onto bare noun suffixes (`液`, `死`, `視`, `医`, ...) without a stem,
+/// and repairs Mozc's corrupted `名詞,副詞可能,*` -> `駅` transition penalty.
+fn normalize_connection_matrix(matrix: &mut [i16], features: &[String]) {
+    let dim = features.len();
+    if let Some(prefix_id) = features
+        .iter()
+        .position(|f| f == "接頭詞,名詞接続,*,*,*,*,*")
+    {
+        for (suf_id, feat) in features.iter().enumerate() {
+            if feat.starts_with("名詞,接尾,一般,") || feat.starts_with("名詞,接尾,サ変接続,")
+            {
+                let idx = prefix_id * dim + suf_id;
+                if let Some(cell) = matrix.get_mut(idx) {
+                    *cell =
+                        (i32::from(*cell) + 5000).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                }
+            }
+        }
+    }
+    if let (Some(noun_id), Some(eki_id)) = (
+        features.iter().position(|f| f == "名詞,一般,*,*,*,*,*"),
+        features.iter().position(|f| f == "名詞,一般,*,*,*,*,駅"),
+    ) {
+        let bos_diff = i32::from(matrix[eki_id]) - i32::from(matrix[noun_id]);
+        let eki_offset = if bos_diff > 0 { bos_diff } else { 3717 };
+        for (adv_id, feat) in features.iter().enumerate() {
+            if feat.starts_with("名詞,副詞可能,") {
+                let cap = (i32::from(matrix[adv_id * dim + noun_id]) + eki_offset)
+                    .clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                let cell = &mut matrix[adv_id * dim + eki_id];
+                if *cell > cap {
+                    *cell = cap;
+                }
+            }
+        }
+    }
+}
+
 /// Applies systemic cost cleanups to Mozc entries before compound building.
 fn normalize_mozc_entries(entries: &mut [SourceEntry], features: &[String]) {
     for e in entries {
@@ -221,6 +262,47 @@ fn normalize_mozc_entries(entries: &mut [SourceEntry], features: &[String]) {
         // such as えらんだかさ -> 選ん高さ.
         if e.reading == "だか" && e.surface == "高" && feat.starts_with("形容詞,自立,") {
             e.cost = (e.cost as i32 + 4000).clamp(0, i16::MAX as i32) as i16;
+        }
+        // Raise morbid or misleading ultra-cheap noun suffixes so unattested
+        // compounds do not turn into 大量+死+署名 or 君主+医. Full words such as
+        // 医師, 外科医, 死刑, etc. remain unaffected.
+        if feat.starts_with("名詞,接尾,") {
+            let penalty = match (e.reading.as_str(), e.surface.as_str()) {
+                ("し", "死") => 2600,
+                ("し", "視") => 1800,
+                ("けい", "刑") => 2200,
+                ("い", "医") => 700,
+                _ => 0,
+            };
+            if penalty > 0 {
+                e.cost = (e.cost as i32 + penalty).clamp(0, i16::MAX as i32) as i16;
+            }
+        }
+        // Archaic JIS-2 cost=0 verb suffixes (剳す, 扠す, 扨す, 箚す).
+        if feat.starts_with("動詞,接尾,") && e.surface.starts_with(['剳', '扠', '扨', '箚'])
+        {
+            e.cost = (e.cost as i32 + 6000).clamp(0, i16::MAX as i32) as i16;
+        }
+        // Cap bloated costs of productive prefixes on the generic prefix POS so
+        // novel prefixed technical compounds (耐量子, 準同型, 脱炭素, ...) win.
+        // Conversely, prefix 今 is normally read こん; いま before a noun is
+        // the temporal adverbial noun 今 (今|駅に|着いた).
+        if feat == "接頭詞,名詞接続,*,*,*,*,*" {
+            if (e.reading.as_str(), e.surface.as_str()) == ("いま", "今") {
+                e.cost = (e.cost as i32 + 2600).clamp(0, i16::MAX as i32) as i16;
+            }
+            let cap = match (e.reading.as_str(), e.surface.as_str()) {
+                ("たい", "耐") => Some(900),
+                ("じゅん", "準") => Some(1000),
+                ("はん", "反") | ("た", "多") => Some(1100),
+                ("だつ", "脱") | ("い", "異") => Some(1200),
+                ("び", "微") => Some(1300),
+                ("たん", "単") => Some(1400),
+                _ => None,
+            };
+            if let Some(target) = cap {
+                e.cost = e.cost.min(target);
+            }
         }
         // Prefer un-dotted pure katakana common/sahen nouns when the user did
         // not type a middle dot; keep proper nouns (e.g. ハリー・ポッター) intact.
@@ -284,7 +366,108 @@ fn add_missing_forms(entries: &mut Vec<SourceEntry>, features: &[String]) {
             }
         }
     }
+    // Colloquial まっふたつ for 真っ二つ (otherwise parsed as まっ+2+つ).
+    if !entries
+        .iter()
+        .any(|e| e.reading == "まっふたつ" && e.surface == "真っ二つ")
+    {
+        if let Some(base) = entries
+            .iter()
+            .find(|e| e.reading == "まっぷたつ" && e.surface == "真っ二つ")
+            .cloned()
+        {
+            added.push(SourceEntry {
+                reading: "まっふたつ".into(),
+                ..base
+            });
+        } else if let Some(noun) = features
+            .iter()
+            .position(|f| f == "名詞,一般,*,*,*,*,*")
+            .and_then(|id| u16::try_from(id).ok())
+        {
+            added.push(SourceEntry {
+                reading: "まっふたつ".into(),
+                lid: noun,
+                rid: noun,
+                cost: 5200,
+                surface: "真っ二つ".into(),
+            });
+        }
+    }
     entries.extend(added);
+}
+
+/// Inserts curated multi-domain vocabulary (`reading\tsurface\tpos_tag\tcost`).
+/// When an entry with the exact `(reading, surface, lid)` already exists, its
+/// cost is lowered to `min(existing, cost)` so curated domain terms win over
+/// inflated or surname-only costs without duplicating entries.
+fn add_domain_terms(entries: &mut Vec<SourceEntry>, features: &[String], tsv: &str) -> Result<()> {
+    let find_pos = |feat: &str| -> Result<u16> {
+        let id = features
+            .iter()
+            .position(|f| f == feat)
+            .with_context(|| format!("missing POS id for {feat}"))?;
+        u16::try_from(id).with_context(|| format!("POS id overflow for {feat}"))
+    };
+    let pos_general = find_pos("名詞,一般,*,*,*,*,*")?;
+    let pos_sahen = find_pos("名詞,サ変接続,*,*,*,*,*")?;
+    let pos_keiyodoshi = find_pos("名詞,形容動詞語幹,*,*,*,*,*")?;
+    let pos_proper = find_pos("名詞,固有名詞,一般,*,*,*,*")?;
+    let pos_adverb = find_pos("副詞,一般,*,*,*,*,*")?;
+
+    let mut index: std::collections::HashMap<(String, String, u16), usize> =
+        std::collections::HashMap::new();
+    let mut wanted: Vec<(&str, &str, u16, i16)> = Vec::new();
+    for (i, line) in tsv.lines().enumerate() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\t').collect();
+        let [reading, surface, pos_tag, cost_str] = parts[..] else {
+            bail!(
+                "domain_terms.tsv:{}: expected reading, surface, pos_tag, cost",
+                i + 1
+            );
+        };
+        let lid = match pos_tag {
+            "一般" => pos_general,
+            "サ変" => pos_sahen,
+            "形動" => pos_keiyodoshi,
+            "固有名" => pos_proper,
+            "副詞" => pos_adverb,
+            other => bail!("domain_terms.tsv:{}: unknown pos_tag {other}", i + 1),
+        };
+        let cost: i16 = cost_str
+            .parse()
+            .with_context(|| format!("domain_terms.tsv:{}: invalid cost", i + 1))?;
+        index.insert((reading.to_owned(), surface.to_owned(), lid), usize::MAX);
+        wanted.push((reading, surface, lid, cost));
+    }
+    for (idx, e) in entries.iter().enumerate() {
+        if let Some(slot) = index.get_mut(&(e.reading.clone(), e.surface.clone(), e.lid)) {
+            *slot = idx;
+        }
+    }
+    for (reading, surface, lid, cost) in wanted {
+        let key = (reading.to_owned(), surface.to_owned(), lid);
+        match index.get(&key).copied() {
+            Some(idx) if idx != usize::MAX => {
+                entries[idx].cost = entries[idx].cost.min(cost);
+            }
+            _ => {
+                let new_idx = entries.len();
+                entries.push(SourceEntry {
+                    reading: reading.to_owned(),
+                    lid,
+                    rid: lid,
+                    cost,
+                    surface: surface.to_owned(),
+                });
+                index.insert(key, new_idx);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Builds compounds using the outer connection IDs of the best component path.
@@ -483,6 +666,7 @@ mod tests {
             "動詞,自立,*,*,一段,基本形,添える".to_string(),
             "動詞,自立,*,*,一段,未然形,添える".to_string(),
             "名詞,サ変接続,*,*,*,*,*".to_string(),
+            "名詞,一般,*,*,*,*,*".to_string(),
         ];
         let mut entries = vec![
             SourceEntry {
@@ -525,5 +709,112 @@ mod tests {
         let count = entries.len();
         add_missing_forms(&mut entries, &features);
         assert_eq!(entries.len(), count);
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.reading == "まっふたつ" && e.surface == "真っ二つ")
+        );
+    }
+
+    #[test]
+    fn normalizes_matrix_affixes_and_adds_domain_terms() {
+        let features = [
+            "接頭詞,名詞接続,*,*,*,*,*".to_string(),
+            "名詞,接尾,一般,*,*,*,*".to_string(),
+            "名詞,接尾,サ変接続,*,*,*,*".to_string(),
+            "動詞,接尾,*,*,五段・サ行,基本形,剳す".to_string(),
+            "名詞,一般,*,*,*,*,*".to_string(),
+            "名詞,サ変接続,*,*,*,*,*".to_string(),
+            "名詞,形容動詞語幹,*,*,*,*,*".to_string(),
+            "名詞,固有名詞,一般,*,*,*,*".to_string(),
+            "副詞,一般,*,*,*,*,*".to_string(),
+            "名詞,接尾,サ変接続,*,*,*,死".to_string(),
+            "名詞,副詞可能,*,*,*,*,今".to_string(),
+            "名詞,一般,*,*,*,*,駅".to_string(),
+        ];
+        let dim = features.len();
+        let mut matrix = vec![100i16; dim * dim];
+        matrix[4] = 1066;
+        matrix[11] = 4783;
+        matrix[10 * dim + 4] = 3260;
+        matrix[10 * dim + 11] = 12528;
+        normalize_connection_matrix(&mut matrix, &features);
+        assert_eq!(matrix[1], 5100);
+        assert_eq!(matrix[2], 5100);
+        assert_eq!(matrix[9], 5100);
+        assert_eq!(matrix[4], 1066);
+        assert_eq!(matrix[10 * dim + 11], 3260 + (4783 - 1066));
+
+        let mut entries = vec![
+            SourceEntry {
+                reading: "し".into(),
+                lid: 2,
+                rid: 2,
+                cost: 0,
+                surface: "死".into(),
+            },
+            SourceEntry {
+                reading: "し".into(),
+                lid: 2,
+                rid: 2,
+                cost: 9,
+                surface: "視".into(),
+            },
+            SourceEntry {
+                reading: "い".into(),
+                lid: 1,
+                rid: 1,
+                cost: 3064,
+                surface: "医".into(),
+            },
+            SourceEntry {
+                reading: "さす".into(),
+                lid: 3,
+                rid: 3,
+                cost: 0,
+                surface: "剳す".into(),
+            },
+            SourceEntry {
+                reading: "たい".into(),
+                lid: 0,
+                rid: 0,
+                cost: 2228,
+                surface: "耐".into(),
+            },
+            SourceEntry {
+                reading: "ぶんせつ".into(),
+                lid: 4,
+                rid: 4,
+                cost: 7000,
+                surface: "文節".into(),
+            },
+            SourceEntry {
+                reading: "いま".into(),
+                lid: 0,
+                rid: 0,
+                cost: 3387,
+                surface: "今".into(),
+            },
+        ];
+        normalize_mozc_entries(&mut entries, &features);
+        assert_eq!(entries[0].cost, 2600);
+        assert_eq!(entries[1].cost, 1809);
+        assert_eq!(entries[2].cost, 3764);
+        assert_eq!(entries[3].cost, 6000);
+        assert_eq!(entries[4].cost, 900);
+        assert_eq!(entries[6].cost, 5987);
+
+        add_domain_terms(
+            &mut entries,
+            &features,
+            "# comment\nぶんせつ\t文節\t一般\t4500\nこうしあんごう\t格子暗号\t一般\t3600\n",
+        )
+        .unwrap();
+        assert_eq!(entries[5].cost, 4500);
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.reading == "こうしあんごう" && e.surface == "格子暗号" && e.lid == 4)
+        );
     }
 }

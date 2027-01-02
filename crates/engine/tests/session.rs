@@ -3540,6 +3540,13 @@ fn space_conversion_splits_dictionary_phrases_into_bunsetsu() {
         ("あんぜんたいさくをする", "安全対策を|する"),
         // Multi-segment dictionary phrases with a clause boundary split cleanly.
         ("ほかにあんある", "他に|案|ある"),
+        // Adverb + polite honorific noun, and concessive も | いい.
+        ("たいへんおせわになりました", "大変|お世話に|なりました"),
+        (
+            "たいへんごめいわくをおかけしました",
+            "大変|ご迷惑を|おかけしました",
+        ),
+        ("たべてみてもいいですか", "食べてみても|いいですか"),
     ] {
         let mut s = plain();
         type_str(&mut s, &c, reading);

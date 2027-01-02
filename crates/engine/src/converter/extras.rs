@@ -258,9 +258,59 @@ impl Converter {
                     });
                 // A trailing に is more often the particle (三重に重なる).
                 let particle = text[..end].ends_with("に") && end - start > "に".len();
+                // Prevent leading に (20..=29) from swallowing the case particle に
+                // after a noun (結婚式場に18歳から vs 結婚式場28歳から).
+                let leading_ni_particle = start >= 6
+                    && (20..=29).contains(&n.value)
+                    && text[start..end].starts_with("に")
+                    && ![
+                        "は",
+                        "が",
+                        "を",
+                        "の",
+                        "も",
+                        "と",
+                        "や",
+                        "か",
+                        "で",
+                        "へ",
+                        "から",
+                        "まで",
+                        "より",
+                        "がつ",
+                        "ねん",
+                        "にち",
+                        "じ",
+                        "ふん",
+                        "ぷん",
+                        "ばん",
+                        "だい",
+                        "め",
+                        "やく",
+                        "およそ",
+                        "ほぼ",
+                        "まん",
+                        "せん",
+                        "ひゃく",
+                        "おく",
+                        "ちょう",
+                        "ごう",
+                        "れいわ",
+                        "へいせい",
+                        "しょうわ",
+                        "、",
+                        "。",
+                        "，",
+                        "．",
+                        "（",
+                        "(",
+                    ]
+                    .iter()
+                    .any(|s| text[..start].ends_with(s));
                 let cost = NUMBER_COST
                     + if word { NUMBER_WORD_PENALTY } else { 0 }
-                    + if particle { NUMBER_PARTICLE_PENALTY } else { 0 };
+                    + if particle { NUMBER_PARTICLE_PENALTY } else { 0 }
+                    + if leading_ni_particle { 1650 } else { 0 };
                 let mut push = |lid: u16, cost: i32, surface: String| {
                     out.push(Extra {
                         start,
@@ -294,13 +344,15 @@ impl Converter {
                     cost + kanji_extra,
                     crate::number::to_kanji(n.value),
                 );
-                // Prefer Arabic digits for regular multi-digit days after a month.
+                // Prefer Arabic digits for regular multi-digit days after a month
+                // and for 3+ digit series numbers before 系 (8500系, 8000系).
                 let suffix = &text[end..];
                 let day = (11..=31).contains(&n.value)
                     && suffix.starts_with("にち")
                     && (text[..start].ends_with("がつ")
                         || (start == 0 && left_context.ends_with('月')));
-                let bonus = if day { 2000 } else { 0 };
+                let series_kei = n.value >= 100 && suffix.starts_with("けい");
+                let bonus = if day { 2000 } else { 0 } + if series_kei { 1500 } else { 0 };
                 push(arabic_id, cost + arabic_extra - bonus, digits(n.value));
                 if let Some(s) = crate::number::to_arabic_big(n.value) {
                     let big_extra = if standalone_unit {

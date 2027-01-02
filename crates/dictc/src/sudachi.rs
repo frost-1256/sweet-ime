@@ -28,7 +28,7 @@ const LEXICONS: [(&str, i16); 3] = [
 
 /// Sudachi parts of speech (POS1 to POS4) and the Mozc feature used for
 /// them.
-const PARTS: [(&str, &str); 11] = [
+const PARTS: [(&str, &str); 13] = [
     ("名詞,普通名詞,一般,*", "名詞,一般,*,*,*,*,*"),
     ("名詞,普通名詞,サ変可能,*", "名詞,サ変接続,*,*,*,*,*"),
     ("名詞,普通名詞,サ変形状詞可能,*", "名詞,サ変接続,*,*,*,*,*"),
@@ -40,6 +40,8 @@ const PARTS: [(&str, &str); 11] = [
     ("名詞,固有名詞,人名,一般", "名詞,固有名詞,人名,一般,*,*,*"),
     ("名詞,固有名詞,地名,一般", "名詞,固有名詞,地域,一般,*,*,*"),
     ("名詞,固有名詞,地名,国", "名詞,固有名詞,地域,国,*,*,*"),
+    ("形状詞,一般,*,*", "名詞,形容動詞語幹,*,*,*,*,*"),
+    ("副詞,*,*,*", "副詞,一般,*,*,*,*,*"),
 ];
 
 /// A full name (浜辺美波): its long reading rarely spells other words, so it
@@ -78,6 +80,22 @@ fn cost_tie(raw: &str) -> i16 {
     (raw_cost.clamp(0, 25_000) / 500) as i16
 }
 
+fn is_japanese_or_greek(c: char) -> bool {
+    matches!(
+        c,
+        'ぁ'..='ゖ'
+            | 'ァ'..='ヺ'
+            | 'ー'
+            | '々'
+            | '〆'
+            | '・'
+            | '\u{4e00}'..='\u{9fff}'
+            | '\u{3400}'..='\u{4dbf}'
+            | 'Α'..='Ω'
+            | 'α'..='ω'
+    )
+}
+
 /// The words in `dir`'s lexicons that `entries` does not have.
 pub fn words(dir: &Path, features: &[String], entries: &[SourceEntry]) -> Result<Vec<SourceEntry>> {
     let ids: Vec<(&str, u16)> = PARTS
@@ -92,12 +110,21 @@ pub fn words(dir: &Path, features: &[String], entries: &[SourceEntry]) -> Result
         })
         .collect::<Result<_>>()?;
     let mut seen = HashSet::new();
-    let surfaces: HashSet<&str> = entries.iter().map(|e| e.surface.as_str()).collect();
-    let noun_surfaces: HashSet<&str> = entries
-        .iter()
-        .filter(|e| features[usize::from(e.lid)].starts_with("名詞,"))
-        .map(|e| e.surface.as_str())
-        .collect();
+    let mut common_surfaces: HashSet<&str> = HashSet::new();
+    let mut common_noun_surfaces: HashSet<&str> = HashSet::new();
+    let mut exact_pairs: HashSet<(&str, &str)> = HashSet::new();
+    for e in entries {
+        let feat = features[usize::from(e.lid)].as_str();
+        exact_pairs.insert((e.reading.as_str(), e.surface.as_str()));
+        let is_person_or_place =
+            feat.starts_with("名詞,固有名詞,人名") || feat.starts_with("名詞,固有名詞,地域");
+        if !is_person_or_place {
+            common_surfaces.insert(e.surface.as_str());
+            if feat.starts_with("名詞,") {
+                common_noun_surfaces.insert(e.surface.as_str());
+            }
+        }
+    }
     let mut out = Vec::new();
     for (file, cost) in LEXICONS {
         let path = dir.join(file);
@@ -113,21 +140,38 @@ pub fn words(dir: &Path, features: &[String], entries: &[SourceEntry]) -> Result
                 continue;
             };
             let surface = unescape(if f[4].is_empty() { &f[0] } else { &f[4] });
-            // A spelling variant of another word (100金 for 百均).
-            let normal = f[12].split(',').next().unwrap_or("");
-            if !normal.is_empty() && normal != surface {
-                continue;
-            }
             let Some(reading) = hiragana(&f[11]) else {
                 continue;
             };
-            let exists = if pos == "名詞,普通名詞,サ変可能,*" {
-                noun_surfaces.contains(surface.as_str())
+            let reading_chars = reading.chars().count();
+            // A spelling variant of another word (100金 for 百均). Rescue
+            // longer alphanumeric+Japanese variants (1次選考, 1000本ノック,
+            // 2段階認証) with a mild penalty.
+            let normal = f[12].split(',').next().unwrap_or("");
+            let variant_penalty: i16 = if !normal.is_empty() && normal != surface {
+                let is_alnum_variant = reading_chars >= 5
+                    && surface.bytes().any(|b| b.is_ascii_alphanumeric())
+                    && surface.chars().any(is_japanese_or_greek);
+                if !is_alnum_variant {
+                    continue;
+                }
+                300
             } else {
-                surfaces.contains(surface.as_str())
+                0
             };
-            if reading.chars().count() < MIN_READING
-                || !usable(&surface)
+            let exists = if pos == "名詞,普通名詞,サ変可能,*" {
+                common_noun_surfaces.contains(surface.as_str())
+            } else if pos.starts_with("名詞,普通名詞,")
+                || pos.starts_with("形状詞,")
+                || pos.starts_with("副詞,")
+            {
+                common_surfaces.contains(surface.as_str())
+            } else {
+                common_surfaces.contains(surface.as_str())
+                    || exact_pairs.contains(&(reading.as_str(), surface.as_str()))
+            };
+            if reading_chars < MIN_READING
+                || !usable(&surface, &pos)
                 || (is_name(&pos) && surface.is_ascii())
                 || (pos.starts_with("名詞,固有名詞,地名") && is_address(&surface))
                 || OLD_SPELLINGS.iter().any(|old| surface.contains(old))
@@ -136,17 +180,18 @@ pub fn words(dir: &Path, features: &[String], entries: &[SourceEntry]) -> Result
             {
                 continue;
             }
-            let base_cost = if pos == "名詞,固有名詞,人名,一般" {
-                cost - FULL_NAME_BONUS
+            let discount = if pos == "名詞,固有名詞,人名,一般" {
+                FULL_NAME_BONUS
             } else {
-                cost
+                0
             };
-            let cost = base_cost + cost_tie(&f[3]);
+            let final_cost =
+                (cost - discount + variant_penalty + cost_tie(&f[3])).clamp(3500, 12000);
             out.push(SourceEntry {
                 reading,
                 lid: id,
                 rid: id,
-                cost,
+                cost: final_cost,
                 surface,
             });
         }
@@ -217,16 +262,34 @@ fn hiragana(katakana: &str) -> Option<String> {
         .collect()
 }
 
-/// Whether a surface is written in Japanese (kanji or kana, with letters and
-/// digits alongside: 生成AI) or is an abbreviation in capitals (SNS, SDGs).
-/// Lowercase English words (boring) are typed by their spelling instead.
-fn usable(surface: &str) -> bool {
-    let japanese = |c: char| matches!(c, 'ぁ'..='ゖ' | 'ァ'..='ヺ' | 'ー' | '々' | '〆' | '・' | '\u{4e00}'..='\u{9fff}' | '\u{3400}'..='\u{4dbf}');
+/// Whether a surface is written in Japanese (kanji, kana, or Greek symbols
+/// with letters/digits/basic technical punctuation alongside: 生成AI, α崩壊),
+/// is an abbreviation in capitals (SNS, SDGs), or is a proper brand name
+/// (Adobe, Unity, AT&T). Lowercase English common words (boring) are left out.
+fn usable(surface: &str, pos: &str) -> bool {
+    let allowed_punct = |c: char| matches!(c, '-' | '+' | '.' | '/' | '&');
+    let mut chars = surface.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let last = surface.chars().next_back().unwrap_or(first);
+    if allowed_punct(first) || allowed_punct(last) {
+        return false;
+    }
+    if surface.chars().any(is_japanese_or_greek) {
+        return surface
+            .chars()
+            .all(|c| is_japanese_or_greek(c) || c.is_ascii_alphanumeric() || allowed_punct(c));
+    }
     let abbreviation = surface.bytes().filter(u8::is_ascii_uppercase).count() >= 2;
-    (surface.chars().any(japanese) || abbreviation)
+    let proper_brand = pos == "名詞,固有名詞,一般,*"
+        && surface.len() >= 3
+        && (first.is_ascii_uppercase() || first.is_ascii_digit())
+        && surface.bytes().any(|b| b.is_ascii_alphabetic());
+    (abbreviation || proper_brand)
         && surface
             .chars()
-            .all(|c| japanese(c) || c.is_ascii_alphanumeric())
+            .all(|c| c.is_ascii_alphanumeric() || allowed_punct(c))
 }
 
 #[cfg(test)]
@@ -259,12 +322,16 @@ mod tests {
         assert_eq!(hiragana("リスキリング").as_deref(), Some("りすきりんぐ"));
         assert!(hiragana("ABC").is_none());
         assert!(
-            usable("生成AI")
-                && usable("呪術廻戦")
-                && usable("SDGs")
-                && !usable("boring")
-                && !usable("Tokyo")
-                && !usable("a b")
+            usable("生成AI", "名詞,普通名詞,一般,*")
+                && usable("呪術廻戦", "名詞,固有名詞,一般,*")
+                && usable("SDGs", "名詞,普通名詞,一般,*")
+                && usable("Adobe", "名詞,固有名詞,一般,*")
+                && usable("AT&T", "名詞,固有名詞,一般,*")
+                && usable("α崩壊", "名詞,普通名詞,一般,*")
+                && !usable("boring", "名詞,普通名詞,一般,*")
+                && !usable("Tokyo", "名詞,固有名詞,地名,一般")
+                && !usable("-bad", "名詞,固有名詞,一般,*")
+                && !usable("a b", "名詞,普通名詞,一般,*")
         );
     }
 

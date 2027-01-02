@@ -85,6 +85,12 @@ pub(super) const AFTER_WINDOWS: &[AfterWindow] = &[
         prefix: "もと",
         max_bytes: 15,
     },
+    // `かい` (6B) + `たい` (6B) = 12B.
+    AfterWindow {
+        first_char: 'か',
+        prefix: "かい",
+        max_bytes: 12,
+    },
     AfterWindow {
         first_char: 'か',
         prefix: "かみ",
@@ -165,7 +171,7 @@ pub(super) const AFTER_WINDOWS: &[AfterWindow] = &[
     AfterWindow {
         first_char: 'き',
         prefix: "きの",
-        max_bytes: 18,
+        max_bytes: 24,
     },
     AfterWindow {
         first_char: 'き',
@@ -465,6 +471,42 @@ pub(super) const RIGHT_FRAMES: &[RightFrameRule] = &[
         pred_prefixes: &["きょく"],
         bonus: 2400,
     },
+    // Colloquial and standard measurement / incident / military-civic frames.
+    RightFrameRule {
+        noun_reading: "ねつ",
+        noun_surface: "熱",
+        particle: "",
+        pred_prefixes: &["はかっ", "はかる", "はかれ"],
+        bonus: 2400,
+    },
+    RightFrameRule {
+        noun_reading: "ねつ",
+        noun_surface: "熱",
+        particle: "を",
+        pred_prefixes: &["はかっ", "はかる", "はかれ", "だす", "だし"],
+        bonus: 2400,
+    },
+    RightFrameRule {
+        noun_reading: "はち",
+        noun_surface: "蜂",
+        particle: "が",
+        pred_prefixes: &["すを", "とぶ", "とん", "さす", "さし", "ささ"],
+        bonus: 2800,
+    },
+    RightFrameRule {
+        noun_reading: "じゅうしょう",
+        noun_surface: "重傷",
+        particle: "を",
+        pred_prefixes: &["おう", "おい", "おっ", "おわ"],
+        bonus: 2600,
+    },
+    RightFrameRule {
+        noun_reading: "こうてい",
+        noun_surface: "校庭",
+        particle: "を",
+        pred_prefixes: &["こうしん", "はし"],
+        bonus: 2600,
+    },
 ];
 
 pub(super) const LEFT_FRAMES: &[LeftFrameRule] = &[
@@ -558,6 +600,101 @@ pub(super) const LEFT_FRAMES: &[LeftFrameRule] = &[
         reading: "ついきゅう",
         surface: "追究",
         bonus: 2400,
+    },
+    LeftFrameRule {
+        prev_suffixes: &["ねつ", "熱", "ねつを", "熱を", "たいおんを", "体温を"],
+        reading: "はかり",
+        surface: "測り",
+        bonus: 2400,
+    },
+    LeftFrameRule {
+        prev_suffixes: &["ねつ", "熱", "ねつを", "熱を", "たいおんを", "体温を"],
+        reading: "はかっ",
+        surface: "測っ",
+        bonus: 2400,
+    },
+    LeftFrameRule {
+        prev_suffixes: &["ねつ", "熱", "ねつを", "熱を", "たいおんを", "体温を"],
+        reading: "はかる",
+        surface: "測る",
+        bonus: 2400,
+    },
+    LeftFrameRule {
+        prev_suffixes: &[
+            "はちが",
+            "蜂が",
+            "とりが",
+            "鳥が",
+            "つばめが",
+            "ツバメが",
+            "からすが",
+            "カラスが",
+            "ありが",
+            "蟻が",
+            "くもが",
+            "蜘蛛が",
+        ],
+        reading: "す",
+        surface: "巣",
+        bonus: 2600,
+    },
+    LeftFrameRule {
+        prev_suffixes: &[
+            "じゅうしょうを",
+            "重傷を",
+            "けがを",
+            "怪我を",
+            "きずを",
+            "傷を",
+            "ふしょうを",
+            "負傷を",
+        ],
+        reading: "おう",
+        surface: "負う",
+        bonus: 2400,
+    },
+    LeftFrameRule {
+        prev_suffixes: &[
+            "じゅうしょうを",
+            "重傷を",
+            "けがを",
+            "怪我を",
+            "きずを",
+            "傷を",
+            "ふしょうを",
+            "負傷を",
+        ],
+        reading: "おい",
+        surface: "負い",
+        bonus: 2400,
+    },
+    LeftFrameRule {
+        prev_suffixes: &[
+            "じゅうしょうを",
+            "重傷を",
+            "けがを",
+            "怪我を",
+            "きずを",
+            "傷を",
+            "ふしょうを",
+            "負傷を",
+        ],
+        reading: "おっ",
+        surface: "負っ",
+        bonus: 2400,
+    },
+    LeftFrameRule {
+        prev_suffixes: &[
+            "こうていを",
+            "校庭を",
+            "こうていで",
+            "校庭で",
+            "ぱれーどを",
+            "パレードを",
+        ],
+        reading: "こうしん",
+        surface: "行進",
+        bonus: 2600,
     },
 ];
 

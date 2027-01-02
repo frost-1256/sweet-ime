@@ -65,4 +65,31 @@ mod tests {
             assert!(super::super::collocations::lookup_right_frame(text).is_none());
         }
     }
+
+    #[test]
+    fn left_frames_do_not_shadow_longer_readings() {
+        let rules = super::super::collocations::LEFT_FRAMES;
+        for (i, earlier) in rules.iter().enumerate() {
+            for later in &rules[i + 1..] {
+                let overlapping_prefix = earlier
+                    .prev_suffixes
+                    .iter()
+                    .any(|p| later.prev_suffixes.contains(p));
+                if overlapping_prefix && earlier.reading.len() < later.reading.len() {
+                    assert!(
+                        !later.reading.starts_with(earlier.reading),
+                        "LEFT_FRAMES rule {:?} shadows {:?}",
+                        earlier.reading,
+                        later.reading
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            super::cue("ねつ", "はかったら")
+                .unwrap()
+                .bonus("はかっ".len(), "測っ".as_bytes()),
+            2400
+        );
+    }
 }
