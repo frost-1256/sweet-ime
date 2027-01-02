@@ -89,6 +89,33 @@ pub(super) fn context_bonus(
 ) -> i32 {
     let line = active_context_line(left_context);
     let ctx = if before.is_empty() { line } else { "" };
+    // Tail of the current sentence on `line`, capped to ~60 bytes at a char
+    // boundary, so cross-commit `prev_contains` keeps working after the user
+    // types leading words in the same sentence without crossing sentence breaks.
+    let line_sentence_tail = {
+        let after_break = line
+            .rsplit(['。', '．', '！', '？', '!', '?'])
+            .next()
+            .unwrap_or("");
+        if after_break.len() <= 60 {
+            after_break
+        } else {
+            let mut start = after_break.len() - 60;
+            while start < after_break.len() && !after_break.is_char_boundary(start) {
+                start += 1;
+            }
+            &after_break[start..]
+        }
+    };
+    let before_has_sentence_break = before.contains(['。', '．', '！', '？', '!', '?']);
+    let spans_seam = |pattern: &str| {
+        if pattern.is_empty() || line_sentence_tail.is_empty() || before.is_empty() {
+            return false;
+        }
+        pattern.char_indices().skip(1).any(|(idx, _)| {
+            line_sentence_tail.ends_with(&pattern[..idx]) && before.starts_with(&pattern[idx..])
+        })
+    };
     let prev_ends = |kana: &str, committed: &str| {
         // A particle or a longer suffix can be typed after committing the
         // noun. Match across that seam without allocating a joined string.
@@ -101,10 +128,19 @@ pub(super) fn context_bonus(
                 }))
     };
     let prev_contains = |kana: &str, committed: &str| {
-        before.contains(kana)
-            || (before.is_empty()
-                && !ctx.is_empty()
-                && (ctx.contains(kana) || (!committed.is_empty() && ctx.contains(committed))))
+        if before.contains(kana) {
+            return true;
+        }
+        if before.is_empty() {
+            return !ctx.is_empty()
+                && (ctx.contains(kana) || (!committed.is_empty() && ctx.contains(committed)));
+        }
+        !before_has_sentence_break
+            && !line_sentence_tail.is_empty()
+            && (line_sentence_tail.contains(kana)
+                || (!committed.is_empty() && line_sentence_tail.contains(committed))
+                || spans_seam(kana)
+                || (!committed.is_empty() && spans_seam(committed)))
     };
     let is_digit = |ch: char| ch.is_ascii_digit() || ('０'..='９').contains(&ch);
     // Dispatch on the first character so unrelated homophones skip the
@@ -196,7 +232,9 @@ pub(super) fn context_bonus(
         }
         '行' if surface == "行か"
             && reading == "いか"
-            && after.starts_with("なけれ")
+            && (after.starts_with("なけれ")
+                || after.starts_with("なくて")
+                || after.starts_with("ないで"))
             && (before.is_empty() && ctx.is_empty()
                 || prev_ends("に", "")
                 || prev_ends("へ", "")) =>
@@ -459,7 +497,15 @@ pub(super) fn context_bonus(
                 || after.starts_with("、")
                 || after.starts_with("のよる")
                 || after.starts_with("のあさ")
-                || after.starts_with("のばん")) =>
+                || after.starts_with("のばん")
+                || after.starts_with("とうきょう")
+                || after.starts_with("おおさか")
+                || after.starts_with("きょうと")
+                || after.starts_with("がっこう")
+                || after.starts_with("かいしゃ")
+                || after.starts_with("えき")
+                || after.starts_with("びょういん")
+                || after.starts_with("かみき")) =>
         {
             1600
         }
@@ -948,6 +994,23 @@ pub(super) fn context_bonus(
         {
             1600
         }
+        '買' if surface == "買い"
+            && reading == "かい"
+            && after.starts_with("たい")
+            && (prev_ends("すまほを", "スマホを")
+                || prev_ends("ぱそこんを", "パソコンを")
+                || prev_ends("ほんを", "本を")
+                || prev_ends("ふくを", "服を")
+                || prev_ends("くつを", "靴を")
+                || prev_ends("げーむを", "ゲームを")
+                || prev_ends("くるまを", "車を")
+                || prev_ends("かめらを", "カメラを")
+                || prev_ends("ちけっとを", "チケットを")
+                || prev_ends("あたらしいのを", "新しいのを")
+                || prev_contains("たんじょうびに", "誕生日に")) =>
+        {
+            2400
+        }
         '荒' if surface == "荒い"
             && reading == "あらい"
             && before.is_empty()
@@ -955,6 +1018,26 @@ pub(super) fn context_bonus(
             && after.starts_with("ながらも") =>
         {
             2600
+        }
+        'し' if surface == "しよ"
+            && reading == "しよ"
+            && after.starts_with('う')
+            && (prev_ends("かれーに", "カレーに")
+                || prev_ends("らーめんに", "ラーメンに")
+                || prev_ends("うどんに", "うどんに")
+                || prev_ends("そばに", "そばに")
+                || prev_ends("ぱすたに", "パスタに")
+                || prev_ends("ぴざに", "ピザに")
+                || prev_ends("すしに", "寿司に")
+                || prev_ends("ていしょくに", "定食に")
+                || prev_ends("べんとうに", "弁当に")
+                || ((prev_contains("ごはんは", "ご飯は")
+                    || prev_contains("ごはんは", "ごはんは")
+                    || prev_contains("ひるは", "昼は")
+                    || prev_contains("ばんは", "晩は"))
+                    && prev_ends("に", "に"))) =>
+        {
+            1200
         }
         _ => 0,
     }

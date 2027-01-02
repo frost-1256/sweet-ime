@@ -454,6 +454,7 @@ mod win {
             request,
             Request::Shutdown
                 | Request::Learn { .. }
+                | Request::Unlearn { .. }
                 | Request::NoteTypedWord { .. }
                 | Request::ApplyOptions(_)
                 | Request::ReleaseMemory
@@ -648,6 +649,13 @@ mod tests {
         assert!(sensitive_for_app_container(&Request::Learn {
             reading: "かな".into(),
             surface: "仮名".into(),
+            left_context: String::new(),
+        }));
+        assert!(sensitive_for_app_container(&Request::Unlearn {
+            reading: "かな".into(),
+            surface: "仮名".into(),
+            left_context: String::new(),
+            rollback: true,
         }));
         assert!(sensitive_for_app_container(&Request::NoteTypedWord {
             reading: "かな".into(),
@@ -763,6 +771,7 @@ mod tests {
             &Request::Learn {
                 reading: "かな".into(),
                 surface: "仮名".into(),
+                left_context: String::new(),
             },
         )
         .unwrap();

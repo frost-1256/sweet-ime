@@ -3540,6 +3540,13 @@ fn space_conversion_splits_dictionary_phrases_into_bunsetsu() {
         ("あんぜんたいさくをする", "安全対策を|する"),
         // Multi-segment dictionary phrases with a clause boundary split cleanly.
         ("ほかにあんある", "他に|案|ある"),
+        // Adverb + polite honorific noun, and concessive も | いい.
+        ("たいへんおせわになりました", "大変|お世話に|なりました"),
+        (
+            "たいへんごめいわくをおかけしました",
+            "大変|ご迷惑を|おかけしました",
+        ),
+        ("たべてみてもいいですか", "食べてみても|いいですか"),
     ] {
         let mut s = plain();
         type_str(&mut s, &c, reading);
@@ -4477,4 +4484,98 @@ fn auto_commit_punctuation_respects_symbol_selection_and_guards() {
     type_str(&mut s, &c, "kyouhaiitenkidesu.");
     assert!(!s.is_active());
     assert_eq!(s.take_commit(), "今日はいい天気です。");
+}
+
+#[test]
+fn contextual_learning_decay_undo_rollback_and_negative_feedback() {
+    let Some(c) = converter() else { return };
+    // Verify time decay math via direct history insertion (30d old vs fresh).
+    let dir = std::env::temp_dir().join(format!(
+        "sweet-ime-sess-learn-v2-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let hist_path = dir.join("history.tsv");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let old_ts = now_ms - 60 * 86_400_000;
+    let fresh_ts = now_ms - 3_600_000;
+    let unk = c.dictionary().unknown_id();
+    let dict_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/system.dict");
+    // Write one 60-day-old learned entry vs one within 48h grace period.
+    std::fs::write(
+        &hist_path,
+        format!(
+            "きしゃ\t帰社\t{unk}\t{unk}\t1\t{old_ts}\nきしゃ\t汽車\t{unk}\t{unk}\t1\t{fresh_ts}\n"
+        ),
+    )
+    .unwrap();
+    let c_decay = Converter::new(Dictionary::open(dict_path).unwrap())
+        .with_history(sweet_engine::UserHistory::with_file(&hist_path));
+    let decay_res = c_decay.convert("きしゃ", &[], 2);
+    assert_eq!(decay_res[0].surface(), "汽車");
+
+    // Verify contextual affinity differentiates two homophones by left context.
+    let ctx_path = dir.join("ctx-history.tsv");
+    let c_ctx = Converter::new(Dictionary::open(dict_path).unwrap())
+        .with_history(sweet_engine::UserHistory::with_file(&ctx_path));
+    c_ctx.learn_in_context("貴社の", "きしゃ", "貴社");
+    c_ctx.learn_in_context("新聞の", "きしゃ", "記者");
+    assert_eq!(
+        c_ctx.convert_best("きしゃ", &[], "貴社の")[0].surface(),
+        "貴社"
+    );
+    assert_eq!(
+        c_ctx.convert_best("きしゃ", &[], "新聞の")[0].surface(),
+        "記者"
+    );
+
+    // Verify UndoCommit rolls back an accidental non-zero candidate pick.
+    let undo_path = dir.join("undo-history.tsv");
+    let c_undo = Converter::new(Dictionary::open(dict_path).unwrap())
+        .with_history(sweet_engine::UserHistory::with_file(&undo_path));
+    let default_top = c_undo.convert("きしゃ", &[], 1)[0].surface();
+    let mut s = Session::new();
+    type_str(&mut s, &c_undo, "kisya");
+    assert!(s.handle(&c_undo, Key::Space));
+    assert!(s.handle(&c_undo, Key::Space));
+    let alt_idx = s
+        .candidates()
+        .unwrap()
+        .items
+        .iter()
+        .position(|item| item != &default_top && item != "きしゃ")
+        .unwrap();
+    let alt_surface = s.candidates().unwrap().items[alt_idx].clone();
+    assert!(s.select_candidate(&c_undo, alt_idx));
+    assert_eq!(s.take_commit(), alt_surface);
+    assert_eq!(c_undo.convert("きしゃ", &[], 1)[0].surface(), alt_surface);
+    // Undo immediately after commit rolls back the learning event.
+    assert!(s.handle(&c_undo, Key::UndoCommit));
+    assert_eq!(s.take_undo().as_deref(), Some(alt_surface.as_str()));
+    assert!(s.handle(&c_undo, Key::Escape));
+    assert_eq!(c_undo.convert("きしゃ", &[], 1)[0].surface(), default_top);
+
+    // Verify explicit re-selection immediately demotes a one-off misfiring learned word.
+    let demote_path = dir.join("demote-history.tsv");
+    let c_demote = Converter::new(Dictionary::open(dict_path).unwrap())
+        .with_history(sweet_engine::UserHistory::with_file(&demote_path));
+    c_demote.learn("きしゃ", "帰社");
+    assert_eq!(c_demote.convert("きしゃ", &[], 1)[0].surface(), "帰社");
+    let mut s2 = Session::new();
+    type_str(&mut s2, &c_demote, "kisya");
+    assert!(s2.handle(&c_demote, Key::Space));
+    assert!(s2.handle(&c_demote, Key::Space));
+    let cands = s2.candidates().unwrap().items.clone();
+    assert_eq!(cands[0], "帰社");
+    let fix_idx = cands.iter().position(|item| item == "記者").unwrap();
+    assert!(s2.select_candidate(&c_demote, fix_idx));
+    assert_eq!(s2.take_commit(), "記者");
+    assert_eq!(c_demote.convert("きしゃ", &[], 1)[0].surface(), "記者");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

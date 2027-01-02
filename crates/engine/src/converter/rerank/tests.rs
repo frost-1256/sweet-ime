@@ -125,13 +125,13 @@ fn cached_generate_memoizes_some_and_none_and_invalidates_on_cost_change() {
     };
     assert_eq!(
         state
-            .cached_generate(&r_some, "あずみの", "", &best, &|_| None, true)
+            .cached_generate(&r_some, "あずみの", "", &best, &|_| None, &|| None, true)
             .as_deref(),
         Some("安曇野")
     );
     assert_eq!(
         state
-            .cached_generate(&r_some, "あずみの", "", &best, &|_| None, true)
+            .cached_generate(&r_some, "あずみの", "", &best, &|_| None, &|| None, true)
             .as_deref(),
         Some("安曇野")
     );
@@ -141,7 +141,7 @@ fn cached_generate_memoizes_some_and_none_and_invalidates_on_cost_change() {
     let changed = sample_conversion("阿曇野", 12000, 9500);
     assert_eq!(
         state
-            .cached_generate(&r_some, "あずみの", "", &changed, &|_| None, true)
+            .cached_generate(&r_some, "あずみの", "", &changed, &|_| None, &|| None, true)
             .as_deref(),
         Some("安曇野")
     );
@@ -155,11 +155,11 @@ fn cached_generate_memoizes_some_and_none_and_invalidates_on_cost_change() {
         barrier: None,
     };
     assert_eq!(
-        state.cached_generate(&r_none, "ほげ", "", &best, &|_| None, true),
+        state.cached_generate(&r_none, "ほげ", "", &best, &|_| None, &|| None, true),
         None
     );
     assert_eq!(
-        state.cached_generate(&r_none, "ほげ", "", &best, &|_| None, true),
+        state.cached_generate(&r_none, "ほげ", "", &best, &|_| None, &|| None, true),
         None
     );
     assert_eq!(calls_none.load(Ordering::SeqCst), 1);
@@ -198,12 +198,20 @@ fn cached_generate_coalesces_concurrent_requests() {
     let r1 = reranker.clone();
     let b1 = best.clone();
     let t1 = std::thread::spawn(move || {
-        s1.cached_generate(r1.as_ref(), "あずみの", "", &b1, &|_| None, true)
+        s1.cached_generate(r1.as_ref(), "あずみの", "", &b1, &|_| None, &|| None, true)
     });
 
     // Wait until t1 has entered `generate` (so key is in `gen_running`), then invoke t2.
     started.wait();
-    let res2 = state.cached_generate(reranker.as_ref(), "あずみの", "", &best, &|_| None, true);
+    let res2 = state.cached_generate(
+        reranker.as_ref(),
+        "あずみの",
+        "",
+        &best,
+        &|_| None,
+        &|| None,
+        true,
+    );
     let res1 = t1.join().unwrap();
 
     assert_eq!(res1.as_deref(), Some("安曇野"));
@@ -575,17 +583,17 @@ fn cached_fast_decide_memoizes_decisions() {
         sample_conversion("あずみ野", 200, 200),
     ];
     assert_eq!(
-        state.cached_fast_decide(&reranker, "あずみの", "", &cands, &|_| None, true),
+        state.cached_fast_decide(&reranker, "あずみの", "", &cands, &|_| None, &|| None, true),
         Some(FastDecision::Pick(1))
     );
     assert_eq!(
-        state.cached_fast_decide(&reranker, "あずみの", "", &cands, &|_| None, true),
+        state.cached_fast_decide(&reranker, "あずみの", "", &cands, &|_| None, &|| None, true),
         Some(FastDecision::Pick(1))
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     state.clear();
     assert_eq!(
-        state.cached_fast_decide(&reranker, "あずみの", "", &cands, &|_| None, true),
+        state.cached_fast_decide(&reranker, "あずみの", "", &cands, &|_| None, &|| None, true),
         Some(FastDecision::Pick(1))
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -795,7 +803,7 @@ fn fast_decisions_recheck_spelling_before_reuse() {
     ];
     let spelling = Spelling(AtomicUsize::new(0));
     let run = |text: &str, cost: Option<i32>| {
-        state.cached_fast_decide(&spelling, text, "", &cands, &|_| cost, true)
+        state.cached_fast_decide(&spelling, text, "", &cands, &|_| cost, &|| None, true)
     };
     assert_eq!(run("あずみの", Some(1)), Some(FastDecision::Pick(0)));
     for i in 0..24 {
@@ -905,5 +913,43 @@ fn generate_spelled_accepts_personal_preserving_edit_and_rejects_dropping_one() 
     assert!(
         got_drop.contains("汽車"),
         "generation dropping learned word must be rejected: {got_drop}"
+    );
+}
+
+#[test]
+fn rerank_pool_reflects_left_context_and_matches_reranker_input() {
+    use std::sync::Mutex;
+    struct CapturingReranker(Arc<Mutex<Vec<String>>>);
+    impl Reranker for CapturingReranker {
+        fn repeated_homophones(&self) -> bool {
+            true
+        }
+        fn choose(&self, _: &str, _: &str, candidates: &[Conversion]) -> Option<usize> {
+            *self.0.lock().unwrap() = candidates.iter().map(Conversion::surface).collect();
+            None
+        }
+    }
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/system.dict");
+    let Ok(dict) = crate::Dictionary::open(path) else {
+        return;
+    };
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let conv = Converter::new(dict).with_reranker(Box::new(CapturingReranker(captured.clone())));
+    let ctx = "写真を";
+    let reading = "とる";
+    let _ = conv.convert_best(reading, &[], ctx);
+    let pool = conv.rerank_pool(reading, ctx, 5, true);
+    assert_eq!(
+        pool.iter().map(Conversion::surface).collect::<Vec<_>>(),
+        *captured.lock().unwrap()
+    );
+    assert!(pool[0].surface().contains("撮る"));
+    let no_ctx_pool = conv.rerank_pool(reading, "", 5, true);
+    assert_ne!(
+        pool.iter().map(Conversion::surface).collect::<Vec<_>>(),
+        no_ctx_pool
+            .iter()
+            .map(Conversion::surface)
+            .collect::<Vec<_>>()
     );
 }

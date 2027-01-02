@@ -104,19 +104,28 @@ impl Converter {
         self.segment(self.split_phrases(words), &[])
     }
 
-    fn split_phrases(&self, words: Vec<Word>) -> Vec<Word> {
-        let mut out = Vec::with_capacity(words.len());
-        for w in words {
-            if let Some((head, tail)) = self.phrase_parts(&w) {
-                out.push(head);
-                out.push(tail);
-            } else if let Some(parts) = self.particle_phrase_parts(&w) {
-                out.extend(parts);
-            } else {
-                out.push(w);
+    fn split_phrases(&self, mut words: Vec<Word>) -> Vec<Word> {
+        for _ in 0..2 {
+            let mut changed = false;
+            let mut out = Vec::with_capacity(words.len());
+            for w in words {
+                if let Some((head, tail)) = self.phrase_parts(&w) {
+                    out.push(head);
+                    out.push(tail);
+                    changed = true;
+                } else if let Some(parts) = self.particle_phrase_parts(&w) {
+                    out.extend(parts);
+                    changed = true;
+                } else {
+                    out.push(w);
+                }
+            }
+            words = out;
+            if !changed {
+                break;
             }
         }
-        out
+        words
     }
 
     /// `w` as the words of the bunsetsu it spans, when the dictionary lists
@@ -269,7 +278,7 @@ impl Converter {
             let form = field(id, 5);
             !form.contains("語幹") && !form.contains("ガル接続")
         };
-        let fits = |head: &str, tail_id: u16| {
+        let fits = |head: &str, tail_id: u16, tail_surface: &str| {
             let tail = pos(tail_id);
             let tail_class = self.dict.pos_class(tail_id);
             match head {
@@ -279,9 +288,12 @@ impl Converter {
                         && !matches!(field(tail_id, 1), "非自立" | "接尾" | "代名詞" | "特殊")
                 }
                 "副詞" => {
-                    matches!(tail, "形容詞" | "動詞" | "副詞")
+                    (matches!(tail, "形容詞" | "動詞" | "副詞")
                         && tail_class == PosClass::Content
-                        && whole(tail_id)
+                        && whole(tail_id))
+                        || (tail == "名詞"
+                            && tail_surface.starts_with(['お', 'ご', '御'])
+                            && tail_surface.chars().count() >= 3)
                 }
                 _ => false,
             }
@@ -314,7 +326,7 @@ impl Converter {
                 let Some(tail) = self
                     .dict
                     .lookup_entries(tail_reading)
-                    .filter(|e| e.surface == tail_surface && fits(head_pos, e.lid))
+                    .filter(|e| e.surface == tail_surface && fits(head_pos, e.lid, tail_surface))
                     .min_by_key(|e| e.cost)
                 else {
                     continue;
@@ -385,12 +397,40 @@ impl Converter {
                         (prev.surface.as_str(), w.surface.as_str()),
                         (
                             "て" | "で",
-                            "いただけ" | "いただける" | "いただき" | "いただく" | "いただい"
+                            "いただけ"
+                                | "いただける"
+                                | "いただき"
+                                | "いただく"
+                                | "いただい"
+                                | "もらえ"
+                                | "もらえる"
+                                | "もらい"
+                                | "もらう"
+                                | "もらっ"
+                                | "もらお"
+                                | "くださ"
+                                | "くださる"
+                                | "ください"
+                                | "くださっ"
+                                | "くだされ"
+                                | "くださり"
                         ) | ("かも", "しれ" | "しれない" | "しれません")
                     )
                 {
                     class = PosClass::Functional;
                 }
+            }
+            // Detach concessive 〜も | いい while keeping 〜ていいか attached.
+            if group_len > 0
+                && class == PosClass::Functional
+                && (meta & META_KEIYOUSHI) != 0
+                && (w.surface.starts_with("いい")
+                    || w.surface.starts_with("よい")
+                    || w.surface.starts_with("よかっ")
+                    || w.surface.starts_with("よく"))
+                && words[i - 1].surface.ends_with('も')
+            {
+                class = PosClass::Content;
             }
             // Kana-only na-adjective stems (あと, だめ, すき, らく) do not form
             // compound nouns with a following noun (あと|サイズ, not あとサイズ).

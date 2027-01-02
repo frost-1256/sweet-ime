@@ -875,10 +875,35 @@ fn sanitize_request(request: Request) -> Result<Request, &'static str> {
                 min_step_cost,
             })
         }
-        Request::Learn { reading, surface } => {
+        Request::Learn {
+            reading,
+            surface,
+            left_context,
+        } => {
             check_text(&reading, MAX_TEXT_CHARS)?;
             check_text(&surface, MAX_TEXT_CHARS)?;
-            Ok(Request::Learn { reading, surface })
+            check_text(&left_context, MAX_CONTEXT_CHARS)?;
+            Ok(Request::Learn {
+                reading,
+                surface,
+                left_context,
+            })
+        }
+        Request::Unlearn {
+            reading,
+            surface,
+            left_context,
+            rollback,
+        } => {
+            check_text(&reading, MAX_TEXT_CHARS)?;
+            check_text(&surface, MAX_TEXT_CHARS)?;
+            check_text(&left_context, MAX_CONTEXT_CHARS)?;
+            Ok(Request::Unlearn {
+                reading,
+                surface,
+                left_context,
+                rollback,
+            })
         }
         other => Ok(other),
     }
@@ -1005,8 +1030,21 @@ fn handle(converter: &Arc<Converter>, cancels: &CancelRegistry, request: Request
             text,
             min_step_cost,
         } => Response::Spans(converter.suspicious_kana_spans(&text, min_step_cost)),
-        Request::Learn { reading, surface } => {
-            converter.learn(&reading, &surface);
+        Request::Learn {
+            reading,
+            surface,
+            left_context,
+        } => {
+            converter.learn_in_context(&left_context, &reading, &surface);
+            Response::Ok
+        }
+        Request::Unlearn {
+            reading,
+            surface,
+            left_context,
+            rollback,
+        } => {
+            converter.unlearn(&left_context, &reading, &surface, rollback);
             Response::Ok
         }
         Request::ApplyOptions(options) => {

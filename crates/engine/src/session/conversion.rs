@@ -461,6 +461,8 @@ impl Session {
 
     pub(super) fn commit_conversion(&mut self, conv: &dyn ConverterApi) {
         if let Some(cv) = self.conv.take() {
+            self.pending_learned.clear();
+            let mut seg_ctx = self.left_context.clone();
             for s in &cv.segs {
                 let surface = &s.cands[s.selected];
                 // Learn explicit choices (anything but the first suggestion),
@@ -472,10 +474,21 @@ impl Session {
                 if !s.cloud.contains(&s.selected) {
                     if s.source != SegmentSource::Conversion {
                         self.learn_selected_typo(conv, surface);
-                    } else if (s.selected != 0 || new_word) && !self.is_restricted() {
-                        conv.learn(&s.reading, surface);
+                    } else if !self.is_restricted() {
+                        if s.selected != 0 && s.cands[0] != *surface {
+                            conv.unlearn(&seg_ctx, &s.reading, &s.cands[0], false);
+                        }
+                        if s.selected != 0 || new_word {
+                            conv.learn_in_context(&seg_ctx, &s.reading, surface);
+                            self.pending_learned.push((
+                                seg_ctx.clone(),
+                                s.reading.clone(),
+                                surface.clone(),
+                            ));
+                        }
                     }
                 }
+                super::append_left_context(&mut seg_ctx, surface);
                 self.commit.push_str(surface);
             }
         }

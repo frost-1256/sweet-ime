@@ -16,13 +16,14 @@ use sweet_engine::{Converter, Dictionary, romaji};
 mod ajimee;
 mod audit;
 mod bunsetsu;
+mod context_builder;
 mod practical;
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         bail!(
-            "usage: sweet-cli <dict> (repl | eval <tsv> | eval-ajimee <json> | eval-practical <jsonl> | dump-lattice [path] | bench | audit [readings] | eval-bunsetsu <tsv> | dump-bunsetsu <file>)"
+            "usage: sweet-cli <dict> (repl | eval <tsv> | eval-ajimee <json> | eval-practical <jsonl> | dump-lattice [path] | build-context-stats <output.ctx> | bench | audit [readings] | eval-bunsetsu <tsv> | dump-bunsetsu <file>)"
         );
     }
     // `eval` reads reports.tsv, which macOS and Linux encrypt with a key in
@@ -50,6 +51,7 @@ fn main() -> Result<()> {
     } else {
         std::env::var("SWEET_ZENZ").ok()
     };
+    let mut params_resolver: Option<Box<CandidateParamsFn>> = None;
     if let Some(path) = rerank {
         let t = Instant::now();
         let cache = std::env::var_os("SWEET_ZENZ_CACHE").map(std::path::PathBuf::from);
@@ -114,6 +116,7 @@ fn main() -> Result<()> {
             r.generate_max_chars = n;
         }
         eprintln!("zenz model {path} loaded in {:.2?}", t.elapsed());
+        params_resolver = Some(Box::new(r.candidate_params_resolver()));
         conv = conv.with_reranker(Box::new(r));
     }
     eprintln!(
@@ -151,7 +154,32 @@ fn main() -> Result<()> {
             };
             bunsetsu::dump(&conv, path)
         }
-        "dump-lattice" => dump_lattice(&conv, args.get(3).map(String::as_str)),
+        "dump-lattice" => dump_lattice(
+            &conv,
+            args.get(3).map(String::as_str),
+            params_resolver.as_deref(),
+        ),
+        "build-context-stats" => {
+            let Some(path) = args.get(3) else {
+                bail!(
+                    "usage: sweet-cli <dict> build-context-stats <output.ctx> [--base-v1 <base.ctx>]"
+                );
+            };
+            let base_v1 = match args.get(4).map(String::as_str) {
+                None => None,
+                Some("--base-v1") => {
+                    let Some(base) = args.get(5) else {
+                        bail!("--base-v1 requires a path");
+                    };
+                    if args.len() > 6 {
+                        bail!("unexpected argument {}", args[6]);
+                    }
+                    Some(std::path::Path::new(base.as_str()))
+                }
+                Some(other) => bail!("unexpected argument {other}"),
+            };
+            context_builder::build(&conv, std::path::Path::new(path), base_v1)
+        }
         "bench" => bench(&conv),
         "audit" => audit::audit(&conv, args.get(3).and_then(|n| n.parse().ok())),
         other => bail!("unknown command {other}"),
@@ -352,11 +380,32 @@ fn bench(conv: &Converter) -> Result<()> {
 ///
 /// Accepts JSONL (`{"reading", "context"?, "expected"?}`) or TSV
 /// (`reading[\tcontext[\texpected]]`) from `path` (or stdin when omitted/`-`).
-fn dump_lattice(conv: &Converter, path: Option<&str>) -> Result<()> {
+type CandidateParamsFn = dyn Fn(&str, &str) -> sweet_zenz::CandidateParams;
+
+fn dump_lattice(
+    conv: &Converter,
+    path: Option<&str>,
+    params_resolver: Option<&CandidateParamsFn>,
+) -> Result<()> {
     let reader: Box<dyn BufRead> = match path {
         None | Some("-") => Box::new(std::io::stdin().lock()),
         Some(p) => Box::new(std::io::BufReader::new(std::fs::File::open(p)?)),
     };
+    let env_f32 = |name: &str, default: f32| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(default)
+    };
+    let env_usize = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+    };
+    let default_mix = env_f32("SWEET_MIX", 0.70);
+    let default_override = env_f32("SWEET_OVERRIDE_MARGIN", 0.80);
+    let env_n = env_usize("SWEET_RERANK_N");
+    let env_n_very_long = env_usize("SWEET_RERANK_N_VERY_LONG");
     let stdout = std::io::stdout();
     let mut out = std::io::BufWriter::new(stdout.lock());
     for line in reader.lines() {
@@ -403,43 +452,26 @@ fn dump_lattice(conv: &Converter, path: Option<&str>) -> Result<()> {
                 _ => ch,
             })
             .collect();
-        let chars = reading.chars().count();
-        let active_line = context.rsplit(['\n', '\r']).next().unwrap_or("");
-        let has_context = !active_line.trim().is_empty();
-        let trimmed_line = active_line.trim_end();
-        let mid_sentence = !trimmed_line.is_empty()
-            && !trimmed_line.ends_with(['。', '．', '！', '？', '.', '!', '?']);
-        let n = if chars >= 24 {
-            20
-        } else if mid_sentence {
-            8
-        } else if chars >= 16 {
-            10
+        let params = if let Some(resolve) = params_resolver {
+            resolve(&reading, &context)
         } else {
-            8
+            let mut p = sweet_zenz::ZenzReranker::default_candidate_params(
+                &reading,
+                &context,
+                default_mix,
+                default_override,
+            );
+            let chars = reading.chars().count();
+            if chars >= 24 {
+                if let Some(n) = env_n_very_long {
+                    p.n = n;
+                }
+            } else if let Some(n) = env_n {
+                p.n = n;
+            }
+            p
         };
-        let cost_window = if has_context { 3200 } else { 2000 };
-        // Match the reranker's settings, including the SWEET_* overrides.
-        let env_f32 = |name: &str, default: f32| {
-            std::env::var(name)
-                .ok()
-                .and_then(|v| v.parse::<f32>().ok())
-                .unwrap_or(default)
-        };
-        let mix = env_f32("SWEET_MIX", 0.70);
-        let effective_mix = if mid_sentence {
-            mix.min(0.20)
-        } else if chars <= 3 {
-            mix.max(0.85)
-        } else {
-            mix
-        };
-        let override_margin = if mid_sentence {
-            0.0
-        } else {
-            env_f32("SWEET_OVERRIDE_MARGIN", 0.35)
-        };
-        let cands = conv.convert(&reading, &[], n);
+        let cands = conv.rerank_pool(&reading, &context, params.n, true);
         let best_cost = cands.iter().map(|c| c.cost).min().unwrap_or(0);
         let candidates: Vec<serde_json::Value> = cands
             .iter()
@@ -449,7 +481,7 @@ fn dump_lattice(conv: &Converter, path: Option<&str>) -> Result<()> {
                     "surface": c.surface(),
                     "cost": c.cost,
                     "delta_cost": delta,
-                    "eligible": c.cost <= best_cost.saturating_add(cost_window),
+                    "eligible": c.cost <= best_cost.saturating_add(params.cost_window),
                 })
             })
             .collect();
@@ -457,11 +489,11 @@ fn dump_lattice(conv: &Converter, path: Option<&str>) -> Result<()> {
             "reading": reading,
             "context": context,
             "prompt": sweet_zenz::Zenz::prompt(&reading, &context),
-            "mid_sentence": mid_sentence,
-            "effective_mix": effective_mix,
-            "override_margin": override_margin,
-            "cost_window": cost_window,
-            "n": n,
+            "mid_sentence": params.mid_sentence,
+            "effective_mix": params.effective_mix,
+            "override_margin": params.override_margin,
+            "cost_window": params.cost_window,
+            "n": params.n,
             "candidates": candidates,
         });
         if let Some(exp) = expected {

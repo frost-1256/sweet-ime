@@ -308,6 +308,39 @@ fn walk(text: &str, pos: usize, st: &mut State, out: &mut Vec<NumberReading>) {
         if value > 0 {
             out.push(NumberReading { len: pos, value });
         }
+    } else if st.parts == 1 && st.closed && st.group >= 10 {
+        // Allow 1-part sokuon tens/hundreds (じゅっ, じっ, ひゃっ, ぴゃっ) when
+        // followed directly by a counter initial (じゅっぱーせんと, じゅっぷん, ひゃっかい).
+        let rest = &text[pos..];
+        if matches!(
+            rest.chars().next(),
+            Some(
+                'か' | 'き'
+                    | 'く'
+                    | 'け'
+                    | 'こ'
+                    | 'さ'
+                    | 'し'
+                    | 'す'
+                    | 'せ'
+                    | 'そ'
+                    | 'た'
+                    | 'ち'
+                    | 'つ'
+                    | 'て'
+                    | 'と'
+                    | 'ぱ'
+                    | 'ぴ'
+                    | 'ぷ'
+                    | 'ぺ'
+                    | 'ぽ'
+            )
+        ) {
+            out.push(NumberReading {
+                len: pos,
+                value: st.group,
+            });
+        }
     }
     if st.closed || st.parts >= 12 {
         return;
@@ -483,6 +516,11 @@ mod tests {
         assert!(values("さんせん").is_empty());
         assert!(values("じゅうしょ").is_empty());
         assert!(values("いった").is_empty());
+        assert!(values("じゅっ").is_empty());
+        assert!(values("じゅう").is_empty());
+        assert_eq!(values("じゅっぱーせんと"), vec![(3, 10)]);
+        assert_eq!(values("じゅっぷん"), vec![(3, 10)]);
+        assert_eq!(values("ひゃっかい"), vec![(3, 100)]);
         assert!(
             values("にひゃくさんびゃく")
                 .iter()

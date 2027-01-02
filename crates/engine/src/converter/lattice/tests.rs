@@ -20,6 +20,15 @@ fn pure_kana_cache_matches_fresh_search_after_typed_word() {
 }
 
 #[test]
+fn context_gate_allows_ikanakutemo() {
+    let Some(conv) = converter() else { return };
+    assert_eq!(
+        conv.convert("いかなくてもだいじょうぶです", &[], 1)[0].surface(),
+        "行かなくても大丈夫です"
+    );
+}
+
+#[test]
 fn repeated_best_respects_learning_boundaries_and_private_mode() {
     let Some(conv) = converter() else { return };
     let text = "きょうは";
@@ -1429,4 +1438,177 @@ fn jakkan_context_bonus_requires_valid_age_prefix() {
             "expected no bonus for じゃっかん{after}"
         );
     }
+}
+
+#[test]
+fn declarative_collocations_cover_all_lookaheads_and_match_full_lattice() {
+    // Compile-time derived MAX_AFTER_LOOKAHEAD must cover every entry.
+    for w in collocations::AFTER_WINDOWS {
+        assert!(
+            w.max_bytes <= collocations::MAX_AFTER_LOOKAHEAD,
+            "window {} exceeds MAX_AFTER_LOOKAHEAD",
+            w.prefix
+        );
+        assert!(incremental::is_after_sensitive_for_safe(
+            w.prefix,
+            0,
+            w.max_bytes
+        ));
+    }
+    for rule in collocations::RIGHT_FRAMES {
+        for pred in rule.pred_prefixes {
+            let phrase = format!("{}{}{}", rule.noun_reading, rule.particle, pred);
+            assert!(
+                phrase.len() <= collocations::MAX_AFTER_LOOKAHEAD,
+                "frame {phrase} ({}B) exceeds MAX_AFTER_LOOKAHEAD ({}B)",
+                phrase.len(),
+                collocations::MAX_AFTER_LOOKAHEAD
+            );
+            assert!(
+                incremental::is_after_sensitive_for_safe(&phrase, 0, phrase.len()),
+                "lookahead guard missed {phrase} ({}B)",
+                phrase.len()
+            );
+        }
+    }
+    // Specifically verify the two previously under-covered lookaheads.
+    for phrase in ["いちをちょうせい", "あらいながらも"] {
+        assert!(
+            incremental::is_after_sensitive_for_safe(phrase, 0, phrase.len()),
+            "lookahead guard missed {phrase} ({}B)",
+            phrase.len()
+        );
+    }
+
+    // Synthetic-dict incremental vs full equivalence for いちをちょうせい & あらいながらも.
+    use crate::dict::{self, Dictionary, SourceEntry};
+    let mut bytes = Vec::new();
+    dict::build(
+        &mut bytes,
+        vec![
+            SourceEntry {
+                reading: "いち".into(),
+                lid: 0,
+                rid: 0,
+                cost: 100,
+                surface: "一".into(),
+            },
+            SourceEntry {
+                reading: "いち".into(),
+                lid: 0,
+                rid: 0,
+                cost: 500,
+                surface: "位置".into(),
+            },
+            SourceEntry {
+                reading: "を".into(),
+                lid: 0,
+                rid: 0,
+                cost: 100,
+                surface: "を".into(),
+            },
+            SourceEntry {
+                reading: "ちょうせい".into(),
+                lid: 0,
+                rid: 0,
+                cost: 100,
+                surface: "調整".into(),
+            },
+            SourceEntry {
+                reading: "あらい".into(),
+                lid: 0,
+                rid: 0,
+                cost: 100,
+                surface: "洗い".into(),
+            },
+            SourceEntry {
+                reading: "あらい".into(),
+                lid: 0,
+                rid: 0,
+                cost: 500,
+                surface: "荒い".into(),
+            },
+            SourceEntry {
+                reading: "ながらも".into(),
+                lid: 0,
+                rid: 0,
+                cost: 100,
+                surface: "ながらも".into(),
+            },
+        ],
+        &["名詞,一般,*,*,*,*,*".into()],
+        &[0i16],
+    )
+    .unwrap();
+    let path = std::env::temp_dir().join(format!(
+        "sweet-ime-inc-colloc-{}-{:?}.dict",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::write(&path, &bytes).unwrap();
+    let conv = Converter::new(Dictionary::open(&path).unwrap());
+    for (sentence, expected) in [
+        ("いちをちょうせい", "位置を調整"),
+        ("あらいながらも", "荒いながらも"),
+    ] {
+        let boundaries: Vec<usize> = sentence
+            .char_indices()
+            .map(|(i, c)| i + c.len_utf8())
+            .collect();
+        for &end in boundaries.iter().chain(boundaries.iter().rev().skip(1)) {
+            let prefix = &sentence[..end];
+            let inc = conv
+                .convert_single_incremental(prefix, &[], "", None)
+                .unwrap();
+            let mut lat = conv.build_for_search(prefix, &[], &[], "", true);
+            conv.viterbi(&mut lat);
+            let best = conv.best_path(&lat).unwrap();
+            assert_eq!(inc.0, conv.to_words(&lat, prefix, &best), "{prefix}");
+            assert_eq!(inc.1, lat.nodes[EOS as usize].best, "{prefix}");
+            if end == sentence.len() {
+                let surface: String = inc.0.iter().map(|w| w.surface.as_str()).collect();
+                assert_eq!(surface, expected, "{prefix}");
+            }
+        }
+    }
+    drop(conv);
+    let _ = std::fs::remove_file(path);
+
+    // Cross-dict verification across every declarative RIGHT_FRAMES rule.
+    if let Some(conv) = converter() {
+        for rule in collocations::RIGHT_FRAMES {
+            for pred in rule.pred_prefixes {
+                let sentence = format!("{}{}{}", rule.noun_reading, rule.particle, pred);
+                let boundaries: Vec<usize> = sentence
+                    .char_indices()
+                    .map(|(i, c)| i + c.len_utf8())
+                    .collect();
+                for &end in boundaries.iter().chain(boundaries.iter().rev().skip(1)) {
+                    let prefix = &sentence[..end];
+                    let inc = conv
+                        .convert_single_incremental(prefix, &[], "", None)
+                        .unwrap();
+                    let mut lat = conv.build_for_search(prefix, &[], &[], "", true);
+                    conv.viterbi(&mut lat);
+                    let best = conv.best_path(&lat).unwrap();
+                    assert_eq!(inc.0, conv.to_words(&lat, prefix, &best), "{prefix}");
+                    assert_eq!(inc.1, lat.nodes[EOS as usize].best, "{prefix}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn prev_contains_bridges_cross_commit_context_without_crossing_sentences() {
+    assert_eq!(
+        context_bonus("病気", "がきょう", "なおる", "", "治る"),
+        1800
+    );
+    assert_eq!(
+        context_bonus("病", "気がきょう", "なおる", "", "治る"),
+        1800
+    );
+    assert_eq!(context_bonus("病気。", "がきょう", "なおる", "", "治る"), 0);
+    assert_eq!(context_bonus("病気", "がきょう。", "なおる", "", "治る"), 0);
 }

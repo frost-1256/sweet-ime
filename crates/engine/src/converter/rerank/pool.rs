@@ -79,11 +79,40 @@ fn keeps_personal_in_words(words: &[Rc<Word>], personal: &[(usize, usize, &str)]
 }
 
 /// Alternatives `convert_best` offers the reranker beyond its N-best.
-const RERANK_EXTRA: usize = 2;
+const RERANK_EXTRA: usize = 4;
 
 /// Maximum number of synthesized 2-way crossover candidates combining disjoint
 /// single-region alternatives from `diverse`.
-const RERANK_CROSSOVER: usize = 3;
+const RERANK_CROSSOVER: usize = 4;
+
+/// True when `cand` changes at least one kanji/alphanumeric character over
+/// `span` rather than merely toggling kana/okurigana orthography.
+fn is_substantive_span_diff(base: &[Rc<Word>], cand: &[Rc<Word>], span: (usize, usize)) -> bool {
+    let collect = |words: &[Rc<Word>]| -> (bool, String) {
+        let mut has_non_kana = false;
+        let mut kanji_seq = String::new();
+        for (s, e, w) in words_iter(words) {
+            if e <= span.0 {
+                continue;
+            }
+            if s >= span.1 {
+                break;
+            }
+            for ch in w.surface.chars() {
+                if matches!(ch, '一'..='鿿' | '々' | '０'..='９' | 'Ａ'..='Ｚ' | 'ａ'..='ｚ')
+                    || ch.is_ascii_alphanumeric()
+                {
+                    has_non_kana = true;
+                    kanji_seq.push(ch);
+                }
+            }
+        }
+        (has_non_kana, kanji_seq)
+    };
+    let (b_non_kana, b_seq) = collect(base);
+    let (c_non_kana, c_seq) = collect(cand);
+    (b_non_kana || c_non_kana) && b_seq != c_seq
+}
 
 type RawCandidate = (i32, String, Vec<Rc<Word>>);
 
@@ -241,6 +270,7 @@ pub(super) fn diverse_raw(
         }
         picked.push(i);
     }
+    let mut deferred_extra: Vec<(usize, Vec<Span>)> = Vec::new();
     for (i, (cost, _, words)) in pool.iter().enumerate().skip(1) {
         if picked.len() >= n + extra_limit {
             break;
@@ -256,8 +286,32 @@ pub(super) fn diverse_raw(
             .iter()
             .all(|&(rs, re)| !covered_spans.iter().any(|&(a, b)| rs < b && a < re))
         {
+            let substantive = spans
+                .iter()
+                .any(|&sp| is_substantive_span_diff(&pool[0].2, words, sp));
+            if !substantive {
+                deferred_extra.push((i, spans));
+                continue;
+            }
             if spans.len() == 1 {
                 single_sources.push((i, spans[0], (*cost - base_cost).max(0)));
+            }
+            for sp in spans {
+                covered_spans.push(sp);
+            }
+            picked.push(i);
+        }
+    }
+    for (i, spans) in deferred_extra {
+        if picked.len() >= n + extra_limit {
+            break;
+        }
+        if spans
+            .iter()
+            .all(|&(rs, re)| !covered_spans.iter().any(|&(a, b)| rs < b && a < re))
+        {
+            if spans.len() == 1 {
+                single_sources.push((i, spans[0], (pool[i].0 - base_cost).max(0)));
             }
             for sp in spans {
                 covered_spans.push(sp);
@@ -271,15 +325,28 @@ pub(super) fn diverse_raw(
         return out;
     }
 
-    // Group single-region sources by span so the first region's variants cannot
-    // exhaust `crossover_limit` before pairs of later regions are considered.
+    // Group single-region sources by span, preferring substantive kanji/alnum
+    // homophone diffs ahead of pure kana/okurigana orthography variants.
     let mut primary_per_span: Vec<(usize, (usize, usize), i32)> = Vec::new();
     let mut secondary_per_span: Vec<(usize, (usize, usize), i32)> = Vec::new();
     for &(idx, span, delta) in &single_sources {
-        if !primary_per_span.iter().any(|&(_, s, _)| s == span) {
+        let substantive = is_substantive_span_diff(&pool[0].2, &pool[idx].2, span);
+        if let Some(slot) = primary_per_span
+            .iter_mut()
+            .find(|&&mut (_, s, _)| s == span)
+        {
+            let prev_sub = is_substantive_span_diff(&pool[0].2, &pool[slot.0].2, span);
+            if substantive && !prev_sub {
+                let demoted = *slot;
+                *slot = (idx, span, delta);
+                if !secondary_per_span.iter().any(|&(_, s, _)| s == span) {
+                    secondary_per_span.push(demoted);
+                }
+            } else if !secondary_per_span.iter().any(|&(_, s, _)| s == span) {
+                secondary_per_span.push((idx, span, delta));
+            }
+        } else {
             primary_per_span.push((idx, span, delta));
-        } else if !secondary_per_span.iter().any(|&(_, s, _)| s == span) {
-            secondary_per_span.push((idx, span, delta));
         }
     }
 

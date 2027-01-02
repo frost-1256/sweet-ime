@@ -910,9 +910,23 @@ impl ConverterApi for RemoteConverter {
     }
 
     fn learn(&self, reading: &str, surface: &str) {
+        self.learn_in_context("", reading, surface);
+    }
+
+    fn learn_in_context(&self, left_context: &str, reading: &str, surface: &str) {
         let _ = self.request(&Request::Learn {
             reading: reading.to_string(),
             surface: surface.to_string(),
+            left_context: left_context.to_string(),
+        });
+    }
+
+    fn unlearn(&self, left_context: &str, reading: &str, surface: &str, rollback: bool) {
+        let _ = self.request(&Request::Unlearn {
+            reading: reading.to_string(),
+            surface: surface.to_string(),
+            left_context: left_context.to_string(),
+            rollback,
         });
     }
 

@@ -42,6 +42,7 @@ fn boundaries(parts: &[impl AsRef<str>]) -> Vec<usize> {
 
 pub fn eval(conv: &Converter, path: &str) -> Result<()> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let (mut total, mut exact, mut same_text) = (0, 0, 0);
     let (mut hit, mut got_n, mut want_n) = (0usize, 0usize, 0usize);
     for line in text.lines() {
@@ -131,6 +132,7 @@ fn words(conv: &Converter, reading: &str) -> String {
 /// to compare segmentations before and after a change.
 pub fn dump(conv: &Converter, path: &str) -> Result<()> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     for reading in text
         .lines()
         .map(|l| l.split('\t').next().unwrap_or("").trim())

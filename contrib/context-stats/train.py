@@ -24,9 +24,13 @@ def references(path):
                 yield from json.loads(line)["expected"]
     else:
         for line in path.read_text(encoding="utf8").splitlines():
+            if not line or line.startswith("#"):
+                continue
             fields = line.split("\t")
             if len(fields) >= 5 and fields[3].startswith("Conversion"):
                 yield fields[4]
+            elif len(fields) == 2 and fields[1]:
+                yield fields[1].replace("|", "")
 
 
 def filter_documents(conn, corpus, items, reject):
@@ -36,9 +40,10 @@ def filter_documents(conn, corpus, items, reject):
                 raise ValueError("Invalid corpus shard name")
             path = corpus / item["name"]
             with path.open("rb") as source:
-                if hashlib.file_digest(source, "sha256").hexdigest() != item["sha256"]:
-                    raise ValueError(path)
-                source.seek(0)
+                if item.get("sha256"):
+                    if hashlib.file_digest(source, "sha256").hexdigest() != item["sha256"]:
+                        raise ValueError(path)
+                    source.seek(0)
                 excluded = 0
                 buf = bytearray()
                 with zstandard.ZstdDecompressor().stream_reader(source) as data:
@@ -54,7 +59,13 @@ def filter_documents(conn, corpus, items, reject):
                             buf.clear()
                 if buf:
                     conn.send_bytes(buf)
-                print(path, excluded, "excluded of", item["records"], flush=True)
+                print(
+                    path,
+                    excluded,
+                    "excluded of",
+                    item.get("records", "?"),
+                    flush=True,
+                )
         conn.send_bytes(b"")
 
 
@@ -64,6 +75,8 @@ def main():
     parser.add_argument("corpus", type=Path)
     parser.add_argument("counter")
     parser.add_argument("output")
+    parser.add_argument("--dict", dest="dict_path", default=None)
+    parser.add_argument("--base-v1", dest="base_v1", default=None)
     parser.add_argument("exclude", nargs="+", type=Path)
     args = parser.parse_args()
     reject = ahocorasick.Automaton()
@@ -84,17 +97,28 @@ def main():
 
 
 def run(args, reject, temp):
-    with subprocess.Popen(
-        [str(Path(args.counter).resolve()), str(temp)], stdin=subprocess.PIPE
-    ) as proc:
-        assets = json.loads(args.manifest.read_text(encoding="utf8"))["assets"]
+    cmd = [str(Path(args.counter).resolve())]
+    if args.dict_path:
+        cmd.extend([str(Path(args.dict_path).resolve()), "build-context-stats"])
+    cmd.append(str(temp))
+    if args.base_v1:
+        cmd.extend(["--base-v1", str(Path(args.base_v1).resolve())])
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE) as proc:
+        if args.manifest.is_dir():
+            assets = [
+                {"name": p.name}
+                for p in sorted(args.manifest.glob("*.jsonl.zst"))
+            ]
+        else:
+            assets = json.loads(args.manifest.read_text(encoding="utf8"))["assets"]
+        n_workers = max(1, min(6, len(assets)))
         workers = []
         pipes = []
-        for i in range(6):
+        for i in range(n_workers):
             rx, tx = multiprocessing.Pipe(False)
             task = multiprocessing.Process(
                 target=filter_documents,
-                args=(tx, args.corpus, assets[i::6], reject),
+                args=(tx, args.corpus, assets[i::n_workers], reject),
                 daemon=True,
             )
             task.start()

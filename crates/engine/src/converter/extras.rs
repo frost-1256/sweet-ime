@@ -258,9 +258,65 @@ impl Converter {
                     });
                 // A trailing に is more often the particle (三重に重なる).
                 let particle = text[..end].ends_with("に") && end - start > "に".len();
+                // Prevent leading に (20..=29) from swallowing the case particle に
+                // after a noun (結婚式場に18歳から vs 結婚式場28歳から).
+                let leading_ni_particle = start >= 6
+                    && (20..=29).contains(&n.value)
+                    && text[start..end].starts_with("に")
+                    && ![
+                        "は",
+                        "が",
+                        "を",
+                        "の",
+                        "も",
+                        "と",
+                        "や",
+                        "か",
+                        "で",
+                        "へ",
+                        "から",
+                        "まで",
+                        "より",
+                        "がつ",
+                        "ねん",
+                        "にち",
+                        "じ",
+                        "ふん",
+                        "ぷん",
+                        "ばん",
+                        "だい",
+                        "め",
+                        "やく",
+                        "およそ",
+                        "ほぼ",
+                        "まん",
+                        "せん",
+                        "ひゃく",
+                        "おく",
+                        "ちょう",
+                        "へいきん",
+                        "ごうけい",
+                        "そうけい",
+                        "つうさん",
+                        "さいだい",
+                        "さいしょう",
+                        "ごう",
+                        "れいわ",
+                        "へいせい",
+                        "しょうわ",
+                        "、",
+                        "。",
+                        "，",
+                        "．",
+                        "（",
+                        "(",
+                    ]
+                    .iter()
+                    .any(|s| text[..start].ends_with(s));
                 let cost = NUMBER_COST
                     + if word { NUMBER_WORD_PENALTY } else { 0 }
-                    + if particle { NUMBER_PARTICLE_PENALTY } else { 0 };
+                    + if particle { NUMBER_PARTICLE_PENALTY } else { 0 }
+                    + if leading_ni_particle { 1650 } else { 0 };
                 let mut push = |lid: u16, cost: i32, surface: String| {
                     out.push(Extra {
                         start,
@@ -294,13 +350,15 @@ impl Converter {
                     cost + kanji_extra,
                     crate::number::to_kanji(n.value),
                 );
-                // Prefer Arabic digits for regular multi-digit days after a month.
+                // Prefer Arabic digits for regular multi-digit days after a month
+                // and for 3+ digit series numbers before 系 (8500系, 8000系).
                 let suffix = &text[end..];
                 let day = (11..=31).contains(&n.value)
                     && suffix.starts_with("にち")
                     && (text[..start].ends_with("がつ")
                         || (start == 0 && left_context.ends_with('月')));
-                let bonus = if day { 2000 } else { 0 };
+                let series_kei = n.value >= 100 && suffix.starts_with("けい");
+                let bonus = if day { 2000 } else { 0 } + if series_kei { 1500 } else { 0 };
                 push(arabic_id, cost + arabic_extra - bonus, digits(n.value));
                 if let Some(s) = crate::number::to_arabic_big(n.value) {
                     let big_extra = if standalone_unit {
@@ -501,12 +559,12 @@ impl Converter {
     /// Every extra lattice word for `text` in `left_context`: learned and user
     /// dictionary words, numbers, spellings, and colloquial endings.
     pub(super) fn extras_in_context(&self, text: &str, left_context: &str) -> Vec<Extra> {
-        let out = self.mutable_extras(text);
+        let out = self.mutable_extras_in_context(text, left_context);
         self.append_system_extras(text, left_context, out)
     }
 
-    pub(super) fn mutable_extras(&self, text: &str) -> Vec<Extra> {
-        let mut out = self.learned_extras(text);
+    pub(super) fn mutable_extras_in_context(&self, text: &str, left_context: &str) -> Vec<Extra> {
+        let mut out = self.learned_extras_in_context(text, left_context);
         self.user_extras(text, &mut out);
         self.external_extras(text, &mut out);
         out
@@ -1281,25 +1339,22 @@ impl Converter {
     /// Turns the English word list on or off (bundled spellings stay), and
     /// whether a listed word shows as its katakana loanword first.
     /// Learned words that occur in the reading, as lattice extras.
-    fn learned_extras(&self, text: &str) -> Vec<Extra> {
+    fn learned_extras_in_context(&self, text: &str, left_context: &str) -> Vec<Extra> {
         if !self.learning_enabled() || !self.history_active.load(Relaxed) {
             return Vec::new();
         }
         let mut h = self.history();
         h.reload_if_stale();
-        self.learned_extras_from(text, &h)
-    }
-
-    pub(super) fn learned_extras_from(&self, text: &str, h: &UserHistory) -> Vec<Extra> {
         let mut out = Vec::new();
         let mut hits = Vec::new();
-        self.learned_extras_into(text, h, &mut out, &mut hits);
+        self.learned_extras_into_in_context(text, left_context, &h, &mut out, &mut hits);
         out
     }
 
-    pub(super) fn learned_extras_into<'a>(
+    pub(super) fn learned_extras_into_in_context<'a>(
         &self,
         text: &str,
+        left_context: &str,
         h: &'a UserHistory,
         out: &mut Vec<Extra>,
         hits: &mut Vec<(usize, &'a crate::learning::Learned)>,
@@ -1309,12 +1364,13 @@ impl Converter {
         let user_dict =
             (!h.is_empty() && !self.private_mode() && self.user_dict_active.load(Relaxed))
                 .then(|| self.user_dict());
-        self.learned_extras_with_user_dict(text, h, user_dict.as_deref(), out, hits);
+        self.learned_extras_with_user_dict(text, left_context, h, user_dict.as_deref(), out, hits);
     }
 
     pub(super) fn learned_extras_with_user_dict<'a>(
         &self,
         text: &str,
+        left_context: &str,
         h: &'a UserHistory,
         user_dict: Option<&crate::user_dict::UserDictionary>,
         out: &mut Vec<Extra>,
@@ -1338,6 +1394,7 @@ impl Converter {
                 self.noun_pos
             }
         };
+        let now_ms = crate::learning::now_ms();
         let mut pos_costs: Vec<(u16, u16, i32)> = Vec::new();
         for (pos, _) in text.char_indices() {
             hits.clear();
@@ -1365,20 +1422,52 @@ impl Converter {
                     end_idx += 1;
                 }
                 let same_len_count = end_idx - idx;
+                let local_prev = if pos > 0 { &text[..pos] } else { left_context };
+                let slice = &text[pos..pos + l];
+                let any_ctx = l == longest
+                    && !local_prev.is_empty()
+                    && hits[idx..end_idx]
+                        .iter()
+                        .any(|&(_, e)| h.context_affinity(local_prev, slice, &e.surface) > 0);
                 for (rank, &(_, e)) in hits[idx..end_idx].iter().enumerate() {
-                    let recency = if same_len_count >= 2 {
-                        match rank {
-                            0 => 250.0,
-                            1 => 100.0,
-                            _ => 0.0,
-                        }
-                    } else {
-                        0.0
-                    };
                     let bonus = if l < longest {
                         0.0
                     } else {
-                        1500.0 + 300.0 * (1.0 + e.count as f32).ln() + recency
+                        let ctx_count = if local_prev.is_empty() {
+                            0
+                        } else {
+                            h.context_affinity(local_prev, slice, &e.surface)
+                        };
+                        let recency = if same_len_count >= 2 && (!any_ctx || ctx_count > 0) {
+                            match rank {
+                                0 => 250.0,
+                                1 => 100.0,
+                                _ => 0.0,
+                            }
+                        } else {
+                            0.0
+                        };
+                        const GRACE_MS: u64 = 48 * 3600 * 1000;
+                        let age_ms = if e.last == 0 {
+                            0
+                        } else {
+                            now_ms.saturating_sub(e.last)
+                        };
+                        let retention = if age_ms <= GRACE_MS {
+                            1.0
+                        } else {
+                            let days = (age_ms - GRACE_MS) as f32 / 86_400_000.0;
+                            let half_life = 14.0 * (1.0 + (e.count.saturating_sub(1) as f32).ln());
+                            0.25 + 0.75 * (-days * std::f32::consts::LN_2 / half_life).exp()
+                        };
+                        let ctx_bonus = if ctx_count > 0 {
+                            900.0 + 200.0 * (ctx_count as f32).ln()
+                        } else {
+                            0.0
+                        };
+                        (1500.0 + 300.0 * (1.0 + e.count as f32).ln()) * retention
+                            + recency
+                            + ctx_bonus
                     };
                     let learned_cost = |dict_cost: i32| {
                         // Keep rare words competitive while preserving relative

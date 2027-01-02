@@ -28,12 +28,14 @@ pub(in crate::converter) struct RerankState {
 
 type Scored<V> = (Option<V>, Vec<(String, f32)>);
 
+type ChoiceOutcome = (usize, Option<(Vec<crate::converter::Word>, i32)>);
+
 #[derive(Default)]
 struct Decisions {
     picks: Picks,
     generation: u64,
     /// Recent decisions, oldest first.
-    cache: Vec<(CacheKey, Scored<usize>)>,
+    cache: Vec<(CacheKey, Scored<ChoiceOutcome>)>,
     /// Runs in progress on some thread.
     running: Vec<CacheKey>,
     /// Recent generation outcomes (including `None`), oldest first.
@@ -175,42 +177,6 @@ impl RerankState {
         st.fast_cache = Vec::new();
     }
 
-    fn remember_pick(
-        &self,
-        generation: Option<u64>,
-        key: (&str, &str, &[Conversion], bool),
-        compute: impl FnOnce() -> Option<usize>,
-    ) -> Option<usize> {
-        let Some(generation) = generation else {
-            return compute();
-        };
-        if crate::rerank_scores::enabled() || self.high_memory() {
-            return compute();
-        }
-        let mut h = Fingerprint128::default();
-        key.hash(&mut h);
-        let digest = h.finalize();
-        {
-            let st = self.decisions.lock().unwrap_or_else(|e| e.into_inner());
-            if st.generation == generation
-                && let Some(i) = st.picks.lookup(&digest)
-            {
-                return Some(i);
-            }
-        }
-        let pick = compute();
-        if let Some(index) = pick
-            && index < key.2.len()
-            && !crate::cancel::is_cancelled()
-        {
-            let mut st = self.decisions.lock().unwrap_or_else(|e| e.into_inner());
-            if generation == st.generation {
-                st.picks.insert(digest, index);
-            }
-        }
-        pick
-    }
-
     fn coalesced_cache<K, V>(
         &self,
         key: K,
@@ -325,6 +291,7 @@ impl RerankState {
 
     /// `Reranker::choose`, memoized so that a result computed in the
     /// background (live conversion) makes the following Space instant.
+    #[cfg(test)]
     pub(super) fn cached_choice(
         &self,
         r: &dyn Reranker,
@@ -334,6 +301,21 @@ impl RerankState {
         allow_generate: bool,
         memoize: bool,
     ) -> Option<usize> {
+        self.cached_choice_recombined(r, text, left_context, res, allow_generate, memoize, &|_| 0)
+            .map(|(i, _)| i)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn cached_choice_recombined(
+        &self,
+        r: &dyn Reranker,
+        text: &str,
+        left_context: &str,
+        res: &[Conversion],
+        allow_generate: bool,
+        memoize: bool,
+        cost_of_words: &dyn Fn(&[crate::converter::Word]) -> i32,
+    ) -> Option<ChoiceOutcome> {
         // Learning and `allow_generate` can change outcomes without changing surfaces.
         let mut h = Fingerprint128::default();
         (
@@ -352,31 +334,51 @@ impl RerankState {
             |d| (&mut d.cache, &mut d.running),
             |_| true,
             |generation| {
-                self.remember_pick(
-                    generation,
-                    (text, left_context, res, allow_generate),
-                    || {
-                        if allow_generate {
-                            r.choose(text, left_context, res)
-                        } else {
-                            r.choose_without_generate(text, left_context, res)
-                        }
-                    },
-                )
+                if !crate::rerank_scores::enabled() && !self.high_memory() && generation.is_some() {
+                    let mut ph = Fingerprint128::default();
+                    (text, left_context, res, allow_generate).hash(&mut ph);
+                    let digest = ph.finalize();
+                    let st = self.decisions.lock().unwrap_or_else(|e| e.into_inner());
+                    if Some(st.generation) == generation
+                        && let Some(i) = st.picks.lookup(&digest)
+                    {
+                        return Some((i, None));
+                    }
+                }
+                let out =
+                    r.choose_recombined(text, left_context, res, allow_generate, cost_of_words)?;
+                if out.1.is_none()
+                    && out.0 < res.len()
+                    && let Some(gen_id) = generation
+                    && !crate::rerank_scores::enabled()
+                    && !self.high_memory()
+                    && !crate::cancel::is_cancelled()
+                {
+                    let mut ph = Fingerprint128::default();
+                    (text, left_context, res, allow_generate).hash(&mut ph);
+                    let digest = ph.finalize();
+                    let mut st = self.decisions.lock().unwrap_or_else(|e| e.into_inner());
+                    if gen_id == st.generation {
+                        st.picks.insert(digest, out.0);
+                    }
+                }
+                Some(out)
             },
         )
     }
 
-    /// `Reranker::generate`, memoized (including `None`) and coalesced across
-    /// concurrent identical requests so background live conversion + Space
-    /// does not run neural generation twice.
-    pub(super) fn cached_generate(
+    /// `Reranker::generate_constrained`, memoized (including `None`) and
+    /// coalesced across concurrent identical requests so background live
+    /// conversion + Space does not run neural generation twice.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn cached_generate<'a>(
         &self,
         r: &dyn Reranker,
         text: &str,
         left_context: &str,
         best: &Conversion,
         spelled_cost: &dyn Fn(&str) -> Option<i32>,
+        spell_automaton: &dyn Fn() -> Option<&'a crate::SpellAutomaton>,
         memoize: bool,
     ) -> Option<String> {
         let mut h = Fingerprint128::default();
@@ -408,23 +410,31 @@ impl RerankState {
             crate::engine_v2::cache_slots(RERANK_CACHE),
             |d| (&mut d.gen_cache, &mut d.gen_running),
             |_| true,
-            |_| r.generate_spelled(text, left_context, best, spelled_cost),
+            |_| r.generate_constrained(text, left_context, best, spelled_cost, spell_automaton),
         )
     }
 
-    /// `Reranker::fast_decide`, memoized and coalesced across concurrent
-    /// identical requests.
-    pub(super) fn cached_fast_decide(
+    /// `Reranker::fast_decide_constrained`, memoized and coalesced across
+    /// concurrent identical requests.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn cached_fast_decide<'a>(
         &self,
         r: &dyn Reranker,
         text: &str,
         left_context: &str,
         res: &[Conversion],
         spelled_cost: &dyn Fn(&str) -> Option<i32>,
+        spell_automaton: &dyn Fn() -> Option<&'a crate::SpellAutomaton>,
         memoize: bool,
     ) -> Option<FastDecision> {
         if !memoize {
-            return r.fast_decide(text, left_context, res, spelled_cost);
+            return r.fast_decide_constrained(
+                text,
+                left_context,
+                res,
+                spelled_cost,
+                spell_automaton,
+            );
         }
         let scores = crate::rerank_scores::enabled();
         let mut h = Fingerprint128::default();
@@ -451,11 +461,17 @@ impl RerankState {
             },
             |_| {
                 let probes = std::cell::RefCell::new(Vec::new());
-                let decision = r.fast_decide(text, left_context, res, &|surface| {
-                    let cost = spelled_cost(surface);
-                    probes.borrow_mut().push((surface.to_owned(), cost));
-                    cost
-                });
+                let decision = r.fast_decide_constrained(
+                    text,
+                    left_context,
+                    res,
+                    &|surface| {
+                        let cost = spelled_cost(surface);
+                        probes.borrow_mut().push((surface.to_owned(), cost));
+                        cost
+                    },
+                    spell_automaton,
+                );
                 Some(CheckedDecision {
                     decision,
                     probes: probes.into_inner(),
