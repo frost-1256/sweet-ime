@@ -2593,7 +2593,18 @@ fn is_confident_lattice_candidates(
     } else {
         1_400
     };
-    delta >= gate
+    if delta >= gate {
+        return true;
+    }
+    // A low-cost word covering the complete isolated reading needs less
+    // separation than a path assembled from several ambiguous fragments.
+    delta >= 600
+        && (4..=9).contains(&reading_chars)
+        && left_context.is_empty()
+        && !reading_has_digit
+        && first.segments.len() == 1
+        && matches!(first.segments[0].words.as_slice(), [word]
+            if word.reading == reading && word.cost <= 3500 && !is_protected_word(word))
 }
 
 /// Conservative check for disjoint changes at aligned character positions.
@@ -4732,7 +4743,16 @@ mod tests {
             cost,
         };
         let gate = super::is_confident_lattice_candidates;
-        // 1..=9 chars require delta >= 900.
+        let single = make(&[("ひまわり", "向日葵", 3500)], 4000);
+        let alt = make(&[("ひまわり", "ひまわり", 3900)], 4600);
+        assert!(gate("ひまわり", "", &[single.clone(), alt.clone()]));
+        assert!(!gate("ひまわり", "昨日", &[single.clone(), alt.clone()]));
+        assert!(!gate(
+            "ひまわり",
+            "",
+            &[single, Conversion { cost: 4599, ..alt }]
+        ));
+        // Short multi-word paths still require delta >= 900.
         let c0 = make(
             &[("きょうは", "今日は", 2000), ("はれ", "晴れ", 2500)],
             6000,
