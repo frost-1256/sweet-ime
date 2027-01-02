@@ -8,9 +8,9 @@ use crate::kernels::Product;
 use crate::kernels::quantized::matmul_weight_team_blocks;
 use crate::kernels::{
     Attention, GROUP, Q8_0Matrix, Q8Matrix, QuantizedRows, SendMutPtr, WeightMatrix,
-    apply_rope_interleaved_f32, argmax_with_max_f32, log_normalizer_f32, log_sum_exp_with_max_f32,
-    quantize_gelu_groups_team, quantize_layer_norm_team, quantize_one_row_team,
-    quantize_rms_norm_team, quantize_swiglu_team, run_team, team_threads,
+    apply_rope_interleaved_f32, argmax_with_max_f32, find_max_index_f32, log_normalizer_f32,
+    log_sum_exp_with_max_f32, quantize_gelu_groups_team, quantize_layer_norm_team,
+    quantize_one_row_team, quantize_rms_norm_team, quantize_swiglu_team, run_team, team_threads,
 };
 
 mod gguf;
@@ -499,6 +499,32 @@ impl Model {
         self.store = Store::Owned(compact);
     }
 
+    /// Eagerly packs `Q8_0` inference matrices into 16-column AVX2 strips so
+    /// the first timed inference call does not pay packing latency.
+    pub(crate) fn warm_inference_strips(&self) {
+        #[cfg(target_arch = "x86_64")]
+        if crate::kernels::has_avx2_fma() && std::arch::is_x86_feature_detected!("f16c") {
+            let all_q80 = matches!(self.wte_t_w, WeightMatrix::Q8_0(_))
+                && self.weight_layers.iter().all(|l| {
+                    [&l.attn_w, &l.proj_w, &l.fc_w, &l.fc2_w]
+                        .into_iter()
+                        .all(|w| matches!(w, WeightMatrix::Q8_0(_)))
+                });
+            if !all_q80 {
+                return;
+            }
+            for w in std::iter::once(&self.wte_t_w).chain(
+                self.weight_layers
+                    .iter()
+                    .flat_map(|l| [&l.attn_w, &l.proj_w, &l.fc_w, &l.fc2_w]),
+            ) {
+                if let WeightMatrix::Q8_0(m) = w {
+                    let _ = m.strips();
+                }
+            }
+        }
+    }
+
     pub fn new_cache(&self) -> KvCache {
         KvCache {
             k: vec![Vec::new(); self.cfg.n_layer],
@@ -730,13 +756,32 @@ impl Model {
             let shift_tail = t >= 12 && crate::kernels::has_avx2_fma();
             #[cfg(not(target_arch = "x86_64"))]
             let shift_tail = false;
-            let shift = (rows >= 2 || shift_tail)
-                && crate::kernels::activation_qmax() == 63
-                && matches!(self.wte_t_w, WeightMatrix::Q8(_))
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            let q80_shift_ok = std::arch::is_x86_feature_detected!("f16c");
+            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+            let q80_shift_ok = false;
+            let can_shift_mat = |w: &WeightMatrix| match w {
+                WeightMatrix::Q8(_) => true,
+                WeightMatrix::Q8_0(_) => q80_shift_ok,
+                WeightMatrix::Iq4Xs(_) => false,
+            };
+            let all_q80 = matches!(self.wte_t_w, WeightMatrix::Q8_0(_))
                 && self.weight_layers.iter().all(|l| {
                     [&l.attn_w, &l.proj_w, &l.fc_w, &l.fc2_w]
-                        .iter()
-                        .all(|w| matches!(w, WeightMatrix::Q8(_)))
+                        .into_iter()
+                        .all(|w| matches!(w, WeightMatrix::Q8_0(_)))
+                });
+            let q80_all_rows = cfg!(target_arch = "x86_64")
+                && all_q80
+                && crate::kernels::has_avx2_fma()
+                && q80_shift_ok;
+            let shift = (rows >= 2 || shift_tail || q80_all_rows)
+                && crate::kernels::activation_qmax() == 63
+                && can_shift_mat(&self.wte_t_w)
+                && self.weight_layers.iter().all(|l| {
+                    [&l.attn_w, &l.proj_w, &l.fc_w, &l.fc2_w]
+                        .into_iter()
+                        .all(can_shift_mat)
                 });
             let (raw_act_qp, raw_act_sp, e_kpad, e_groups) =
                 act.0.get_mut().prepare_for_team(t, e, shift);
@@ -1296,6 +1341,10 @@ pub fn argmax(logits: &[f32]) -> usize {
 
 pub(crate) fn argmax_with_max(logits: &[f32]) -> (usize, f32) {
     argmax_with_max_f32(logits)
+}
+
+pub(crate) fn find_max_index(logits: &[f32], mx: f32) -> usize {
+    find_max_index_f32(logits, mx)
 }
 
 pub(crate) fn log_prob_at_max(logits: &[f32], max_val: f32) -> f32 {

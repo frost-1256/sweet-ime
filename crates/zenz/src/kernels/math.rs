@@ -1014,6 +1014,79 @@ pub(super) unsafe fn quantize_layer_norm_row_neon(
     }
 }
 
+/// Finds the lowest index in `logits` equal to a precomputed maximum `mx`,
+/// falling back to [`argmax_with_max_f32`] if no lane matches (e.g. NaN).
+pub(crate) fn find_max_index_f32(logits: &[f32], mx: f32) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        // SAFETY: AVX2 is available.
+        if let Some(idx) = unsafe { first_eq_avx2(logits, mx) } {
+            return idx;
+        }
+        return argmax_with_max_f32(logits).0;
+    }
+    logits
+        .iter()
+        .position(|&v| v == mx)
+        .unwrap_or_else(|| argmax_with_max_f32(logits).0)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn first_eq_avx2(logits: &[f32], target: f32) -> Option<usize> {
+    use std::arch::x86_64::*;
+    let len = logits.len();
+    let ptr = logits.as_ptr();
+    unsafe {
+        let vt = _mm256_set1_ps(target);
+        let mut i = 0usize;
+        while i + 32 <= len {
+            let m0 =
+                _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_EQ_OQ>(_mm256_loadu_ps(ptr.add(i)), vt));
+            if m0 != 0 {
+                return Some(i + m0.trailing_zeros() as usize);
+            }
+            let m1 = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_EQ_OQ>(
+                _mm256_loadu_ps(ptr.add(i + 8)),
+                vt,
+            ));
+            if m1 != 0 {
+                return Some(i + 8 + m1.trailing_zeros() as usize);
+            }
+            let m2 = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_EQ_OQ>(
+                _mm256_loadu_ps(ptr.add(i + 16)),
+                vt,
+            ));
+            if m2 != 0 {
+                return Some(i + 16 + m2.trailing_zeros() as usize);
+            }
+            let m3 = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_EQ_OQ>(
+                _mm256_loadu_ps(ptr.add(i + 24)),
+                vt,
+            ));
+            if m3 != 0 {
+                return Some(i + 24 + m3.trailing_zeros() as usize);
+            }
+            i += 32;
+        }
+        while i + 8 <= len {
+            let m0 =
+                _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_EQ_OQ>(_mm256_loadu_ps(ptr.add(i)), vt));
+            if m0 != 0 {
+                return Some(i + m0.trailing_zeros() as usize);
+            }
+            i += 8;
+        }
+        while i < len {
+            if *ptr.add(i) == target {
+                return Some(i);
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
 /// Returns `(argmax_index, max_value)` for `logits`, using SIMD when available.
 pub(crate) fn argmax_with_max_f32(logits: &[f32]) -> (usize, f32) {
     let Some(&first) = logits.first() else {

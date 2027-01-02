@@ -1117,6 +1117,28 @@ impl Model {
             }
             layers.push(layer_from(&rs));
         }
+        let all_q80 =
+            !weights.is_empty() && weights.iter().all(|w| matches!(w, WeightMatrix::Q8_0(_)));
+        if all_q80 {
+            let q80_mats: Vec<&Q8_0Matrix> = weights
+                .iter()
+                .filter_map(|w| match w {
+                    WeightMatrix::Q8_0(m) => Some(m),
+                    _ => None,
+                })
+                .collect();
+            if let Some(dir) = cache {
+                let key = q8cache::key(&file, &map, 16 + hl);
+                q8cache::load_or_build_q8_0(dir, path, key, &q80_mats);
+            } else {
+                #[cfg(target_arch = "x86_64")]
+                if crate::kernels::has_avx2_fma() && std::arch::is_x86_feature_detected!("f16c") {
+                    for m in q80_mats {
+                        let _ = m.strips();
+                    }
+                }
+            }
+        }
         let model = Self::build_weights(
             ModelParts {
                 cfg,

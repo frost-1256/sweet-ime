@@ -129,7 +129,7 @@ fn finish_draft_norms(
     if start == rows {
         return;
     }
-    if rows - start < 8 {
+    if rows - start < 4 {
         norms.extend((start..rows).map(normalize));
     } else {
         use rayon::prelude::*;
@@ -262,7 +262,9 @@ impl Zenz {
                 .is_ok()
                 && &magic == b"GGUF";
             if is_gguf {
-                Model::load_gguf(path)?
+                let (m, v, mg) = Model::load_gguf(path)?;
+                m.warm_inference_strips();
+                (m, v, mg)
             } else {
                 Model::load_packed(path, cache)?
             }
@@ -885,6 +887,20 @@ impl Zenz {
                                         .collect::<Vec<_>>()
                                 });
                                 (Some(dsc), surv)
+                            } else if n_d + 1 >= 4 {
+                                let mut norms = Vec::new();
+                                finish_draft_norms(&mut norms, n_d + 1, |i| {
+                                    model::log_normalizer(row_at(draft_pred_node(i)))
+                                });
+                                let mut dsc = 0.0f32;
+                                for (j, &tok) in spec_draft.iter().enumerate().take(n_d) {
+                                    let pn = draft_pred_node(j);
+                                    let (mx, ls) = norms[j];
+                                    dsc += row_at(pn)[tok as usize] - mx - ls;
+                                }
+                                let (emx, els) = norms[n_d];
+                                dsc += row_at(draft_pred_node(n_d))[eos as usize] - emx - els;
+                                (Some(dsc), None)
                             } else {
                                 let mut dsc = 0.0f32;
                                 for (j, &tok) in spec_draft.iter().enumerate().take(n_d) {
@@ -1075,6 +1091,29 @@ impl Zenz {
                                         .collect::<Vec<_>>()
                                 });
                                 (Some(dsc), surv)
+                            } else if n + 1 - matched >= 4 {
+                                let mut tail_norms = Vec::new();
+                                finish_draft_norms(&mut tail_norms, n + 1 - matched, |offset| {
+                                    let i = matched + offset;
+                                    if let Some((mi, _, _, _, mx, ls)) = mismatch
+                                        && i == mi
+                                    {
+                                        (mx, ls)
+                                    } else if end_tok.is_some() && i == n {
+                                        (end_mx, end_ls)
+                                    } else {
+                                        model::log_normalizer(&rows[i * v..(i + 1) * v])
+                                    }
+                                });
+                                let mut dsc = sc;
+                                for i in matched..n {
+                                    let (mx, ls) = tail_norms[i - matched];
+                                    let row = &rows[i * v..(i + 1) * v];
+                                    dsc += row[spec[i] as usize] - mx - ls;
+                                }
+                                let (emx, els) = tail_norms[n - matched];
+                                dsc += rows[n * v + eos as usize] - emx - els;
+                                (Some(dsc), None)
                             } else {
                                 let mut dsc = sc;
                                 for i in matched..n {
@@ -2256,8 +2295,8 @@ impl Zenz {
                     };
                     let greedy_at = |node_idx: usize| -> (u32, f32) {
                         let r = row(node_idx);
-                        let (tok, _) = model::argmax_with_max(r);
                         let (mx, log_sum) = normalizers[node_idx - from];
+                        let tok = model::find_max_index(r, mx);
                         (tok as u32, r[tok] - mx - log_sum)
                     };
                     let first_greedy = if capture_first_greedy

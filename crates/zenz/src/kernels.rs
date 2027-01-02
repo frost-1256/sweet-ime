@@ -975,35 +975,27 @@ pub(crate) unsafe fn project_gelu_tiles(
         }
         WeightMatrix::Q8_0(w) => {
             let product = p.with(w);
-            let q_step = 4;
-            quantized::with_scales_t(p.act, p.rows, |scales_t, m_pad| {
-                loop {
-                    let first = counter.fetch_add(q_step, Relaxed);
-                    if first >= groups {
-                        break;
-                    }
-                    let end = (first + q_step).min(groups);
-                    unsafe {
-                        quantized::matmul_q8_0_cols_single(
-                            &product,
-                            scales_t,
-                            m_pad,
-                            fp,
-                            first * GROUP..end * GROUP,
-                        );
-                        quantize_gelu_tile_rows_avx2(
-                            fp,
-                            qp,
-                            sp,
-                            p.rows,
-                            groups,
-                            first,
-                            end - first,
-                            shift,
-                        );
-                    }
+            let q_step = step;
+            loop {
+                let first = counter.fetch_add(q_step, Relaxed);
+                if first >= groups {
+                    break;
                 }
-            });
+                let end = (first + q_step).min(groups);
+                unsafe {
+                    quantized::matmul_q8_0_cols_single(&product, fp, first * GROUP..end * GROUP);
+                    quantize_gelu_tile_rows_avx2(
+                        fp,
+                        qp,
+                        sp,
+                        p.rows,
+                        groups,
+                        first,
+                        end - first,
+                        shift,
+                    );
+                }
+            }
             true
         }
         WeightMatrix::Iq4Xs(w) => {

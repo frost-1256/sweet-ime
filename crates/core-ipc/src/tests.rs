@@ -488,3 +488,29 @@ fn authenticate_peer_succeeds_for_current_user_and_recognizes_app_container() {
     handle.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(windows)]
+#[test]
+fn check_server_image_caches_verified_peer_and_rejects_mismatched_path() {
+    let dir = test_dir("peer-cache");
+    let server = Server::bind_in_with_token(&dir, "test-peer-cache").unwrap();
+    let endpoint = server.endpoint().clone();
+    let accept_twice = std::thread::spawn(move || {
+        let _c1 = server.accept().unwrap();
+        let _c2 = server.accept().unwrap();
+        let _c3 = server.accept().unwrap();
+    });
+    // First connect populates the verified `(pid, creation_time, expected)` cache.
+    let _first = Client::connect_checked(&endpoint).unwrap();
+    // Second connect hits the cache for the same server image.
+    let _second = Client::connect_checked(&endpoint).unwrap();
+    // A different expected path must never reuse the cached verification.
+    let mut wrong = endpoint.clone();
+    wrong.server = dir.join("definitely-not-this-server.exe");
+    assert!(matches!(
+        Client::connect_checked(&wrong),
+        Err(ConnectError::ImageMismatch)
+    ));
+    accept_twice.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

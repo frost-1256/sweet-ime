@@ -46,10 +46,13 @@ pub(crate) fn check_peer(stream: &Stream) -> io::Result<()> {
 #[cfg(windows)]
 pub(crate) fn check_server_image(stream: &Stream, expected: &Path) -> Result<(), ConnectError> {
     use interprocess::local_socket::traits::StreamCommon;
-    use windows_sys::Win32::Foundation::CloseHandle;
+    use std::sync::Mutex;
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
+
+    static VERIFIED_SERVER: Mutex<Option<(u32, u64, PathBuf)>> = Mutex::new(None);
 
     let pid = stream
         .peer_creds()
@@ -65,6 +68,28 @@ pub(crate) fn check_server_image(stream: &Stream, expected: &Path) -> Result<(),
     if handle.is_null() {
         return Err(ConnectError::ImageUnreadable(io::Error::last_os_error()));
     }
+    let mut creation = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut exit = creation;
+    let mut kernel = creation;
+    let mut user = creation;
+    let created =
+        (unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) } != 0)
+            .then(|| {
+                (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime)
+            });
+    if let Some(creation_time) = created
+        && let Ok(guard) = VERIFIED_SERVER.lock()
+        && let Some((cached_pid, cached_time, cached_path)) = guard.as_ref()
+        && *cached_pid == pid
+        && *cached_time == creation_time
+        && cached_path == expected
+    {
+        unsafe { CloseHandle(handle) };
+        return Ok(());
+    }
     let mut buffer = [0u16; 1024];
     let mut len = buffer.len() as u32;
     let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut len) };
@@ -75,6 +100,11 @@ pub(crate) fn check_server_image(stream: &Stream, expected: &Path) -> Result<(),
     let actual = PathBuf::from(String::from_utf16_lossy(&buffer[..len as usize]));
     if !same_path(&actual, expected) {
         return Err(ConnectError::ImageMismatch);
+    }
+    if let Some(creation_time) = created
+        && let Ok(mut guard) = VERIFIED_SERVER.lock()
+    {
+        *guard = Some((pid, creation_time, expected.to_path_buf()));
     }
     Ok(())
 }
