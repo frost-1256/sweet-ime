@@ -367,16 +367,18 @@ impl RerankState {
         )
     }
 
-    /// `Reranker::generate`, memoized (including `None`) and coalesced across
-    /// concurrent identical requests so background live conversion + Space
-    /// does not run neural generation twice.
-    pub(super) fn cached_generate(
+    /// `Reranker::generate_constrained`, memoized (including `None`) and
+    /// coalesced across concurrent identical requests so background live
+    /// conversion + Space does not run neural generation twice.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn cached_generate<'a>(
         &self,
         r: &dyn Reranker,
         text: &str,
         left_context: &str,
         best: &Conversion,
         spelled_cost: &dyn Fn(&str) -> Option<i32>,
+        spell_automaton: &dyn Fn() -> Option<&'a crate::SpellAutomaton>,
         memoize: bool,
     ) -> Option<String> {
         let mut h = Fingerprint128::default();
@@ -408,23 +410,31 @@ impl RerankState {
             crate::engine_v2::cache_slots(RERANK_CACHE),
             |d| (&mut d.gen_cache, &mut d.gen_running),
             |_| true,
-            |_| r.generate_spelled(text, left_context, best, spelled_cost),
+            |_| r.generate_constrained(text, left_context, best, spelled_cost, spell_automaton),
         )
     }
 
-    /// `Reranker::fast_decide`, memoized and coalesced across concurrent
-    /// identical requests.
-    pub(super) fn cached_fast_decide(
+    /// `Reranker::fast_decide_constrained`, memoized and coalesced across
+    /// concurrent identical requests.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn cached_fast_decide<'a>(
         &self,
         r: &dyn Reranker,
         text: &str,
         left_context: &str,
         res: &[Conversion],
         spelled_cost: &dyn Fn(&str) -> Option<i32>,
+        spell_automaton: &dyn Fn() -> Option<&'a crate::SpellAutomaton>,
         memoize: bool,
     ) -> Option<FastDecision> {
         if !memoize {
-            return r.fast_decide(text, left_context, res, spelled_cost);
+            return r.fast_decide_constrained(
+                text,
+                left_context,
+                res,
+                spelled_cost,
+                spell_automaton,
+            );
         }
         let scores = crate::rerank_scores::enabled();
         let mut h = Fingerprint128::default();
@@ -451,11 +461,17 @@ impl RerankState {
             },
             |_| {
                 let probes = std::cell::RefCell::new(Vec::new());
-                let decision = r.fast_decide(text, left_context, res, &|surface| {
-                    let cost = spelled_cost(surface);
-                    probes.borrow_mut().push((surface.to_owned(), cost));
-                    cost
-                });
+                let decision = r.fast_decide_constrained(
+                    text,
+                    left_context,
+                    res,
+                    &|surface| {
+                        let cost = spelled_cost(surface);
+                        probes.borrow_mut().push((surface.to_owned(), cost));
+                        cost
+                    },
+                    spell_automaton,
+                );
                 Some(CheckedDecision {
                     decision,
                     probes: probes.into_inner(),

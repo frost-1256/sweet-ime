@@ -609,6 +609,9 @@ pub struct Session {
     /// Reading/raw adjustment when auto-commit-on-punctuation commits a keystroke
     /// after appending its triggering symbol.
     pending_commit_edit: Option<AutoCommitReading>,
+    /// Learning events recorded during the current commit turn, rolled back on
+    /// `UndoCommit` / `ReopenCommit`.
+    pending_learned: Vec<(String, String, String)>,
     simeji_request: Option<u64>,
 }
 
@@ -661,6 +664,7 @@ struct LastCommit {
     /// The composition was typed under restriction (see `Composing::private`).
     private: bool,
     feedback: CommitFeedback,
+    learned: Vec<(String, String, String)>,
 }
 
 impl Default for Session {
@@ -685,6 +689,7 @@ impl Session {
             report: None,
             pending_feedback: None,
             pending_commit_edit: None,
+            pending_learned: Vec::new(),
             simeji_request: None,
         }
     }
@@ -1151,6 +1156,11 @@ impl Session {
             let Some(last) = last.filter(|_| self.options.undo_commit && !self.is_active()) else {
                 return false;
             };
+            if !last.private {
+                for (ctx, reading, surface) in &last.learned {
+                    conv.unlearn(ctx, reading, surface, true);
+                }
+            }
             self.comp = Composing::default();
             // The restored reading keeps the restriction it was typed under.
             self.comp.private = last.private;
@@ -1250,6 +1260,7 @@ impl Session {
                 }
             }
         }
+        let learned = std::mem::take(&mut self.pending_learned);
         if self.commit.len() > commit_start && !self.is_active() && !kana.is_empty() {
             self.last_commit = Some(LastCommit {
                 text: self.commit[commit_start..].to_string(),
@@ -1259,6 +1270,7 @@ impl Session {
                 reportable: !restricted,
                 private: restricted,
                 feedback,
+                learned,
             });
         }
     }

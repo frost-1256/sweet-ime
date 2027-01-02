@@ -250,6 +250,15 @@ pub enum Request {
     Learn {
         reading: String,
         surface: String,
+        #[serde(default)]
+        left_context: String,
+    },
+    Unlearn {
+        reading: String,
+        surface: String,
+        #[serde(default)]
+        left_context: String,
+        rollback: bool,
     },
     ApplyOptions(CoreOptions),
     ReleaseMemory,

@@ -34,7 +34,8 @@ pub mod width;
 mod word_keys;
 
 pub use converter::{
-    Conversion, Converter, ConverterApi, FastDecision, LiveStepResult, Reranker, Segment, Word,
+    Conversion, Converter, ConverterApi, FastDecision, LiveStepResult, Reranker, Segment,
+    SpellAutomaton, SpellState, Word,
 };
 pub use dict::Dictionary;
 pub use keymap::{Keymap, KeymapPreset};

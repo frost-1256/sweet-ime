@@ -17,6 +17,7 @@ mod release_phrase;
 mod rerank;
 mod traditional;
 
+pub use lattice::{SpellAutomaton, SpellState};
 use rerank::RerankState;
 pub use rerank::{FastDecision, Reranker};
 
@@ -198,6 +199,16 @@ pub trait ConverterApi: Send + Sync {
     ) -> Option<(usize, i64)>;
     fn suspicious_kana_spans(&self, text: &str, min_step_cost: i32) -> Vec<(usize, usize)>;
     fn learn(&self, reading: &str, surface: &str);
+    fn learn_in_context(&self, left_context: &str, reading: &str, surface: &str) {
+        let _ = left_context;
+        self.learn(reading, surface);
+    }
+    /// Rolls back a just-committed learning event (`rollback = true`) or
+    /// immediately demotes a learned candidate overridden by an explicit pick
+    /// (`rollback = false`).
+    fn unlearn(&self, left_context: &str, reading: &str, surface: &str, rollback: bool) {
+        let _ = (left_context, reading, surface, rollback);
+    }
     fn apply_options(&self, options: &crate::Options) {
         let _ = options;
     }
@@ -483,6 +494,14 @@ impl ConverterApi for Converter {
 
     fn learn(&self, reading: &str, surface: &str) {
         Converter::learn(self, reading, surface);
+    }
+
+    fn learn_in_context(&self, left_context: &str, reading: &str, surface: &str) {
+        Converter::learn_in_context(self, left_context, reading, surface);
+    }
+
+    fn unlearn(&self, left_context: &str, reading: &str, surface: &str, rollback: bool) {
+        Converter::unlearn(self, left_context, reading, surface, rollback);
     }
 
     fn apply_options(&self, options: &crate::Options) {

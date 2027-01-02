@@ -9,8 +9,10 @@ use crate::dict::{META_KEIYODOSHI_GOKAN, META_NOUN_SUFFIX, PosClass};
 use super::extras::{Extra, Origin};
 use super::{Converter, Word};
 
+mod collocations;
 mod context;
 mod convert;
+pub use convert::{SpellAutomaton, SpellState};
 mod cube;
 pub(super) mod frames;
 mod incremental;

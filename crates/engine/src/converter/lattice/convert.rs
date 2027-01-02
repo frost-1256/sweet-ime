@@ -164,6 +164,7 @@ impl Converter {
                 if let Some(h) = history.as_ref() {
                     self.learned_extras_with_user_dict(
                         text,
+                        "",
                         h,
                         user_dict.as_deref(),
                         &mut extras,
@@ -249,7 +250,7 @@ impl Converter {
             && self
                 .active_context_stats(text, boundaries, left_context)
                 .is_none();
-        let dynamic = self.mutable_extras(text);
+        let dynamic = self.mutable_extras_in_context(text, left_context);
         // ASCII spellings depend on the keys typed in this composition.
         // Cache only pure kana, with no learned, user or external edges.
         let cacheable = single
@@ -577,6 +578,255 @@ impl Converter {
     pub(in crate::converter) fn spell(&self, text: &str, surface: &str) -> Option<Conversion> {
         self.spell_in_context(text, surface, "")
     }
+}
+
+/// State tracking active byte-trie positions inside a [`SpellAutomaton`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SpellState {
+    active_nodes: Vec<u32>,
+    can_finish: bool,
+}
+
+impl SpellState {
+    /// True iff the exact byte sequence fed so far spells a complete path
+    /// from byte 0 to the end of the reading.
+    #[inline]
+    pub fn can_finish(&self) -> bool {
+        self.can_finish
+    }
+}
+
+struct ByteTrieNode {
+    mask: [u64; 4],
+    edges: Vec<(u8, u32)>,
+    ends: Vec<u16>,
+}
+
+impl ByteTrieNode {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            mask: [0; 4],
+            edges: Vec::new(),
+            ends: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn child(&self, b: u8) -> Option<u32> {
+        if (self.mask[usize::from(b) >> 6] & (1u64 << (b & 63))) == 0 {
+            return None;
+        }
+        self.edges
+            .iter()
+            .find_map(|&(eb, cid)| (eb == b).then_some(cid))
+    }
+
+    #[inline]
+    fn set_edge(&mut self, b: u8, cid: u32) {
+        self.mask[usize::from(b) >> 6] |= 1u64 << (b & 63);
+        if let Some((_, existing)) = self.edges.iter_mut().find(|(eb, _)| *eb == b) {
+            *existing = cid;
+        } else {
+            self.edges.push((b, cid));
+        }
+    }
+}
+
+/// Byte-level finite automaton accepting the exact set of normalized surfaces
+/// (allowing full-width ASCII digits and full-width space `\u{3000}`) that can
+/// be spelled by a complete path through the conversion lattice.
+pub struct SpellAutomaton {
+    reading_len: u16,
+    pos_root: Vec<u32>,
+    nodes: Vec<ByteTrieNode>,
+}
+
+const MAX_SPELL_NODES: usize = 16_384;
+
+impl SpellAutomaton {
+    #[inline]
+    fn push_node(&mut self) -> Option<u32> {
+        if self.nodes.len() >= MAX_SPELL_NODES {
+            return None;
+        }
+        let id = self.nodes.len() as u32;
+        self.nodes.push(ByteTrieNode::new());
+        Some(id)
+    }
+
+    fn insert_word(&mut self, root: u32, end_off: u16, surface: &str) -> Option<()> {
+        let mut frontier: Vec<u32> = vec![root];
+        let mut next_frontier: Vec<u32> = Vec::new();
+        let mut utf8_buf = [0u8; 4];
+        let mut full_buf = [0u8; 4];
+        for ch in surface.chars() {
+            let allow_full = frontier.len() <= 8 && (ch == ' ' || ch.is_ascii_digit());
+            let primary = ch.encode_utf8(&mut utf8_buf).as_bytes();
+            next_frontier.clear();
+            for &nid in &frontier {
+                let mut cur = nid;
+                for &b in primary {
+                    let cid = if let Some(c) = self.nodes[cur as usize].child(b) {
+                        c
+                    } else {
+                        let c = self.push_node()?;
+                        self.nodes[cur as usize].set_edge(b, c);
+                        c
+                    };
+                    cur = cid;
+                }
+                next_frontier.push(cur);
+                if allow_full {
+                    let full_ch = if ch == ' ' {
+                        '\u{3000}'
+                    } else {
+                        char::from_u32(u32::from(ch) + 0xFEE0).unwrap_or(ch)
+                    };
+                    let alt = full_ch.encode_utf8(&mut full_buf).as_bytes();
+                    let mut cur_alt = nid;
+                    for &b in alt {
+                        let cid = if let Some(c) = self.nodes[cur_alt as usize].child(b) {
+                            c
+                        } else {
+                            let c = self.push_node()?;
+                            self.nodes[cur_alt as usize].set_edge(b, c);
+                            c
+                        };
+                        cur_alt = cid;
+                    }
+                    next_frontier.push(cur_alt);
+                }
+            }
+            next_frontier.sort_unstable();
+            next_frontier.dedup();
+            std::mem::swap(&mut frontier, &mut next_frontier);
+        }
+        for nid in frontier {
+            let ends = &mut self.nodes[nid as usize].ends;
+            if !ends.contains(&end_off) {
+                ends.push(end_off);
+            }
+        }
+        Some(())
+    }
+
+    /// Returns the starting state at reading byte 0, or `None` if no node
+    /// starts at byte 0.
+    pub fn initial_state(&self) -> Option<SpellState> {
+        let root = self.pos_root.first().copied().unwrap_or(NONE);
+        if root == NONE {
+            return None;
+        }
+        Some(SpellState {
+            active_nodes: vec![root],
+            can_finish: false,
+        })
+    }
+
+    /// Returns a 256-bit mask of valid next bytes from `state`.
+    #[inline]
+    pub fn allowed_first_bytes(&self, state: &SpellState) -> [u64; 4] {
+        let mut mask = [0u64; 4];
+        for &nid in &state.active_nodes {
+            let m = self.nodes[nid as usize].mask;
+            mask[0] |= m[0];
+            mask[1] |= m[1];
+            mask[2] |= m[2];
+            mask[3] |= m[3];
+        }
+        mask
+    }
+
+    /// Advances `state` by the raw bytes in `piece`, writing the resulting
+    /// state into `out`. Returns `true` iff `piece` keeps at least one valid
+    /// lattice prefix or complete full-reading path alive.
+    pub fn advance(&self, state: &SpellState, piece: &[u8], out: &mut SpellState) -> bool {
+        if piece.is_empty() || state.active_nodes.is_empty() {
+            out.active_nodes.clear();
+            out.can_finish = false;
+            return false;
+        }
+        let mut cur = state.active_nodes.clone();
+        let mut next = std::mem::take(&mut out.active_nodes);
+        for (idx, &b) in piece.iter().enumerate() {
+            next.clear();
+            let mut finish = false;
+            for &nid in &cur {
+                let Some(cid) = self.nodes[nid as usize].child(b) else {
+                    continue;
+                };
+                let child = &self.nodes[cid as usize];
+                if !child.edges.is_empty() {
+                    next.push(cid);
+                }
+                for &end_off in &child.ends {
+                    if end_off == self.reading_len {
+                        finish = true;
+                    } else if let Some(&root) = self.pos_root.get(usize::from(end_off))
+                        && root != NONE
+                    {
+                        next.push(root);
+                    }
+                }
+            }
+            if next.is_empty() {
+                out.active_nodes.clear();
+                out.can_finish = finish && idx + 1 == piece.len();
+                return out.can_finish;
+            }
+            next.sort_unstable();
+            next.dedup();
+            std::mem::swap(&mut cur, &mut next);
+            out.can_finish = finish;
+        }
+        out.active_nodes = cur;
+        !out.active_nodes.is_empty() || out.can_finish
+    }
+}
+
+impl Converter {
+    /// Builds a [`SpellAutomaton`] accepting every normalized surface string
+    /// that can be spelled by a complete lattice path for `(text, left_context)`.
+    pub fn spell_automaton(&self, text: &str, left_context: &str) -> Option<SpellAutomaton> {
+        if text.is_empty() || text.len() > 256 {
+            return None;
+        }
+        let extras = self.extras_in_context(text, left_context);
+        let lat = self.build_lattice_in_context(text, &[], &extras, left_context);
+        let mut auto = SpellAutomaton {
+            reading_len: text.len() as u16,
+            pos_root: vec![NONE; text.len()],
+            nodes: Vec::with_capacity(text.len() * 8),
+        };
+        let mut seen: HashSet<(usize, &[u8])> = HashSet::new();
+        for pos in 0..text.len() {
+            if lat.begin_head[pos].is_empty() {
+                continue;
+            }
+            seen.clear();
+            let mut root = NONE;
+            for node_id in lat.begin_head[pos].ids(&lat.extra_links) {
+                let node = &lat.nodes[node_id as usize];
+                let surf = node.surface();
+                if node.end <= node.start || surf.is_empty() {
+                    continue;
+                }
+                if !seen.insert((node.end, surf.as_bytes())) {
+                    continue;
+                }
+                if root == NONE {
+                    root = auto.push_node()?;
+                    auto.pos_root[pos] = root;
+                }
+                auto.insert_word(root, node.end as u16, surf)?;
+            }
+        }
+        if auto.pos_root.first().copied().unwrap_or(NONE) == NONE {
+            return None;
+        }
+        Some(auto)
+    }
 
     pub(in crate::converter) fn spell_in_context(
         &self,
@@ -676,6 +926,10 @@ impl Converter {
     }
 
     pub fn learn(&self, reading: &str, surface: &str) {
+        self.learn_in_context("", reading, surface);
+    }
+
+    pub fn learn_in_context(&self, left_context: &str, reading: &str, surface: &str) {
         if reading == surface
             || !self.learning_enabled()
             || crate::special::is_ephemeral_candidate(reading, surface)
@@ -707,7 +961,22 @@ impl Converter {
             rid = e.rid;
         }
         self.history_active.store(true, Relaxed);
-        self.history().learn(reading, surface, lid, rid);
+        self.history()
+            .learn_with_context(left_context, reading, surface, lid, rid);
+    }
+
+    /// Rolls back a just-committed learning event (`rollback = true`) or
+    /// immediately demotes a misfiring learned candidate (`rollback = false`).
+    pub fn unlearn(&self, left_context: &str, reading: &str, surface: &str, rollback: bool) {
+        if !self.learning_enabled() {
+            return;
+        }
+        let mut h = self.history();
+        if rollback {
+            h.rollback_learn(left_context, reading, surface);
+        } else {
+            h.demote(reading, surface);
+        }
     }
 
     /// Candidate surfaces for a single bunsetsu reading, best first.
@@ -835,12 +1104,14 @@ fn loanword_spellings(reading: &str, out: &mut Vec<String>) {
 
 /// Matches `node` at the start of `target`, treating ASCII digits in `node`
 /// as equivalent to full-width digits in `target`. Returns the matched byte
-/// length in `target`.
+/// Matches `node` against a prefix of `target`, allowing full-width digits
+/// (`０`..=`９`) and full-width spaces (`\u{3000}`) in `target` to match ASCII
+/// digits and spaces in `node`. Returns the matched byte length in `target`.
 fn match_surface_prefix(target: &str, node: &str) -> Option<usize> {
     if target.starts_with(node) {
         return Some(node.len());
     }
-    if !node.bytes().any(|b| b.is_ascii_digit()) {
+    if !node.bytes().any(|b| b.is_ascii_digit() || b == b' ') {
         return None;
     }
     let mut t_chars = target.char_indices();
@@ -848,10 +1119,94 @@ fn match_surface_prefix(target: &str, node: &str) -> Option<usize> {
     for nc in node.chars() {
         let (idx, tc) = t_chars.next()?;
         let digit_eq = nc.is_ascii_digit() && u32::from(tc) == u32::from(nc) + 0xFEE0;
-        if tc != nc && !digit_eq {
+        let space_eq = nc == ' ' && tc == '\u{3000}';
+        if tc != nc && !digit_eq && !space_eq {
             return None;
         }
         matched = idx + tc.len_utf8();
     }
     Some(matched)
+}
+
+#[cfg(test)]
+mod spell_automaton_tests {
+    use super::*;
+
+    fn test_conv() -> Option<Converter> {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/system.dict");
+        crate::Dictionary::open(path).ok().map(Converter::new)
+    }
+
+    #[test]
+    fn spell_automaton_accepts_full_paths_byte_splits_and_rejects_off_reading() {
+        let Some(conv) = test_conv() else { return };
+        let auto = conv.spell_automaton("きかいをなおす", "").unwrap();
+        let init = auto.initial_state().unwrap();
+
+        for valid in ["機械を直す", "機会を直す", "きかいをなおす"] {
+            // Whole string.
+            let mut st = SpellState::default();
+            assert!(auto.advance(&init, valid.as_bytes(), &mut st), "{valid}");
+            assert!(st.can_finish(), "{valid} must finish");
+
+            // 1-byte steps (splitting multi-byte UTF-8 characters).
+            let mut cur = init.clone();
+            let mut next = SpellState::default();
+            for (i, &b) in valid.as_bytes().iter().enumerate() {
+                assert!(
+                    auto.advance(&cur, &[b], &mut next),
+                    "{valid} byte {i} ({b:#x})"
+                );
+                if i + 1 < valid.len() {
+                    // Partial prefix must not claim to finish unless a valid prefix happens to.
+                    let _ = next.can_finish();
+                }
+                std::mem::swap(&mut cur, &mut next);
+            }
+            assert!(cur.can_finish(), "{valid} 1-byte stream must finish");
+
+            // 2-byte chunks.
+            let mut cur = init.clone();
+            for chunk in valid.as_bytes().chunks(2) {
+                assert!(auto.advance(&cur, chunk, &mut next), "{valid} 2-byte chunk");
+                std::mem::swap(&mut cur, &mut next);
+            }
+            assert!(cur.can_finish(), "{valid} 2-byte stream must finish");
+        }
+
+        // Prefix only must not finish.
+        let mut st = SpellState::default();
+        assert!(auto.advance(&init, "機械を".as_bytes(), &mut st));
+        assert!(!st.can_finish());
+
+        // Off-reading string must be rejected.
+        assert!(!auto.advance(&init, "電気を直す".as_bytes(), &mut st));
+        assert!(!st.can_finish());
+
+        // Complete string followed by extra byte resets can_finish to false.
+        let mut st_full = SpellState::default();
+        assert!(auto.advance(&init, "機械を直す".as_bytes(), &mut st_full));
+        assert!(st_full.can_finish());
+        let mut st_extra = SpellState::default();
+        assert!(!auto.advance(&st_full, "！".as_bytes(), &mut st_extra));
+        assert!(!st_extra.can_finish());
+    }
+
+    #[test]
+    fn spell_automaton_handles_fullwidth_digits_and_space() {
+        let Some(conv) = test_conv() else { return };
+        let auto = conv.spell_automaton("ごねん", "").unwrap();
+        let init = auto.initial_state().unwrap();
+        for s in ["5年", "５年", "五年"] {
+            let mut st = SpellState::default();
+            assert!(auto.advance(&init, s.as_bytes(), &mut st), "{s}");
+            assert!(st.can_finish(), "{s}");
+        }
+        // Space <-> full-width space in match_surface_prefix.
+        assert_eq!(
+            match_surface_prefix("VS\u{3000}Code", "VS Code"),
+            Some("VS\u{3000}Code".len())
+        );
+        assert_eq!(match_surface_prefix("VS Code", "VS Code"), Some(7));
+    }
 }

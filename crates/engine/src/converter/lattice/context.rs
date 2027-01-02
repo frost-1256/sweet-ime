@@ -89,6 +89,33 @@ pub(super) fn context_bonus(
 ) -> i32 {
     let line = active_context_line(left_context);
     let ctx = if before.is_empty() { line } else { "" };
+    // Tail of the current sentence on `line`, capped to ~60 bytes at a char
+    // boundary, so cross-commit `prev_contains` keeps working after the user
+    // types leading words in the same sentence without crossing sentence breaks.
+    let line_sentence_tail = {
+        let after_break = line
+            .rsplit(['。', '．', '！', '？', '!', '?'])
+            .next()
+            .unwrap_or("");
+        if after_break.len() <= 60 {
+            after_break
+        } else {
+            let mut start = after_break.len() - 60;
+            while start < after_break.len() && !after_break.is_char_boundary(start) {
+                start += 1;
+            }
+            &after_break[start..]
+        }
+    };
+    let before_has_sentence_break = before.contains(['。', '．', '！', '？', '!', '?']);
+    let spans_seam = |pattern: &str| {
+        if pattern.is_empty() || line_sentence_tail.is_empty() || before.is_empty() {
+            return false;
+        }
+        pattern.char_indices().skip(1).any(|(idx, _)| {
+            line_sentence_tail.ends_with(&pattern[..idx]) && before.starts_with(&pattern[idx..])
+        })
+    };
     let prev_ends = |kana: &str, committed: &str| {
         // A particle or a longer suffix can be typed after committing the
         // noun. Match across that seam without allocating a joined string.
@@ -101,10 +128,19 @@ pub(super) fn context_bonus(
                 }))
     };
     let prev_contains = |kana: &str, committed: &str| {
-        before.contains(kana)
-            || (before.is_empty()
-                && !ctx.is_empty()
-                && (ctx.contains(kana) || (!committed.is_empty() && ctx.contains(committed))))
+        if before.contains(kana) {
+            return true;
+        }
+        if before.is_empty() {
+            return !ctx.is_empty()
+                && (ctx.contains(kana) || (!committed.is_empty() && ctx.contains(committed)));
+        }
+        !before_has_sentence_break
+            && !line_sentence_tail.is_empty()
+            && (line_sentence_tail.contains(kana)
+                || (!committed.is_empty() && line_sentence_tail.contains(committed))
+                || spans_seam(kana)
+                || (!committed.is_empty() && spans_seam(committed)))
     };
     let is_digit = |ch: char| ch.is_ascii_digit() || ('０'..='９').contains(&ch);
     // Dispatch on the first character so unrelated homophones skip the

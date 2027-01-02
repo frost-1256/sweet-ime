@@ -127,6 +127,20 @@ pub trait Reranker: Send + Sync {
     fn join_prefixes(&self, _left_context: &str) -> bool {
         false
     }
+    /// Like [`Reranker::generate_spelled`], with a lazy [`crate::SpellAutomaton`]
+    /// factory so neural rerankers can continue generation under reading
+    /// constraints when unconstrained output strays off-reading.
+    fn generate_constrained<'a>(
+        &self,
+        reading: &str,
+        left_context: &str,
+        best: &Conversion,
+        spelled_cost: &dyn Fn(&str) -> Option<i32>,
+        spell_automaton: &dyn Fn() -> Option<&'a crate::SpellAutomaton>,
+    ) -> Option<String> {
+        let _ = spell_automaton;
+        self.generate_spelled(reading, left_context, best, spelled_cost)
+    }
     /// Optional combined fast path that can select a candidate or generate a
     /// surface directly before falling back to [`Reranker::choose`] and
     /// [`Reranker::generate_spelled`].
@@ -138,6 +152,20 @@ pub trait Reranker: Send + Sync {
         _spelled_cost: &dyn Fn(&str) -> Option<i32>,
     ) -> Option<FastDecision> {
         None
+    }
+    /// Like [`Reranker::fast_decide`], with a lazy [`crate::SpellAutomaton`]
+    /// factory for reading-constrained continuation when unconstrained greedy
+    /// strays off-reading.
+    fn fast_decide_constrained<'a>(
+        &self,
+        reading: &str,
+        left_context: &str,
+        candidates: &[Conversion],
+        spelled_cost: &dyn Fn(&str) -> Option<i32>,
+        spell_automaton: &dyn Fn() -> Option<&'a crate::SpellAutomaton>,
+    ) -> Option<FastDecision> {
+        let _ = spell_automaton;
+        self.fast_decide(reading, left_context, candidates, spelled_cost)
     }
     /// Given a neural-generated conversion and a candidate that restores one or
     /// more high-cost edits back to the lattice path, returns `true` when the
@@ -380,6 +408,66 @@ impl Converter {
         res
     }
 
+    /// Builds the diverse N-best candidate pool for `text` in `left_context`
+    /// using the exact selection and repeated-homophone expansion pipeline
+    /// that `convert_best` passes to a neural reranker.
+    pub fn rerank_pool(
+        &self,
+        text: &str,
+        left_context: &str,
+        target_n: usize,
+        expand_homophones: bool,
+    ) -> Vec<Conversion> {
+        let bos_rid = self.context_bos_state(left_context).0;
+        self.build_rerank_pool(
+            text,
+            &[],
+            left_context,
+            bos_rid,
+            target_n.max(1),
+            RERANK_POOL,
+            expand_homophones,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_rerank_pool(
+        &self,
+        text: &str,
+        boundaries: &[usize],
+        left_context: &str,
+        bos_rid: u16,
+        target_n: usize,
+        pool_mult: usize,
+        expand: bool,
+    ) -> Vec<Conversion> {
+        let normal = target_n * pool_mult;
+        let pool = self.convert_raw_pool_in_context(text, boundaries, left_context, normal, expand);
+        let mut selected = diverse_raw(self, &pool[..normal.min(pool.len())], target_n, bos_rid);
+        if expand
+            && let Some((reading, count)) = pool
+                .first()
+                .and_then(|(_, _, words)| super::lattice::repeated_kanji_in_words(words))
+        {
+            let reading = reading.to_owned();
+            homophone_pool_raw(&pool, &mut selected, &reading, count);
+        }
+        drop(pool);
+        selected
+            .into_iter()
+            .map(|(cost, _, words)| Conversion {
+                segments: self.segment(
+                    words
+                        .into_iter()
+                        .map(std::rc::Rc::unwrap_or_clone)
+                        .collect(),
+                    boundaries,
+                ),
+                cost,
+            })
+            .collect()
+    }
+
     fn convert_best_inner(
         &self,
         text: &str,
@@ -400,38 +488,20 @@ impl Converter {
             .map(|k| k.max(2).min(full_n))
             .filter(|&k| k <= full_n && super::extras::casual_phrases(text).next().is_none());
         let bos_rid = self.context_bos_state(left_context).0;
+        let expand_homophones = self
+            .reranker
+            .as_ref()
+            .is_some_and(|r| r.repeated_homophones());
         let build_candidates = |target_n: usize, pool_mult: usize| {
-            let normal = target_n * pool_mult;
-            let expand = self
-                .reranker
-                .as_ref()
-                .is_some_and(|r| r.repeated_homophones());
-            let pool =
-                self.convert_raw_pool_in_context(text, boundaries, left_context, normal, expand);
-            let mut selected =
-                diverse_raw(self, &pool[..normal.min(pool.len())], target_n, bos_rid);
-            if expand
-                && let Some((reading, count)) = pool
-                    .first()
-                    .and_then(|(_, _, words)| super::lattice::repeated_kanji_in_words(words))
-            {
-                let reading = reading.to_owned();
-                homophone_pool_raw(&pool, &mut selected, &reading, count);
-            }
-            drop(pool);
-            selected
-                .into_iter()
-                .map(|(cost, _, words)| Conversion {
-                    segments: self.segment(
-                        words
-                            .into_iter()
-                            .map(std::rc::Rc::unwrap_or_clone)
-                            .collect(),
-                        boundaries,
-                    ),
-                    cost,
-                })
-                .collect::<Vec<_>>()
+            self.build_rerank_pool(
+                text,
+                boundaries,
+                left_context,
+                bos_rid,
+                target_n,
+                pool_mult,
+                expand_homophones,
+            )
         };
         let use_joins = fast_n.is_some_and(|k| k <= 20)
             && !text.contains('ー')
@@ -485,6 +555,13 @@ impl Converter {
             }
             let mut skip_generate_if_unchanged = false;
             let may_generate = r.may_generate(text);
+            let auto_cell: std::cell::OnceCell<Option<crate::SpellAutomaton>> =
+                std::cell::OnceCell::new();
+            let spell_automaton = || {
+                auto_cell
+                    .get_or_init(|| self.spell_automaton(text, left_context))
+                    .as_ref()
+            };
             if may_generate
                 && boundaries.is_empty()
                 && res.len() >= 2
@@ -503,6 +580,7 @@ impl Converter {
                         *spelled.borrow_mut() = Some((surface.to_owned(), conversion));
                         cost
                     },
+                    &spell_automaton,
                     !self.private_mode(),
                 );
                 if !still_needed() {
@@ -678,6 +756,7 @@ impl Converter {
                         *spelled.borrow_mut() = Some((surface.to_owned(), conversion));
                         cost
                     },
+                    &spell_automaton,
                     !self.private_mode(),
                 )
                 && !res.iter().any(|c| has_surface(c, &surface))

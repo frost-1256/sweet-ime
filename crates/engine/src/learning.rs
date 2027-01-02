@@ -15,6 +15,12 @@ const MAX_ENTRIES: usize = 20_000;
 /// Maximum entries remembered for one reading. A crafted history file can
 /// otherwise make loading quadratic.
 const MAX_PER_READING: usize = 64;
+/// Maximum distinct `(prev_tail, reading)` contextual affinity keys.
+const MAX_CTX_KEYS: usize = 4_096;
+/// Maximum contextual surfaces remembered per `(prev_tail, reading)` key.
+const MAX_CTX_PER_KEY: usize = 8;
+/// Maximum trailing characters kept as the contextual affinity key.
+const MAX_CTX_CHARS: usize = 3;
 const BLOOM_MIN_BITS: usize = 256;
 const BLOOM_MAX_BITS: usize = 1 << 19;
 
@@ -43,9 +49,45 @@ pub struct Learned {
     pub last: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CtxLearned {
+    surface: String,
+    count: u32,
+    last: u64,
+}
+
+/// Extracts up to the last 3 non-whitespace characters of the active line as
+/// a contextual affinity key. Returns `""` at sentence boundaries or if the
+/// tail contains control delimiters.
+fn extract_prev_tail(left_context: &str) -> &str {
+    let line = left_context
+        .rsplit(['\n', '\r'])
+        .next()
+        .unwrap_or("")
+        .trim_end();
+    if line.is_empty()
+        || line.ends_with(['。', '．', '！', '？', '!', '?'])
+        || line.contains(['\t', '\n', '\r', '\0'])
+    {
+        return "";
+    }
+    let mut start = line.len();
+    let mut taken = 0;
+    for (idx, _) in line.char_indices().rev() {
+        start = idx;
+        taken += 1;
+        if taken == MAX_CTX_CHARS {
+            break;
+        }
+    }
+    &line[start..]
+}
+
 #[derive(Default)]
 pub struct UserHistory {
     entries: BTreeMap<Box<str>, Vec<Learned>>,
+    /// Contextual affinity counts keyed by `(prev_tail, reading)`.
+    ctx_entries: HashMap<(Box<str>, Box<str>), Vec<CtxLearned>>,
     /// Total number of `Learned` items across all readings.
     total_entries: usize,
     max_reading_len: usize,
@@ -86,12 +128,46 @@ fn parse_line(line: &str) -> Option<(&str, Learned)> {
     ))
 }
 
+/// A contextual history line: `#ctx \t prev_tail \t reading \t surface \t count \t last`.
+fn parse_ctx_line(line: &str) -> Option<(&str, &str, CtxLearned)> {
+    let rest = line.strip_prefix("#ctx\t")?;
+    let mut f = rest.splitn(5, '\t');
+    let prev_tail = f.next()?;
+    let reading = f.next()?;
+    let surface = f.next()?;
+    let count = f.next()?.parse().ok()?;
+    let last = f.next()?.parse().ok()?;
+    if prev_tail.is_empty()
+        || reading.is_empty()
+        || surface.is_empty()
+        || prev_tail.contains(['\t', '\n', '\r', '\0'])
+        || reading.contains(['\t', '\n', '\r', '\0'])
+        || surface.contains(['\t', '\n', '\r', '\0'])
+    {
+        return None;
+    }
+    Some((
+        prev_tail,
+        reading,
+        CtxLearned {
+            surface: surface.to_string(),
+            count,
+            last,
+        },
+    ))
+}
+
 /// Milliseconds since the Unix epoch.
-fn now() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[inline]
+fn now() -> u64 {
+    now_ms()
 }
 
 impl UserHistory {
@@ -242,6 +318,7 @@ impl UserHistory {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 if self.mtime.take().is_some() || self.unreadable {
                     self.entries.clear();
+                    self.ctx_entries.clear();
                     self.total_entries = 0;
                     self.max_reading_len = 0;
                     self.by_first.clear();
@@ -265,6 +342,7 @@ impl UserHistory {
             // if it had already been gone when metadata ran.
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 self.entries.clear();
+                self.ctx_entries.clear();
                 self.total_entries = 0;
                 self.max_reading_len = 0;
                 self.by_first.clear();
@@ -280,18 +358,46 @@ impl UserHistory {
             }
         };
         self.entries.clear();
+        self.ctx_entries.clear();
         self.total_entries = 0;
         self.max_reading_len = 0;
         self.by_first.clear();
         self.bloom.clear();
         self.bloom_mask = 0;
-        for (reading, e) in text.lines().filter_map(parse_line) {
-            self.entries
-                .entry(reading.into())
-                .or_insert_with(|| Vec::with_capacity(1))
-                .push(e);
+        for line in text.lines() {
+            if line.starts_with("#ctx\t") {
+                if let Some((prev_tail, reading, ce)) = parse_ctx_line(line) {
+                    self.ctx_entries
+                        .entry((prev_tail.into(), reading.into()))
+                        .or_insert_with(|| Vec::with_capacity(1))
+                        .push(ce);
+                }
+                continue;
+            }
+            if let Some((reading, e)) = parse_line(line) {
+                self.entries
+                    .entry(reading.into())
+                    .or_insert_with(|| Vec::with_capacity(1))
+                    .push(e);
+            }
         }
         drop(text);
+        for v in self.ctx_entries.values_mut() {
+            v.sort_by_key(|a| std::cmp::Reverse(a.last));
+            let mut kept = Vec::with_capacity(v.len().min(MAX_CTX_PER_KEY));
+            let mut seen = HashSet::with_capacity(v.len().min(MAX_CTX_PER_KEY));
+            for ce in std::mem::take(v) {
+                if seen.insert(ce.surface.clone()) {
+                    kept.push(ce);
+                    if kept.len() == MAX_CTX_PER_KEY {
+                        break;
+                    }
+                }
+            }
+            *v = kept;
+            v.shrink_to_fit();
+        }
+        self.evict_ctx();
         for v in self.entries.values_mut() {
             if v.len() == 1 {
                 continue;
@@ -393,8 +499,52 @@ impl UserHistory {
         }
     }
 
-    /// Records that the user chose `surface` for `reading`.
-    pub fn learn(&mut self, reading: &str, surface: &str, lid: u16, rid: u16) {
+    fn insert_ctx(&mut self, prev_tail: &str, reading: &str, e: CtxLearned) {
+        if prev_tail.is_empty()
+            || reading.is_empty()
+            || e.surface.is_empty()
+            || prev_tail.contains(['\t', '\n', '\r', '\0'])
+            || reading.contains(['\t', '\n', '\r', '\0'])
+            || e.surface.contains(['\t', '\n', '\r', '\0'])
+        {
+            return;
+        }
+        let key = (prev_tail.into(), reading.into());
+        let v = self
+            .ctx_entries
+            .entry(key)
+            .or_insert_with(|| Vec::with_capacity(1));
+        v.retain(|x| x.surface != e.surface);
+        v.insert(0, e);
+        v.sort_by_key(|a| std::cmp::Reverse(a.last));
+        v.truncate(MAX_CTX_PER_KEY);
+    }
+
+    fn evict_ctx(&mut self) {
+        if self.ctx_entries.len() <= MAX_CTX_KEYS {
+            return;
+        }
+        let mut keys: Vec<(u64, Box<str>, Box<str>)> = self
+            .ctx_entries
+            .iter()
+            .map(|((p, r), v)| (v.first().map_or(0, |e| e.last), p.clone(), r.clone()))
+            .collect();
+        keys.sort_unstable();
+        let drop_n = self.ctx_entries.len() - MAX_CTX_KEYS;
+        for (_, p, r) in keys.into_iter().take(drop_n) {
+            self.ctx_entries.remove(&(p, r));
+        }
+    }
+
+    /// Records that the user chose `surface` for `reading` in `left_context`.
+    pub fn learn_with_context(
+        &mut self,
+        left_context: &str,
+        reading: &str,
+        surface: &str,
+        lid: u16,
+        rid: u16,
+    ) {
         if reading.is_empty()
             || surface.is_empty()
             || reading.contains(['\t', '\n', '\r', '\0'])
@@ -403,6 +553,7 @@ impl UserHistory {
             return;
         }
         self.reload_if_changed();
+        let ts = now();
         let count = self
             .entries
             .get(reading)
@@ -415,27 +566,183 @@ impl UserHistory {
                 lid,
                 rid,
                 count: count.saturating_add(1),
-                last: now(),
+                last: ts,
             },
         );
         self.evict();
+        let prev_tail = extract_prev_tail(left_context).to_owned();
+        if !prev_tail.is_empty() {
+            let ctx_count = self
+                .ctx_entries
+                .get(&(prev_tail.as_str().into(), reading.into()))
+                .and_then(|v| v.iter().find(|x| x.surface == surface))
+                .map_or(0, |x| x.count);
+            self.insert_ctx(
+                &prev_tail,
+                reading,
+                CtxLearned {
+                    surface: surface.to_string(),
+                    count: ctx_count.saturating_add(1),
+                    last: ts,
+                },
+            );
+            self.evict_ctx();
+        }
         if let Err(_e) = self.save() {
             // Learning is best-effort; conversion keeps working without it.
         }
     }
 
-    /// Forgets a learned surface (e.g. the user deleted a wrong suggestion).
-    pub fn forget(&mut self, reading: &str, surface: &str) {
+    /// Returns the strongest contextual affinity count matching `surface` for
+    /// `reading` after suffixes of length 3, 2, or 1 of `left_context`.
+    pub fn context_affinity(&self, left_context: &str, reading: &str, surface: &str) -> u32 {
+        if self.ctx_entries.is_empty() {
+            return 0;
+        }
+        let tail = extract_prev_tail(left_context);
+        if tail.is_empty() {
+            return 0;
+        }
+        let mut best = 0u32;
+        for (idx, _) in tail.char_indices() {
+            let suffix = &tail[idx..];
+            if let Some(v) = self.ctx_entries.get(&(suffix.into(), reading.into()))
+                && let Some(hit) = v.iter().find(|x| x.surface == surface)
+            {
+                best = best.max(hit.count);
+            }
+        }
+        best
+    }
+
+    /// Rolls back a just-committed learning event (e.g. on UndoCommit/ReopenCommit).
+    pub fn rollback_learn(&mut self, left_context: &str, reading: &str, surface: &str) {
         self.reload_if_changed();
-        if let Some(v) = self.entries.get_mut(reading) {
-            let before = v.len();
-            v.retain(|x| x.surface != surface);
-            self.total_entries -= before - v.len();
+        let mut changed = false;
+        let mut removed = false;
+        if let Some(v) = self.entries.get_mut(reading)
+            && let Some(pos) = v.iter().position(|x| x.surface == surface)
+        {
+            changed = true;
+            if v[pos].count <= 1 {
+                v.remove(pos);
+                self.total_entries = self.total_entries.saturating_sub(1);
+                removed = true;
+                if v.is_empty() {
+                    self.entries.remove(reading);
+                } else {
+                    v.shrink_to_fit();
+                }
+            } else {
+                v[pos].count -= 1;
+            }
+        }
+        let prev_tail = extract_prev_tail(left_context).to_owned();
+        if !prev_tail.is_empty() {
+            let key = (prev_tail.as_str().into(), reading.into());
+            if let Some(v) = self.ctx_entries.get_mut(&key)
+                && let Some(pos) = v.iter().position(|x| x.surface == surface)
+            {
+                changed = true;
+                if v[pos].count <= 1 {
+                    v.remove(pos);
+                    if v.is_empty() {
+                        self.ctx_entries.remove(&key);
+                    }
+                } else {
+                    v[pos].count -= 1;
+                }
+            }
+        }
+        if removed {
+            self.rebuild_stats();
+        }
+        if changed {
+            let _ = self.save();
+        }
+    }
+
+    /// Immediately demotes a learned surface when the user explicitly selects
+    /// a different candidate over it. Does nothing (no disk write) if the
+    /// surface is not currently learned.
+    pub fn demote(&mut self, reading: &str, surface: &str) {
+        self.reload_if_changed();
+        let Some(v) = self.entries.get_mut(reading) else {
+            return;
+        };
+        let Some(pos) = v.iter().position(|x| x.surface == surface) else {
+            return;
+        };
+        let mut removed = false;
+        if v[pos].count <= 1 {
+            v.remove(pos);
+            self.total_entries = self.total_entries.saturating_sub(1);
+            removed = true;
             if v.is_empty() {
                 self.entries.remove(reading);
             } else {
                 v.shrink_to_fit();
             }
+            self.ctx_entries.retain(|(_, r), cv| {
+                if r.as_ref() == reading {
+                    cv.retain(|x| x.surface != surface);
+                }
+                !cv.is_empty()
+            });
+        } else {
+            let min_other_last = v
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != pos)
+                .map(|(_, x)| x.last)
+                .min();
+            v[pos].count /= 2;
+            if let Some(min_last) = min_other_last {
+                v[pos].last = min_last.saturating_sub(1);
+            }
+            v.sort_by_key(|a| std::cmp::Reverse(a.last));
+        }
+        if removed {
+            self.rebuild_stats();
+        }
+        let _ = self.save();
+    }
+
+    /// Records that the user chose `surface` for `reading`.
+    pub fn learn(&mut self, reading: &str, surface: &str, lid: u16, rid: u16) {
+        self.learn_with_context("", reading, surface, lid, rid);
+    }
+
+    /// Forgets a learned surface (e.g. the user deleted a wrong suggestion).
+    pub fn forget(&mut self, reading: &str, surface: &str) {
+        self.reload_if_changed();
+        let mut changed = false;
+        if let Some(v) = self.entries.get_mut(reading) {
+            let before = v.len();
+            v.retain(|x| x.surface != surface);
+            if v.len() != before {
+                changed = true;
+                self.total_entries -= before - v.len();
+                if v.is_empty() {
+                    self.entries.remove(reading);
+                } else {
+                    v.shrink_to_fit();
+                }
+            }
+        }
+        let ctx_before = self.ctx_entries.len();
+        self.ctx_entries.retain(|(_, r), cv| {
+            if r.as_ref() == reading {
+                let b = cv.len();
+                cv.retain(|x| x.surface != surface);
+                if cv.len() != b {
+                    changed = true;
+                }
+            }
+            !cv.is_empty()
+        });
+        if changed || self.ctx_entries.len() != ctx_before {
+            self.rebuild_stats();
             let _ = self.save();
         }
     }
@@ -490,13 +797,25 @@ impl UserHistory {
                 "the learning history could not be read",
             ));
         }
-        let mut text = String::with_capacity(self.total_entries * 48);
+        let mut text = String::with_capacity(self.total_entries * 48 + self.ctx_entries.len() * 48);
         for (reading, v) in &self.entries {
             for e in v {
                 writeln!(
                     text,
                     "{reading}\t{}\t{}\t{}\t{}\t{}",
                     e.surface, e.lid, e.rid, e.count, e.last
+                )
+                .expect("writing to a String cannot fail");
+            }
+        }
+        let mut ctx_keys: Vec<_> = self.ctx_entries.keys().collect();
+        ctx_keys.sort();
+        for key in ctx_keys {
+            for ce in &self.ctx_entries[key] {
+                writeln!(
+                    text,
+                    "#ctx\t{}\t{}\t{}\t{}\t{}",
+                    key.0, key.1, ce.surface, ce.count, ce.last
                 )
                 .expect("writing to a String cannot fail");
             }
@@ -534,9 +853,14 @@ impl UserHistory {
             v.retain(|e| e.last < cutoff);
         }
         self.entries.retain(|_, v| !v.is_empty());
+        let ctx_before = self.ctx_entries.len();
+        for v in self.ctx_entries.values_mut() {
+            v.retain(|e| e.last < cutoff);
+        }
+        self.ctx_entries.retain(|_, v| !v.is_empty());
         self.rebuild_stats();
         let removed = before - self.len();
-        if removed > 0 {
+        if removed > 0 || self.ctx_entries.len() != ctx_before {
             self.save()?;
         }
         Ok(removed)
@@ -561,6 +885,7 @@ impl UserHistory {
             self.mtime = Self::file_mtime(path);
         }
         self.entries.clear();
+        self.ctx_entries.clear();
         self.total_entries = 0;
         self.max_reading_len = 0;
         self.by_first.clear();
@@ -932,6 +1257,89 @@ mod tests {
         assert_eq!(collect(&h, &long_input), vec![("あ".len(), "亜".into())]);
         h.clear().unwrap();
         assert!(collect(&h, &long_input).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn contextual_history_round_trips_and_ignores_sentence_breaks() {
+        let dir = std::env::temp_dir().join(format!(
+            "sweet-ime-ctx-history-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.tsv");
+        let mut h = UserHistory::with_file(&path);
+        h.learn_with_context("貴社の", "きしゃ", "貴社", 1, 1);
+        h.learn_with_context("貴社の", "きしゃ", "貴社", 1, 1);
+        h.learn_with_context("新聞の", "きしゃ", "記者", 1, 1);
+        h.learn_with_context("テスト。", "きしゃ", "汽車", 1, 1);
+        assert_eq!(h.context_affinity("貴社の", "きしゃ", "貴社"), 2);
+        assert_eq!(h.context_affinity("新聞の", "きしゃ", "記者"), 1);
+        assert_eq!(h.context_affinity("テスト。", "きしゃ", "汽車"), 0);
+        // Suffix fallback (longer left context ends with "貴社の").
+        assert_eq!(h.context_affinity("拝啓 貴社の", "きしゃ", "貴社"), 2);
+        // Legacy `parse_line` skips `#ctx` lines cleanly.
+        let saved = crate::user_file::read(&path).unwrap();
+        let ctx_lines: Vec<_> = saved.lines().filter(|l| l.starts_with("#ctx\t")).collect();
+        assert_eq!(ctx_lines.len(), 2);
+        for cl in ctx_lines {
+            assert!(parse_line(cl).is_none());
+        }
+        let h2 = UserHistory::with_file(&path);
+        assert_eq!(h2.context_affinity("貴社の", "きしゃ", "貴社"), 2);
+        assert_eq!(h2.context_affinity("新聞の", "きしゃ", "記者"), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_learn_and_demote_update_entries_and_context() {
+        let dir = std::env::temp_dir().join(format!(
+            "sweet-ime-rollback-demote-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.tsv");
+        let mut h = UserHistory::with_file(&path);
+
+        // demote on an unknown word does not even create the file.
+        h.demote("きしゃ", "記者");
+        assert!(!path.exists());
+
+        // Single-use entry is completely removed by rollback_learn.
+        h.learn_with_context("映画を", "きしゃ", "汽車", 1, 1);
+        assert_eq!(h.context_affinity("映画を", "きしゃ", "汽車"), 1);
+        h.rollback_learn("映画を", "きしゃ", "汽車");
+        assert!(h.lookup("きしゃ").is_empty());
+        assert_eq!(h.context_affinity("映画を", "きしゃ", "汽車"), 0);
+
+        // Repeated entry is decremented by rollback_learn.
+        h.learn_with_context("新聞の", "きしゃ", "記者", 1, 1);
+        h.learn_with_context("新聞の", "きしゃ", "記者", 1, 1);
+        h.rollback_learn("新聞の", "きしゃ", "記者");
+        assert_eq!(h.lookup("きしゃ")[0].count, 1);
+        assert_eq!(h.context_affinity("新聞の", "きしゃ", "記者"), 1);
+
+        // demote removes a count==1 entry cleanly.
+        h.demote("きしゃ", "記者");
+        assert!(h.lookup("きしゃ").is_empty());
+        assert_eq!(h.context_affinity("新聞の", "きしゃ", "記者"), 0);
+
+        // demote halves count and pushes `last` behind competing surfaces.
+        h.learn("きしゃ", "汽車", 1, 1);
+        for _ in 0..4 {
+            h.learn("きしゃ", "帰社", 1, 1);
+        }
+        assert_eq!(h.lookup("きしゃ")[0].surface, "帰社");
+        h.demote("きしゃ", "帰社");
+        let entries = h.lookup("きしゃ");
+        assert_eq!(entries[0].surface, "汽車");
+        let kisha = entries.iter().find(|e| e.surface == "帰社").unwrap();
+        assert_eq!(kisha.count, 2);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

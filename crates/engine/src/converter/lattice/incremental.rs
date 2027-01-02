@@ -17,14 +17,14 @@ use super::{
 
 const MAX_CACHED_TEXT_BYTES: usize = 512;
 const MAX_CACHED_LIVE_NODES: usize = 8192;
-/// Maximum byte lookahead of `after.starts_with(...)` rules in `context.rs`
-/// (`reading` up to 15B + `after` up to 24B) and `ka_suffix_penalty`.
-const MAX_AFTER_LOOKAHEAD: usize = 39;
+/// Maximum byte lookahead computed from the declarative collocation and frame
+/// tables in [`super::collocations`].
+const MAX_AFTER_LOOKAHEAD: usize = super::collocations::MAX_AFTER_LOOKAHEAD;
 
 /// True only if a node starting at `pos` in `text` has a cost adjustment that
 /// inspects characters AFTER the node's own reading (`after.starts_with(...)`,
-/// `ka_suffix_penalty`, or `starts_with_nimodo`), AND its lookahead window can
-/// reach across `safe`.
+/// frame rules, `ka_suffix_penalty`, or `starts_with_nimodo`), AND its
+/// lookahead window can reach across `safe`.
 #[inline]
 pub(super) fn is_after_sensitive_for_safe(text: &str, pos: usize, safe: usize) -> bool {
     let rest = &text[pos..];
@@ -32,72 +32,22 @@ pub(super) fn is_after_sensitive_for_safe(text: &str, pos: usize, safe: usize) -
         return false;
     };
     let rem = safe.saturating_sub(pos);
-    if rem <= super::frames::WINDOW && super::frames::cue("", rest).is_some() {
-        return true;
-    }
     // `ka_suffix_penalty`: `か` + `のように/のような/のようで` (max 15 bytes total).
-    if c == 'か' && rem <= 15 && (rest.len() == 3 || rest[3..].starts_with('の')) {
+    if c == 'か'
+        && rem <= super::collocations::KA_SUFFIX_LOOKAHEAD
+        && (rest.len() == 3 || rest[3..].starts_with('の'))
+    {
         return true;
     }
     // `starts_with_nimodo`: `にもど` (9 bytes).
-    if pos > 0 && c == 'に' && rem <= 9 && (rest.starts_with("にも") || rest == "に") {
+    if pos > 0
+        && c == 'に'
+        && rem <= super::collocations::NIMODO_LOOKAHEAD
+        && (rest.starts_with("にも") || rest == "に")
+    {
         return true;
     }
-    // Only the specific readings in `context.rs` that inspect `after`:
-    match c {
-        'い' => {
-            (rem <= 15 && rest.starts_with("いか"))
-                || (rem <= 21 && (rest.starts_with("いち") || rest == "い"))
-                || (rem <= 27 && (rest.starts_with("いじ") || rest == "い"))
-        }
-        'し' => {
-            (rem <= 21 && (rest.starts_with("しん") || rest == "し"))
-                || (rem <= 24 && (rest.starts_with("しよ") || rest == "し"))
-                || (rem <= 27 && (rest.starts_with("しゅ") || rest == "し"))
-                || (rem <= 36 && (rest.starts_with("しち") || rest == "し"))
-                || (rem <= 21
-                    && (rest.starts_with("しは") || rest.starts_with("しの") || rest == "し"))
-        }
-        'け' => rem <= 24 && (rest.starts_with("けん") || rest == "け"),
-        'も' => rem <= 15 && (rest.starts_with("もと") || rest == "も"),
-        'か' => {
-            (rem <= 18 && (rest.starts_with("かみ") || rest == "か"))
-                || (rem <= 24 && (rest.starts_with("かぜ") || rest == "か"))
-                || (rem <= 30 && (rest.starts_with("かん") || rest == "か"))
-        }
-        'や' => rem <= 9 && rest.starts_with("やま"),
-        'ね' => rem <= 15 && rest.starts_with("ねん"),
-        'く' => {
-            (rem <= 12 && rest.starts_with("くる"))
-                || (rem <= 15 && (rest.starts_with("くるま") || rest == "く"))
-        }
-        'ら' => rem <= 27 && (rest.starts_with("らい") || rest == "ら"),
-        'つ' => rem <= 10 && rest.starts_with("つく"),
-        'た' => rem <= 12 && (rest.starts_with("たち") || rest.starts_with("たな")),
-        'は' => {
-            (rem <= 18 && (rest.starts_with("はし") || rest == "は"))
-                || (rem <= 15 && (rest.starts_with("はや") || rest == "は"))
-        }
-        'き' => {
-            (rem <= 27 && (rest.starts_with("きか") || rest == "き"))
-                || (rem <= 18 && (rest.starts_with("きじ") || rest == "き"))
-                || (rem <= 18 && (rest.starts_with("きの") || rest == "き"))
-                || (rem <= 30 && (rest.starts_with("きょ") || rest == "き"))
-        }
-        'こ' => rem <= 30 && (rest.starts_with("こう") || rest == "こ"),
-        'じ' => {
-            (rem <= 18 && (rest.starts_with("じむ") || rest == "じ"))
-                || (rem <= 24 && (rest.starts_with("じし") || rest == "じ"))
-                || (rem <= 39 && (rest.starts_with("じゃ") || rest == "じ"))
-                || (rem <= 12 && rest.starts_with("じを"))
-        }
-        'ほ' => rem <= 27 && (rest.starts_with("ほう") || rest == "ほ"),
-        'せ' => {
-            (rem <= 27 && (rest.starts_with("せいど") || rest == "せ" || rest == "せい"))
-                || (rem <= 18 && (rest.starts_with("せいさ") || rest == "せ" || rest == "せい"))
-        }
-        _ => false,
-    }
+    super::collocations::is_after_sensitive(rest, rem)
 }
 
 /// Result of an incremental single-best conversion: `(words, total_cost, suspicious_spans)`.
