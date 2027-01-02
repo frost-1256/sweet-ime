@@ -216,7 +216,7 @@ struct Decoded {
     draft_score: Option<f32>,
     pruned: Option<PruneReason>,
     /// Whether each of the `alt_branches` could still win, and its score.
-    alt_survives: Option<Vec<(bool, f32)>>,
+    alt_survives: Option<Vec<(bool, f32, f32)>>,
     /// The decoded text; empty when the decode was pruned.
     text: String,
 }
@@ -584,7 +584,7 @@ impl Zenz {
         let mut out_chars = 0usize;
         let mut total_score = 0.0f32;
         let mut draft_score: Option<f32> = known_draft_score;
-        let mut alt_survives: Option<Vec<(bool, f32)>> = None;
+        let mut alt_survives: Option<Vec<(bool, f32, f32)>> = None;
         let mut hit_eos = false;
         let mut pruned: Option<PruneReason> = None;
         let mut at = 0;
@@ -873,7 +873,7 @@ impl Zenz {
                                         .iter()
                                         .map(|&(b_lcp, btok, req_lb)| {
                                             if b_lcp > n_d {
-                                                return (true, 0.0);
+                                                return (true, 0.0, 0.0);
                                             }
                                             let pn = draft_pred_node(b_lcp);
                                             let row = row_at(pn);
@@ -882,7 +882,8 @@ impl Zenz {
                                             let base =
                                                 spec_draft.get(b_lcp).copied().unwrap_or(eos);
                                             let gain = row[btok as usize] - row[base as usize];
-                                            (ub >= dsc + req_lb - 0.03, gain)
+                                            let excess = ub - dsc - req_lb;
+                                            (excess >= -0.03, gain, excess)
                                         })
                                         .collect::<Vec<_>>()
                                 });
@@ -1078,7 +1079,7 @@ impl Zenz {
                                         .iter()
                                         .map(|&(lcp, btok, req_lb)| {
                                             if lcp > n {
-                                                return (true, 0.0);
+                                                return (true, 0.0, 0.0);
                                             }
                                             let (mx, ls) = norms[lcp];
                                             let ub = cum[lcp]
@@ -1086,7 +1087,8 @@ impl Zenz {
                                             let base = spec.get(lcp).copied().unwrap_or(eos);
                                             let gain = rows[lcp * v + btok as usize]
                                                 - rows[lcp * v + base as usize];
-                                            (ub >= dsc + req_lb - 0.03, gain)
+                                            let excess = ub - dsc - req_lb;
+                                            (excess >= -0.03, gain, excess)
                                         })
                                         .collect::<Vec<_>>()
                                 });
@@ -1228,7 +1230,7 @@ impl Zenz {
             let min_surv_req = branches
                 .iter()
                 .zip(surv.iter())
-                .filter(|&(_, &(ok, _))| ok)
+                .filter(|&(_, &(ok, _, _))| ok)
                 .map(|(&(_, _, req_lb), _)| req_lb)
                 .reduce(f32::min)
                 .unwrap_or(f32::INFINITY);
@@ -2932,40 +2934,49 @@ impl ZenzReranker {
                     - repetition_weight * repetitions(candidate) as f32
             })
             .collect();
-        let best = (0..eligible.len()).max_by(|&a, &b| ranks[a].total_cmp(&ranks[b]))?;
         // When continuing mid-sentence or converting a long multi-clause
         // sentence, let zenz break ties without requiring an extra margin.
-        let mut effective_override = self.effective_override(reading_chars, mid_sentence);
-        // When the model's favorite only respells the lattice result, the
-        // lattice's words are right. Keep them rather than falling back to a
-        // lower candidate that changes other words.
-        if best != 0 {
-            if respells(&surfaces[0], &surfaces[best]) {
-                effective_override += self.script_margin;
-            }
-            if adds_bos_symbol_counter(reading, left_context, &surfaces[0], &surfaces[best]) {
-                effective_override += 2.0;
-            }
-            if unsplits_lexical_word(&cands[eligible[0]], &cands[eligible[best]]) {
-                effective_override += 1.5;
-            }
-            effective_override += kanji_to_kana_margin(&cands[eligible[0]], &cands[eligible[best]]);
-        }
-        // Protect multi-character lexicalized dictionary words containing rare
-        // kanji outside the 6,000-token BPE vocabulary (e.g. 膾炙, 唖娘), whose
-        // raw UTF-8 byte-fallback split artificially depresses LM log-prob.
-        if best != 0 {
-            let bf0 = self.lexical_oov_byte_tokens(&cands[eligible[0]]);
-            if bf0 > 0 {
-                let bf_best = self.zenz.byte_fallback_count(&cand_toks[best]);
-                if bf_best < bf0 {
-                    effective_override += ((bf0 - bf_best) as f32 * 2.0).min(6.0);
+        let base_override = self.effective_override(reading_chars, mid_sentence);
+        // Apply guard surcharges per challenger rather than only to the raw
+        // argmax so a rejected script/kana favorite cannot mask a valid
+        // homophone runner-up that still clears its own margin.
+        let bf0 = self.lexical_oov_byte_tokens(&cands[eligible[0]]);
+        let challenger_surcharge =
+            |cand: &sweet_engine::Conversion, cand_surface: &str, cand_toks: &[u32]| -> f32 {
+                let mut extra = 0.0f32;
+                if respells(&surfaces[0], cand_surface) {
+                    extra += self.script_margin;
                 }
-            }
-        }
+                if adds_bos_symbol_counter(reading, left_context, &surfaces[0], cand_surface) {
+                    extra += 2.0;
+                }
+                if unsplits_lexical_word(&cands[eligible[0]], cand) {
+                    extra += 1.5;
+                }
+                extra += kanji_to_kana_margin(&cands[eligible[0]], cand);
+                if bf0 > 0 {
+                    let bf_cand = self.zenz.byte_fallback_count(cand_toks);
+                    if bf_cand < bf0 {
+                        extra += ((bf0 - bf_cand) as f32 * 2.0).min(6.0);
+                    }
+                }
+                extra
+            };
+        let penalized_ranks: Vec<f32> = (0..eligible.len())
+            .map(|i| {
+                if i == 0 {
+                    ranks[0]
+                } else {
+                    ranks[i]
+                        - challenger_surcharge(&cands[eligible[i]], &surfaces[i], &cand_toks[i])
+                }
+            })
+            .collect();
+        let best = (0..eligible.len())
+            .max_by(|&a, &b| penalized_ranks[a].total_cmp(&penalized_ranks[b]))?;
         if best != 0
             && cand_toks[best] != cand_toks[0]
-            && ranks[best] > ranks[0]
+            && penalized_ranks[best] >= ranks[0] + base_override
             && cand_toks[best].len() >= 2
         {
             *self
@@ -2982,8 +2993,8 @@ impl ZenzReranker {
                 &eligible,
                 cands,
                 &surfaces,
-                &ranks,
-                effective_override,
+                &penalized_ranks,
+                base_override,
             )
         {
             let joint_surface: String = joint_words.iter().map(|w| w.surface.as_str()).collect();
@@ -3001,7 +3012,7 @@ impl ZenzReranker {
                     } else {
                         let jscores =
                             self.zenz
-                                .score_tokens(prompt_ids, &[joint_toks], false, false);
+                                .score_tokens(prompt_ids, &[joint_toks.clone()], false, false);
                         (!sweet_engine::cancel::is_cancelled())
                             .then(|| jscores.first().copied())
                             .flatten()
@@ -3009,18 +3020,23 @@ impl ZenzReranker {
                     if !sweet_engine::cancel::is_cancelled()
                         && let Some(joint_abs_score) = joint_abs_score
                     {
-                        let joint_abs_rank =
-                            joint_abs_score - effective_mix * joint_cost as f32 / 500.0;
-                        let best_abs_rank = ranks[best] + offset;
+                        let joint_conv = sweet_engine::Conversion {
+                            segments: vec![sweet_engine::Segment {
+                                reading: reading.to_owned(),
+                                surface: joint_surface.clone(),
+                                words: joint_words.clone(),
+                            }],
+                            cost: joint_cost,
+                        };
+                        let joint_surcharge =
+                            challenger_surcharge(&joint_conv, &joint_surface, &joint_toks);
+                        let joint_abs_rank = joint_abs_score
+                            - effective_mix * joint_cost as f32 / 500.0
+                            - joint_surcharge;
+                        let best_abs_rank = penalized_ranks[best] + offset;
                         let rank0_abs = ranks[0] + offset;
-                        let joint_override = effective_override
-                            + if respells(&surfaces[0], &joint_surface) {
-                                self.script_margin
-                            } else {
-                                0.0
-                            };
                         if joint_abs_rank > best_abs_rank + 0.05
-                            && joint_abs_rank >= rank0_abs + joint_override
+                            && joint_abs_rank >= rank0_abs + base_override
                         {
                             return Some((eligible[best], Some((joint_words, joint_cost))));
                         }
@@ -3028,7 +3044,7 @@ impl ZenzReranker {
                 }
             }
         }
-        if best != 0 && ranks[best] < ranks[0] + effective_override {
+        if best != 0 && penalized_ranks[best] < ranks[0] + base_override {
             return Some((eligible[0], None));
         }
         Some((eligible[best], None))
@@ -4299,7 +4315,7 @@ impl sweet_engine::Reranker for ZenzReranker {
             req_alt = alt_branches
                 .iter()
                 .zip(surv.iter())
-                .filter(|&(_, &(ok, _))| ok)
+                .filter(|&(_, &(ok, _, _))| ok)
                 .map(|(&(_, _, req_lb), _)| req_lb)
                 .reduce(f32::min)
                 .unwrap_or(f32::INFINITY);
@@ -4320,7 +4336,7 @@ impl sweet_engine::Reranker for ZenzReranker {
                 return Some(decision);
             }
             let mut scores = vec![f32::NEG_INFINITY; cands.len()];
-            for (&idx, &(_, gain)) in eligible_indices.iter().zip(branches) {
+            for (&idx, &(_, gain, _)) in eligible_indices.iter().zip(branches) {
                 let penalty = cands[idx].cost.saturating_sub(first.cost) as f32 / 500.0;
                 scores[idx] = gain.clamp(-6.0, 6.0) - penalty;
             }
@@ -4338,7 +4354,7 @@ impl sweet_engine::Reranker for ZenzReranker {
             if let Some(surv) = &alt_survives {
                 let mut subset = Vec::with_capacity(1 + surv.len());
                 subset.push(0);
-                for (&cand_i, &(ok, gain)) in eligible_indices.iter().zip(surv.iter()) {
+                for (&cand_i, &(ok, gain, _)) in eligible_indices.iter().zip(surv.iter()) {
                     if ok
                         && Some(cand_i) != exclude_cand
                         && (!local
@@ -4444,7 +4460,7 @@ impl sweet_engine::Reranker for ZenzReranker {
                     let mut sites = branches
                         .iter()
                         .zip(&alt_branches)
-                        .filter_map(|(&(_, gain), &(at, _, _))| (gain > 0.0).then_some(at));
+                        .filter_map(|(&(_, gain, _), &(at, _, _))| (gain > 0.0).then_some(at));
                     sites
                         .next()
                         .is_some_and(|first| sites.any(|other| other != first))
@@ -4540,8 +4556,41 @@ impl sweet_engine::Reranker for ZenzReranker {
                     + comma_cliff;
             (c_score > best_score + margin).then_some(FastDecision::Generated(c_surface))
         };
+        let rescue_viable_branches = || -> Option<FastDecision> {
+            let surv = alt_survives.as_ref()?;
+            let mut ranked: Vec<(f32, usize, usize)> = Vec::new();
+            for ((&cand_i, &(ok, gain, excess)), &(lcp, _, _)) in
+                eligible_indices.iter().zip(surv).zip(&alt_branches)
+            {
+                let tail_tokens = draft_ids.len().saturating_sub(lcp).max(1) as f32;
+                if ok && lcp < draft_ids.len() && gain > -1.15 && excess >= 0.35 * tail_tokens {
+                    ranked.push((excess, lcp, cand_i));
+                }
+            }
+            if ranked.is_empty() {
+                return None;
+            }
+            ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let mut seen_sites = Vec::with_capacity(3);
+            let mut subset = Vec::with_capacity(4);
+            subset.push(0usize);
+            for (_, lcp, cand_i) in ranked {
+                if seen_sites.contains(&lcp) {
+                    continue;
+                }
+                seen_sites.push(lcp);
+                subset.push(cand_i);
+                if seen_sites.len() >= 3 {
+                    break;
+                }
+            }
+            subset[1..].sort_unstable();
+            (subset.len() > 1).then_some(FastDecision::FallbackSubset(subset))
+        };
         match pruned {
-            Some(PruneReason::ScoreFloor) => return finish(FastDecision::Pick(0)),
+            Some(PruneReason::ScoreFloor) => {
+                return finish(rescue_viable_branches().unwrap_or(FastDecision::Pick(0)));
+            }
             Some(PruneReason::MaxChars | PruneReason::InvalidToken) => {
                 return finish(
                     try_constrained(&raw_ids, draft_score).unwrap_or_else(|| make_fallback(None)),
@@ -4551,7 +4600,7 @@ impl sweet_engine::Reranker for ZenzReranker {
         }
         let generated = unify_digit_width(decoded.trim());
         if generated == best_surface {
-            return finish(FastDecision::Pick(0));
+            return finish(rescue_viable_branches().unwrap_or(FastDecision::Pick(0)));
         }
         if generated.is_empty()
             || !preserves_delimiters(reading, &generated)
@@ -4642,7 +4691,7 @@ impl sweet_engine::Reranker for ZenzReranker {
                 let mut sites = branches
                     .iter()
                     .zip(&alt_branches)
-                    .filter_map(|(&(_, gain), &(at, _, _))| (gain > 0.0).then_some(at));
+                    .filter_map(|(&(_, gain, _), &(at, _, _))| (gain > 0.0).then_some(at));
                 sites
                     .next()
                     .is_some_and(|first| sites.any(|other| other != first))
@@ -6031,5 +6080,24 @@ mod tests {
         .expect("expected disjoint edits to recombine");
         let text: String = joined.iter().map(|w| w.surface.as_str()).collect();
         assert_eq!(text, "口座を開設する");
+    }
+
+    #[test]
+    fn penalized_ranks_rescue_valid_runner_up_over_rejected_favorite() {
+        // Base rank 0.0; favorite #1 has raw +1.2 with a +1.5 surcharge -> -0.3 (rejected);
+        // runner-up #2 has raw +1.1 with 0.0 surcharge -> +1.1 (clears base_override 1.0).
+        let raw_ranks = [0.0f32, 1.2, 1.1];
+        let surcharges = [0.0f32, 1.5, 0.0];
+        let base_override = 1.0f32;
+        let penalized: Vec<f32> = raw_ranks
+            .iter()
+            .zip(surcharges)
+            .map(|(&r, s)| r - s)
+            .collect();
+        let best = (0..penalized.len())
+            .max_by(|&a, &b| penalized[a].total_cmp(&penalized[b]))
+            .unwrap();
+        assert_eq!(best, 2);
+        assert!(penalized[best] >= raw_ranks[0] + base_override);
     }
 }

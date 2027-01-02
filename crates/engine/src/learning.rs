@@ -593,26 +593,41 @@ impl UserHistory {
         }
     }
 
-    /// Returns the strongest contextual affinity count matching `surface` for
-    /// `reading` after suffixes of length 3, 2, or 1 of `left_context`.
-    pub fn context_affinity(&self, left_context: &str, reading: &str, surface: &str) -> u32 {
+    /// Returns the strongest contextual affinity `(count, last_ms)` matching
+    /// `surface` for `reading` after suffixes of length 3, 2, or 1 of `left_context`.
+    pub fn context_affinity_entry(
+        &self,
+        left_context: &str,
+        reading: &str,
+        surface: &str,
+    ) -> Option<(u32, u64)> {
         if self.ctx_entries.is_empty() {
-            return 0;
+            return None;
         }
         let tail = extract_prev_tail(left_context);
         if tail.is_empty() {
-            return 0;
+            return None;
         }
-        let mut best = 0u32;
+        let mut best: Option<(u32, u64)> = None;
         for (idx, _) in tail.char_indices() {
             let suffix = &tail[idx..];
             if let Some(v) = self.ctx_entries.get(&(suffix.into(), reading.into()))
                 && let Some(hit) = v.iter().find(|x| x.surface == surface)
             {
-                best = best.max(hit.count);
+                let cand = (hit.count, hit.last);
+                if best.is_none_or(|b| cand.0 > b.0 || (cand.0 == b.0 && cand.1 > b.1)) {
+                    best = Some(cand);
+                }
             }
         }
         best
+    }
+
+    /// Returns the strongest contextual affinity count matching `surface` for
+    /// `reading` after suffixes of length 3, 2, or 1 of `left_context`.
+    pub fn context_affinity(&self, left_context: &str, reading: &str, surface: &str) -> u32 {
+        self.context_affinity_entry(left_context, reading, surface)
+            .map_or(0, |(c, _)| c)
     }
 
     /// Rolls back a just-committed learning event (e.g. on UndoCommit/ReopenCommit).
@@ -701,6 +716,19 @@ impl UserHistory {
                 v[pos].last = min_last.saturating_sub(1);
             }
             v.sort_by_key(|a| std::cmp::Reverse(a.last));
+            self.ctx_entries.retain(|(_, r), cv| {
+                if r.as_ref() == reading {
+                    cv.retain_mut(|x| {
+                        if x.surface == surface {
+                            x.count /= 2;
+                            x.count > 0
+                        } else {
+                            true
+                        }
+                    });
+                }
+                !cv.is_empty()
+            });
         }
         if removed {
             self.rebuild_stats();

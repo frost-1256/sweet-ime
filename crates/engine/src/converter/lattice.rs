@@ -926,7 +926,7 @@ impl Converter {
                         .chars()
                         .rev()
                         .take(16)
-                        .any(|c| matches!(c, '一'..='鿿')))
+                        .any(|c| matches!(c, '一'..='鿿' | '々' | 'ァ'..='ヺ')))
         })
     }
 
@@ -1514,52 +1514,71 @@ impl Converter {
                             };
                             let (right_pcode, right_stem) = right_bound.unwrap_or((None, None));
                             let orig_v2 = *old_v2[i - start_word].get_or_insert_with(|| {
-                                // Immediate left stem + intervening particle (or from left_context).
+                                // Immediate left stem + intervening particle (bridging commit seams
+                                // when the fresh prefix starts with a single particle like を).
                                 let (left_stem, left_pcode) = if start_word == 0 {
                                     (left_ctx_adj_stem, left_ctx_adj_pcode)
                                 } else {
-                                    find_left_boundary(&path_lex[..start_word])
+                                    let found = find_left_boundary(&path_lex[..start_word]);
+                                    if found == (None, None)
+                                        && start_word == 1
+                                        && path_lex[0].0.is_none()
+                                        && path_lex[0].1.is_some()
+                                        && left_ctx_adj_stem.is_some()
+                                        && left_ctx_adj_pcode.is_none()
+                                    {
+                                        (left_ctx_adj_stem, path_lex[0].1)
+                                    } else {
+                                        found
+                                    }
                                 };
-                                // Preserve the exact left-first truncation (max 8 left, then right,
-                                // taking the first 10 stems consumed by `window_word_lift`).
-                                let mut outside =
-                                    [super::context_stats::PrehashedStem::default(); 10];
-                                let mut outside_len = 0usize;
+                                // Collect up to 8 nearest stems on each side, then interleave
+                                // left/right into the 10-stem window so rich left context cannot
+                                // crowd out nearby right-hand predicates.
+                                let mut left_near =
+                                    [super::context_stats::PrehashedStem::default(); 8];
                                 let mut left_added = 0usize;
                                 for &(st, _) in path_lex[..start_word].iter().rev() {
                                     if let Some(s) = st {
-                                        if outside_len < outside.len() {
-                                            outside[outside_len] =
-                                                super::context_stats::prehash_stem(s);
-                                            outside_len += 1;
-                                        }
+                                        left_near[left_added] =
+                                            super::context_stats::prehash_stem(s);
                                         left_added += 1;
-                                        if left_added >= 8 || outside_len >= outside.len() {
+                                        if left_added >= left_near.len() {
                                             break;
                                         }
                                     }
                                 }
                                 for &s in left_ctx_stems.iter().rev() {
-                                    if left_added >= 8 || outside_len >= outside.len() {
+                                    if left_added >= left_near.len() {
                                         break;
                                     }
-                                    outside[outside_len] = super::context_stats::prehash_stem(s);
-                                    outside_len += 1;
+                                    left_near[left_added] = super::context_stats::prehash_stem(s);
                                     left_added += 1;
                                 }
+                                let mut right_near =
+                                    [super::context_stats::PrehashedStem::default(); 8];
                                 let mut right_added = 0usize;
                                 for &(st, _) in &path_lex[i + 1..] {
-                                    if outside_len >= outside.len() {
-                                        break;
-                                    }
                                     if let Some(s) = st {
-                                        outside[outside_len] =
+                                        right_near[right_added] =
                                             super::context_stats::prehash_stem(s);
-                                        outside_len += 1;
                                         right_added += 1;
-                                        if right_added >= 8 {
+                                        if right_added >= right_near.len() {
                                             break;
                                         }
+                                    }
+                                }
+                                let mut outside =
+                                    [super::context_stats::PrehashedStem::default(); 10];
+                                let mut outside_len = 0usize;
+                                for k in 0..8 {
+                                    if k < left_added && outside_len < outside.len() {
+                                        outside[outside_len] = left_near[k];
+                                        outside_len += 1;
+                                    }
+                                    if k < right_added && outside_len < outside.len() {
+                                        outside[outside_len] = right_near[k];
+                                        outside_len += 1;
                                     }
                                 }
                                 let orig_slice = &path_lex[start_word..=i];
@@ -1693,6 +1712,7 @@ impl Converter {
                 orig_eos_best,
                 stats,
                 &ws.line[..ctx_end],
+                (left_ctx_adj_stem, left_ctx_adj_pcode),
                 &weigh_path,
             );
         }
@@ -2197,7 +2217,7 @@ pub(super) fn repeated_kanji_in_words(words: &[std::rc::Rc<Word>]) -> Option<(&s
 /// scoring.
 fn extract_left_context_stems(context: &str) -> (Vec<&str>, Option<&str>, Option<u8>) {
     let clause = context
-        .rsplit(['。', '！', '？', '!', '?', '\t'])
+        .rsplit(['。', '！', '？', '!', '?', '\t', '\n', '\r'])
         .next()
         .unwrap_or("");
     let from = clause.char_indices().rev().nth(23).map_or(0, |(i, _)| i);
@@ -2239,7 +2259,12 @@ fn extract_left_context_stems(context: &str) -> (Vec<&str>, Option<&str>, Option
     let (adj_stem, adj_pcode) = if let Some(&last) = stems.last() {
         if after.is_empty() {
             (Some(last), None)
-        } else if let Some(p) = super::context_stats::particle_code(after) {
+        } else if let Some(p) = super::context_stats::particle_code(after).or_else(|| {
+            after
+                .strip_suffix('は')
+                .or_else(|| after.strip_suffix('も'))
+                .and_then(super::context_stats::particle_code)
+        }) {
             (Some(last), Some(p))
         } else {
             (None, None)

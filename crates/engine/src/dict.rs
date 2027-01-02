@@ -1736,10 +1736,22 @@ fn write_dictionary(
         a.reading
             .as_bytes()
             .cmp(b.reading.as_bytes())
+            .then_with(|| a.surface.as_bytes().cmp(b.surface.as_bytes()))
+            .then(a.lid.cmp(&b.lid))
+            .then(a.rid.cmp(&b.rid))
             .then(a.cost.cmp(&b.cost))
     });
     entries.dedup_by(|a, b| {
         a.reading == b.reading && a.surface == b.surface && a.lid == b.lid && a.rid == b.rid
+    });
+    entries.sort_by(|a, b| {
+        a.reading
+            .as_bytes()
+            .cmp(b.reading.as_bytes())
+            .then(a.cost.cmp(&b.cost))
+            .then_with(|| a.surface.as_bytes().cmp(b.surface.as_bytes()))
+            .then(a.lid.cmp(&b.lid))
+            .then(a.rid.cmp(&b.rid))
     });
 
     let mut strings: Vec<u8> = Vec::new();
@@ -1911,5 +1923,53 @@ mod tests {
         };
         assert!(error.to_string().contains("old dictionary index version"));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn write_dictionary_deduplicates_interleaved_entries_keeping_cheapest() {
+        let mut bytes = Vec::new();
+        build_lexicon(
+            &mut bytes,
+            vec![
+                SourceEntry {
+                    reading: "あい".into(),
+                    lid: 1,
+                    rid: 1,
+                    cost: 100,
+                    surface: "愛".into(),
+                },
+                SourceEntry {
+                    reading: "あい".into(),
+                    lid: 1,
+                    rid: 1,
+                    cost: 110,
+                    surface: "藍".into(),
+                },
+                SourceEntry {
+                    reading: "あい".into(),
+                    lid: 1,
+                    rid: 1,
+                    cost: 120,
+                    surface: "愛".into(),
+                },
+            ],
+            &[
+                "名詞,一般,*,*,*,*,*".into(),
+                "名詞,固有名詞,*,*,*,*,*".into(),
+            ],
+        )
+        .unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "sweet-ime-interleaved-dedup-{}.dict",
+            std::process::id()
+        ));
+        std::fs::write(&path, &bytes).unwrap();
+        let dict = Dictionary::open(&path).unwrap();
+        let entries: Vec<_> = dict
+            .lookup_entries("あい")
+            .map(|e| (e.surface, e.cost))
+            .collect();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(entries, vec![("愛", 100), ("藍", 110)]);
     }
 }

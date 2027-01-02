@@ -664,15 +664,12 @@ impl Converter {
                     if alt_node.best == i32::MAX {
                         continue;
                     }
-                    let delta = alt_node
+                    let approx_delta = alt_node
                         .best
                         .saturating_add(self.dict.connection(alt_node.rid, next_node.lid))
                         .saturating_add(next_node.wcost)
                         .saturating_sub(next_node.best);
-                    if !(0..=2800).contains(&delta) {
-                        continue;
-                    }
-                    if per_join_len == 2 && delta >= per_join[1].0 {
+                    if !(0..=2800).contains(&approx_delta) {
                         continue;
                     }
                     let mut branch = [0u32; 4];
@@ -703,6 +700,40 @@ impl Converter {
                     let Some(s_idx) = matched_s else {
                         continue;
                     };
+                    let prev_rid = if s_idx == 0 {
+                        lat.nodes[BOS as usize].rid
+                    } else {
+                        lat.nodes[spine[s_idx - 1] as usize].rid
+                    };
+                    let mut branch_cost = 0i32;
+                    let mut rid = prev_rid;
+                    for &bid in branch[..blen].iter().rev() {
+                        let bnode = &lat.nodes[bid as usize];
+                        branch_cost = branch_cost
+                            .saturating_add(self.dict.connection(rid, bnode.lid))
+                            .saturating_add(bnode.wcost);
+                        rid = bnode.rid;
+                    }
+                    branch_cost =
+                        branch_cost.saturating_add(self.dict.connection(rid, next_node.lid));
+                    let mut spine_slice_cost = 0i32;
+                    let mut srid = prev_rid;
+                    for &sid in &spine[s_idx..=join_idx] {
+                        let snode = &lat.nodes[sid as usize];
+                        spine_slice_cost = spine_slice_cost
+                            .saturating_add(self.dict.connection(srid, snode.lid))
+                            .saturating_add(snode.wcost);
+                        srid = snode.rid;
+                    }
+                    spine_slice_cost =
+                        spine_slice_cost.saturating_add(self.dict.connection(srid, next_node.lid));
+                    let delta = branch_cost.saturating_sub(spine_slice_cost);
+                    if !(0..=2800).contains(&delta) {
+                        continue;
+                    }
+                    if per_join_len == 2 && delta >= per_join[1].0 {
+                        continue;
+                    }
                     if per_join_len == 0 {
                         per_join[0] = (delta, s_idx, branch, blen);
                         per_join_len = 1;

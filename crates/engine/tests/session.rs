@@ -4579,3 +4579,124 @@ fn contextual_learning_decay_undo_rollback_and_negative_feedback() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn singleton_learning_decays_and_demote_halves_context_affinity() {
+    let Some(c) = converter() else { return };
+    let dir = std::env::temp_dir().join(format!(
+        "sweet-ime-sess-singleton-decay-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let hist_path = dir.join("history.tsv");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let old_ts = now_ms - 90 * 86_400_000;
+    let fresh_ts = now_ms - 3_600_000;
+    let unk = c.dictionary().unknown_id();
+    let dict_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/system.dict");
+    // Compare fresh vs 90-day-old count=1 entries directly by path cost.
+    // With the old `0.0_f32.ln() == -inf` bug, retention stayed 1.0 forever.
+    let fresh_path = dir.join("fresh.tsv");
+    std::fs::write(
+        &fresh_path,
+        format!("きしゃ\t帰社\t{unk}\t{unk}\t1\t{fresh_ts}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        &hist_path,
+        format!("きしゃ\t帰社\t{unk}\t{unk}\t1\t{old_ts}\n"),
+    )
+    .unwrap();
+    let c_fresh = Converter::new(Dictionary::open(dict_path).unwrap())
+        .with_history(sweet_engine::UserHistory::with_file(&fresh_path));
+    let c_old = Converter::new(Dictionary::open(dict_path).unwrap())
+        .with_history(sweet_engine::UserHistory::with_file(&hist_path));
+    let fresh_cost = c_fresh
+        .convert("きしゃ", &[], 8)
+        .into_iter()
+        .find(|x| x.surface() == "帰社")
+        .unwrap()
+        .cost;
+    let old_cost = c_old
+        .convert("きしゃ", &[], 8)
+        .into_iter()
+        .find(|x| x.surface() == "帰社")
+        .unwrap()
+        .cost;
+    assert!(
+        old_cost >= fresh_cost + 1000,
+        "expected singleton count=1 decay >= 1000, got fresh={fresh_cost}, old={old_cost}"
+    );
+
+    // Contextual count=1 bonus must also decay by its own timestamp.
+    let fresh_ctx_path = dir.join("fresh-ctx.tsv");
+    let old_ctx_path = dir.join("old-ctx.tsv");
+    std::fs::write(
+        &fresh_ctx_path,
+        format!(
+            "きしゃ\t貴社\t{unk}\t{unk}\t1\t{fresh_ts}\n#ctx\t貴社の\tきしゃ\t貴社\t1\t{fresh_ts}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &old_ctx_path,
+        format!(
+            "きしゃ\t貴社\t{unk}\t{unk}\t1\t{old_ts}\n#ctx\t貴社の\tきしゃ\t貴社\t1\t{old_ts}\n"
+        ),
+    )
+    .unwrap();
+    let c_fresh_ctx = Converter::new(Dictionary::open(dict_path).unwrap())
+        .with_history(sweet_engine::UserHistory::with_file(&fresh_ctx_path));
+    let c_old_ctx = Converter::new(Dictionary::open(dict_path).unwrap())
+        .with_history(sweet_engine::UserHistory::with_file(&old_ctx_path));
+    let fresh_ctx_cost = c_fresh_ctx
+        .convert_best("きしゃ", &[], "貴社の")
+        .into_iter()
+        .find(|x| x.surface() == "貴社")
+        .unwrap()
+        .cost;
+    let old_ctx_cost = c_old_ctx
+        .convert_best("きしゃ", &[], "貴社の")
+        .into_iter()
+        .find(|x| x.surface() == "貴社")
+        .unwrap()
+        .cost;
+    assert!(
+        old_ctx_cost >= fresh_ctx_cost + 1500,
+        "expected contextual count=1 decay >= 1500, got fresh={fresh_ctx_cost}, old={old_ctx_cost}"
+    );
+
+    // Contextual count halves alongside global count when demoted.
+    let ctx_path = dir.join("ctx-demote.tsv");
+    let mut h = sweet_engine::UserHistory::with_file(&ctx_path);
+    h.learn_with_context("新聞の", "きしゃ", "貴社", unk, unk);
+    h.learn_with_context("新聞の", "きしゃ", "貴社", unk, unk);
+    assert_eq!(h.context_affinity("新聞の", "きしゃ", "貴社"), 2);
+    h.demote("きしゃ", "貴社");
+    assert_eq!(h.context_affinity("新聞の", "きしゃ", "貴社"), 1);
+    h.demote("きしゃ", "貴社");
+    assert_eq!(h.context_affinity("新聞の", "きしゃ", "貴社"), 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn swctx02_commit_seam_matches_split_and_joined_particles() {
+    let ctx_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/system.ctx");
+    if !std::path::Path::new(ctx_path).exists() {
+        return;
+    }
+    let Some(base) = converter() else { return };
+    let c = base.with_context_stats(ctx_path).unwrap();
+    let split_draw = c.convert_best("をひく", &[], "図面")[0].surface();
+    let joined_draw = c.convert_best("ひく", &[], "図面を")[0].surface();
+    assert_eq!(split_draw, "を引く");
+    assert_eq!(joined_draw, "引く");
+    let split_play = c.convert_best("をひく", &[], "ピアノ")[0].surface();
+    assert_eq!(split_play, "を弾く");
+}

@@ -9,10 +9,12 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use crate::dict::{META_DOUSHI, META_FUKUSHI_KANOU, META_KEIYOUSHI, META_NOUN_HIJIRITSU, PosClass};
+use crate::dict::{
+    META_DOUSHI, META_FUKUSHI_KANOU, META_JOSHI, META_KEIYOUSHI, META_NOUN_HIJIRITSU, PosClass,
+};
 
 use super::super::Converter;
-use super::super::context_stats::{ContextStats, append};
+use super::super::context_stats::{ContextStats, append, canonical_stem, particle_code};
 use super::{BOS, EOS, Lattice, NONE, with_viterbi_scratch};
 
 const CUBE_WINDOW: i32 = 4_000;
@@ -161,6 +163,7 @@ impl Converter {
         orig_eos_best: i32,
         stats: &ContextStats,
         ctx_u16: &[u16],
+        left_ctx_adj: (Option<&str>, Option<u8>),
         weigh_path: &[u32],
     ) {
         let len = lat.end_head.len() - 1;
@@ -176,6 +179,7 @@ impl Converter {
             orig_eos_best,
             stats,
             ctx_u16,
+            left_ctx_adj,
             weigh_path,
             len,
         );
@@ -192,6 +196,7 @@ impl Converter {
         orig_eos_best: i32,
         stats: &ContextStats,
         ctx_u16: &[u16],
+        left_ctx_adj: (Option<&str>, Option<u8>),
         weigh_path: &[u32],
         len: usize,
     ) {
@@ -625,7 +630,40 @@ impl Converter {
                 pair_total +=
                     stats.span_connection_ids(obj_kanji, ctx_end, a, b, &obj_kanji[a..b], true);
             }
-            let total = dict_cost as f32 - ALPHA_4GRAM * ngram - ALPHA_PAIR * pair_total;
+            let frame_total = if stats.has_v2() {
+                let mut total_f = 0.0f32;
+                let mut prev: Option<(&str, Option<u8>)> =
+                    left_ctx_adj.0.map(|s| (s, left_ctx_adj.1));
+                for &id in path {
+                    let nd = &lat.nodes[id as usize];
+                    let meta = self.dict.pos_meta_bits(nd.lid);
+                    let surf = nd.surface();
+                    if (meta & META_JOSHI) != 0 {
+                        let p = particle_code(surf);
+                        prev = match (prev, p) {
+                            (Some((ps, None)), Some(code)) => Some((ps, Some(code))),
+                            _ => None,
+                        };
+                    } else {
+                        let is_pred = (meta & (META_DOUSHI | META_KEIYOUSHI)) != 0;
+                        if let Some(stem) = canonical_stem(surf, is_pred) {
+                            if let Some((ps, pp)) = prev {
+                                total_f += stats.frame_lift(ps, pp.unwrap_or(0), stem);
+                            }
+                            prev = Some((stem, None));
+                        } else {
+                            prev = None;
+                        }
+                    }
+                }
+                total_f
+            } else {
+                0.0
+            };
+            let total = dict_cost as f32
+                - ALPHA_4GRAM * ngram
+                - ALPHA_PAIR * pair_total
+                - 240.0 * 0.85 * frame_total;
             (total, ngram, has_kanji_diff_ok)
         };
 
@@ -760,7 +798,11 @@ impl Converter {
                 &mut cs.obj_kanji,
                 &mut cs.obj_spans,
             );
-            if ok && cand_ngram >= weigh_ngram - 1.5 && obj + MIN_JOINT_GAIN < best_obj {
+            if ok
+                && cand_ngram >= weigh_ngram - 1.5
+                && obj + MIN_JOINT_GAIN < weigh_obj
+                && obj < best_obj
+            {
                 best_obj = obj;
                 cs.best_path.clear();
                 cs.best_path.extend_from_slice(&cs.cand_path);
