@@ -299,6 +299,32 @@ mod tests {
             candidate_accent_bar_width: 45,
             candidate_reading_size: 150,
             candidate_reading_color: crate::ReadingColor::Accent,
+            candidate_highlight_slide: false,
+            candidate_rainbow_speed: 250,
+            candidate_appearance_animation: crate::AppearanceAnimation::Grow,
+            candidate_background_gradient: true,
+            candidate_background_gradient_color: [0x11, 0x22, 0x33],
+            candidate_background_gradient_direction: crate::GradientDirection::Horizontal,
+            candidate_selection_gradient: true,
+            candidate_selection_gradient_color: [0x44, 0x55, 0x66],
+            candidate_selection_gradient_direction: crate::GradientDirection::Diagonal,
+            candidate_gaming_direction: crate::GradientDirection::Vertical,
+            candidate_gaming_custom_colors: true,
+            candidate_gaming_colors: [[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]],
+            candidate_supplement_show: false,
+            candidate_supplement_size: 150,
+            candidate_supplement_color: crate::ReadingColor::Accent,
+            candidate_preedit_underline_color: crate::ReadingColor::Text,
+            candidate_preedit_underline_width: 250,
+            candidate_page_indicator_position: crate::PageIndicatorPosition::TopLeft,
+            candidate_page_indicator_style: crate::PageIndicatorStyle::Count,
+            candidate_text_shadow: 120,
+            candidate_text_outline_width: 15,
+            candidate_background_blur: false,
+            candidate_background_image_fit: crate::BackgroundImageFit::Contain,
+            candidate_background_image_opacity: 60,
+            candidate_scrollbar_show: true,
+            candidate_scrollbar_width: 80,
             ..Options::default()
         }
     }
@@ -319,6 +345,42 @@ mod tests {
         };
         let parsed = parse(&export_text(&bundle)).expect("parses");
         assert_eq!(parsed, bundle);
+    }
+
+    #[test]
+    fn export_omits_behaviour_settings_and_background_image() {
+        // `candidate_page_size`, `candidate_max_width` and
+        // `candidate_columns` are behaviour, and `background_image` is a
+        // local path: none of them belong in a shared theme file.
+        let bundle = ThemeBundle {
+            display: Some(Options {
+                candidate_page_size: 3,
+                candidate_max_width: 800,
+                candidate_columns: 4,
+                ..sample_display()
+            }),
+            ..ThemeBundle::default()
+        };
+        let text = export_text(&bundle);
+        for key in [
+            "candidate_page_size",
+            "candidate_max_width",
+            "candidate_columns",
+            "background_image",
+        ] {
+            assert!(
+                !text.contains(&format!("{key} =")),
+                "{key} leaked into the bundle:\n{text}"
+            );
+        }
+        // The display fields do round-trip.
+        let parsed = parse(&text).expect("parses").display.expect("has display");
+        assert!(!parsed.candidate_highlight_slide);
+        assert_eq!(parsed.candidate_gaming_colors[3], [10, 11, 12]);
+        assert_eq!(
+            parsed.candidate_page_size,
+            Options::default().candidate_page_size
+        );
     }
 
     #[test]

@@ -447,6 +447,16 @@ pub unsafe extern "C" fn sweet_candidate_page_start(p: *mut SweetContext) -> u32
     unsafe { with_ctx(p, 0, |c| c.snap.page_start) }
 }
 
+/// Candidates per page in the current list (0 when there is none). This is
+/// the page size the shown page was actually cut with.
+///
+/// # Safety
+/// `p` is a live context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sweet_candidate_page_size(p: *mut SweetContext) -> u32 {
+    unsafe { with_ctx(p, 0, |c| c.snap.page_size) }
+}
+
 /// # Safety
 /// `p` is a live context.
 #[unsafe(no_mangle)]
@@ -491,6 +501,35 @@ pub struct SweetUiTheme {
     pub reading_size: f32,
     pub reading_color: u32,
     pub segment_preview: bool,
+    // #195 M2/M3, appended in this order; `sweet_ime.h` must match.
+    pub highlight_slide: bool,
+    pub rainbow_speed: f32,
+    pub appearance_animation: u32,
+    pub background_gradient: bool,
+    pub background_gradient_color: [u8; 3],
+    pub background_gradient_direction: u32,
+    pub selection_gradient: bool,
+    pub selection_gradient_color: [u8; 3],
+    pub selection_gradient_direction: u32,
+    pub gaming_direction: u32,
+    pub gaming_custom_colors: bool,
+    pub gaming_colors: [[u8; 3]; 4],
+    pub supplement_show: bool,
+    pub supplement_size: f32,
+    pub supplement_color: u32,
+    pub preedit_underline_color: u32,
+    pub preedit_underline_width: f32,
+    pub page_indicator_position: u32,
+    pub page_indicator_style: u32,
+    pub text_shadow: f32,
+    pub text_outline_width: f32,
+    pub background_blur: bool,
+    pub background_image_fit: u32,
+    pub background_image_opacity: f32,
+    pub max_width: u32,
+    pub columns: u32,
+    pub scrollbar_show: bool,
+    pub scrollbar_width: f32,
 }
 
 /// Loads the active Sweet IME theme (including custom User Theme and opacity)
@@ -531,6 +570,34 @@ pub unsafe extern "C" fn sweet_ui_load_theme(out: *mut SweetUiTheme) {
             reading_size: 1.0,
             reading_color: 0,
             segment_preview: false,
+            highlight_slide: true,
+            rainbow_speed: 1.0,
+            appearance_animation: 0,
+            background_gradient: false,
+            background_gradient_color: [0x3a, 0x3a, 0x52],
+            background_gradient_direction: 0,
+            selection_gradient: false,
+            selection_gradient_color: [0x2a, 0x4a, 0x6a],
+            selection_gradient_direction: 0,
+            gaming_direction: 2,
+            gaming_custom_colors: false,
+            gaming_colors: [[255, 0, 0], [255, 255, 0], [0, 255, 0], [0, 0, 255]],
+            supplement_show: true,
+            supplement_size: 1.0,
+            supplement_color: 1,
+            preedit_underline_color: 2,
+            preedit_underline_width: 1.0,
+            page_indicator_position: 0,
+            page_indicator_style: 0,
+            text_shadow: 0.0,
+            text_outline_width: 0.0,
+            background_blur: true,
+            background_image_fit: 0,
+            background_image_opacity: 1.0,
+            max_width: 0,
+            columns: 1,
+            scrollbar_show: false,
+            scrollbar_width: 4.0,
         },
         || {
             let opts = sweet_engine::paths::load_options();
@@ -582,12 +649,68 @@ pub unsafe extern "C" fn sweet_ui_load_theme(out: *mut SweetUiTheme) {
                 reading_size: opts.candidate_reading_size as f32 / 100.0,
                 reading_color: opts.candidate_reading_color.code(),
                 segment_preview: opts.candidate_segment_preview,
+                // Like the fade and the gaming border, the slide is dropped
+                // under heavy load; the appearance animation is left to the
+                // frontend, which already gates it on `window_fade`.
+                highlight_slide: opts.candidate_highlight_slide && !low_load,
+                rainbow_speed: opts.candidate_rainbow_speed as f32 / 100.0,
+                appearance_animation: opts.candidate_appearance_animation.code(),
+                background_gradient: opts.candidate_background_gradient,
+                background_gradient_color: opts.candidate_background_gradient_color,
+                background_gradient_direction: opts.candidate_background_gradient_direction.code(),
+                selection_gradient: opts.candidate_selection_gradient,
+                selection_gradient_color: opts.candidate_selection_gradient_color,
+                selection_gradient_direction: opts.candidate_selection_gradient_direction.code(),
+                gaming_direction: opts.candidate_gaming_direction.code(),
+                gaming_custom_colors: opts.candidate_gaming_custom_colors,
+                gaming_colors: opts.candidate_gaming_colors,
+                supplement_show: opts.candidate_supplement_show,
+                supplement_size: opts.candidate_supplement_size as f32 / 100.0,
+                supplement_color: opts.candidate_supplement_color.code(),
+                preedit_underline_color: opts.candidate_preedit_underline_color.code(),
+                preedit_underline_width: opts.candidate_preedit_underline_width as f32 / 100.0,
+                page_indicator_position: opts.candidate_page_indicator_position.code(),
+                page_indicator_style: opts.candidate_page_indicator_style.code(),
+                text_shadow: opts.candidate_text_shadow as f32 / 100.0,
+                text_outline_width: opts.candidate_text_outline_width as f32 / 10.0,
+                background_blur: opts.candidate_background_blur,
+                background_image_fit: opts.candidate_background_image_fit.code(),
+                background_image_opacity: opts.candidate_background_image_opacity as f32 / 100.0,
+                max_width: u32::from(opts.normalized_candidate_max_width()),
+                columns: u32::from(opts.candidate_columns.clamp(1, 4)),
+                scrollbar_show: opts.candidate_scrollbar_show,
+                scrollbar_width: opts.candidate_scrollbar_width as f32 / 10.0,
             }
         },
     );
     unsafe {
         *out = theme;
     }
+}
+
+/// The candidate window's background image path (`background_image` in
+/// `[options]` of `config.toml`, PNG only), re-read on every call, or an
+/// empty string when none is set. The fit and opacity travel in
+/// [`SweetUiTheme`] via `sweet_ui_load_theme`.
+///
+/// The returned pointer is to thread-local storage: it stays valid until
+/// the next call to this function on the same thread, so copy the string
+/// before calling again (and do not use it from another thread).
+#[unsafe(no_mangle)]
+pub extern "C" fn sweet_ui_background_image_path() -> *const c_char {
+    use std::cell::RefCell;
+    thread_local! {
+        static PATH: RefCell<std::ffi::CString> = RefCell::new(c"".to_owned());
+    }
+    guard(c"".as_ptr(), || {
+        let path = sweet_engine::paths::load_background_image()
+            .and_then(|p| std::ffi::CString::new(p.to_string_lossy().into_owned()).ok())
+            .unwrap_or_else(|| c"".to_owned());
+        PATH.with(|slot| {
+            *slot.borrow_mut() = path;
+            slot.borrow().as_ptr()
+        })
+    })
 }
 
 /// Tells whether the focused field may contribute Alpha feedback. Call before

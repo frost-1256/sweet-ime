@@ -1151,6 +1151,61 @@ fn fixed_point_slider(
     commit_slider(&resp)
 }
 
+/// A colour picker button with its hex value, as in the user theme editor.
+/// Returns true once the pointer is released after a change, so dragging in
+/// the picker does not save on every frame. `id` must differ per picker.
+#[cfg(target_os = "linux")]
+fn color_picker(ui: &mut egui::Ui, id: &'static str, rgb: &mut [u8; 3]) -> bool {
+    let dirty_id = egui::Id::unique(id);
+    let mut dirty = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(dirty_id).unwrap_or(false));
+    ui.horizontal(|ui| {
+        if ui.color_edit_button_srgb(rgb).changed() {
+            dirty = true;
+        }
+        let hex = format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
+        ui.label(RichText::new(hex).small().weak().monospace());
+    });
+    let commit = dirty && !ui.input(|i| i.pointer.any_down());
+    if commit {
+        dirty = false;
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(dirty_id, dirty));
+    commit
+}
+
+/// Segmented choice of a theme colour (text / sub / accent), as for the
+/// reading colour. Returns true when the choice changed.
+#[cfg(target_os = "linux")]
+fn reading_color_segmented(ui: &mut egui::Ui, value: &mut sweet_engine::ReadingColor) -> bool {
+    use sweet_engine::ReadingColor;
+    let options = ReadingColor::ALL.map(|s| {
+        let label = match s {
+            ReadingColor::Text => "文字色",
+            ReadingColor::Sub => "補足色",
+            ReadingColor::Accent => "アクセント色",
+        };
+        (s, label)
+    });
+    sweet_ui::segmented(ui, value, &options).changed()
+}
+
+/// Segmented choice of a gradient direction. Returns true when it changed.
+#[cfg(target_os = "linux")]
+fn gradient_direction_segmented(
+    ui: &mut egui::Ui,
+    value: &mut sweet_engine::GradientDirection,
+) -> bool {
+    use sweet_engine::GradientDirection;
+    let options = [
+        (GradientDirection::Vertical, "縦"),
+        (GradientDirection::Horizontal, "横"),
+        (GradientDirection::Diagonal, "斜め"),
+    ];
+    sweet_ui::segmented(ui, value, &options).changed()
+}
+
 impl App {
     #[cfg(not(target_os = "macos"))]
     fn theme_page(&mut self, ui: &mut egui::Ui) {
@@ -1204,8 +1259,7 @@ impl App {
             #[cfg(windows)]
             let details = "候補の行間、区切り線、文字の太さ、アクセントバーを調整します。";
             #[cfg(target_os = "linux")]
-            let details =
-                "候補の行間、区切り線、文字の太さ、アクセントバー、角丸、枠線、影を調整します。";
+            let details = "候補の行間、区切り線、文字の太さ、アクセントバー、グラデーション、角丸、枠線、影などを調整します。";
             #[cfg(not(any(windows, target_os = "linux")))]
             let details = "候補の行間、区切り線、角丸、枠線、影を調整します。";
             sweet_ui::disclosure_row(
@@ -1475,6 +1529,279 @@ impl App {
                                     0.1,
                                     "px",
                                 );
+                            },
+                        );
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        setting_divider(ui);
+                        setting_row(
+                            ui,
+                            "選択行のスライド移動",
+                            "選択を移したとき、ハイライトが滑らかに移動します。",
+                            |ui| {
+                                display_changed |=
+                                    toggle(ui, &mut self.opts.candidate_highlight_slide).changed();
+                            },
+                        );
+                        setting_divider(ui);
+                        setting_row(
+                            ui,
+                            "候補ウィンドウの表示アニメーション",
+                            "候補ウィンドウが表示されるときの動きを選びます。",
+                            |ui| {
+                                use sweet_engine::AppearanceAnimation;
+                                let options = [
+                                    (AppearanceAnimation::Fade, "フェード"),
+                                    (AppearanceAnimation::None, "なし"),
+                                    (AppearanceAnimation::Grow, "拡大"),
+                                ];
+                                display_changed |= sweet_ui::segmented(
+                                    ui,
+                                    &mut self.opts.candidate_appearance_animation,
+                                    &options,
+                                )
+                                .changed();
+                            },
+                        );
+                        setting_divider(ui);
+                        setting_row(
+                            ui,
+                            "背景のグラデーション",
+                            "背景色から選んだ色へグラデーションをかけます。",
+                            |ui| {
+                                display_changed |=
+                                    toggle(ui, &mut self.opts.candidate_background_gradient)
+                                        .changed();
+                            },
+                        );
+                        if self.opts.candidate_background_gradient {
+                            setting_divider(ui);
+                            setting_row(
+                                ui,
+                                "背景グラデーションの色",
+                                "グラデーションの終点の色です。",
+                                |ui| {
+                                    display_changed |= color_picker(
+                                        ui,
+                                        "candidate_background_gradient_color",
+                                        &mut self.opts.candidate_background_gradient_color,
+                                    );
+                                },
+                            );
+                            setting_divider(ui);
+                            setting_row(
+                                ui,
+                                "背景グラデーションの向き",
+                                "グラデーションが進む向きです。",
+                                |ui| {
+                                    display_changed |= gradient_direction_segmented(
+                                        ui,
+                                        &mut self.opts.candidate_background_gradient_direction,
+                                    );
+                                },
+                            );
+                        }
+                        setting_divider(ui);
+                        setting_row(
+                            ui,
+                            "選択行のグラデーション",
+                            "選択行の色から選んだ色へグラデーションをかけます。",
+                            |ui| {
+                                display_changed |=
+                                    toggle(ui, &mut self.opts.candidate_selection_gradient)
+                                        .changed();
+                            },
+                        );
+                        if self.opts.candidate_selection_gradient {
+                            setting_divider(ui);
+                            setting_row(
+                                ui,
+                                "選択行グラデーションの色",
+                                "グラデーションの終点の色です。",
+                                |ui| {
+                                    display_changed |= color_picker(
+                                        ui,
+                                        "candidate_selection_gradient_color",
+                                        &mut self.opts.candidate_selection_gradient_color,
+                                    );
+                                },
+                            );
+                            setting_divider(ui);
+                            setting_row(
+                                ui,
+                                "選択行グラデーションの向き",
+                                "グラデーションが進む向きです。",
+                                |ui| {
+                                    display_changed |= gradient_direction_segmented(
+                                        ui,
+                                        &mut self.opts.candidate_selection_gradient_direction,
+                                    );
+                                },
+                            );
+                        }
+                        setting_divider(ui);
+                        setting_row(
+                            ui,
+                            "虹色アニメーションの速さ",
+                            "ゲーミングモードの虹色が流れる速さです。0%で止まります。",
+                            |ui| {
+                                let resp = sweet_ui::slider(
+                                    ui,
+                                    egui::Slider::new(
+                                        &mut self.opts.candidate_rainbow_speed,
+                                        0..=300,
+                                    )
+                                    .suffix("%"),
+                                );
+                                display_changed |= commit_slider(&resp);
+                            },
+                        );
+                        setting_divider(ui);
+                        setting_row(
+                            ui,
+                            "ゲーミングモードの向き",
+                            "ゲーミングモードの色が流れる向きです。",
+                            |ui| {
+                                display_changed |= gradient_direction_segmented(
+                                    ui,
+                                    &mut self.opts.candidate_gaming_direction,
+                                );
+                            },
+                        );
+                        setting_divider(ui);
+                        setting_row(
+                            ui,
+                            "ゲーミングモードの色をカスタム",
+                            "虹色の代わりに、選んだ4色を順に流します。",
+                            |ui| {
+                                display_changed |=
+                                    toggle(ui, &mut self.opts.candidate_gaming_custom_colors)
+                                        .changed();
+                            },
+                        );
+                        if self.opts.candidate_gaming_custom_colors {
+                            setting_divider(ui);
+                            setting_row(
+                                ui,
+                                "ゲーミングモードの色1",
+                                "流れる色の1つ目です。",
+                                |ui| {
+                                    display_changed |= color_picker(
+                                        ui,
+                                        "candidate_gaming_color_1",
+                                        &mut self.opts.candidate_gaming_colors[0],
+                                    );
+                                },
+                            );
+                            setting_divider(ui);
+                            setting_row(
+                                ui,
+                                "ゲーミングモードの色2",
+                                "流れる色の2つ目です。",
+                                |ui| {
+                                    display_changed |= color_picker(
+                                        ui,
+                                        "candidate_gaming_color_2",
+                                        &mut self.opts.candidate_gaming_colors[1],
+                                    );
+                                },
+                            );
+                            setting_divider(ui);
+                            setting_row(
+                                ui,
+                                "ゲーミングモードの色3",
+                                "流れる色の3つ目です。",
+                                |ui| {
+                                    display_changed |= color_picker(
+                                        ui,
+                                        "candidate_gaming_color_3",
+                                        &mut self.opts.candidate_gaming_colors[2],
+                                    );
+                                },
+                            );
+                            setting_divider(ui);
+                            setting_row(
+                                ui,
+                                "ゲーミングモードの色4",
+                                "流れる色の4つ目です。",
+                                |ui| {
+                                    display_changed |= color_picker(
+                                        ui,
+                                        "candidate_gaming_color_4",
+                                        &mut self.opts.candidate_gaming_colors[3],
+                                    );
+                                },
+                            );
+                        }
+                        setting_divider(ui);
+                        setting_row(
+                            ui,
+                            "フッターの補足を表示",
+                            "候補ウィンドウの下部に出る補足（ページ位置など）を表示します。",
+                            |ui| {
+                                display_changed |=
+                                    toggle(ui, &mut self.opts.candidate_supplement_show).changed();
+                            },
+                        );
+                        if self.opts.candidate_supplement_show {
+                            setting_divider(ui);
+                            setting_row(
+                                ui,
+                                "補足の文字の大きさ",
+                                "フッターの補足の文字の大きさです（50〜200%）。",
+                                |ui| {
+                                    let resp = sweet_ui::slider(
+                                        ui,
+                                        egui::Slider::new(
+                                            &mut self.opts.candidate_supplement_size,
+                                            50..=200,
+                                        )
+                                        .suffix("%"),
+                                    );
+                                    display_changed |= commit_slider(&resp);
+                                },
+                            );
+                            setting_divider(ui);
+                            setting_row(
+                                ui,
+                                "補足の色",
+                                "フッターの補足の色を、テーマの色から選びます。",
+                                |ui| {
+                                    display_changed |= reading_color_segmented(
+                                        ui,
+                                        &mut self.opts.candidate_supplement_color,
+                                    );
+                                },
+                            );
+                        }
+                        setting_divider(ui);
+                        setting_row(
+                            ui,
+                            "文節プレビューの下線の色",
+                            "変換中の文節表示で、注目している文節の下線の色をテーマの色から選びます。",
+                            |ui| {
+                                display_changed |= reading_color_segmented(
+                                    ui,
+                                    &mut self.opts.candidate_preedit_underline_color,
+                                );
+                            },
+                        );
+                        setting_divider(ui);
+                        setting_row(
+                            ui,
+                            "文節プレビューの下線の太さ",
+                            "注目している文節の下線の太さです（25〜400%）。",
+                            |ui| {
+                                let resp = sweet_ui::slider(
+                                    ui,
+                                    egui::Slider::new(
+                                        &mut self.opts.candidate_preedit_underline_width,
+                                        25..=400,
+                                    )
+                                    .suffix("%"),
+                                );
+                                display_changed |= commit_slider(&resp);
                             },
                         );
                     }

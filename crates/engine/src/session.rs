@@ -16,9 +16,10 @@ mod url;
 use conversion::{Converting, SegState, SegmentSource};
 use live::{LiveConversion, LiveTypo};
 pub use options::{
-    AnimationSpeed, AppIconStyle, AutoCommitSymbol, AutoCommitSymbols, CandidateFontWeight,
-    CandidateNumberLabelStyle, ModeIconStyle, Options, PunctuationStyle, ReadingColor,
-    TypedInputStyle,
+    AnimationSpeed, AppIconStyle, AppearanceAnimation, AutoCommitSymbol, AutoCommitSymbols,
+    BackgroundImageFit, CandidateFontWeight, CandidateNumberLabelStyle, GradientDirection,
+    ModeIconStyle, Options, PageIndicatorPosition, PageIndicatorStyle, PunctuationStyle,
+    ReadingColor, TypedInputStyle,
 };
 
 const MIN_KANA_TYPO_KEYS: usize = 8;

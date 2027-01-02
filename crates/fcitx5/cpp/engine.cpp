@@ -774,8 +774,14 @@ void SweetEngine::updateUI(fcitx::InputContext *ic, SweetContext *ctx) {
     const char *prePtr = sweet_preedit_text(ctx);
     const std::string_view pre = prePtr ? std::string_view(prePtr) : std::string_view{};
     fcitx::Text text;
-    auto &segments = ic->propertyFor(&segmentsFactory_)->segments;
+    auto *segmentsProperty = ic->propertyFor(&segmentsFactory_);
+    auto &segments = segmentsProperty->segments;
     segments.clear();
+    segmentsProperty->has_page_info = false;
+    segmentsProperty->page_start = 0;
+    segmentsProperty->page_size = 0;
+    segmentsProperty->total = 0;
+    segmentsProperty->suggestion = false;
     const uint32_t spans = sweet_preedit_span_count(ctx);
     for (uint32_t i = 0; i < spans; ++i) {
         uint32_t start = 0, end = 0, attr = 0;
@@ -833,6 +839,11 @@ void SweetEngine::updateUI(fcitx::InputContext *ic, SweetContext *ctx) {
             list->setGlobalCursorIndex(cursor);
         }
         panel.setCandidateList(std::move(list));
+        segmentsProperty->has_page_info = true;
+        segmentsProperty->page_start = static_cast<int>(first);
+        segmentsProperty->page_size = static_cast<int>(sweet_candidate_page_size(ctx));
+        segmentsProperty->total = static_cast<int>(sweet_candidate_total(ctx));
+        segmentsProperty->suggestion = suggestion;
         const std::string footer =
             suggestion ? "Tab で選択"
                        : std::to_string(first + static_cast<uint32_t>(std::max(cursor, 0)) + 1) + " / " +

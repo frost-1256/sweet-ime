@@ -80,6 +80,7 @@ FCITX_ADDON_DECLARE_FUNCTION(
 #include <fstream>
 #include <memory>
 #include <string>
+#include <sys/stat.h>
 #include <unordered_map>
 #include <vector>
 
@@ -159,6 +160,15 @@ struct PanelSnapshot {
     std::vector<CandidateItem> items;
     int cursor = -1;
     bool visible = false;
+    // Where the shown page sits in the whole candidate list, from the
+    // engine addon's property (see segments.h). Without it the page
+    // indicator falls back to the aux down text as provided.
+    bool has_page_info = false;
+    int page_start = 0;
+    // Candidates per page as the engine cut this page (segments.h).
+    int page_size = 0;
+    int total = 0;
+    bool suggestion = false;
 };
 
 struct ClassicUIPrefs {
@@ -299,6 +309,39 @@ std::vector<PreeditRun> conversionSegments(fcitx::InputContext *ic, const fcitx:
     return runs;
 }
 
+// Gradient direction codes (SweetUiTheme::*_direction): 0 vertical,
+// 1 horizontal, 2 diagonal. Fills the endpoints of a linear gradient
+// across the rect in that direction.
+void gradientEndpoints(double x, double y, double w, double h, uint32_t direction,
+                       double &x0, double &y0, double &x1, double &y1) {
+    x0 = x;
+    y0 = y;
+    if (direction == 0) {
+        x1 = x;
+        y1 = y + h;
+    } else if (direction == 1) {
+        x1 = x + w;
+        y1 = y;
+    } else {
+        x1 = x + w;
+        y1 = y + h;
+    }
+}
+
+// A two-stop linear gradient from one theme colour to another.
+cairo_pattern_t *twoStopGradient(double x, double y, double w, double h, uint32_t direction,
+                                 const uint8_t from[3], double fromAlpha,
+                                 const uint8_t to[3], double toAlpha) {
+    double x0, y0, x1, y1;
+    gradientEndpoints(x, y, w, h, direction, x0, y0, x1, y1);
+    cairo_pattern_t *pat = cairo_pattern_create_linear(x0, y0, x1, y1);
+    cairo_pattern_add_color_stop_rgba(pat, 0.0, from[0] / 255.0, from[1] / 255.0,
+                                      from[2] / 255.0, fromAlpha);
+    cairo_pattern_add_color_stop_rgba(pat, 1.0, to[0] / 255.0, to[1] / 255.0, to[2] / 255.0,
+                                      toAlpha);
+    return pat;
+}
+
 double easeOutCubic(double t) {
     t = std::clamp(t, 0.0, 1.0);
     const double u = 1.0 - t;
@@ -312,6 +355,8 @@ public:
         if (measureLayout_) g_object_unref(measureLayout_);
         if (measureCr_) cairo_destroy(measureCr_);
         if (measureSurf_) cairo_surface_destroy(measureSurf_);
+        if (bgImage_) cairo_surface_destroy(bgImage_);
+        if (supplementDesc_) pango_font_description_free(supplementDesc_);
         if (readingDesc_) pango_font_description_free(readingDesc_);
         if (smallDesc_) pango_font_description_free(smallDesc_);
         if (fontDesc_) pango_font_description_free(fontDesc_);
@@ -358,7 +403,7 @@ public:
                 tickFadeOut(now);
                 return;
             }
-            if (snap_.visible && theme_.window_fade && width_ > 0 && height_ > 0) {
+            if (snap_.visible && appearanceMode() != 1 && width_ > 0 && height_ > 0) {
                 fadeOutFrom_ = currentFade(now);
                 fadeOutStart_ = now;
                 fadingOut_ = true;
@@ -391,6 +436,9 @@ public:
         measure();
         if (keepMinWidth && width_ < prevWidth) {
             width_ = prevWidth;
+            if (theme_.max_width > 0) {
+                width_ = std::min(width_, static_cast<int>(theme_.max_width));
+            }
         }
 
         if (!wasVisible) {
@@ -402,7 +450,7 @@ public:
             const auto sinceHidden =
                 std::chrono::duration_cast<std::chrono::milliseconds>(now - hiddenAt_).count();
             const bool skipFade =
-                !theme_.window_fade || wasFadingOut ||
+                appearanceMode() == 1 || wasFadingOut ||
                 sinceHidden < static_cast<long long>(REFADE_AFTER_MS);
             fadeStart_ = skipFade
                              ? (now - std::chrono::milliseconds(static_cast<long long>(FADE_MS)))
@@ -425,7 +473,12 @@ public:
             if (snap_.cursor >= 0 && snap_.cursor < static_cast<int>(itemRects_.size())) {
                 const RectF target = itemRects_[snap_.cursor];
                 // Keep an in-progress slide intact if the target geometry has not changed.
-                if (!target.approxEqual(slideTo_)) {
+                if (!theme_.highlight_slide) {
+                    slideFrom_ = target;
+                    slideTo_ = target;
+                    slideStart_ =
+                        now - std::chrono::milliseconds(static_cast<long long>(SLIDE_MS));
+                } else if (!target.approxEqual(slideTo_)) {
                     if (oldHighlight.w > 0.0 && oldHighlight.h > 0.0) {
                         slideFrom_ = oldHighlight;
                         slideTo_ = target;
@@ -491,7 +544,8 @@ public:
     bool needsAnimation() const {
         if (fadingOut_) return true;
         if (!snap_.visible) return false;
-        if (theme_.gaming_mode) return true;
+        // A rainbow speed of 0 is a static border: no constant animation.
+        if (theme_.gaming_mode && theme_.rainbow_speed > 0.0f) return true;
         const auto now = Clock::now();
         const double fadeMs =
             std::chrono::duration<double, std::milli>(now - fadeStart_).count();
@@ -500,8 +554,9 @@ public:
         const bool pendingTargetSize =
             width_ > 0 && height_ > 0 &&
             (lastPresentedW_ != width_ || lastPresentedH_ != height_);
-        return (theme_.window_fade && fadeMs < FADE_MS) || slideMs < SLIDE_MS ||
-               isResizing(now) || pendingTargetSize;
+        return (appearanceMode() != 1 && fadeMs < FADE_MS) ||
+               (theme_.highlight_slide && slideMs < SLIDE_MS) || isResizing(now) ||
+               pendingTargetSize;
     }
 
     int width() const {
@@ -515,6 +570,7 @@ public:
     bool visible() const { return snap_.visible || fadingOut_; }
     bool segmentPreview() const { return theme_.segment_preview; }
     float bgAlpha() const { return theme_.bg_alpha; }
+    bool backgroundBlur() const { return theme_.background_blur; }
 
     double currentFade(Clock::time_point now) const {
         if (fadingOut_) {
@@ -523,7 +579,7 @@ public:
                 FADE_OUT_MS;
             return std::clamp(fadeOutFrom_ * (1.0 - easeOutCubic(fadeRaw)), 0.0, 1.0);
         }
-        if (!theme_.window_fade) return 1.0;
+        if (appearanceMode() == 1) return 1.0;
         const double fadeRaw =
             std::chrono::duration<double, std::milli>(now - fadeStart_).count() / FADE_MS;
         return easeOutCubic(fadeRaw);
@@ -560,6 +616,19 @@ public:
         const double cardW = std::max(1.0, drawW - 2.0 * SHADOW_PAD);
         const double cardH = std::max(1.0, drawH - 2.0 * SHADOW_PAD);
 
+        // Grow appearance: scale up from 92% around the card centre while
+        // fading in. Hit rects stay unscaled; it lasts one fade.
+        if (appearanceMode() == 2 && !fadingOut_) {
+            const double growRaw =
+                std::chrono::duration<double, std::milli>(now - fadeStart_).count() / FADE_MS;
+            if (growRaw < 1.0) {
+                const double scale = 0.92 + 0.08 * easeOutCubic(growRaw);
+                cairo_translate(cr, cardX + cardW * 0.5, cardY + cardH * 0.5);
+                cairo_scale(cr, scale, scale);
+                cairo_translate(cr, -(cardX + cardW * 0.5), -(cardY + cardH * 0.5));
+            }
+        }
+
         // Soft drop shadow.
         for (int i = 3; i >= 1; --i) {
             const double spread = static_cast<double>(i) * 1.5;
@@ -570,11 +639,25 @@ public:
             cairo_fill(cr);
         }
 
-        // Translucent rounded panel background.
+        // Translucent rounded panel background, optionally a gradient
+        // from the background colour to the gradient colour.
         roundedRectPath(cr, cardX, cardY, cardW, cardH, theme_.corner_radius);
-        cairo_set_source_rgba(cr, theme_.bg[0] / 255.0, theme_.bg[1] / 255.0,
-                              theme_.bg[2] / 255.0, theme_.bg_alpha * fade);
-        cairo_fill(cr);
+        if (theme_.background_gradient) {
+            cairo_pattern_t *pat = twoStopGradient(
+                cardX, cardY, cardW, cardH, theme_.background_gradient_direction, theme_.bg,
+                theme_.bg_alpha * fade, theme_.background_gradient_color,
+                theme_.bg_alpha * fade);
+            cairo_set_source(cr, pat);
+            cairo_fill(cr);
+            cairo_pattern_destroy(pat);
+        } else {
+            cairo_set_source_rgba(cr, theme_.bg[0] / 255.0, theme_.bg[1] / 255.0,
+                                  theme_.bg[2] / 255.0, theme_.bg_alpha * fade);
+            cairo_fill(cr);
+        }
+
+        // Background image over the background, clipped to the card.
+        paintBackgroundImage(cr, cardX, cardY, cardW, cardH, fade, now);
 
         // Border (normal or animated rainbow in gaming mode).
         // Gaming mode uses its own border width; otherwise the normal border width.
@@ -590,12 +673,40 @@ public:
         if (theme_.gaming_mode) {
             const double sec =
                 std::chrono::duration<double>(now.time_since_epoch()).count();
-            cairo_pattern_t *pat =
-                cairo_pattern_create_linear(cardX, cardY, cardX + cardW, cardY + cardH);
-            for (int s = 0; s <= 4; ++s) {
-                double r, g, b;
-                hsvToRgb(sec * 0.35 + s * 0.25, 0.85, 1.0, r, g, b);
-                cairo_pattern_add_color_stop_rgba(pat, s * 0.25, r, g, b, fade);
+            // rainbow_speed scales the flow; 0 freezes it (and stops the
+            // constant animation, see needsAnimation).
+            const double phase = sec * 0.35 * std::max(0.0f, theme_.rainbow_speed);
+            double gx0, gy0, gx1, gy1;
+            gradientEndpoints(cardX, cardY, cardW, cardH, theme_.gaming_direction, gx0, gy0,
+                              gx1, gy1);
+            cairo_pattern_t *pat = cairo_pattern_create_linear(gx0, gy0, gx1, gy1);
+            if (theme_.gaming_custom_colors) {
+                // The four custom colours cycle along the direction; the
+                // stops rotate with time so the gradient flows. Sampled
+                // finely so the wrap stays smooth at the ends.
+                constexpr int kSamples = 16;
+                for (int s = 0; s <= kSamples; ++s) {
+                    const double t = static_cast<double>(s) / kSamples;
+                    double pos = std::fmod(t - phase, 1.0);
+                    if (pos < 0.0) pos += 1.0;
+                    const double scaled = pos * 4.0;
+                    const int i0 = static_cast<int>(scaled) % 4;
+                    const int i1 = (i0 + 1) % 4;
+                    const double frac = scaled - std::floor(scaled);
+                    double rgb[3];
+                    for (int c = 0; c < 3; ++c) {
+                        rgb[c] = (theme_.gaming_colors[i0][c] * (1.0 - frac) +
+                                  theme_.gaming_colors[i1][c] * frac) /
+                                 255.0;
+                    }
+                    cairo_pattern_add_color_stop_rgba(pat, t, rgb[0], rgb[1], rgb[2], fade);
+                }
+            } else {
+                for (int s = 0; s <= 4; ++s) {
+                    double r, g, b;
+                    hsvToRgb(phase + s * 0.25, 0.85, 1.0, r, g, b);
+                    cairo_pattern_add_color_stop_rgba(pat, s * 0.25, r, g, b, fade);
+                }
             }
             cairo_set_source(cr, pat);
             cairo_set_line_width(cr, strokeWidth);
@@ -615,7 +726,6 @@ public:
 
         ensureFonts();
         PangoFontDescription *fontDesc = fontDesc_;
-        PangoFontDescription *smallDesc = smallDesc_;
 
         PangoLayout *layout = pango_cairo_create_layout(cr);
         const double padV = static_cast<double>(theme_.panel_padding);
@@ -623,47 +733,59 @@ public:
         const double contentPad = std::max(4.0, padV - 1.0);
         const double innerWClip = std::max(0.0, cardW - 2.0 * contentPad);
 
+        // The supplement / page indicator line, per its position and style.
+        const std::string footer = footerText();
+        const bool footerAtTop =
+            theme_.page_indicator_position == 2 || theme_.page_indicator_position == 3;
         // Measure footer height up front so candidate rows can be clipped above it.
         int footerW = 0, footerH = 0;
-        if (!snap_.aux_down.empty()) {
-            pango_layout_set_font_description(layout, smallDesc);
-            pango_layout_set_text(layout, snap_.aux_down.c_str(), -1);
+        if (!footer.empty()) {
+            pango_layout_set_font_description(layout, supplementDesc_);
+            pango_layout_set_text(layout, footer.c_str(), -1);
+            setEllipsize(layout, innerWClip - 2.0 * padH);
             pango_layout_get_pixel_size(layout, &footerW, &footerH);
+            setEllipsize(layout, 0.0);
         }
 
         // Reserve the footer band at the bottom of the animated card while drawing
         // highlights and candidate rows so expanding/shrinking never overlaps it.
         cairo_save(cr);
-        if (!snap_.aux_down.empty()) {
+        if (!footer.empty() && !footerAtTop) {
             const double footerTop =
                 std::max(cardY, cardY + cardH - contentPad - footerH - 3.0);
             cairo_rectangle(cr, cardX, cardY, cardW, std::max(0.0, footerTop - cardY));
             cairo_clip(cr);
         }
 
-        // Hover highlight (when hovering a non-selected item).
+        // In a vertical list the highlight spans the content width, less
+        // the page progress bar's reserve; in a column grid it spans the
+        // item's own column.
+        const auto highlightW = [&](const RectF &r) {
+            if (!prefs_.vertical) return r.w;
+            if (columns() > 1) return r.w;
+            return std::max(0.0, innerWClip - scrollbarReserve());
+        };
+
+        // Hover highlight (when hovering a non-selected item). It follows
+        // the selection gradient at reduced strength.
         if (hoverIndex_ >= 0 && hoverIndex_ < static_cast<int>(itemRects_.size()) &&
             hoverIndex_ != snap_.cursor) {
             const auto &hr = itemRects_[hoverIndex_];
-            const double hw = prefs_.vertical ? innerWClip : hr.w;
+            const double hw = highlightW(hr);
             roundedRectPath(cr, hr.x, hr.y, hw, hr.h,
                             theme_.selection_corner_radius);
-            cairo_set_source_rgba(cr, theme_.hover[0] / 255.0, theme_.hover[1] / 255.0,
-                                  theme_.hover[2] / 255.0, theme_.hover_alpha * 0.55 * fade);
-            cairo_fill(cr);
+            fillSelection(cr, hr.x, hr.y, hw, hr.h, theme_.hover_alpha * 0.55 * fade);
         }
 
         // Animated selection highlight pill + accent bar.
         if (snap_.cursor >= 0 && snap_.cursor < static_cast<int>(itemRects_.size())) {
             RectF pill = currentHighlightRect(now);
             if (prefs_.vertical) {
-                pill.w = innerWClip;
+                pill.w = highlightW(itemRects_[snap_.cursor]);
             }
             roundedRectPath(cr, pill.x, pill.y, pill.w, pill.h,
                             theme_.selection_corner_radius);
-            cairo_set_source_rgba(cr, theme_.hover[0] / 255.0, theme_.hover[1] / 255.0,
-                                  theme_.hover[2] / 255.0, theme_.hover_alpha * fade);
-            cairo_fill(cr);
+            fillSelection(cr, pill.x, pill.y, pill.w, pill.h, theme_.hover_alpha * fade);
 
             if (theme_.accent_bar) {
                 // Clamp the bar thickness so it never slides under the label
@@ -688,27 +810,26 @@ public:
         }
 
         double headerY = cardY + contentPad + 2.0;
+        if (!footer.empty() && footerAtTop) {
+            headerY += footerH + 6.0;
+        }
 
         // Optional auxUp line (e.g. input-method notification banner).
         if (!snap_.aux_up.empty()) {
             pango_layout_set_font_description(layout, fontDesc);
             pango_layout_set_text(layout, snap_.aux_up.c_str(), -1);
+            if (!indicatorOnly()) setEllipsize(layout, innerWClip - 2.0 * padH);
             int w = 0, h = 0;
             pango_layout_get_pixel_size(layout, &w, &h);
-            cairo_set_source_rgba(cr, theme_.text[0] / 255.0, theme_.text[1] / 255.0,
-                                  theme_.text[2] / 255.0, fade);
-            if (indicatorOnly()) {
-                cairo_move_to(cr, cardX + (cardW - w) * 0.5, cardY + (cardH - h) * 0.5);
-            } else {
-                cairo_move_to(cr, cardX + contentPad + padH, headerY);
-            }
-            pango_cairo_show_layout(cr, layout);
+            const double auxX = indicatorOnly() ? cardX + (cardW - w) * 0.5
+                                                : cardX + contentPad + padH;
+            const double auxY = indicatorOnly() ? cardY + (cardH - h) * 0.5 : headerY;
+            showText(cr, layout, auxX, auxY, theme_.text, fade);
+            setEllipsize(layout, 0.0);
             headerY += h + 6.0;
         }
 
-        const uint8_t *readingRgb = theme_.reading_color == 1
-                                        ? theme_.sub
-                                        : (theme_.reading_color == 2 ? theme_.accent : theme_.text);
+        const uint8_t *readingRgb = colorFor(theme_.reading_color);
         if (showSegments()) {
             // The conversion split into its segments, each underlined; the
             // focused one in the accent colour.
@@ -725,14 +846,13 @@ public:
                 pango_layout_set_text(layout, run.text.c_str(), -1);
                 int w = 0, h = 0;
                 pango_layout_get_pixel_size(layout, &w, &h);
-                cairo_set_source_rgba(cr, readingRgb[0] / 255.0, readingRgb[1] / 255.0,
-                                      readingRgb[2] / 255.0, fade);
-                cairo_move_to(cr, x, headerY);
-                pango_cairo_show_layout(cr, layout);
-                const double thickness = run.focused ? 2.0 : 1.0;
+                showText(cr, layout, x, headerY, readingRgb, fade);
+                const double underlineScale = std::max(0.0f, theme_.preedit_underline_width);
+                const double thickness = (run.focused ? 2.0 : 1.0) * underlineScale;
                 if (run.focused) {
-                    cairo_set_source_rgba(cr, theme_.accent[0] / 255.0, theme_.accent[1] / 255.0,
-                                          theme_.accent[2] / 255.0, fade);
+                    const uint8_t *rgb = colorFor(theme_.preedit_underline_color);
+                    cairo_set_source_rgba(cr, rgb[0] / 255.0, rgb[1] / 255.0, rgb[2] / 255.0,
+                                          fade);
                 } else {
                     cairo_set_source_rgba(cr, theme_.sub[0] / 255.0, theme_.sub[1] / 255.0,
                                           theme_.sub[2] / 255.0, 0.6 * fade);
@@ -745,10 +865,9 @@ public:
             // Optional preedit line (when client doesn't display inline preedit).
             pango_layout_set_font_description(layout, readingDesc_);
             pango_layout_set_text(layout, snap_.preedit.c_str(), -1);
-            cairo_set_source_rgba(cr, readingRgb[0] / 255.0, readingRgb[1] / 255.0,
-                                  readingRgb[2] / 255.0, fade);
-            cairo_move_to(cr, cardX + contentPad + padH, headerY);
-            pango_cairo_show_layout(cr, layout);
+            setEllipsize(layout, innerWClip - 2.0 * padH);
+            showText(cr, layout, cardX + contentPad + padH, headerY, readingRgb, fade);
+            setEllipsize(layout, 0.0);
         }
 
         // Optional separator lines between candidate rows, drawn with
@@ -757,7 +876,8 @@ public:
             cairo_set_source_rgba(cr, theme_.border[0] / 255.0, theme_.border[1] / 255.0,
                                   theme_.border[2] / 255.0, 0.5 * fade);
             cairo_set_line_width(cr, 1.0);
-            for (size_t i = 0; i + 1 < itemRects_.size(); ++i) {
+            const size_t cols = static_cast<size_t>(columns());
+            for (size_t i = 0; i + cols < itemRects_.size(); ++i) {
                 const auto &r = itemRects_[i];
                 double y = r.y + r.h + theme_.row_gap / 2.0;
                 cairo_move_to(cr, r.x + padH, y);
@@ -774,37 +894,75 @@ public:
             const std::string label =
                 displayLabel(item.label, theme_.number_label_style, prefs_.vertical);
             if (!label.empty()) {
-                pango_layout_set_font_description(layout, smallDesc);
+                // The number label shares the supplement's font, so its
+                // size and colour follow the supplement settings.
+                pango_layout_set_font_description(layout, supplementDesc_);
                 pango_layout_set_text(layout, label.c_str(), -1);
                 int lw = 0, lh = 0;
                 pango_layout_get_pixel_size(layout, &lw, &lh);
-                cairo_set_source_rgba(cr, theme_.sub[0] / 255.0, theme_.sub[1] / 255.0,
-                                      theme_.sub[2] / 255.0, fade);
-                cairo_move_to(cr, tx, r.y + (r.h - lh) * 0.5);
-                pango_cairo_show_layout(cr, layout);
+                showText(cr, layout, tx, r.y + (r.h - lh) * 0.5,
+                         colorFor(theme_.supplement_color), fade);
                 tx += lw + 4.0;
             }
             pango_layout_set_font_description(layout, fontDesc);
             pango_layout_set_text(layout, item.text.c_str(), -1);
+            // Ellipsize to the item's column when max_width (or a narrow
+            // column) leaves less room than the text needs.
+            const double avail = (prefs_.vertical ? r.w : highlightW(r)) - (tx - r.x) - padH;
+            // A non-positive width means "no room", not setEllipsize's
+            // "restore natural width": keep at least a sliver so a narrow
+            // max_width / column ellipsizes instead of overflowing.
+            setEllipsize(layout, std::max(avail, 1.0));
             int tw = 0, th = 0;
             pango_layout_get_pixel_size(layout, &tw, &th);
-            cairo_set_source_rgba(cr, theme_.text[0] / 255.0, theme_.text[1] / 255.0,
-                                  theme_.text[2] / 255.0, fade);
-            cairo_move_to(cr, tx, r.y + (r.h - th) * 0.5);
-            pango_cairo_show_layout(cr, layout);
+            showText(cr, layout, tx, r.y + (r.h - th) * 0.5, theme_.text, fade);
+            setEllipsize(layout, 0.0);
+        }
+
+        // Page progress bar in the reserved strip at the right of a
+        // vertical list: the thumb is the shown page's share of the
+        // whole candidate list.
+        if (scrollbarReserve() > 0.0 && !itemRects_.empty()) {
+            const double barW = std::max(1.0f, theme_.scrollbar_width);
+            const double barX = cardX + cardW - contentPad - barW;
+            const double trackY = itemRects_.front().y;
+            const double trackH =
+                itemRects_.back().y + itemRects_.back().h - trackY;
+            roundedRectPath(cr, barX, trackY, barW, trackH, barW * 0.5);
+            cairo_set_source_rgba(cr, theme_.border[0] / 255.0, theme_.border[1] / 255.0,
+                                  theme_.border[2] / 255.0, 0.5 * fade);
+            cairo_fill(cr);
+            if (snap_.has_page_info && snap_.total > 0) {
+                const double frac =
+                    std::clamp(static_cast<double>(snap_.items.size()) / snap_.total, 0.0, 1.0);
+                const double offset =
+                    std::clamp(static_cast<double>(snap_.page_start) / snap_.total, 0.0, 1.0);
+                const double thumbH = std::max(barW, trackH * frac);
+                const double thumbY =
+                    trackY + std::min(trackH - thumbH, trackH * offset);
+                roundedRectPath(cr, barX, thumbY, barW, thumbH, barW * 0.5);
+                cairo_set_source_rgba(cr, theme_.accent[0] / 255.0, theme_.accent[1] / 255.0,
+                                      theme_.accent[2] / 255.0, fade);
+                cairo_fill(cr);
+            }
         }
 
         cairo_restore(cr); // pop candidate-area clip above footer
 
-        // Footer (aux_down).
-        if (!snap_.aux_down.empty()) {
-            pango_layout_set_font_description(layout, smallDesc);
-            pango_layout_set_text(layout, snap_.aux_down.c_str(), -1);
-            cairo_set_source_rgba(cr, theme_.sub[0] / 255.0, theme_.sub[1] / 255.0,
-                                  theme_.sub[2] / 255.0, fade);
-            cairo_move_to(cr, cardX + cardW - contentPad - padH - footerW,
-                          cardY + cardH - contentPad - footerH - 1.0);
-            pango_cairo_show_layout(cr, layout);
+        // Supplement / page indicator, at its configured corner.
+        if (!footer.empty()) {
+            pango_layout_set_font_description(layout, supplementDesc_);
+            pango_layout_set_text(layout, footer.c_str(), -1);
+            setEllipsize(layout, innerWClip - 2.0 * padH);
+            const bool atLeft = theme_.page_indicator_position == 1 ||
+                                theme_.page_indicator_position == 3;
+            const double fx = atLeft ? cardX + contentPad + padH
+                                     : cardX + cardW - contentPad - padH - footerW;
+            const double fy = footerAtTop
+                                  ? cardY + contentPad + 2.0
+                                  : cardY + cardH - contentPad - footerH - 1.0;
+            showText(cr, layout, fx, fy, colorFor(theme_.supplement_color), fade);
+            setEllipsize(layout, 0.0);
         }
 
         g_object_unref(layout);
@@ -835,6 +993,7 @@ private:
         if (snap_.cursor < 0 || snap_.cursor >= static_cast<int>(itemRects_.size())) {
             return {};
         }
+        if (!theme_.highlight_slide) return itemRects_[snap_.cursor];
         const double raw =
             std::chrono::duration<double, std::milli>(now - slideStart_).count() / SLIDE_MS;
         const double t = easeOutCubic(raw);
@@ -855,20 +1014,196 @@ private:
     // the preedit line.
     bool showSegments() const { return theme_.segment_preview && !snap_.segments.empty(); }
 
+    // Appearance animation: 0 fade, 1 none, 2 grow. window_fade off (the
+    // low-load drop) forces none, as before.
+    uint32_t appearanceMode() const {
+        return theme_.window_fade ? theme_.appearance_animation : 1;
+    }
+
+    // ReadingColor codes: 0 text, 1 sub, 2 accent.
+    const uint8_t *colorFor(uint32_t code) const {
+        return code == 1 ? theme_.sub : (code == 2 ? theme_.accent : theme_.text);
+    }
+
+    int columns() const {
+        if (!prefs_.vertical) return 1;
+        return std::clamp(static_cast<int>(theme_.columns), 1, 4);
+    }
+
+    // Width reserved at the right of a vertical list for the page
+    // progress bar, gap included. Zero when the bar is off.
+    double scrollbarReserve() const {
+        if (!theme_.scrollbar_show || !prefs_.vertical || snap_.items.empty()) return 0.0;
+        return std::max(1.0f, theme_.scrollbar_width) + 6.0;
+    }
+
+    // The supplement / page indicator text. Empty when the supplement is
+    // off or the indicator is hidden. Style 0 is the aux down text as
+    // provided (position / total for conversion, the Tab hint for
+    // predictions); 1 is the page number, 2 the position in the whole
+    // list, and those two apply to predictions as well, so `count` is not
+    // just `current` under another name. With nothing selected yet
+    // (cursor < 0, as in predictions) count shows 0 / total rather than
+    // claiming the first candidate. Page numbers are derived from
+    // the snapshot's page size -- the size the engine cut this page with
+    // -- not from the theme config, whose re-read can land mid-edit and
+    // disagree with page_start.
+    std::string footerText() const {
+        if (!theme_.supplement_show || theme_.page_indicator_position == 4) return std::string();
+        if (theme_.page_indicator_style == 0 || !snap_.has_page_info || snap_.total <= 0) {
+            return snap_.aux_down;
+        }
+        if (theme_.page_indicator_style == 1) {
+            const int pageSize = std::clamp(snap_.page_size, 1, 9);
+            const int pages = (snap_.total + pageSize - 1) / pageSize;
+            const int page = std::min(pages, snap_.page_start / pageSize + 1);
+            return std::to_string(page) + " / " + std::to_string(pages);
+        }
+        const int pos = snap_.cursor < 0
+                            ? 0
+                            : std::min(snap_.total, snap_.page_start + snap_.cursor + 1);
+        return std::to_string(pos) + " / " + std::to_string(snap_.total);
+    }
+
+    // Ellipsize the layout to `width` logical pixels; 0 restores the
+    // natural width. A pixel of slack keeps an exactly-fitting line
+    // from ellipsizing on rounding.
+    static void setEllipsize(PangoLayout *layout, double width) {
+        if (width <= 0.0) {
+            pango_layout_set_width(layout, -1);
+            pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_NONE);
+        } else {
+            pango_layout_set_width(layout, static_cast<int>((width + 1.0) * PANGO_SCALE));
+            pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+        }
+    }
+
+    // Draw the layout at (x, y) in `rgb`, with the optional text shadow
+    // and outline. Both default to 0, which is the plain draw.
+    void showText(cairo_t *cr, PangoLayout *layout, double x, double y, const uint8_t *rgb,
+                  double alpha) const {
+        if (theme_.text_shadow > 0.0f) {
+            const double offset = 1.5 * theme_.text_shadow;
+            cairo_set_source_rgba(cr, 0.0, 0.0, 0.0,
+                                  0.35 * std::min(1.0f, theme_.text_shadow) * alpha);
+            cairo_move_to(cr, x + offset, y + offset);
+            pango_cairo_show_layout(cr, layout);
+        }
+        if (theme_.text_outline_width > 0.0f) {
+            cairo_save(cr);
+            cairo_move_to(cr, x, y);
+            pango_cairo_layout_path(cr, layout);
+            cairo_set_line_width(cr, 2.0 * theme_.text_outline_width);
+            cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+            cairo_set_source_rgba(cr, theme_.bg[0] / 255.0, theme_.bg[1] / 255.0,
+                                  theme_.bg[2] / 255.0, alpha);
+            cairo_stroke(cr);
+            cairo_restore(cr);
+        }
+        cairo_set_source_rgba(cr, rgb[0] / 255.0, rgb[1] / 255.0, rgb[2] / 255.0, alpha);
+        cairo_move_to(cr, x, y);
+        pango_cairo_show_layout(cr, layout);
+    }
+
+    // Fill the current path with the selection colour, or its gradient
+    // when enabled. Used for both the pill and the hover highlight.
+    void fillSelection(cairo_t *cr, double x, double y, double w, double h, double alpha) const {
+        if (theme_.selection_gradient) {
+            cairo_pattern_t *pat = twoStopGradient(x, y, w, h,
+                                                   theme_.selection_gradient_direction,
+                                                   theme_.hover, alpha,
+                                                   theme_.selection_gradient_color, alpha);
+            cairo_set_source(cr, pat);
+            cairo_fill(cr);
+            cairo_pattern_destroy(pat);
+        } else {
+            cairo_set_source_rgba(cr, theme_.hover[0] / 255.0, theme_.hover[1] / 255.0,
+                                  theme_.hover[2] / 255.0, alpha);
+            cairo_fill(cr);
+        }
+    }
+
+    // The background image (PNG), cached by path, inode, size and
+    // modification time. Checked at most twice a second so animation
+    // frames stay cheap. Only regular files are loaded: a FIFO or device
+    // named *.png would block or worse inside the PNG reader.
+    void paintBackgroundImage(cairo_t *cr, double cardX, double cardY, double cardW,
+                              double cardH, double fade, Clock::time_point now) {
+        const double opacity = std::clamp(theme_.background_image_opacity, 0.0f, 1.0f);
+        if (opacity <= 0.0) return;
+        if (now - lastBgImageCheck_ >= std::chrono::milliseconds(500)) {
+            lastBgImageCheck_ = now;
+            const char *pathPtr = sweet_ui_background_image_path();
+            const std::string path = pathPtr ? pathPtr : "";
+            struct stat st {};
+            const bool haveStat = !path.empty() && ::stat(path.c_str(), &st) == 0 &&
+                                  S_ISREG(st.st_mode);
+            const int64_t mtime = haveStat ? static_cast<int64_t>(st.st_mtime) : 0;
+            const int64_t mtimeNs = haveStat ? static_cast<int64_t>(st.st_mtim.tv_nsec) : 0;
+            const int64_t fileSize = haveStat ? static_cast<int64_t>(st.st_size) : 0;
+            const uint64_t inode = haveStat ? static_cast<uint64_t>(st.st_ino) : 0;
+            if (path != bgImagePath_ || mtime != bgImageMtime_ || mtimeNs != bgImageMtimeNs_ ||
+                fileSize != bgImageSize_ || inode != bgImageInode_) {
+                bgImagePath_ = path;
+                bgImageMtime_ = mtime;
+                bgImageMtimeNs_ = mtimeNs;
+                bgImageSize_ = fileSize;
+                bgImageInode_ = inode;
+                if (bgImage_) {
+                    cairo_surface_destroy(bgImage_);
+                    bgImage_ = nullptr;
+                }
+                if (haveStat) {
+                    cairo_surface_t *surf = cairo_image_surface_create_from_png(path.c_str());
+                    if (cairo_surface_status(surf) == CAIRO_STATUS_SUCCESS &&
+                        cairo_image_surface_get_width(surf) > 0 &&
+                        cairo_image_surface_get_height(surf) > 0) {
+                        bgImage_ = surf;
+                    } else {
+                        cairo_surface_destroy(surf);
+                    }
+                }
+            }
+        }
+        if (!bgImage_) return;
+        const double iw = cairo_image_surface_get_width(bgImage_);
+        const double ih = cairo_image_surface_get_height(bgImage_);
+        double destW = cardW, destH = cardH;
+        if (theme_.background_image_fit != 2) { // cover / contain keep the aspect
+            const double scale = theme_.background_image_fit == 1
+                                     ? std::min(cardW / iw, cardH / ih)
+                                     : std::max(cardW / iw, cardH / ih);
+            destW = iw * scale;
+            destH = ih * scale;
+        }
+        cairo_save(cr);
+        roundedRectPath(cr, cardX, cardY, cardW, cardH, theme_.corner_radius);
+        cairo_clip(cr);
+        cairo_translate(cr, cardX + (cardW - destW) * 0.5, cardY + (cardH - destH) * 0.5);
+        cairo_scale(cr, destW / iw, destH / ih);
+        cairo_set_source_surface(cr, bgImage_, 0.0, 0.0);
+        cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
+        cairo_paint_with_alpha(cr, opacity * fade);
+        cairo_restore(cr);
+    }
+
     static constexpr double SEGMENT_GAP = 6.0;
     static constexpr double SEGMENT_UNDERLINE_SPACE = 3.0;
 
     void ensureFonts() {
         if (fontDesc_ && cachedFont_ == prefs_.font && cachedWeight_ == theme_.font_weight &&
-            cachedReadingSize_ == theme_.reading_size) {
+            cachedReadingSize_ == theme_.reading_size &&
+            cachedSupplementSize_ == theme_.supplement_size) {
             return;
         }
+        if (supplementDesc_) pango_font_description_free(supplementDesc_);
         if (readingDesc_) pango_font_description_free(readingDesc_);
         if (smallDesc_) pango_font_description_free(smallDesc_);
         if (fontDesc_) pango_font_description_free(fontDesc_);
         cachedFont_ = prefs_.font;
         cachedWeight_ = theme_.font_weight;
         cachedReadingSize_ = theme_.reading_size;
+        cachedSupplementSize_ = theme_.supplement_size;
         fontDesc_ = pango_font_description_from_string(prefs_.font.c_str());
         if (theme_.font_weight > 0) {
             pango_font_description_set_weight(
@@ -895,6 +1230,22 @@ private:
                 pango_font_description_set_size(smallDesc_, smallSz);
             }
         }
+        // The supplement (and number label) font: the small font scaled
+        // by supplement_size. At the default 1.0 it is the small font.
+        supplementDesc_ = pango_font_description_copy(fontDesc_);
+        if (pango_font_description_get_size(supplementDesc_) > 0) {
+            const int sz = pango_font_description_get_size(supplementDesc_);
+            const double scale = std::max(0.1f, theme_.supplement_size);
+            const int suppSz =
+                scale == 1.0
+                    ? std::max(8 * PANGO_SCALE, static_cast<int>(sz * 0.78))
+                    : std::max(6 * PANGO_SCALE, static_cast<int>(sz * 0.78 * scale));
+            if (pango_font_description_get_size_is_absolute(supplementDesc_)) {
+                pango_font_description_set_absolute_size(supplementDesc_, suppSz);
+            } else {
+                pango_font_description_set_size(supplementDesc_, suppSz);
+            }
+        }
     }
 
     void ensureMeasureContext() {
@@ -911,7 +1262,6 @@ private:
         ensureMeasureContext();
         PangoLayout *layout = measureLayout_;
         PangoFontDescription *fontDesc = fontDesc_;
-        PangoFontDescription *smallDesc = smallDesc_;
 
         const double padV = static_cast<double>(theme_.panel_padding);
         const double padH = padV + 4.0;
@@ -939,7 +1289,10 @@ private:
             }
             lineW += SEGMENT_GAP * static_cast<double>(snap_.segments.size() - 1);
             headW = std::max(headW, lineW + 2.0 * padH);
-            headH += lineH + SEGMENT_UNDERLINE_SPACE + 6.0;
+            const double underlineSpace =
+                std::max(SEGMENT_UNDERLINE_SPACE,
+                         2.0 * std::max(0.0f, theme_.preedit_underline_width) + 1.0);
+            headH += lineH + underlineSpace + 6.0;
         } else if (!snap_.preedit.empty()) {
             pango_layout_set_font_description(layout, readingDesc_);
             pango_layout_set_text(layout, snap_.preedit.c_str(), -1);
@@ -950,18 +1303,24 @@ private:
         }
 
         double footW = 0.0, footH = 0.0;
-        if (!snap_.aux_down.empty()) {
-            pango_layout_set_font_description(layout, smallDesc);
-            pango_layout_set_text(layout, snap_.aux_down.c_str(), -1);
+        const std::string footer = footerText();
+        if (!footer.empty()) {
+            pango_layout_set_font_description(layout, supplementDesc_);
+            pango_layout_set_text(layout, footer.c_str(), -1);
             int w = 0, h = 0;
             pango_layout_get_pixel_size(layout, &w, &h);
             footW = w + 2.0 * padH;
             footH = h + 6.0;
+            // A top page indicator takes a band above the header instead
+            // of the footer band below the candidates.
+            if (theme_.page_indicator_position == 2 || theme_.page_indicator_position == 3) {
+                headH += footH;
+                footH = 0.0;
+            }
         }
 
         std::vector<std::pair<double, double>> itemSizes;
         itemSizes.reserve(snap_.items.size());
-        double maxItemW = 0.0;
         double maxItemH = 0.0;
         double sumItemW = 0.0;
         for (size_t itemIndex = 0; itemIndex < snap_.items.size(); ++itemIndex) {
@@ -971,7 +1330,7 @@ private:
             const std::string label =
                 displayLabel(item.label, theme_.number_label_style, prefs_.vertical);
             if (!label.empty()) {
-                pango_layout_set_font_description(layout, smallDesc);
+                pango_layout_set_font_description(layout, supplementDesc_);
                 pango_layout_set_text(layout, label.c_str(), -1);
                 int lw = 0, lh = 0;
                 pango_layout_get_pixel_size(layout, &lw, &lh);
@@ -985,7 +1344,6 @@ private:
             w += tw;
             h = std::max(h, static_cast<double>(th)) + 2.0 * padV;
             itemSizes.emplace_back(w, h);
-            maxItemW = std::max(maxItemW, w);
             maxItemH = std::max(maxItemH, h);
             sumItemW += w + 4.0;
         }
@@ -993,28 +1351,78 @@ private:
             sumItemW -= 4.0;
         }
 
+        // max_width caps the whole window, shadow pad included; item
+        // text ellipsizes into what is left (see paint).
+        const double capInnerW = theme_.max_width > 0
+                                     ? std::max(40.0, static_cast<double>(theme_.max_width) -
+                                                          2.0 * SHADOW_PAD - 2.0 * contentPad)
+                                     : std::numeric_limits<double>::infinity();
+
         double cardW = 0.0;
         double cardH = 0.0;
         if (indicatorOnly()) {
             cardH = auxUpH + 2.0 * INDICATOR_PAD_V;
             cardW = std::max(cardH, auxUpW + 2.0 * INDICATOR_PAD_H);
         } else if (prefs_.vertical) {
-            const double innerW = std::max({MIN_PANEL_W, headW, footW, maxItemW});
+            // Column grid, filled row by row. One column is the classic
+            // vertical list.
+            const int cols = columns();
+            constexpr double kColGap = 4.0;
+            std::vector<double> colW(static_cast<size_t>(cols), 0.0);
+            for (size_t i = 0; i < itemSizes.size(); ++i) {
+                double &w = colW[i % static_cast<size_t>(cols)];
+                w = std::max(w, itemSizes[i].first);
+            }
+            double gridW = kColGap * (cols - 1);
+            for (double w : colW) gridW += w;
+            const double reserve = scrollbarReserve();
+            double innerW = std::max({MIN_PANEL_W, headW, footW, gridW + reserve});
+            innerW = std::min(innerW, capInnerW);
+            const double availGrid = std::max(0.0, innerW - reserve);
+            if (!itemSizes.empty() && gridW > 0.0 && std::fabs(availGrid - gridW) > 0.5) {
+                // Shrink (max_width) or stretch (header/footer wider)
+                // the columns proportionally; gaps stay fixed.
+                const double gaps = kColGap * (cols - 1);
+                const double factor =
+                    std::max(0.0, availGrid - gaps) / std::max(1.0, gridW - gaps);
+                for (double &w : colW) w *= factor;
+            }
+            const size_t rows =
+                itemSizes.empty() ? 0 : (itemSizes.size() + cols - 1) / cols;
+            std::vector<double> rowY(rows, 0.0);
             double y = SHADOW_PAD + contentPad + headH;
-            for (const auto &sz : itemSizes) {
-                itemRects_.push_back({SHADOW_PAD + contentPad, y, innerW, sz.second});
-                y += sz.second + theme_.row_gap;
+            for (size_t row = 0; row < rows; ++row) {
+                double rowH = 0.0;
+                for (size_t i = row * cols; i < std::min(itemSizes.size(), (row + 1) * cols);
+                     ++i) {
+                    rowH = std::max(rowH, itemSizes[i].second);
+                }
+                rowY[row] = y;
+                y += rowH + theme_.row_gap;
             }
             if (!itemSizes.empty()) y -= theme_.row_gap;
+            for (size_t i = 0; i < itemSizes.size(); ++i) {
+                const size_t col = i % static_cast<size_t>(cols);
+                double x = SHADOW_PAD + contentPad;
+                for (size_t c = 0; c < col; ++c) x += colW[c] + kColGap;
+                itemRects_.push_back({x, rowY[i / cols], colW[col], itemSizes[i].second});
+            }
             cardW = innerW + 2.0 * contentPad;
             cardH = (y - SHADOW_PAD) + footH + contentPad;
         } else {
-            const double innerW = std::max({MIN_PANEL_W, headW, footW, sumItemW});
+            double innerW = std::max({MIN_PANEL_W, headW, footW, sumItemW});
+            innerW = std::min(innerW, capInnerW);
+            double widthFactor = 1.0;
+            if (!itemSizes.empty() && sumItemW > innerW) {
+                const double gaps = 4.0 * static_cast<double>(itemSizes.size() - 1);
+                widthFactor =
+                    std::max(0.0, innerW - gaps) / std::max(1.0, sumItemW - gaps);
+            }
             double x = SHADOW_PAD + contentPad;
             const double y = SHADOW_PAD + contentPad + headH;
             for (const auto &sz : itemSizes) {
-                itemRects_.push_back({x, y, sz.first, maxItemH});
-                x += sz.first + 4.0;
+                itemRects_.push_back({x, y, sz.first * widthFactor, maxItemH});
+                x += sz.first * widthFactor + 4.0;
             }
             cardW = innerW + 2.0 * contentPad;
             cardH = headH + maxItemH + footH + 2.0 * contentPad;
@@ -1022,6 +1430,9 @@ private:
 
         constexpr int MAX_PANEL_DIM = 4096;
         width_ = std::clamp(static_cast<int>(std::ceil(cardW + 2.0 * SHADOW_PAD)), 1, MAX_PANEL_DIM);
+        if (theme_.max_width > 0) {
+            width_ = std::min(width_, static_cast<int>(theme_.max_width));
+        }
         height_ = std::clamp(static_cast<int>(std::ceil(cardH + 2.0 * SHADOW_PAD)), 1, MAX_PANEL_DIM);
     }
 
@@ -1030,9 +1441,18 @@ private:
     std::string cachedFont_;
     uint32_t cachedWeight_ = 0;
     float cachedReadingSize_ = 1.0f;
+    float cachedSupplementSize_ = 1.0f;
     PangoFontDescription *fontDesc_ = nullptr;
     PangoFontDescription *smallDesc_ = nullptr;
     PangoFontDescription *readingDesc_ = nullptr;
+    PangoFontDescription *supplementDesc_ = nullptr;
+    cairo_surface_t *bgImage_ = nullptr;
+    std::string bgImagePath_;
+    int64_t bgImageMtime_ = 0;
+    int64_t bgImageMtimeNs_ = 0;
+    int64_t bgImageSize_ = 0;
+    uint64_t bgImageInode_ = 0;
+    Clock::time_point lastBgImageCheck_{};
     cairo_surface_t *measureSurf_ = nullptr;
     cairo_t *measureCr_ = nullptr;
     PangoLayout *measureLayout_ = nullptr;
@@ -1505,7 +1925,7 @@ public:
 
         // Apply Wayland ext-background-effect-v1 compositor blur when translucent.
         if (bgEffectManager_ && blurSupported_) {
-            const bool wantBlur = renderer.bgAlpha() < 0.99f;
+            const bool wantBlur = renderer.bgAlpha() < 0.99f && renderer.backgroundBlur();
             if (wantBlur) {
                 if (!bgEffectSurface_) {
                     bgEffectSurface_ = ext_background_effect_manager_v1_get_background_effect(
@@ -2406,6 +2826,14 @@ public:
                 snap.items.push_back({label, cand.text().toString()});
             }
             snap.cursor = cands->cursorIndex();
+        }
+        if (auto *property = ic->property(sweetime::kSegmentsProperty)) {
+            const auto *page = static_cast<sweetime::SegmentsProperty *>(property);
+            snap.has_page_info = page->has_page_info;
+            snap.page_start = page->page_start;
+            snap.page_size = page->page_size;
+            snap.total = page->total;
+            snap.suggestion = page->suggestion;
         }
         snap.visible = !snap.items.empty() || !snap.preedit.empty() || !snap.aux_up.empty() ||
                        !snap.aux_down.empty() ||

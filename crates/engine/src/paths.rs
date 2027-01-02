@@ -637,6 +637,34 @@ pub fn load_options() -> crate::Options {
         .unwrap_or_default()
 }
 
+/// The candidate window's background image (`background_image` in
+/// `[options]` of `config.toml`, #195 M3), or `None` when it is not set.
+/// It lives outside [`crate::Options`] so `Options` stays `Copy`, and theme
+/// bundles neither export nor import it. Only PNG paths are accepted; a
+/// leading `~/` is expanded. Pointing it at the desktop wallpaper file is
+/// the supported way to follow the wallpaper: there is no standard way to
+/// read the current wallpaper across desktops.
+pub fn load_background_image() -> Option<PathBuf> {
+    background_image_in(&load_config_table())
+}
+
+fn background_image_in(table: &toml::Table) -> Option<PathBuf> {
+    let raw = table
+        .get("options")
+        .and_then(toml::Value::as_table)
+        .and_then(|opts| opts.get("background_image"))
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let path = match raw.strip_prefix("~/") {
+        Some(rest) => PathBuf::from(std::env::var_os("HOME")?).join(rest),
+        None => PathBuf::from(raw),
+    };
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+        .then_some(path)
+}
+
 /// Reads engine options from an explicit settings file (TOML or legacy `.txt`).
 pub fn read_options(path: &std::path::Path) -> std::io::Result<crate::Options> {
     let text = read_setting_text(path, crate::config_toml::MAX_CONFIG_BYTES)?;
@@ -663,10 +691,7 @@ pub fn read_options(path: &std::path::Path) -> std::io::Result<crate::Options> {
 pub fn save_options(o: &crate::Options) -> std::io::Result<()> {
     let dir = config_dir().ok_or_else(|| std::io::Error::other("no settings directory"))?;
     crate::config_toml::update_in(&dir, |t| {
-        t.insert(
-            "options".into(),
-            toml::Value::Table(crate::config_toml::options_to_table(o)),
-        );
+        crate::config_toml::insert_options_table(t, o);
     })?;
     settings_saved()
 }
@@ -683,10 +708,7 @@ pub fn save_private_mode(on: bool) -> std::io::Result<()> {
             .map(crate::config_toml::options_from_table)
             .unwrap_or_default();
         options.private_mode = on;
-        t.insert(
-            "options".into(),
-            toml::Value::Table(crate::config_toml::options_to_table(&options)),
-        );
+        crate::config_toml::insert_options_table(t, &options);
     })?;
     settings_saved()
 }
@@ -1025,10 +1047,39 @@ fn apply_imported_bundle(
         options.candidate_border_width = display.candidate_border_width;
         options.candidate_shadow = display.candidate_shadow;
         options.candidate_gaming_border_width = display.candidate_gaming_border_width;
-        t.insert(
-            "options".into(),
-            toml::Value::Table(crate::config_toml::options_to_table(&options)),
-        );
+        options.candidate_highlight_slide = display.candidate_highlight_slide;
+        options.candidate_rainbow_speed = display.candidate_rainbow_speed;
+        options.candidate_appearance_animation = display.candidate_appearance_animation;
+        options.candidate_background_gradient = display.candidate_background_gradient;
+        options.candidate_background_gradient_color = display.candidate_background_gradient_color;
+        options.candidate_background_gradient_direction =
+            display.candidate_background_gradient_direction;
+        options.candidate_selection_gradient = display.candidate_selection_gradient;
+        options.candidate_selection_gradient_color = display.candidate_selection_gradient_color;
+        options.candidate_selection_gradient_direction =
+            display.candidate_selection_gradient_direction;
+        options.candidate_gaming_direction = display.candidate_gaming_direction;
+        options.candidate_gaming_custom_colors = display.candidate_gaming_custom_colors;
+        options.candidate_gaming_colors = display.candidate_gaming_colors;
+        options.candidate_supplement_show = display.candidate_supplement_show;
+        options.candidate_supplement_size = display.candidate_supplement_size;
+        options.candidate_supplement_color = display.candidate_supplement_color;
+        options.candidate_preedit_underline_color = display.candidate_preedit_underline_color;
+        options.candidate_preedit_underline_width = display.candidate_preedit_underline_width;
+        options.candidate_page_indicator_position = display.candidate_page_indicator_position;
+        options.candidate_page_indicator_style = display.candidate_page_indicator_style;
+        options.candidate_text_shadow = display.candidate_text_shadow;
+        options.candidate_text_outline_width = display.candidate_text_outline_width;
+        options.candidate_background_blur = display.candidate_background_blur;
+        options.candidate_background_image_fit = display.candidate_background_image_fit;
+        options.candidate_background_image_opacity = display.candidate_background_image_opacity;
+        options.candidate_scrollbar_show = display.candidate_scrollbar_show;
+        options.candidate_scrollbar_width = display.candidate_scrollbar_width;
+        // Deliberately not copied: `candidate_page_size`,
+        // `candidate_max_width` and `candidate_columns` are behaviour, and
+        // `background_image` is a local path. A theme bundle must not
+        // change them, even if a hand-edited bundle carries the keys.
+        crate::config_toml::insert_options_table(t, &options);
     }
     if let Some(user_theme) = &bundle.user_theme {
         t.insert(
@@ -1133,6 +1184,64 @@ mod import_theme_tests {
         assert_eq!(presets.len(), 1);
         assert_eq!(presets[0].name, "Imported");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_keeps_behaviour_settings_and_background_image() {
+        let dir = temp_dir("keep-behaviour");
+        std::fs::write(
+            dir.join(crate::config_toml::CONFIG_FILE_NAME),
+            "[options]\ncandidate_page_size = 5\ncandidate_max_width = 800\n\
+             candidate_columns = 2\nbackground_image = \"/tmp/wallpaper.png\"\n",
+        )
+        .unwrap();
+        // A hand-edited bundle carrying behaviour keys and a background
+        // image: only the display field may land.
+        let path = dir.join("theme.toml");
+        std::fs::write(
+            &path,
+            "format_version = 1\n\n[display]\ncandidate_highlight_slide = false\n\
+             candidate_page_size = 3\ncandidate_max_width = 300\ncandidate_columns = 4\n\
+             background_image = \"/tmp/other.png\"\n",
+        )
+        .unwrap();
+        import_theme_in(
+            &dir,
+            &path,
+            crate::theme_bundle::Selection {
+                appearance: true,
+                presets: false,
+            },
+        )
+        .unwrap();
+        let (table, _) = crate::config_toml::load_table_in(&dir);
+        let options = crate::config_toml::options_from_table(
+            table.get("options").unwrap().as_table().unwrap(),
+        );
+        assert!(!options.candidate_highlight_slide);
+        assert_eq!(options.candidate_page_size, 5);
+        assert_eq!(options.candidate_max_width, 800);
+        assert_eq!(options.candidate_columns, 2);
+        assert_eq!(
+            background_image_in(&table),
+            Some(PathBuf::from("/tmp/wallpaper.png"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_image_loader_accepts_png_only() {
+        let table = |value: &str| {
+            crate::config_toml::parse_table(&format!("[options]\nbackground_image = \"{value}\"\n"))
+                .unwrap()
+        };
+        assert_eq!(
+            background_image_in(&table("/tmp/a.PNG")),
+            Some(PathBuf::from("/tmp/a.PNG"))
+        );
+        assert_eq!(background_image_in(&table("/tmp/a.jpg")), None);
+        assert_eq!(background_image_in(&table("")), None);
+        assert_eq!(background_image_in(&toml::Table::new()), None);
     }
 
     #[test]

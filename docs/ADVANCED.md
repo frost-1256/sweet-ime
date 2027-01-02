@@ -208,3 +208,50 @@ shift_one_word = true           # Shift 英字入力を 1 単語で日本語へ�
 auto_low_load = true            # システム高負荷時に CPU・メモリ使用量を自動で抑える
 numpad_direct = false           # 読みの入力中でなければテンキーを半角のままアプリへ入力
 ```
+
+候補ウィンドウの表示設定（Linux / fcitx5、#195）。M2 の項目は設定アプリにもあります。M3 の項目は設定アプリにはなく、`config.toml` への手書きだけです。範囲外の値は読み込むときに範囲内に丸められます。テーマファイル（`theme.toml` の `[display]`）に入るのは表示の項目だけで、`candidate_page_size`・`candidate_max_width`・`candidate_columns` と `background_image` は入りません（手書きで入れてもインポートでは適用されません）。
+
+```toml
+[options]
+# M2（設定アプリにもある）
+candidate_highlight_slide = true        # 選択ハイライトをスライドさせる（高負荷時の自動抑制でも止まる）
+candidate_rainbow_speed = 1.0           # 虹色枠線の速度 (0〜3.0)
+candidate_appearance_animation = "fade" # 出現アニメーション: "fade", "none", "grow"
+candidate_background_gradient = false   # 背景をグラデーションにする
+candidate_background_gradient_color = "#3a3a52"  # 背景グラデーションの終端色
+candidate_background_gradient_direction = "vertical" # "vertical", "horizontal", "diagonal"
+candidate_selection_gradient = false    # 選択行をグラデーションにする
+candidate_selection_gradient_color = "#2a4a6a"   # 選択行グラデーションの終端色
+candidate_selection_gradient_direction = "vertical" # "vertical", "horizontal", "diagonal"
+candidate_gaming_direction = "diagonal" # 虹色枠線の進む向き: "vertical", "horizontal", "diagonal"
+candidate_gaming_custom_colors = false  # 虹色枠線に下の 4 色を使う
+candidate_gaming_color_1 = "#ff0000"
+candidate_gaming_color_2 = "#ffff00"
+candidate_gaming_color_3 = "#00ff00"
+candidate_gaming_color_4 = "#0000ff"
+candidate_supplement_show = true        # フッター補足を表示する（番号は candidate_number_label_style）
+candidate_supplement_size = 1.0         # フッター補足の大きさ (0.5〜2.0)
+candidate_supplement_color = "sub"      # フッター補足の色: "text", "sub", "accent"
+candidate_preedit_underline_color = "accent" # 文節プレビューのフォーカス下線の色: "text", "sub", "accent"
+candidate_preedit_underline_width = 1.0 # その下線の太さ (0.25〜4.0)
+
+# M3（config.toml への手書きだけ）
+candidate_page_indicator_position = "bottom-right" # ページ表示の位置: "bottom-right", "bottom-left", "top-right", "top-left", "hidden"
+candidate_page_indicator_style = "current" # ページ表示の内容: "current" (従来表示。予測変換は Tab), "page" (1 / 3), "count" (現在位置 / 総数。未選択時は 0 / 総数)。page / count は予測変換にも効く
+candidate_text_shadow = 0.0             # 候補文字の影の強さ (0〜2.0)
+candidate_text_outline_width = 0.0      # 候補文字の輪郭の太さ (0〜3.0)
+candidate_background_blur = true        # 背景のぼかし（下記の制限あり）
+background_image = "/path/to/image.png" # 背景画像（PNG のみ。"~/" 展開可。テーマファイルには入らない）
+candidate_background_image_fit = "cover" # 背景画像の収め方: "cover", "contain", "stretch"
+candidate_background_image_opacity = 1.0 # 背景画像の不透明度 (0〜1.0)
+candidate_page_size = 9                 # 1 ページの候補数 (1〜9)。動作設定のためテーマファイルには入らない
+candidate_max_width = 800               # 候補ウィンドウの最大幅 px (省略・0 = 無制限、それ以外 200〜2000)。テーマファイルには入らない
+candidate_columns = 1                   # 縦並びの列数 (1〜4)。動作設定のためテーマファイルには入らない
+candidate_scrollbar_show = false        # ページ進捗バーを表示する
+candidate_scrollbar_width = 4.0         # ページ進捗バーの太さ (1.0〜12.0)
+```
+
+- **壁紙に合わせる**: デスクトップの壁紙を自動で読み取る標準手段はないため、壁紙ファイルそのものを `background_image` に指定してください。壁紙を変えたら指定先も変える必要があります（同じパスへ上書きする運用ならそのまま追随します）。
+- **背景のぼかしの制限**: Wayland の `ext-background-effect` に対応したコンポジタでのみ効きます。ぼかしの強さは指定できず、X11 では効きません。
+- **プリエディットの下線**: `candidate_preedit_underline_*` は候補ウィンドウ内の文節プレビュー（`candidate_segment_preview`）の下線だけを変えます。アプリ側に表示されるプリエディットの下線は fcitx5 の API では変更できません。
+- **候補ごとのコメント（注釈）**: 候補の横に説明文を出す表示は対象外です（候補データにコメントを持っていないため）。

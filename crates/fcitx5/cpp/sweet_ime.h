@@ -98,6 +98,7 @@ uint32_t sweet_candidate_count(SweetContext *ctx);
 const char *sweet_candidate(SweetContext *ctx, uint32_t i);
 int32_t sweet_candidate_cursor(SweetContext *ctx);
 uint32_t sweet_candidate_page_start(SweetContext *ctx);
+uint32_t sweet_candidate_page_size(SweetContext *ctx);
 uint32_t sweet_candidate_total(SweetContext *ctx);
 uint32_t sweet_candidate_kind(SweetContext *ctx);
 
@@ -128,9 +129,40 @@ typedef struct SweetUiTheme {
     float reading_size;
     uint32_t reading_color;
     bool segment_preview;
+    bool highlight_slide;
+    float rainbow_speed;
+    uint32_t appearance_animation;
+    bool background_gradient;
+    uint8_t background_gradient_color[3];
+    uint32_t background_gradient_direction;
+    bool selection_gradient;
+    uint8_t selection_gradient_color[3];
+    uint32_t selection_gradient_direction;
+    uint32_t gaming_direction;
+    bool gaming_custom_colors;
+    uint8_t gaming_colors[4][3];
+    bool supplement_show;
+    float supplement_size;
+    uint32_t supplement_color;
+    uint32_t preedit_underline_color;
+    float preedit_underline_width;
+    uint32_t page_indicator_position;
+    uint32_t page_indicator_style;
+    float text_shadow;
+    float text_outline_width;
+    bool background_blur;
+    uint32_t background_image_fit;
+    float background_image_opacity;
+    uint32_t max_width;
+    uint32_t columns;
+    bool scrollbar_show;
+    float scrollbar_width;
 } SweetUiTheme;
 
 void sweet_ui_load_theme(SweetUiTheme *out);
+/* The background image path from the config, or NULL/"" for none. Valid
+   until the next call. */
+const char *sweet_ui_background_image_path(void);
 
 #ifdef __cplusplus
 }

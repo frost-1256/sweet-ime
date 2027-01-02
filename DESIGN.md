@@ -116,6 +116,22 @@ Sweet IME の見た目の基準です。設定アプリと候補ウィンドウ�
 | 文字の太さ | フォント指定のまま | `candidate_font_weight`（current / light / normal / medium / semibold / bold）。Pango のウェイトとして候補・読み・番号・補足に適用する |
 | 読み（プリエディット行）の大きさ・色 | 大きさ 1.0 倍・文字色 | `candidate_reading_size`（0.5〜2.0）と `candidate_reading_color`（text / sub / accent） |
 | 変換中の文節 | 表示しない | `candidate_segment_preview`（on / off）。on のときは、変換中に文節ごとの変換結果を読みと同じ大きさ・色で候補の上に 1 行で描き、文節の間を 6 あける。各文節の下に、フォーカス中は太さ 2 のアクセント色、ほかは太さ 1 の補足の色（不透明度 0.6）で下線を引く。アプリ側のプリエディットを使わないときは、プリエディット行をこの行に置き換える |
+| 選択ハイライトの移動 | スライドする | `candidate_highlight_slide`（on / off、既定 on）。off では選択行へ即座に移る。高負荷時の自動抑制でも止まる |
+| 虹色枠線の速度・向き | 速度 1.0 倍、斜め | `candidate_rainbow_speed`（0〜3.0、既定 1.0）と `candidate_gaming_direction`（vertical / horizontal / diagonal、既定 diagonal） |
+| 虹色枠線の色 | 赤・黄・緑・青 | `candidate_gaming_custom_colors`（on / off、既定 off）が on のとき `candidate_gaming_color_1`〜`_4`（`#rrggbb`、既定 `#ff0000`・`#ffff00`・`#00ff00`・`#0000ff`） |
+| 出現アニメーション | フェード | `candidate_appearance_animation`（fade / none / grow、既定 fade）。grow はカード中心から 92% → 100% に拡大しながらフェードインする |
+| 背景のグラデーション | なし（単色） | `candidate_background_gradient`（on / off、既定 off）、終端色 `candidate_background_gradient_color`（`#rrggbb`、既定 `#3a3a52`）、向き `candidate_background_gradient_direction`（vertical / horizontal / diagonal、既定 vertical） |
+| 選択行のグラデーション | なし | `candidate_selection_gradient`（on / off、既定 off）、終端色 `candidate_selection_gradient_color`（`#rrggbb`、既定 `#2a4a6a`）、向き `candidate_selection_gradient_direction`（vertical / horizontal / diagonal、既定 vertical） |
+| フッター補足 | 表示、大きさ 1.0 倍、補足の色 | `candidate_supplement_show`（on / off、既定 on）、`candidate_supplement_size`（0.5〜2.0、既定 1.0）、`candidate_supplement_color`（text / sub / accent、既定 sub）。番号は `candidate_number_label_style` のまま |
+| 文節プレビューのフォーカス下線 | 太さ 2（1.0 倍）、アクセント色 | `candidate_preedit_underline_width`（0.25〜4.0、既定 1.0）と `candidate_preedit_underline_color`（text / sub / accent、既定 accent）。アプリ側プリエディットの下線は fcitx5 の API では変えられない |
+| ページ表示の位置・内容 | 右下、従来の表示（`1 / 9`・`Tab`） | `candidate_page_indicator_position`（bottom-right / bottom-left / top-right / top-left / hidden、既定 bottom-right）と `candidate_page_indicator_style`（current / page / count、既定 current。page はページ番号 `1 / 3`、count は現在位置 / 総数（未選択時は `0 / 総数`）で、どちらも予測変換にも効く。current の予測変換は従来どおり `Tab`） |
+| 文字の影・輪郭 | なし | `candidate_text_shadow`（0〜2.0、既定 0）と `candidate_text_outline_width`（0〜3.0、0.1 刻み、既定 0） |
+| 背景のぼかし | 有効（対応環境のみ） | `candidate_background_blur`（on / off、既定 on）。Wayland の `ext-background-effect` 対応コンポジタだけ。強さは変えられず、X11 では効かない |
+| 背景画像 | なし | `background_image`（`[options]` に PNG のパス。テーマファイルには入らない）、収め方 `candidate_background_image_fit`（cover / contain / stretch、既定 cover）、不透明度 `candidate_background_image_opacity`（0〜1.0、既定 1.0）。壁紙に合わせたいときは壁紙ファイル自体を指定する（自動追随の標準手段はない） |
+| 1 ページの候補数 | 9 | `candidate_page_size`（1〜9、既定 9）。動作の設定なのでテーマファイルには入らない |
+| 最大の幅 | 無制限 | `candidate_max_width`（0 = 無制限、それ以外は 200〜2000 px、既定 0。無制限のときは設定ファイルに書かれない）。テーマファイルには入らない |
+| 縦並びの列数 | 1 列 | `candidate_columns`（1〜4、既定 1）。動作の設定なのでテーマファイルには入らない |
+| ページ進捗バー | 表示しない | `candidate_scrollbar_show`（on / off、既定 off）と太さ `candidate_scrollbar_width`（1.0〜12.0、0.1 刻み、既定 4.0） |
 
 ## 候補ウィンドウ（macOS）
 

@@ -192,6 +192,201 @@ impl ReadingColor {
     }
 }
 
+/// How the fcitx5 candidate window appears (#195 M2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AppearanceAnimation {
+    /// Fade in and out (the current look, with `window_fade`).
+    #[default]
+    Fade,
+    /// Appear and disappear at once.
+    None,
+    /// Grow from the caret side while fading in.
+    Grow,
+}
+
+impl AppearanceAnimation {
+    pub const ALL: [Self; 3] = [Self::Fade, Self::None, Self::Grow];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Fade => "fade",
+            Self::None => "none",
+            Self::Grow => "grow",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.id() == id.trim())
+    }
+
+    /// The code passed to the native UI: 0 fade, 1 none, 2 grow.
+    pub fn code(self) -> u32 {
+        match self {
+            Self::Fade => 0,
+            Self::None => 1,
+            Self::Grow => 2,
+        }
+    }
+}
+
+/// Direction of a gradient in the fcitx5 candidate window (#195 M2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GradientDirection {
+    #[default]
+    Vertical,
+    Horizontal,
+    Diagonal,
+}
+
+impl GradientDirection {
+    pub const ALL: [Self; 3] = [Self::Vertical, Self::Horizontal, Self::Diagonal];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Vertical => "vertical",
+            Self::Horizontal => "horizontal",
+            Self::Diagonal => "diagonal",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.id() == id.trim())
+    }
+
+    /// The code passed to the native UI: 0 vertical, 1 horizontal, 2 diagonal.
+    pub fn code(self) -> u32 {
+        match self {
+            Self::Vertical => 0,
+            Self::Horizontal => 1,
+            Self::Diagonal => 2,
+        }
+    }
+}
+
+/// Where the page indicator sits in the fcitx5 candidate window (#195 M3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PageIndicatorPosition {
+    #[default]
+    BottomRight,
+    BottomLeft,
+    TopRight,
+    TopLeft,
+    Hidden,
+}
+
+impl PageIndicatorPosition {
+    pub const ALL: [Self; 5] = [
+        Self::BottomRight,
+        Self::BottomLeft,
+        Self::TopRight,
+        Self::TopLeft,
+        Self::Hidden,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::BottomRight => "bottom-right",
+            Self::BottomLeft => "bottom-left",
+            Self::TopRight => "top-right",
+            Self::TopLeft => "top-left",
+            Self::Hidden => "hidden",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.id() == id.trim())
+    }
+
+    /// The code passed to the native UI: 0 bottom-right, 1 bottom-left,
+    /// 2 top-right, 3 top-left, 4 hidden.
+    pub fn code(self) -> u32 {
+        match self {
+            Self::BottomRight => 0,
+            Self::BottomLeft => 1,
+            Self::TopRight => 2,
+            Self::TopLeft => 3,
+            Self::Hidden => 4,
+        }
+    }
+}
+
+/// What the page indicator in the fcitx5 candidate window shows (#195 M3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PageIndicatorStyle {
+    /// The current aux text: the selected position over the total for
+    /// conversion candidates (for example `1 / 9`), the `Tab` hint for
+    /// predictions.
+    #[default]
+    Current,
+    /// Page numbers, as `1 / 3`, for predictions too.
+    Page,
+    /// The selected position over the total, as `4 / 25`, for predictions
+    /// too (where `Current` shows the `Tab` hint instead).
+    Count,
+}
+
+impl PageIndicatorStyle {
+    pub const ALL: [Self; 3] = [Self::Current, Self::Page, Self::Count];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::Page => "page",
+            Self::Count => "count",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.id() == id.trim())
+    }
+
+    /// The code passed to the native UI: 0 current, 1 page, 2 count.
+    pub fn code(self) -> u32 {
+        match self {
+            Self::Current => 0,
+            Self::Page => 1,
+            Self::Count => 2,
+        }
+    }
+}
+
+/// How the background image fills the fcitx5 candidate window (#195 M3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BackgroundImageFit {
+    /// Scale to cover the window, cropping the overflow.
+    #[default]
+    Cover,
+    /// Scale to fit inside the window, keeping the aspect ratio.
+    Contain,
+    /// Stretch to the window, ignoring the aspect ratio.
+    Stretch,
+}
+
+impl BackgroundImageFit {
+    pub const ALL: [Self; 3] = [Self::Cover, Self::Contain, Self::Stretch];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Cover => "cover",
+            Self::Contain => "contain",
+            Self::Stretch => "stretch",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.id() == id.trim())
+    }
+
+    /// The code passed to the native UI: 0 cover, 1 contain, 2 stretch.
+    pub fn code(self) -> u32 {
+        match self {
+            Self::Cover => 0,
+            Self::Contain => 1,
+            Self::Stretch => 2,
+        }
+    }
+}
+
 /// How the Windows taskbar draws the input mode icon ("あ" / "A").
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ModeIconStyle {
@@ -557,6 +752,71 @@ pub struct Options {
     pub candidate_shadow: u16,
     /// Border width of the fcitx5 candidate window in gaming mode, in tenths of a pixel (5..=30; config 0.5..=3.0).
     pub candidate_gaming_border_width: u16,
+    /// Slide the selection highlight between candidate rows (fcitx5, #195 M2).
+    pub candidate_highlight_slide: bool,
+    /// Speed of the gaming-mode rainbow border, in percent (0..=300; config 0.0..=3.0).
+    pub candidate_rainbow_speed: u16,
+    /// How the fcitx5 candidate window appears.
+    pub candidate_appearance_animation: AppearanceAnimation,
+    /// Paint the fcitx5 candidate window background as a gradient.
+    pub candidate_background_gradient: bool,
+    /// Far end of the background gradient.
+    pub candidate_background_gradient_color: [u8; 3],
+    /// Direction of the background gradient.
+    pub candidate_background_gradient_direction: GradientDirection,
+    /// Paint the selected candidate row as a gradient.
+    pub candidate_selection_gradient: bool,
+    /// Far end of the selection gradient.
+    pub candidate_selection_gradient_color: [u8; 3],
+    /// Direction of the selection gradient.
+    pub candidate_selection_gradient_direction: GradientDirection,
+    /// Direction the gaming-mode rainbow border travels.
+    pub candidate_gaming_direction: GradientDirection,
+    /// Use [`Self::candidate_gaming_colors`] instead of the built-in rainbow.
+    pub candidate_gaming_custom_colors: bool,
+    /// The four gaming-mode rainbow colours (config `candidate_gaming_color_1`..`_4`).
+    pub candidate_gaming_colors: [[u8; 3]; 4],
+    /// Show the supplement (footer) line of the fcitx5 candidate window.
+    pub candidate_supplement_show: bool,
+    /// Size of the supplement line, in percent (50..=200; config 0.5..=2.0).
+    pub candidate_supplement_size: u16,
+    /// Colour of the supplement line.
+    pub candidate_supplement_color: ReadingColor,
+    /// Colour of the focused segment's underline in the segment preview.
+    /// The client-side preedit underline cannot be styled through fcitx5.
+    pub candidate_preedit_underline_color: ReadingColor,
+    /// Width of that underline, in percent (25..=400; config 0.25..=4.0).
+    pub candidate_preedit_underline_width: u16,
+    /// Where the page indicator sits in the fcitx5 candidate window (#195 M3).
+    pub candidate_page_indicator_position: PageIndicatorPosition,
+    /// What the page indicator shows.
+    pub candidate_page_indicator_style: PageIndicatorStyle,
+    /// Strength of the candidate text shadow, in percent (0..=200; config 0.0..=2.0).
+    pub candidate_text_shadow: u16,
+    /// Width of the candidate text outline, in tenths of a pixel (0..=30; config 0.0..=3.0).
+    pub candidate_text_outline_width: u16,
+    /// Blur what is behind the fcitx5 candidate window where the compositor
+    /// supports it (Wayland `ext-background-effect`; no strength, no X11).
+    pub candidate_background_blur: bool,
+    /// How the background image fills the candidate window. The image itself
+    /// is `background_image` in `[options]`, outside [`Options`].
+    pub candidate_background_image_fit: BackgroundImageFit,
+    /// Opacity of the background image, in percent (0..=100; config 0.0..=1.0).
+    pub candidate_background_image_opacity: u16,
+    /// Candidates per page (1..=9). Behaviour, not display: theme bundles
+    /// neither export nor import it.
+    pub candidate_page_size: u8,
+    /// Widest the fcitx5 candidate window may grow, in pixels (0 = no limit,
+    /// otherwise 200..=2000). Not part of theme bundles. Writers omit the
+    /// key when it is 0, and normalize any other value into range.
+    pub candidate_max_width: u16,
+    /// Columns of the vertical candidate grid (1..=4). Behaviour, not
+    /// display: theme bundles neither export nor import it.
+    pub candidate_columns: u8,
+    /// Show the page progress bar in the fcitx5 candidate window.
+    pub candidate_scrollbar_show: bool,
+    /// Width of the page progress bar, in tenths of a pixel (10..=120; config 1.0..=12.0).
+    pub candidate_scrollbar_width: u16,
     /// Look for a newer release on GitHub (settings app and sign-in).
     pub update_check: bool,
     /// Offer dates and times for readings such as きょう and いま.
@@ -628,6 +888,35 @@ impl Default for Options {
             candidate_border_width: 10,
             candidate_shadow: 100,
             candidate_gaming_border_width: 18,
+            candidate_highlight_slide: true,
+            candidate_rainbow_speed: 100,
+            candidate_appearance_animation: AppearanceAnimation::Fade,
+            candidate_background_gradient: false,
+            candidate_background_gradient_color: [0x3a, 0x3a, 0x52],
+            candidate_background_gradient_direction: GradientDirection::Vertical,
+            candidate_selection_gradient: false,
+            candidate_selection_gradient_color: [0x2a, 0x4a, 0x6a],
+            candidate_selection_gradient_direction: GradientDirection::Vertical,
+            candidate_gaming_direction: GradientDirection::Diagonal,
+            candidate_gaming_custom_colors: false,
+            candidate_gaming_colors: [[255, 0, 0], [255, 255, 0], [0, 255, 0], [0, 0, 255]],
+            candidate_supplement_show: true,
+            candidate_supplement_size: 100,
+            candidate_supplement_color: ReadingColor::Sub,
+            candidate_preedit_underline_color: ReadingColor::Accent,
+            candidate_preedit_underline_width: 100,
+            candidate_page_indicator_position: PageIndicatorPosition::BottomRight,
+            candidate_page_indicator_style: PageIndicatorStyle::Current,
+            candidate_text_shadow: 0,
+            candidate_text_outline_width: 0,
+            candidate_background_blur: true,
+            candidate_background_image_fit: BackgroundImageFit::Cover,
+            candidate_background_image_opacity: 100,
+            candidate_page_size: 9,
+            candidate_max_width: 0,
+            candidate_columns: 1,
+            candidate_scrollbar_show: false,
+            candidate_scrollbar_width: 40,
             update_check: true,
             dates: true,
             emoji: true,
@@ -644,6 +933,16 @@ impl Default for Options {
 }
 
 impl Options {
+    /// `candidate_max_width` as it takes effect: 0 (no limit) stays 0, any
+    /// other value is clamped to 200..=2000. Parsing and every writer go
+    /// through this, so a value built in code cannot bypass the range.
+    pub fn normalized_candidate_max_width(&self) -> u16 {
+        match self.candidate_max_width {
+            0 => 0,
+            n => n.clamp(200, 2000),
+        }
+    }
+
     /// Maximum supported value for [`Options::live_debounce_ms`].
     pub const MAX_LIVE_DEBOUNCE_MS: u32 = MAX_LIVE_DEBOUNCE_MS;
 
@@ -658,14 +957,22 @@ impl Options {
         let mut o = Self::default();
         let mut selection_radius_seen = false;
         for line in text.lines() {
-            let line = line.split('#').next().unwrap_or("").trim();
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
-            let on = matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "on" | "yes"
-            );
+            // Strip a trailing `# comment`, but keep a leading `#rrggbb`
+            // colour value (the colour keys below).
+            let v = v.trim();
+            let v = if v.starts_with('#') {
+                v.split_whitespace().next().unwrap_or("")
+            } else {
+                v.split('#').next().unwrap_or("").trim()
+            };
+            let on = matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
             match k.trim() {
                 "live_conversion" => o.live_conversion = on,
                 "live_debounce_ms" => {
@@ -761,6 +1068,131 @@ impl Options {
                             (x * 10.0).round().clamp(5.0, 30.0) as u16;
                     }
                 }
+                "candidate_highlight_slide" => o.candidate_highlight_slide = on,
+                "candidate_rainbow_speed" => {
+                    if let Some(x) = v.trim().parse::<f32>().ok().filter(|x| x.is_finite()) {
+                        o.candidate_rainbow_speed = (x * 100.0).round().clamp(0.0, 300.0) as u16;
+                    }
+                }
+                "candidate_appearance_animation" => {
+                    o.candidate_appearance_animation =
+                        AppearanceAnimation::from_id(v).unwrap_or_default()
+                }
+                "candidate_background_gradient" => o.candidate_background_gradient = on,
+                "candidate_background_gradient_color" => {
+                    if let Some(c) = crate::theme::parse_hex(v) {
+                        o.candidate_background_gradient_color = c;
+                    }
+                }
+                "candidate_background_gradient_direction" => {
+                    o.candidate_background_gradient_direction =
+                        GradientDirection::from_id(v).unwrap_or_default()
+                }
+                "candidate_selection_gradient" => o.candidate_selection_gradient = on,
+                "candidate_selection_gradient_color" => {
+                    if let Some(c) = crate::theme::parse_hex(v) {
+                        o.candidate_selection_gradient_color = c;
+                    }
+                }
+                "candidate_selection_gradient_direction" => {
+                    o.candidate_selection_gradient_direction =
+                        GradientDirection::from_id(v).unwrap_or_default()
+                }
+                "candidate_gaming_direction" => {
+                    o.candidate_gaming_direction =
+                        GradientDirection::from_id(v).unwrap_or(GradientDirection::Diagonal)
+                }
+                "candidate_gaming_custom_colors" => o.candidate_gaming_custom_colors = on,
+                "candidate_gaming_color_1" => {
+                    if let Some(c) = crate::theme::parse_hex(v) {
+                        o.candidate_gaming_colors[0] = c;
+                    }
+                }
+                "candidate_gaming_color_2" => {
+                    if let Some(c) = crate::theme::parse_hex(v) {
+                        o.candidate_gaming_colors[1] = c;
+                    }
+                }
+                "candidate_gaming_color_3" => {
+                    if let Some(c) = crate::theme::parse_hex(v) {
+                        o.candidate_gaming_colors[2] = c;
+                    }
+                }
+                "candidate_gaming_color_4" => {
+                    if let Some(c) = crate::theme::parse_hex(v) {
+                        o.candidate_gaming_colors[3] = c;
+                    }
+                }
+                "candidate_supplement_show" => o.candidate_supplement_show = on,
+                "candidate_supplement_size" => {
+                    if let Some(x) = v.trim().parse::<f32>().ok().filter(|x| x.is_finite()) {
+                        o.candidate_supplement_size = (x * 100.0).round().clamp(50.0, 200.0) as u16;
+                    }
+                }
+                "candidate_supplement_color" => {
+                    o.candidate_supplement_color =
+                        ReadingColor::from_id(v).unwrap_or(ReadingColor::Sub)
+                }
+                "candidate_preedit_underline_color" => {
+                    o.candidate_preedit_underline_color =
+                        ReadingColor::from_id(v).unwrap_or(ReadingColor::Accent)
+                }
+                "candidate_preedit_underline_width" => {
+                    if let Some(x) = v.trim().parse::<f32>().ok().filter(|x| x.is_finite()) {
+                        o.candidate_preedit_underline_width =
+                            (x * 100.0).round().clamp(25.0, 400.0) as u16;
+                    }
+                }
+                "candidate_page_indicator_position" => {
+                    o.candidate_page_indicator_position =
+                        PageIndicatorPosition::from_id(v).unwrap_or_default()
+                }
+                "candidate_page_indicator_style" => {
+                    o.candidate_page_indicator_style =
+                        PageIndicatorStyle::from_id(v).unwrap_or_default()
+                }
+                "candidate_text_shadow" => {
+                    if let Some(x) = v.trim().parse::<f32>().ok().filter(|x| x.is_finite()) {
+                        o.candidate_text_shadow = (x * 100.0).round().clamp(0.0, 200.0) as u16;
+                    }
+                }
+                "candidate_text_outline_width" => {
+                    if let Some(x) = v.trim().parse::<f32>().ok().filter(|x| x.is_finite()) {
+                        o.candidate_text_outline_width = (x * 10.0).round().clamp(0.0, 30.0) as u16;
+                    }
+                }
+                "candidate_background_blur" => o.candidate_background_blur = on,
+                "candidate_background_image_fit" => {
+                    o.candidate_background_image_fit =
+                        BackgroundImageFit::from_id(v).unwrap_or_default()
+                }
+                "candidate_background_image_opacity" => {
+                    if let Some(x) = v.trim().parse::<f32>().ok().filter(|x| x.is_finite()) {
+                        o.candidate_background_image_opacity =
+                            (x * 100.0).round().clamp(0.0, 100.0) as u16;
+                    }
+                }
+                "candidate_page_size" => {
+                    if let Ok(x) = v.trim().parse::<i64>() {
+                        o.candidate_page_size = x.clamp(1, 9) as u8;
+                    }
+                }
+                "candidate_max_width" => {
+                    if let Ok(x) = v.trim().parse::<i64>() {
+                        o.candidate_max_width = if x <= 0 { 0 } else { x.clamp(200, 2000) as u16 };
+                    }
+                }
+                "candidate_columns" => {
+                    if let Ok(x) = v.trim().parse::<i64>() {
+                        o.candidate_columns = x.clamp(1, 4) as u8;
+                    }
+                }
+                "candidate_scrollbar_show" => o.candidate_scrollbar_show = on,
+                "candidate_scrollbar_width" => {
+                    if let Some(x) = v.trim().parse::<f32>().ok().filter(|x| x.is_finite()) {
+                        o.candidate_scrollbar_width = (x * 10.0).round().clamp(10.0, 120.0) as u16;
+                    }
+                }
                 "update_check" => o.update_check = on,
                 "dates" => o.dates = on,
                 "emoji" => o.emoji = on,
@@ -829,6 +1261,38 @@ impl Options {
              candidate_border_width = {}
              candidate_shadow = {}
              candidate_gaming_border_width = {}
+             candidate_highlight_slide = {}
+             candidate_rainbow_speed = {}
+             candidate_appearance_animation = {}
+             candidate_background_gradient = {}
+             candidate_background_gradient_color = #{}
+             candidate_background_gradient_direction = {}
+             candidate_selection_gradient = {}
+             candidate_selection_gradient_color = #{}
+             candidate_selection_gradient_direction = {}
+             candidate_gaming_direction = {}
+             candidate_gaming_custom_colors = {}
+             candidate_gaming_color_1 = #{}
+             candidate_gaming_color_2 = #{}
+             candidate_gaming_color_3 = #{}
+             candidate_gaming_color_4 = #{}
+             candidate_supplement_show = {}
+             candidate_supplement_size = {}
+             candidate_supplement_color = {}
+             candidate_preedit_underline_color = {}
+             candidate_preedit_underline_width = {}
+             candidate_page_indicator_position = {}
+             candidate_page_indicator_style = {}
+             candidate_text_shadow = {}
+             candidate_text_outline_width = {}
+             candidate_background_blur = {}
+             candidate_background_image_fit = {}
+             candidate_background_image_opacity = {}
+             candidate_page_size = {}
+             candidate_max_width = {}
+             candidate_columns = {}
+             candidate_scrollbar_show = {}
+             candidate_scrollbar_width = {}
              update_check = {}
              dates = {}
              emoji = {}
@@ -879,6 +1343,38 @@ impl Options {
             self.candidate_border_width as f32 / 10.0,
             self.candidate_shadow as f32 / 100.0,
             self.candidate_gaming_border_width as f32 / 10.0,
+            b(self.candidate_highlight_slide),
+            self.candidate_rainbow_speed as f32 / 100.0,
+            self.candidate_appearance_animation.id(),
+            b(self.candidate_background_gradient),
+            crate::theme::fmt_hex(self.candidate_background_gradient_color),
+            self.candidate_background_gradient_direction.id(),
+            b(self.candidate_selection_gradient),
+            crate::theme::fmt_hex(self.candidate_selection_gradient_color),
+            self.candidate_selection_gradient_direction.id(),
+            self.candidate_gaming_direction.id(),
+            b(self.candidate_gaming_custom_colors),
+            crate::theme::fmt_hex(self.candidate_gaming_colors[0]),
+            crate::theme::fmt_hex(self.candidate_gaming_colors[1]),
+            crate::theme::fmt_hex(self.candidate_gaming_colors[2]),
+            crate::theme::fmt_hex(self.candidate_gaming_colors[3]),
+            b(self.candidate_supplement_show),
+            self.candidate_supplement_size as f32 / 100.0,
+            self.candidate_supplement_color.id(),
+            self.candidate_preedit_underline_color.id(),
+            self.candidate_preedit_underline_width as f32 / 100.0,
+            self.candidate_page_indicator_position.id(),
+            self.candidate_page_indicator_style.id(),
+            self.candidate_text_shadow as f32 / 100.0,
+            self.candidate_text_outline_width as f32 / 10.0,
+            b(self.candidate_background_blur),
+            self.candidate_background_image_fit.id(),
+            self.candidate_background_image_opacity as f32 / 100.0,
+            self.candidate_page_size.clamp(1, 9),
+            self.normalized_candidate_max_width(),
+            self.candidate_columns.clamp(1, 4),
+            b(self.candidate_scrollbar_show),
+            self.candidate_scrollbar_width as f32 / 10.0,
             b(self.update_check),
             b(self.dates),
             b(self.emoji),
@@ -953,6 +1449,35 @@ mod tests {
             candidate_border_width: 20,
             candidate_shadow: 50,
             candidate_gaming_border_width: 25,
+            candidate_highlight_slide: false,
+            candidate_rainbow_speed: 250,
+            candidate_appearance_animation: super::AppearanceAnimation::Grow,
+            candidate_background_gradient: true,
+            candidate_background_gradient_color: [0x11, 0x22, 0x33],
+            candidate_background_gradient_direction: super::GradientDirection::Horizontal,
+            candidate_selection_gradient: true,
+            candidate_selection_gradient_color: [0x44, 0x55, 0x66],
+            candidate_selection_gradient_direction: super::GradientDirection::Diagonal,
+            candidate_gaming_direction: super::GradientDirection::Vertical,
+            candidate_gaming_custom_colors: true,
+            candidate_gaming_colors: [[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]],
+            candidate_supplement_show: false,
+            candidate_supplement_size: 150,
+            candidate_supplement_color: super::ReadingColor::Accent,
+            candidate_preedit_underline_color: super::ReadingColor::Text,
+            candidate_preedit_underline_width: 250,
+            candidate_page_indicator_position: super::PageIndicatorPosition::TopLeft,
+            candidate_page_indicator_style: super::PageIndicatorStyle::Count,
+            candidate_text_shadow: 120,
+            candidate_text_outline_width: 15,
+            candidate_background_blur: false,
+            candidate_background_image_fit: super::BackgroundImageFit::Contain,
+            candidate_background_image_opacity: 60,
+            candidate_page_size: 5,
+            candidate_max_width: 800,
+            candidate_columns: 3,
+            candidate_scrollbar_show: true,
+            candidate_scrollbar_width: 80,
             update_check: false,
             dates: false,
             emoji: true,
@@ -1103,6 +1628,121 @@ mod tests {
         assert_eq!(
             Options::parse("candidate_gaming_border_width = 0").candidate_gaming_border_width,
             5
+        );
+        // #195 M2/M3 defaults keep the current look.
+        let d = Options::parse("");
+        assert!(d.candidate_highlight_slide);
+        assert_eq!(d.candidate_rainbow_speed, 100);
+        assert_eq!(
+            d.candidate_appearance_animation,
+            super::AppearanceAnimation::Fade
+        );
+        assert!(!d.candidate_background_gradient);
+        assert_eq!(d.candidate_background_gradient_color, [0x3a, 0x3a, 0x52]);
+        assert_eq!(
+            d.candidate_gaming_direction,
+            super::GradientDirection::Diagonal
+        );
+        assert_eq!(
+            d.candidate_gaming_colors,
+            [[255, 0, 0], [255, 255, 0], [0, 255, 0], [0, 0, 255]]
+        );
+        assert!(d.candidate_supplement_show);
+        assert_eq!(d.candidate_supplement_color, super::ReadingColor::Sub);
+        assert_eq!(
+            d.candidate_preedit_underline_color,
+            super::ReadingColor::Accent
+        );
+        assert_eq!(
+            d.candidate_page_indicator_position,
+            super::PageIndicatorPosition::BottomRight
+        );
+        assert_eq!(
+            d.candidate_page_indicator_style,
+            super::PageIndicatorStyle::Current
+        );
+        assert_eq!(d.candidate_text_shadow, 0);
+        assert_eq!(d.candidate_text_outline_width, 0);
+        assert!(d.candidate_background_blur);
+        assert_eq!(
+            d.candidate_background_image_fit,
+            super::BackgroundImageFit::Cover
+        );
+        assert_eq!(d.candidate_background_image_opacity, 100);
+        assert_eq!(d.candidate_page_size, 9);
+        assert_eq!(d.candidate_max_width, 0);
+        assert_eq!(d.candidate_columns, 1);
+        assert!(!d.candidate_scrollbar_show);
+        assert_eq!(d.candidate_scrollbar_width, 40);
+        // Clamps and bogus values fall back to each field's own default.
+        assert_eq!(
+            Options::parse("candidate_rainbow_speed = 99").candidate_rainbow_speed,
+            300
+        );
+        assert_eq!(
+            Options::parse("candidate_rainbow_speed = -1").candidate_rainbow_speed,
+            0
+        );
+        assert_eq!(
+            Options::parse("candidate_background_gradient_color = #112233 # comment")
+                .candidate_background_gradient_color,
+            [0x11, 0x22, 0x33]
+        );
+        assert_eq!(
+            Options::parse("candidate_gaming_color_2 = bogus").candidate_gaming_colors[1],
+            [255, 255, 0]
+        );
+        assert_eq!(
+            Options::parse("candidate_gaming_direction = bogus").candidate_gaming_direction,
+            super::GradientDirection::Diagonal
+        );
+        assert_eq!(
+            Options::parse("candidate_supplement_color = bogus").candidate_supplement_color,
+            super::ReadingColor::Sub
+        );
+        assert_eq!(
+            Options::parse("candidate_preedit_underline_width = 99")
+                .candidate_preedit_underline_width,
+            400
+        );
+        assert_eq!(
+            Options::parse("candidate_page_indicator_position = hidden")
+                .candidate_page_indicator_position,
+            super::PageIndicatorPosition::Hidden
+        );
+        assert_eq!(
+            Options::parse("candidate_text_outline_width = 99").candidate_text_outline_width,
+            30
+        );
+        assert_eq!(
+            Options::parse("candidate_background_image_opacity = 2")
+                .candidate_background_image_opacity,
+            100
+        );
+        assert_eq!(
+            Options::parse("candidate_page_size = 0").candidate_page_size,
+            1
+        );
+        assert_eq!(
+            Options::parse("candidate_page_size = 99").candidate_page_size,
+            9
+        );
+        assert_eq!(
+            Options::parse("candidate_max_width = 100").candidate_max_width,
+            200
+        );
+        assert_eq!(
+            Options::parse("candidate_max_width = -5").candidate_max_width,
+            0
+        );
+        assert_eq!(
+            Options::parse("candidate_max_width = 9999").candidate_max_width,
+            2000
+        );
+        assert_eq!(Options::parse("candidate_columns = 9").candidate_columns, 4);
+        assert_eq!(
+            Options::parse("candidate_scrollbar_width = 0").candidate_scrollbar_width,
+            10
         );
         assert!(!Options::parse("private_mode = off").private_mode);
         assert!(!Options::parse("").auto_commit_punctuation);

@@ -30,8 +30,9 @@ use crate::app_modes::{AppMode, AppModes};
 use crate::keymap::{ACTIONS, Binding, Chord, KEYMAP_VERSION, Keymap, WHENS, When};
 use crate::session::options::{DEFAULT_LIVE_DEBOUNCE_MS, MAX_LIVE_DEBOUNCE_MS};
 use crate::session::{
-    AnimationSpeed, AutoCommitSymbol, AutoCommitSymbols, CandidateFontWeight,
-    CandidateNumberLabelStyle, Options, PunctuationStyle, ReadingColor, TypedInputStyle,
+    AnimationSpeed, AppearanceAnimation, AutoCommitSymbol, AutoCommitSymbols, BackgroundImageFit,
+    CandidateFontWeight, CandidateNumberLabelStyle, GradientDirection, Options,
+    PageIndicatorPosition, PageIndicatorStyle, PunctuationStyle, ReadingColor, TypedInputStyle,
 };
 use crate::theme::{
     AcrylicBlur, MAX_PANEL_PADDING, MIN_BG_ALPHA, MIN_PANEL_PADDING, SavedUserTheme, Theme,
@@ -121,6 +122,14 @@ fn parse_u64(v: &Value) -> Option<u64> {
     }
 }
 
+fn parse_i64(v: &Value) -> Option<i64> {
+    match v {
+        Value::Integer(n) => Some(*n),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
 fn round2_f64(v: f32) -> f64 {
     ((f64::from(v)) * 100.0).round() / 100.0
 }
@@ -203,6 +212,122 @@ pub fn display_to_table(o: &Options) -> Table {
         "candidate_gaming_border_width",
         f64::from(o.candidate_gaming_border_width) / 10.0,
     );
+    // #195 M2/M3 display fields. The behaviour fields
+    // (`candidate_page_size`, `candidate_max_width`, `candidate_columns`)
+    // and `background_image` are deliberately not display fields: theme
+    // bundles neither export nor import them. They are written by
+    // `options_to_table` only.
+    let hex = |c: [u8; 3]| Value::String(format!("#{}", fmt_hex(c)));
+    t.insert(
+        "candidate_highlight_slide".into(),
+        Value::Boolean(o.candidate_highlight_slide),
+    );
+    insert_f64_opt(
+        &mut t,
+        "candidate_rainbow_speed",
+        f64::from(o.candidate_rainbow_speed) / 100.0,
+    );
+    t.insert(
+        "candidate_appearance_animation".into(),
+        Value::String(o.candidate_appearance_animation.id().into()),
+    );
+    t.insert(
+        "candidate_background_gradient".into(),
+        Value::Boolean(o.candidate_background_gradient),
+    );
+    t.insert(
+        "candidate_background_gradient_color".into(),
+        hex(o.candidate_background_gradient_color),
+    );
+    t.insert(
+        "candidate_background_gradient_direction".into(),
+        Value::String(o.candidate_background_gradient_direction.id().into()),
+    );
+    t.insert(
+        "candidate_selection_gradient".into(),
+        Value::Boolean(o.candidate_selection_gradient),
+    );
+    t.insert(
+        "candidate_selection_gradient_color".into(),
+        hex(o.candidate_selection_gradient_color),
+    );
+    t.insert(
+        "candidate_selection_gradient_direction".into(),
+        Value::String(o.candidate_selection_gradient_direction.id().into()),
+    );
+    t.insert(
+        "candidate_gaming_direction".into(),
+        Value::String(o.candidate_gaming_direction.id().into()),
+    );
+    t.insert(
+        "candidate_gaming_custom_colors".into(),
+        Value::Boolean(o.candidate_gaming_custom_colors),
+    );
+    for (i, c) in o.candidate_gaming_colors.iter().enumerate() {
+        t.insert(format!("candidate_gaming_color_{}", i + 1), hex(*c));
+    }
+    t.insert(
+        "candidate_supplement_show".into(),
+        Value::Boolean(o.candidate_supplement_show),
+    );
+    insert_f64_opt(
+        &mut t,
+        "candidate_supplement_size",
+        f64::from(o.candidate_supplement_size) / 100.0,
+    );
+    t.insert(
+        "candidate_supplement_color".into(),
+        Value::String(o.candidate_supplement_color.id().into()),
+    );
+    t.insert(
+        "candidate_preedit_underline_color".into(),
+        Value::String(o.candidate_preedit_underline_color.id().into()),
+    );
+    insert_f64_opt(
+        &mut t,
+        "candidate_preedit_underline_width",
+        f64::from(o.candidate_preedit_underline_width) / 100.0,
+    );
+    t.insert(
+        "candidate_page_indicator_position".into(),
+        Value::String(o.candidate_page_indicator_position.id().into()),
+    );
+    t.insert(
+        "candidate_page_indicator_style".into(),
+        Value::String(o.candidate_page_indicator_style.id().into()),
+    );
+    insert_f64_opt(
+        &mut t,
+        "candidate_text_shadow",
+        f64::from(o.candidate_text_shadow) / 100.0,
+    );
+    insert_f64_opt(
+        &mut t,
+        "candidate_text_outline_width",
+        f64::from(o.candidate_text_outline_width) / 10.0,
+    );
+    t.insert(
+        "candidate_background_blur".into(),
+        Value::Boolean(o.candidate_background_blur),
+    );
+    t.insert(
+        "candidate_background_image_fit".into(),
+        Value::String(o.candidate_background_image_fit.id().into()),
+    );
+    insert_f64_opt(
+        &mut t,
+        "candidate_background_image_opacity",
+        f64::from(o.candidate_background_image_opacity) / 100.0,
+    );
+    t.insert(
+        "candidate_scrollbar_show".into(),
+        Value::Boolean(o.candidate_scrollbar_show),
+    );
+    insert_f64_opt(
+        &mut t,
+        "candidate_scrollbar_width",
+        f64::from(o.candidate_scrollbar_width) / 10.0,
+    );
     t
 }
 
@@ -271,6 +396,23 @@ pub fn options_to_table(o: &Options) -> Table {
     for (k, v) in display_to_table(o) {
         t.insert(k, v);
     }
+    // Behaviour fields (#195 M3): `[options]` only, never `[display]`.
+    t.insert(
+        "candidate_page_size".into(),
+        Value::Integer(i64::from(o.candidate_page_size.clamp(1, 9))),
+    );
+    // Omitted when unlimited (the default), so saving from the settings
+    // app does not materialize a hand-written-only key the user never set.
+    if o.normalized_candidate_max_width() != 0 {
+        t.insert(
+            "candidate_max_width".into(),
+            Value::Integer(i64::from(o.normalized_candidate_max_width())),
+        );
+    }
+    t.insert(
+        "candidate_columns".into(),
+        Value::Integer(i64::from(o.candidate_columns.clamp(1, 4))),
+    );
     t.insert("update_check".into(), Value::Boolean(o.update_check));
     t.insert("dates".into(), Value::Boolean(o.dates));
     t.insert("emoji".into(), Value::Boolean(o.emoji));
@@ -288,7 +430,26 @@ pub fn options_to_table(o: &Options) -> Table {
     t
 }
 
+/// Replaces the `[options]` table in `t` with `o`, keeping the
+/// `background_image` entry: it lives in `[options]` but outside
+/// [`Options`] (a path, so `Options` stays `Copy`), and saving the options
+/// must not silently drop it.
+pub fn insert_options_table(t: &mut Table, o: &Options) {
+    let background_image = t
+        .get("options")
+        .and_then(Value::as_table)
+        .and_then(|opts| opts.get("background_image"))
+        .cloned();
+    let mut table = options_to_table(o);
+    if let Some(background_image) = background_image {
+        table.insert("background_image".into(), background_image);
+    }
+    t.insert("options".into(), Value::Table(table));
+}
+
 /// Parses [`Options`] from a TOML table (`[options]` or `[display]`).
+/// Behaviour keys in a `[display]` table parse here but are not applied on
+/// theme import and never written back by [`display_to_table`].
 pub fn options_from_table(t: &Table) -> Options {
     let mut o = Options::default();
     let mut selection_radius_seen = false;
@@ -505,6 +666,177 @@ pub fn options_from_table(t: &Table) -> Options {
             "candidate_gaming_border_width" => {
                 if let Some(x) = parse_f64(v) {
                     o.candidate_gaming_border_width = (x * 10.0).round().clamp(5.0, 30.0) as u16;
+                }
+            }
+            "candidate_highlight_slide" => {
+                if let Some(b) = parse_bool(v) {
+                    o.candidate_highlight_slide = b;
+                }
+            }
+            "candidate_rainbow_speed" => {
+                if let Some(x) = parse_f64(v) {
+                    o.candidate_rainbow_speed = (x * 100.0).round().clamp(0.0, 300.0) as u16;
+                }
+            }
+            "candidate_appearance_animation" => {
+                if let Some(s) = v.as_str() {
+                    o.candidate_appearance_animation =
+                        AppearanceAnimation::from_id(s).unwrap_or_default();
+                }
+            }
+            "candidate_background_gradient" => {
+                if let Some(b) = parse_bool(v) {
+                    o.candidate_background_gradient = b;
+                }
+            }
+            "candidate_background_gradient_color" => {
+                if let Some(c) = v.as_str().and_then(parse_hex) {
+                    o.candidate_background_gradient_color = c;
+                }
+            }
+            "candidate_background_gradient_direction" => {
+                if let Some(s) = v.as_str() {
+                    o.candidate_background_gradient_direction =
+                        GradientDirection::from_id(s).unwrap_or_default();
+                }
+            }
+            "candidate_selection_gradient" => {
+                if let Some(b) = parse_bool(v) {
+                    o.candidate_selection_gradient = b;
+                }
+            }
+            "candidate_selection_gradient_color" => {
+                if let Some(c) = v.as_str().and_then(parse_hex) {
+                    o.candidate_selection_gradient_color = c;
+                }
+            }
+            "candidate_selection_gradient_direction" => {
+                if let Some(s) = v.as_str() {
+                    o.candidate_selection_gradient_direction =
+                        GradientDirection::from_id(s).unwrap_or_default();
+                }
+            }
+            "candidate_gaming_direction" => {
+                if let Some(s) = v.as_str() {
+                    o.candidate_gaming_direction =
+                        GradientDirection::from_id(s).unwrap_or(GradientDirection::Diagonal);
+                }
+            }
+            "candidate_gaming_custom_colors" => {
+                if let Some(b) = parse_bool(v) {
+                    o.candidate_gaming_custom_colors = b;
+                }
+            }
+            "candidate_gaming_color_1" => {
+                if let Some(c) = v.as_str().and_then(parse_hex) {
+                    o.candidate_gaming_colors[0] = c;
+                }
+            }
+            "candidate_gaming_color_2" => {
+                if let Some(c) = v.as_str().and_then(parse_hex) {
+                    o.candidate_gaming_colors[1] = c;
+                }
+            }
+            "candidate_gaming_color_3" => {
+                if let Some(c) = v.as_str().and_then(parse_hex) {
+                    o.candidate_gaming_colors[2] = c;
+                }
+            }
+            "candidate_gaming_color_4" => {
+                if let Some(c) = v.as_str().and_then(parse_hex) {
+                    o.candidate_gaming_colors[3] = c;
+                }
+            }
+            "candidate_supplement_show" => {
+                if let Some(b) = parse_bool(v) {
+                    o.candidate_supplement_show = b;
+                }
+            }
+            "candidate_supplement_size" => {
+                if let Some(x) = parse_f64(v) {
+                    o.candidate_supplement_size = (x * 100.0).round().clamp(50.0, 200.0) as u16;
+                }
+            }
+            "candidate_supplement_color" => {
+                if let Some(s) = v.as_str() {
+                    o.candidate_supplement_color =
+                        ReadingColor::from_id(s).unwrap_or(ReadingColor::Sub);
+                }
+            }
+            "candidate_preedit_underline_color" => {
+                if let Some(s) = v.as_str() {
+                    o.candidate_preedit_underline_color =
+                        ReadingColor::from_id(s).unwrap_or(ReadingColor::Accent);
+                }
+            }
+            "candidate_preedit_underline_width" => {
+                if let Some(x) = parse_f64(v) {
+                    o.candidate_preedit_underline_width =
+                        (x * 100.0).round().clamp(25.0, 400.0) as u16;
+                }
+            }
+            "candidate_page_indicator_position" => {
+                if let Some(s) = v.as_str() {
+                    o.candidate_page_indicator_position =
+                        PageIndicatorPosition::from_id(s).unwrap_or_default();
+                }
+            }
+            "candidate_page_indicator_style" => {
+                if let Some(s) = v.as_str() {
+                    o.candidate_page_indicator_style =
+                        PageIndicatorStyle::from_id(s).unwrap_or_default();
+                }
+            }
+            "candidate_text_shadow" => {
+                if let Some(x) = parse_f64(v) {
+                    o.candidate_text_shadow = (x * 100.0).round().clamp(0.0, 200.0) as u16;
+                }
+            }
+            "candidate_text_outline_width" => {
+                if let Some(x) = parse_f64(v) {
+                    o.candidate_text_outline_width = (x * 10.0).round().clamp(0.0, 30.0) as u16;
+                }
+            }
+            "candidate_background_blur" => {
+                if let Some(b) = parse_bool(v) {
+                    o.candidate_background_blur = b;
+                }
+            }
+            "candidate_background_image_fit" => {
+                if let Some(s) = v.as_str() {
+                    o.candidate_background_image_fit =
+                        BackgroundImageFit::from_id(s).unwrap_or_default();
+                }
+            }
+            "candidate_background_image_opacity" => {
+                if let Some(x) = parse_f64(v) {
+                    o.candidate_background_image_opacity =
+                        (x * 100.0).round().clamp(0.0, 100.0) as u16;
+                }
+            }
+            "candidate_page_size" => {
+                if let Some(n) = parse_i64(v) {
+                    o.candidate_page_size = n.clamp(1, 9) as u8;
+                }
+            }
+            "candidate_max_width" => {
+                if let Some(n) = parse_i64(v) {
+                    o.candidate_max_width = if n <= 0 { 0 } else { n.clamp(200, 2000) as u16 };
+                }
+            }
+            "candidate_columns" => {
+                if let Some(n) = parse_i64(v) {
+                    o.candidate_columns = n.clamp(1, 4) as u8;
+                }
+            }
+            "candidate_scrollbar_show" => {
+                if let Some(b) = parse_bool(v) {
+                    o.candidate_scrollbar_show = b;
+                }
+            }
+            "candidate_scrollbar_width" => {
+                if let Some(x) = parse_f64(v) {
+                    o.candidate_scrollbar_width = (x * 10.0).round().clamp(10.0, 120.0) as u16;
                 }
             }
             "update_check" => {
@@ -1189,7 +1521,7 @@ pub fn set_option_in_file(path: &Path, key: &str, value: &str) -> io::Result<()>
             .unwrap_or_default();
         let combined = format!("{}\n{key} = {value}\n", current.to_text());
         let updated = Options::parse(&combined);
-        t.insert("options".into(), Value::Table(options_to_table(&updated)));
+        insert_options_table(t, &updated);
     };
     if path.file_name().is_some_and(|n| n == CONFIG_FILE_NAME)
         && let Some(dir) = path.parent()
@@ -1260,6 +1592,35 @@ mod tests {
             candidate_border_width: 20,
             candidate_shadow: 50,
             candidate_gaming_border_width: 25,
+            candidate_highlight_slide: false,
+            candidate_rainbow_speed: 250,
+            candidate_appearance_animation: AppearanceAnimation::Grow,
+            candidate_background_gradient: true,
+            candidate_background_gradient_color: [0x11, 0x22, 0x33],
+            candidate_background_gradient_direction: GradientDirection::Horizontal,
+            candidate_selection_gradient: true,
+            candidate_selection_gradient_color: [0x44, 0x55, 0x66],
+            candidate_selection_gradient_direction: GradientDirection::Diagonal,
+            candidate_gaming_direction: GradientDirection::Vertical,
+            candidate_gaming_custom_colors: true,
+            candidate_gaming_colors: [[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]],
+            candidate_supplement_show: false,
+            candidate_supplement_size: 150,
+            candidate_supplement_color: ReadingColor::Accent,
+            candidate_preedit_underline_color: ReadingColor::Text,
+            candidate_preedit_underline_width: 250,
+            candidate_page_indicator_position: PageIndicatorPosition::TopLeft,
+            candidate_page_indicator_style: PageIndicatorStyle::Count,
+            candidate_text_shadow: 120,
+            candidate_text_outline_width: 15,
+            candidate_background_blur: false,
+            candidate_background_image_fit: BackgroundImageFit::Contain,
+            candidate_background_image_opacity: 60,
+            candidate_page_size: 5,
+            candidate_max_width: 800,
+            candidate_columns: 3,
+            candidate_scrollbar_show: true,
+            candidate_scrollbar_width: 80,
             update_check: false,
             dates: false,
             emoji: true,
@@ -1276,6 +1637,50 @@ mod tests {
         let serialized = toml::to_string_pretty(&table).unwrap();
         let parsed: Table = toml::from_str(&serialized).unwrap();
         assert_eq!(options_from_table(&parsed), o);
+        // Behaviour fields are `[options]`-only: the display table (theme
+        // bundles) must not carry them, nor `background_image`.
+        let display = display_to_table(&o);
+        for key in [
+            "candidate_page_size",
+            "candidate_max_width",
+            "candidate_columns",
+            "background_image",
+        ] {
+            assert!(!display.contains_key(key), "{key} leaked into [display]");
+            assert!(table.contains_key(key) || key == "background_image");
+        }
+        assert_eq!(
+            display["candidate_background_gradient_color"].as_str(),
+            Some("#112233")
+        );
+        assert_eq!(
+            display["candidate_gaming_color_4"].as_str(),
+            Some("#0a0b0c")
+        );
+        // Saving options keeps a hand-written `background_image`.
+        let mut root = Table::new();
+        let mut opts = Table::new();
+        opts.insert(
+            "background_image".into(),
+            Value::String("/tmp/wallpaper.png".into()),
+        );
+        root.insert("options".into(), Value::Table(opts));
+        insert_options_table(&mut root, &o);
+        assert_eq!(
+            root["options"]["background_image"].as_str(),
+            Some("/tmp/wallpaper.png")
+        );
+        assert_eq!(options_from_table(root["options"].as_table().unwrap()), o);
+        // Unlimited max width is omitted, not written as 0, and an
+        // out-of-range value built in code is normalized on write.
+        let unlimited = options_to_table(&Options::default());
+        assert!(!unlimited.contains_key("candidate_max_width"));
+        assert_eq!(options_from_table(&unlimited).candidate_max_width, 0);
+        let narrow = options_to_table(&Options {
+            candidate_max_width: 100,
+            ..Options::default()
+        });
+        assert_eq!(narrow["candidate_max_width"].as_integer(), Some(200));
     }
 
     #[test]
