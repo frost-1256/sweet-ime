@@ -957,7 +957,26 @@ pub fn export_theme(
 /// applies it. The display settings and user theme in the bundle replace the
 /// current ones, and its presets are added to the saved list. Settings that
 /// are not part of a theme are kept.
+///
+/// Everything lands in the same `config.toml`, so it is written in a single
+/// atomic update: either the whole import is saved or nothing is. Saving the
+/// parts one by one could leave the appearance saved but report failure
+/// (for example when only the preset save failed), and the caller would then
+/// skip applying the saved appearance to fcitx5 (#207).
 pub fn import_theme(
+    path: &std::path::Path,
+    selection: crate::theme_bundle::Selection,
+) -> std::io::Result<crate::theme_bundle::ImportSummary> {
+    let dir = config_dir().ok_or_else(|| std::io::Error::other("no settings directory"))?;
+    let summary = import_theme_in(&dir, path, selection)?;
+    // The local file is the source of truth, as in `save_user_theme`: a failed
+    // shared-copy sync must not turn a saved import into a reported failure.
+    let _ = settings_saved();
+    Ok(summary)
+}
+
+fn import_theme_in(
+    dir: &std::path::Path,
     path: &std::path::Path,
     selection: crate::theme_bundle::Selection,
 ) -> std::io::Result<crate::theme_bundle::ImportSummary> {
@@ -965,51 +984,193 @@ pub fn import_theme(
     let mut bundle = crate::theme_bundle::parse(&text)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
     bundle.keep_only(selection);
+    if bundle.display.is_none() && bundle.user_theme.is_none() && bundle.presets.is_empty() {
+        return Ok(crate::theme_bundle::ImportSummary::default());
+    }
     let mut summary = crate::theme_bundle::ImportSummary::default();
+    crate::config_toml::update_in(dir, |t| {
+        summary = apply_imported_bundle(t, &bundle);
+    })?;
+    Ok(summary)
+}
 
-    if let Some(display) = bundle.display {
-        let dir = config_dir().ok_or_else(|| std::io::Error::other("no settings directory"))?;
-        crate::config_toml::update_in(&dir, |t| {
-            let mut options = t
-                .get("options")
-                .and_then(toml::Value::as_table)
-                .map(crate::config_toml::options_from_table)
-                .unwrap_or_default();
-            options.theme = display.theme;
-            options.window_fade = display.window_fade;
-            options.animation_speed = display.animation_speed;
-            options.gaming_mode = display.gaming_mode;
-            options.candidate_corner_radius = display.candidate_corner_radius;
-            options.candidate_selection_corner_radius = display.candidate_selection_corner_radius;
-            options.candidate_row_gap = display.candidate_row_gap;
-            options.candidate_separator = display.candidate_separator;
-            options.candidate_segment_preview = display.candidate_segment_preview;
-            options.candidate_number_label_style = display.candidate_number_label_style;
-            options.candidate_font_weight = display.candidate_font_weight;
-            options.candidate_accent_bar = display.candidate_accent_bar;
-            options.candidate_accent_bar_width = display.candidate_accent_bar_width;
-            options.candidate_reading_size = display.candidate_reading_size;
-            options.candidate_reading_color = display.candidate_reading_color;
-            options.candidate_border_width = display.candidate_border_width;
-            options.candidate_shadow = display.candidate_shadow;
-            options.candidate_gaming_border_width = display.candidate_gaming_border_width;
-            t.insert(
-                "options".into(),
-                toml::Value::Table(crate::config_toml::options_to_table(&options)),
-            );
-        })?;
-        settings_saved()?;
+/// Applies a parsed bundle to the in-memory config table. The existing preset
+/// list is read from the same table that is about to be written, so the merge
+/// and the write cannot race a separate load.
+fn apply_imported_bundle(
+    t: &mut toml::Table,
+    bundle: &crate::theme_bundle::ThemeBundle,
+) -> crate::theme_bundle::ImportSummary {
+    if let Some(display) = &bundle.display {
+        let mut options = t
+            .get("options")
+            .and_then(toml::Value::as_table)
+            .map(crate::config_toml::options_from_table)
+            .unwrap_or_default();
+        options.theme = display.theme;
+        options.window_fade = display.window_fade;
+        options.animation_speed = display.animation_speed;
+        options.gaming_mode = display.gaming_mode;
+        options.candidate_corner_radius = display.candidate_corner_radius;
+        options.candidate_selection_corner_radius = display.candidate_selection_corner_radius;
+        options.candidate_row_gap = display.candidate_row_gap;
+        options.candidate_separator = display.candidate_separator;
+        options.candidate_segment_preview = display.candidate_segment_preview;
+        options.candidate_number_label_style = display.candidate_number_label_style;
+        options.candidate_font_weight = display.candidate_font_weight;
+        options.candidate_accent_bar = display.candidate_accent_bar;
+        options.candidate_accent_bar_width = display.candidate_accent_bar_width;
+        options.candidate_reading_size = display.candidate_reading_size;
+        options.candidate_reading_color = display.candidate_reading_color;
+        options.candidate_border_width = display.candidate_border_width;
+        options.candidate_shadow = display.candidate_shadow;
+        options.candidate_gaming_border_width = display.candidate_gaming_border_width;
+        t.insert(
+            "options".into(),
+            toml::Value::Table(crate::config_toml::options_to_table(&options)),
+        );
     }
-    if let Some(user_theme) = bundle.user_theme {
-        save_user_theme(&user_theme)?;
+    if let Some(user_theme) = &bundle.user_theme {
+        t.insert(
+            "user_theme".into(),
+            toml::Value::Table(crate::config_toml::user_theme_to_table(user_theme)),
+        );
     }
+    let mut summary = crate::theme_bundle::ImportSummary::default();
     if !bundle.presets.is_empty() {
+        let existing = t
+            .get("user_themes")
+            .map(crate::config_toml::saved_user_themes_from_value)
+            .unwrap_or_default();
         let (merged, merge_summary) =
-            crate::theme_bundle::merge_presets(&load_saved_user_themes()?, &bundle.presets);
+            crate::theme_bundle::merge_presets(&existing, &bundle.presets);
         summary = merge_summary;
         if summary.presets_added > 0 {
-            save_saved_user_themes(&merged)?;
+            t.insert(
+                "user_themes".into(),
+                crate::config_toml::saved_user_themes_to_value(&merged),
+            );
         }
     }
-    Ok(summary)
+    summary
+}
+
+#[cfg(test)]
+mod import_theme_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sweet-ime-import-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn bundle_file(dir: &std::path::Path) -> PathBuf {
+        let bundle = crate::theme_bundle::ThemeBundle {
+            display: Some(crate::Options {
+                theme: crate::Theme::Sakura,
+                gaming_mode: true,
+                ..crate::Options::default()
+            }),
+            user_theme: Some(crate::UserTheme {
+                bg: [0x11, 0x22, 0x33],
+                ..crate::UserTheme::default()
+            }),
+            presets: vec![crate::theme::SavedUserTheme {
+                name: "Imported".into(),
+                theme: crate::UserTheme {
+                    bg: [0x44, 0x55, 0x66],
+                    ..crate::UserTheme::default()
+                },
+            }],
+        };
+        let path = dir.join("theme.toml");
+        std::fs::write(&path, crate::theme_bundle::export_text(&bundle)).unwrap();
+        path
+    }
+
+    #[test]
+    fn appearance_and_presets_land_in_one_write() {
+        let dir = temp_dir("one-write");
+        std::fs::write(
+            dir.join(crate::config_toml::CONFIG_FILE_NAME),
+            "[options]\nlive_conversion = false\n",
+        )
+        .unwrap();
+        let path = bundle_file(&dir);
+        let summary = import_theme_in(
+            &dir,
+            &path,
+            crate::theme_bundle::Selection {
+                appearance: true,
+                presets: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(summary.presets_added, 1);
+        let (table, _) = crate::config_toml::load_table_in(&dir);
+        let options = crate::config_toml::options_from_table(
+            table.get("options").unwrap().as_table().unwrap(),
+        );
+        assert_eq!(options.theme, crate::Theme::Sakura);
+        assert!(options.gaming_mode);
+        // Settings that are not part of a theme are kept.
+        assert!(!options.live_conversion);
+        assert_eq!(
+            crate::config_toml::user_theme_from_table(
+                table.get("user_theme").unwrap().as_table().unwrap()
+            )
+            .bg,
+            [0x11, 0x22, 0x33]
+        );
+        let presets =
+            crate::config_toml::saved_user_themes_from_value(table.get("user_themes").unwrap());
+        assert_eq!(presets.len(), 1);
+        assert_eq!(presets[0].name, "Imported");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn broken_config_changes_nothing() {
+        let dir = temp_dir("broken");
+        let broken = "[options\ntheme = ";
+        std::fs::write(dir.join(crate::config_toml::CONFIG_FILE_NAME), broken).unwrap();
+        let path = bundle_file(&dir);
+        assert!(
+            import_theme_in(
+                &dir,
+                &path,
+                crate::theme_bundle::Selection {
+                    appearance: true,
+                    presets: true,
+                },
+            )
+            .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(crate::config_toml::CONFIG_FILE_NAME)).unwrap(),
+            broken
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_preset_summary_is_kept() {
+        let dir = temp_dir("duplicate");
+        let path = bundle_file(&dir);
+        let selection = crate::theme_bundle::Selection {
+            appearance: true,
+            presets: true,
+        };
+        import_theme_in(&dir, &path, selection).unwrap();
+        let summary = import_theme_in(&dir, &path, selection).unwrap();
+        assert_eq!(summary.presets_added, 0);
+        assert_eq!(summary.presets_skipped, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
