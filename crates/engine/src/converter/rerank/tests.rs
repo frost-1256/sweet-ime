@@ -827,7 +827,7 @@ fn contextual_ranking_preserves_personal_choices_and_other_model_edits() {
     let draft = sentence("紙", "破る", 100);
     let ai = sentence("神", "破る", 200);
     let mut choices = [ai.clone(), draft.clone()];
-    reconcile_frame("かみをやぶる", &mut choices);
+    reconcile_frame("", "かみをやぶる", &mut choices);
     assert_eq!(
         choices[0].cost,
         if crate::engine_v2::enabled() {
@@ -842,12 +842,30 @@ fn contextual_ranking_preserves_personal_choices_and_other_model_edits() {
         word.user = personal;
         word.learned = !personal;
         let mut choices = [chosen.clone(), draft.clone()];
-        reconcile_frame("かみをやぶる", &mut choices);
+        reconcile_frame("", "かみをやぶる", &mut choices);
         assert_eq!(choices[0], chosen);
     }
     let mut choices = [sentence("神", "やぶる", 200), draft];
-    reconcile_frame("かみをやぶる", &mut choices);
+    reconcile_frame("", "かみをやぶる", &mut choices);
     assert_eq!(choices[0].cost, 200);
+
+    // Strong collocation hints (`context_bonus >= 2400`) are reconciled too,
+    // including across committed left context.
+    let collocation = |surface: &str, cost| {
+        let mut c = sample_conversion(surface, cost, cost);
+        let seg = &mut c.segments[0];
+        seg.reading = "かんじをまかされた".into();
+        seg.surface = format!("{surface}を任された");
+        seg.words[0].reading = "かんじ".into();
+        let mut tail = seg.words[0].clone();
+        tail.reading = "をまかされた".into();
+        tail.surface = "を任された".into();
+        seg.words.push(tail);
+        c
+    };
+    let mut ctx_choices = [collocation("感じ", 200), collocation("幹事", 100)];
+    reconcile_frame("忘年会の", "かんじをまかされた", &mut ctx_choices);
+    assert_eq!(ctx_choices[0].surface(), "幹事を任された");
 }
 
 #[test]

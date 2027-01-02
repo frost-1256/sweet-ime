@@ -681,6 +681,11 @@ fn incremental_prefix_matches_full_lattice_on_typing_backspace_and_context() {
         ("先ほど", "こうざをかいせつした"),
         ("食べて", "いるところですがおさきに"),
         ("100", "えんかかった"),
+        ("", "らいきのもくひょう"),
+        ("", "らいきのぎょうせき"),
+        ("", "じゃっかんにじゅうさい"),
+        ("", "じゃっかんはやくさいきん"),
+        ("", "じゃっかんじかんがさいご"),
     ];
 
     for &(ctx, sentence) in cases {
@@ -1286,4 +1291,142 @@ fn context_stats_cube_keeps_formal_kana_and_upgrades_content_verbs() {
         .surface(),
         "こぼれ落ちた種子は秋に芽生え、ロゼットで冬を越す"
     );
+}
+
+#[test]
+fn incremental_raiki_lookahead_matches_full_lattice() {
+    use crate::dict::{self, Dictionary, SourceEntry};
+
+    for phrase in ["らいきのもくひょう", "らいきのぎょうせき"] {
+        assert!(
+            incremental::is_after_sensitive_for_safe(phrase, 0, phrase.len()),
+            "expected lookahead guard to cover full {phrase} ({}B)",
+            phrase.len()
+        );
+    }
+
+    let mut bytes = Vec::new();
+    dict::build(
+        &mut bytes,
+        vec![
+            SourceEntry {
+                reading: "らいき".into(),
+                lid: 0,
+                rid: 0,
+                cost: 500,
+                surface: "来期".into(),
+            },
+            SourceEntry {
+                reading: "らいき".into(),
+                lid: 0,
+                rid: 0,
+                cost: 100,
+                surface: "来機".into(),
+            },
+            SourceEntry {
+                reading: "の".into(),
+                lid: 0,
+                rid: 0,
+                cost: 100,
+                surface: "の".into(),
+            },
+            SourceEntry {
+                reading: "もくひょう".into(),
+                lid: 0,
+                rid: 0,
+                cost: 100,
+                surface: "目標".into(),
+            },
+            SourceEntry {
+                reading: "ぎょうせき".into(),
+                lid: 0,
+                rid: 0,
+                cost: 100,
+                surface: "業績".into(),
+            },
+        ],
+        &["名詞,一般,*,*,*,*,*".into()],
+        &[0i16],
+    )
+    .unwrap();
+    let path = std::env::temp_dir().join(format!("sweet-inc-raiki-{}.dict", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    let conv = Converter::new(Dictionary::open(&path).unwrap());
+
+    for (sentence, expected) in [
+        ("らいきのもくひょう", "来期の目標"),
+        ("らいきのぎょうせき", "来期の業績"),
+    ] {
+        let boundaries: Vec<usize> = sentence
+            .char_indices()
+            .skip(1)
+            .map(|(i, _)| i)
+            .chain(std::iter::once(sentence.len()))
+            .collect();
+        for &end in boundaries.iter().chain(boundaries.iter().rev().skip(1)) {
+            let prefix = &sentence[..end];
+            let inc = conv
+                .convert_single_incremental(prefix, &[], "", None)
+                .unwrap();
+            let mut lat = conv.build_for_search(prefix, &[], &[], "", true);
+            conv.viterbi(&mut lat);
+            let best = conv.best_path(&lat).unwrap();
+            assert_eq!(inc.0, conv.to_words(&lat, prefix, &best), "{prefix}");
+            assert_eq!(inc.1, lat.nodes[EOS as usize].best, "{prefix}");
+            if end == sentence.len() {
+                let surface: String = inc.0.iter().map(|w| w.surface.as_str()).collect();
+                assert_eq!(surface, expected, "{prefix}");
+            }
+        }
+    }
+
+    drop(conv);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn jakkan_context_bonus_requires_valid_age_prefix() {
+    for after in [
+        "はたち",
+        "はたちの",
+        "18さい",
+        "１８さい",
+        "9さいの",
+        "いっさい",
+        "にさい",
+        "はっさい",
+        "じゅっさい",
+        "じっさい",
+        "じゅうはっさい",
+        "じゅうきゅうさい",
+        "にじゅうさい",
+        "にじゅっさい",
+        "にじっさい",
+        "にじゅうはっさい",
+        "さんじゅうさい",
+    ] {
+        assert_eq!(
+            context_bonus("", "", "じゃっかん", after, "弱冠"),
+            3800,
+            "expected bonus for じゃっかん{after}"
+        );
+    }
+    for after in [
+        "はやくさいきん",
+        "じかんがさいご",
+        "いじょうでさいかい",
+        "さいしょは",
+        "くさい",
+        "18",
+        "18じ",
+        "にじゅうねん",
+        "いちじさいご",
+        "にじゅうじゅっさい",
+    ] {
+        assert_eq!(
+            context_bonus("", "", "じゃっかん", after, "弱冠"),
+            0,
+            "expected no bonus for じゃっかん{after}"
+        );
+    }
 }

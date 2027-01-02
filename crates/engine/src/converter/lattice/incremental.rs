@@ -18,15 +18,15 @@ use super::{
 const MAX_CACHED_TEXT_BYTES: usize = 512;
 const MAX_CACHED_LIVE_NODES: usize = 8192;
 /// Maximum byte lookahead of `after.starts_with(...)` rules in `context.rs`
-/// (`reading` up to 18B + `after` up to 15B) and `ka_suffix_penalty`.
-const MAX_AFTER_LOOKAHEAD: usize = 33;
+/// (`reading` up to 15B + `after` up to 24B) and `ka_suffix_penalty`.
+const MAX_AFTER_LOOKAHEAD: usize = 39;
 
 /// True only if a node starting at `pos` in `text` has a cost adjustment that
 /// inspects characters AFTER the node's own reading (`after.starts_with(...)`,
 /// `ka_suffix_penalty`, or `starts_with_nimodo`), AND its lookahead window can
 /// reach across `safe`.
 #[inline]
-fn is_after_sensitive_for_safe(text: &str, pos: usize, safe: usize) -> bool {
+pub(super) fn is_after_sensitive_for_safe(text: &str, pos: usize, safe: usize) -> bool {
     let rest = &text[pos..];
     let Some(c) = rest.chars().next() else {
         return false;
@@ -54,27 +54,41 @@ fn is_after_sensitive_for_safe(text: &str, pos: usize, safe: usize) -> bool {
             (rem <= 21 && (rest.starts_with("しん") || rest == "し"))
                 || (rem <= 24 && (rest.starts_with("しよ") || rest == "し"))
                 || (rem <= 27 && (rest.starts_with("しゅ") || rest == "し"))
+                || (rem <= 36 && (rest.starts_with("しち") || rest == "し"))
+                || (rem <= 21
+                    && (rest.starts_with("しは") || rest.starts_with("しの") || rest == "し"))
         }
         'け' => rem <= 24 && (rest.starts_with("けん") || rest == "け"),
         'も' => rem <= 15 && (rest.starts_with("もと") || rest == "も"),
         'か' => {
-            (rem <= 18 && (rest.starts_with("かみ") || rest.starts_with("かぜ") || rest == "か"))
+            (rem <= 18 && (rest.starts_with("かみ") || rest == "か"))
+                || (rem <= 24 && (rest.starts_with("かぜ") || rest == "か"))
                 || (rem <= 30 && (rest.starts_with("かん") || rest == "か"))
         }
         'や' => rem <= 9 && rest.starts_with("やま"),
         'ね' => rem <= 15 && rest.starts_with("ねん"),
-        'く' => rem <= 12 && rest.starts_with("くる"),
+        'く' => {
+            (rem <= 12 && rest.starts_with("くる"))
+                || (rem <= 15 && (rest.starts_with("くるま") || rest == "く"))
+        }
+        'ら' => rem <= 27 && (rest.starts_with("らい") || rest == "ら"),
         'つ' => rem <= 10 && rest.starts_with("つく"),
         'た' => rem <= 12 && (rest.starts_with("たち") || rest.starts_with("たな")),
-        'は' => rem <= 18 && (rest.starts_with("はし") || rest == "は"),
+        'は' => {
+            (rem <= 18 && (rest.starts_with("はし") || rest == "は"))
+                || (rem <= 15 && (rest.starts_with("はや") || rest == "は"))
+        }
         'き' => {
-            (rem <= 24 && (rest.starts_with("きか") || rest == "き"))
+            (rem <= 27 && (rest.starts_with("きか") || rest == "き"))
+                || (rem <= 18 && (rest.starts_with("きじ") || rest == "き"))
+                || (rem <= 18 && (rest.starts_with("きの") || rest == "き"))
                 || (rem <= 30 && (rest.starts_with("きょ") || rest == "き"))
         }
         'こ' => rem <= 30 && (rest.starts_with("こう") || rest == "こ"),
         'じ' => {
             (rem <= 18 && (rest.starts_with("じむ") || rest == "じ"))
                 || (rem <= 24 && (rest.starts_with("じし") || rest == "じ"))
+                || (rem <= 39 && (rest.starts_with("じゃ") || rest == "じ"))
                 || (rem <= 12 && rest.starts_with("じを"))
         }
         'ほ' => rem <= 27 && (rest.starts_with("ほう") || rest == "ほ"),
