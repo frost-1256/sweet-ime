@@ -23,6 +23,18 @@ mod tests;
 pub(super) use context::active_context_line;
 use context::context_bonus;
 
+/// True when `context_bonus` gives a strong collocation preference (`>= 2400`)
+/// to `surface` at this reading span.
+pub(super) fn strong_context_hint(
+    left_context: &str,
+    before: &str,
+    reading: &str,
+    after: &str,
+    surface: &str,
+) -> bool {
+    context_bonus(left_context, before, reading, after, surface) >= 2400
+}
+
 /// For an isolated verb after an explicit object, preserve a strong lexical
 /// match. Longer clauses still need the reranker's wider context.
 pub(super) fn strong_object_match(
@@ -67,12 +79,22 @@ fn has_context_rule_at(before: &str, c: char, rest: &str) -> bool {
                 || rest.starts_with("かえ")
                 || rest.starts_with("かみ")
                 || rest.starts_with("かぜ")
+                || rest.starts_with("かわ")
                 || rest.starts_with("かいせつ")
                 || rest.starts_with("かんじ")
         }
-        'あ' => rest.starts_with("あやま") || rest.starts_with("あらいながらも"),
+        'あ' => {
+            rest.starts_with("あやま")
+                || rest.starts_with("あらいながらも")
+                || rest.starts_with("あつい")
+                || rest.starts_with("あつく")
+                || (before.ends_with('が')
+                    && (rest.starts_with("あい")
+                        || rest.starts_with("あく")
+                        || rest.starts_with("あき")))
+        }
         'て' => rest.starts_with("ていおん"),
-        'は' => rest.starts_with("はし") || rest.starts_with("はか"),
+        'は' => rest.starts_with("はし") || rest.starts_with("はか") || rest.starts_with("はや"),
         'わ' => rest.starts_with("わた"),
         'つ' => rest.starts_with("つく") || rest.starts_with("つい"),
         'い' => {
@@ -82,12 +104,18 @@ fn has_context_rule_at(before: &str, c: char, rest: &str) -> bool {
                 || rest.starts_with("いち")
         }
         'き' => {
-            before.ends_with(['が', 'も', 'は', 'を'])
+            before.ends_with(['が', 'も', 'は', 'を', 'の'])
                 || rest.starts_with("きかい")
+                || rest.starts_with("きじ")
+                || rest.starts_with("きのう")
+                || rest.starts_with("きみ")
                 || rest.starts_with("きょうかい")
                 || rest.starts_with("きょうきゅうりょうび")
         }
         'ま' => rest.starts_with("まんしゃ"),
+        'み' => before.ends_with(['で', 'に']),
+        'そ' => before.ends_with('に'),
+        'な' => rest.starts_with("なお"),
         'こ' => {
             rest.starts_with("こうせい") || rest.starts_with("こうざ") || rest.starts_with("こたえ")
         }
@@ -95,6 +123,8 @@ fn has_context_rule_at(before: &str, c: char, rest: &str) -> bool {
             rest.starts_with("しよう")
                 || rest.starts_with("しゅうしゅう")
                 || rest.starts_with("しんにん")
+                || rest.starts_with("しちょう")
+                || (before.is_empty() && rest.starts_with("し"))
         }
         'せ' => {
             rest.starts_with("せんたく")
@@ -102,7 +132,7 @@ fn has_context_rule_at(before: &str, c: char, rest: &str) -> bool {
                 || rest.starts_with("せいさん")
                 || rest.starts_with("せいかく")
         }
-        'け' => rest.starts_with("けんとう"),
+        'け' => rest.starts_with("けんとう") || rest.starts_with("けっこう"),
         'ほ' => {
             rest.starts_with("ほうてい") || (before.ends_with('の') && rest.starts_with("ほう"))
         }
@@ -110,12 +140,20 @@ fn has_context_rule_at(before: &str, c: char, rest: &str) -> bool {
         'ね' => rest.starts_with("ねんのため"),
         'た' => rest.starts_with("たちきえ") || (rest == "たな" && before.is_empty()),
         'だ' => rest.starts_with("だい") && !before.is_empty(),
-        'く' => rest.starts_with("くるわぁ"),
+        'く' => {
+            rest.starts_with("くるわぁ") || (before.ends_with("まで") && rest.starts_with("くるま"))
+        }
+        'ら' => rest.starts_with("らいき"),
         'も' => rest.starts_with("もと"),
         'ふ' => before.ends_with('が'),
         'や' => before.ends_with('が') || rest.starts_with("やまは"),
         'と' => before.ends_with('を'),
-        'じ' => before.ends_with('い') || rest.starts_with("じしん") || rest.starts_with("じむ"),
+        'じ' => {
+            before.ends_with('い')
+                || rest.starts_with("じしん")
+                || rest.starts_with("じむ")
+                || rest.starts_with("じゃっかん")
+        }
         _ => false,
     }
 }

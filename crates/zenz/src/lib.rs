@@ -2117,7 +2117,7 @@ impl ZenzReranker {
         let cfg = &zenz.model.cfg;
         let (mix, override_margin, generate_margin, generate_margin_long, generate_spelled_margin) =
             match (cfg.arch, cfg.n_layer, cfg.n_embd, cfg.vocab_size) {
-                (model::Arch::Gpt2, 12, 768, 6000) => (0.70, 0.80, 2.00, 0.40, 1.20),
+                (model::Arch::Gpt2, 12, 768, 6000) => (0.70, 0.80, 2.00, 0.80, 1.20),
                 (model::Arch::Gpt2, 6, 512, 6000) => (0.80, 1.00, 3.0, 3.0, 2.0),
                 (model::Arch::Llama, _, e, _) if e <= 512 => (0.70, 0.35, 3.0, 3.0, 2.0),
                 _ => (0.70, 0.80, 2.00, 0.40, 1.20),
@@ -2389,6 +2389,12 @@ impl ZenzReranker {
             if respells(&surfaces[0], &surfaces[best]) {
                 effective_override += self.script_margin;
             }
+            if adds_bos_symbol_counter(reading, left_context, &surfaces[0], &surfaces[best]) {
+                effective_override += 2.0;
+            }
+            if unsplits_lexical_word(&cands[eligible[0]], &cands[eligible[best]]) {
+                effective_override += 1.5;
+            }
             effective_override += kanji_to_kana_margin(&cands[eligible[0]], &cands[eligible[best]]);
         }
         // Protect multi-character lexicalized dictionary words containing rare
@@ -2456,8 +2462,11 @@ impl ZenzReranker {
     }
 
     fn generated_edit_mix(&self, len: usize, mid: bool, best: &str, generated: &str) -> f32 {
-        let mix = self.generation_mix(len, mid);
-        if mid || self.lattice_weight(len) == 1.0 {
+        if mid {
+            return self.mix * 0.5;
+        }
+        let mix = self.generation_mix(len, false);
+        if self.lattice_weight(len) == 1.0 {
             return mix;
         }
         if self.zenz.is_small() {
@@ -2604,27 +2613,48 @@ fn separate_edits(a: &str, b: &str) -> bool {
     false
 }
 
+/// Whether `other` equals `lattice` except for rewriting one Arabic number in kanji.
+fn respells_arabic_number(lattice: &str, other: &str) -> bool {
+    if !lattice.bytes().any(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let common = lattice
+        .chars()
+        .zip(other.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(ch, _)| ch.len_utf8())
+        .sum::<usize>();
+    let rest = &lattice[common..];
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0
+        && !lattice[..common].ends_with(|c: char| c.is_ascii_digit())
+        && !rest.starts_with('0')
+        && let Ok(value) = rest[..digits].parse::<u64>()
+        && value < 10_000_000_000_000_000
+    {
+        other[common..].strip_prefix(&sweet_engine::number::to_kanji(value))
+            == Some(&rest[digits..])
+    } else {
+        false
+    }
+}
+
+/// Whether `generated` turns a standalone reading into a leading unit symbol
+/// (`%`, `％`, `℃`) without a preceding digit.
+fn adds_bos_symbol_counter(reading: &str, left_context: &str, best: &str, generated: &str) -> bool {
+    let starts_sym = |s: &str| s.starts_with(['%', '％', '℃']);
+    starts_sym(generated)
+        && !starts_sym(best)
+        && !starts_sym(reading)
+        && !active_line(left_context)
+            .trim_end()
+            .ends_with(|c: char| c.is_ascii_digit() || ('０'..='９').contains(&c))
+}
+
 /// A kana script change or a single Arabic number rewritten in kanji.
 fn respells(lattice: &str, other: &str) -> bool {
-    if lattice.bytes().any(|b| b.is_ascii_digit()) {
-        let common = lattice
-            .chars()
-            .zip(other.chars())
-            .take_while(|(a, b)| a == b)
-            .map(|(ch, _)| ch.len_utf8())
-            .sum::<usize>();
-        let rest = &lattice[common..];
-        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-        if digits > 0
-            && !lattice[..common].ends_with(|c: char| c.is_ascii_digit())
-            && !rest.starts_with('0')
-            && let Ok(value) = rest[..digits].parse::<u64>()
-            && value < 10_000_000_000_000_000
-            && other[common..].strip_prefix(&sweet_engine::number::to_kanji(value))
-                == Some(&rest[digits..])
-        {
-            return true;
-        }
+    if respells_arabic_number(lattice, other) {
+        return true;
     }
     let hiragana = |c: char| match c {
         'ァ'..='ヶ' => char::from_u32(u32::from(c) - 0x60).unwrap_or(c),
@@ -2686,7 +2716,11 @@ fn kanji_to_kana_margin(
                 ok = cur == end;
             }
             if ok {
-                if w.surface.chars().nth(1).is_some() && w.surface.chars().all(is_kanji) && all_kata
+                if w.surface.chars().nth(1).is_some()
+                    && w.surface.chars().all(|ch| {
+                        is_kanji(ch) || ch.is_ascii_digit() || ('０'..='９').contains(&ch)
+                    })
+                    && all_kata
                 {
                     extra += 2.5;
                 } else if w.surface.chars().any(|ch| matches!(ch, 'ぁ'..='ゖ')) && all_hira {
@@ -2697,6 +2731,71 @@ fn kanji_to_kana_margin(
         pos = end;
     }
     extra.min(4.0)
+}
+
+/// Whether `restored` reunifies a single `>= 4`-char lexicalized dictionary
+/// word (`cost < 9000`, containing kanji/alphanumeric or katakana) that
+/// `generated` fragmented into two or more non-all-kanji pieces over the same
+/// reading span (e.g. `新党さきがけ -> 浸透+先駆け`, `ちゃんこ番 -> ちゃん+小判`,
+/// `ショウルーム -> 省+ルーム`). All-kanji compounds (e.g. `乾+舷`, `元+朝`) are
+/// excluded because rare kanji compounds legitimately decompose into single-kanji
+/// pieces.
+fn unsplits_lexical_word(
+    restored: &sweet_engine::Conversion,
+    generated: &sweet_engine::Conversion,
+) -> bool {
+    let is_kanji = |ch: char| matches!(ch, '一'..='鿿' | '々');
+    let mut gen_spans = Vec::new();
+    let mut off = 0usize;
+    for w in generated.segments.iter().flat_map(|s| &s.words) {
+        let end = off + w.reading.len();
+        gen_spans.push((off, end, w));
+        off = end;
+    }
+    let mut pos = 0usize;
+    for w in restored.segments.iter().flat_map(|s| &s.words) {
+        let end = pos + w.reading.len();
+        if w.cost < 9_000 && w.surface.chars().count() >= 4 {
+            let is_lexical = !w.surface.chars().all(|ch| matches!(ch, 'ぁ'..='ゖ' | 'ー'));
+            if is_lexical {
+                let mut cur = pos;
+                let mut pieces = 0usize;
+                let mut all_kanji = true;
+                let mut all_hira = true;
+                let mut aligned = false;
+                for &(gs, ge, gw) in &gen_spans {
+                    if ge <= pos {
+                        continue;
+                    }
+                    if gs >= end {
+                        break;
+                    }
+                    if gs != cur {
+                        aligned = false;
+                        break;
+                    }
+                    if !gw.surface.chars().all(is_kanji) {
+                        all_kanji = false;
+                    }
+                    if !gw
+                        .surface
+                        .chars()
+                        .all(|ch| matches!(ch, 'ぁ'..='ゖ' | 'ー'))
+                    {
+                        all_hira = false;
+                    }
+                    pieces += 1;
+                    cur = ge;
+                    aligned = cur == end;
+                }
+                if aligned && pieces >= 2 && !all_kanji && !all_hira {
+                    return true;
+                }
+            }
+        }
+        pos = end;
+    }
+    false
 }
 
 /// Readings shorter than this, in characters, rarely hold more than one
@@ -2841,11 +2940,15 @@ fn is_protected_word(w: &sweet_engine::Word) -> bool {
 }
 
 /// Whether `left_context` continues the same sentence on the current line
-/// (non-empty after the last line break and not ending with sentence-ending
-/// punctuation).
+/// (contains at least one word character after the last line break and does
+/// not end with sentence-ending punctuation).
 fn is_mid_sentence(left_context: &str) -> bool {
     let trimmed = active_line(left_context).trim_end();
-    !trimmed.is_empty() && !trimmed.ends_with(['。', '．', '！', '？', '.', '!', '?'])
+    !trimmed.is_empty()
+        && !trimmed.ends_with(['。', '．', '！', '？', '.', '!', '?'])
+        && trimmed.chars().any(|c| {
+            c.is_alphanumeric() || matches!(c, 'ぁ'..='ゖ' | 'ァ'..='ヺ' | '一'..='鿿' | '々')
+        })
 }
 
 impl sweet_engine::Reranker for ZenzReranker {
@@ -3064,6 +3167,7 @@ impl sweet_engine::Reranker for ZenzReranker {
             || (has_ascii_or_digit && !preserves_ascii_alnum(reading, &generated))
             || !preserves_delimiters(reading, &generated)
             || invents_unknown_ascii(reading, &best_surface, &generated)
+            || adds_bos_symbol_counter(reading, left_context, &best_surface, &generated)
             || generated
                 .chars()
                 .any(|c| c.is_control() || matches!(c, '\u{EE00}'..='\u{EE02}'))
@@ -3253,7 +3357,10 @@ impl sweet_engine::Reranker for ZenzReranker {
         };
         let reading_chars = reading.chars().count();
         let mid_sentence = is_mid_sentence(left_context);
-        let mix = if self.zenz.is_xsmall() {
+        let unsplits = unsplits_lexical_word(restored, generated);
+        let mix = if unsplits {
+            self.mix
+        } else if self.zenz.is_xsmall() {
             self.mix * self.lattice_weight(reading_chars)
         } else {
             self.effective_mix(reading_chars, mid_sentence)
@@ -3528,6 +3635,7 @@ impl sweet_engine::Reranker for ZenzReranker {
         if generated.is_empty()
             || !preserves_delimiters(reading, &generated)
             || invents_unknown_ascii(reading, &best_surface, &generated)
+            || adds_bos_symbol_counter(reading, left_context, &best_surface, &generated)
             || generated
                 .chars()
                 .any(|c| c.is_control() || matches!(c, '\u{EE00}'..='\u{EE02}'))
@@ -3662,7 +3770,12 @@ impl sweet_engine::Reranker for ZenzReranker {
             } else {
                 effective_override
             } + oov_guard
-                + kanji_to_kana_margin(first, &cands[k]);
+                + kanji_to_kana_margin(first, &cands[k])
+                + if unsplits_lexical_word(first, &cands[k]) {
+                    1.5
+                } else {
+                    0.0
+                };
             if is_respell {
                 req += self.script_margin;
             }
@@ -3751,12 +3864,15 @@ mod tests {
     fn mid_sentence_distinguishes_sentence_boundaries() {
         assert!(!is_mid_sentence(""));
         assert!(!is_mid_sentence("   "));
+        assert!(!is_mid_sentence("（"));
+        assert!(!is_mid_sentence("「"));
         assert!(!is_mid_sentence("今日は晴れです。"));
         assert!(!is_mid_sentence("本当ですか？ "));
         assert!(!is_mid_sentence("Hello!"));
         assert!(!is_mid_sentence("見出し\n"));
         assert!(!is_mid_sentence("見出し\r\n"));
         assert!(is_mid_sentence("見出し\n今日は"));
+        assert!(is_mid_sentence("「今日は"));
         assert!(is_mid_sentence("今日は"));
         assert!(is_mid_sentence("会議の資料を、"));
         // Newlines separate paragraphs in prompts instead of gluing earlier lines.
@@ -3765,6 +3881,78 @@ mod tests {
             Zenz::prompt("きょう", "見出し\n前の語"),
             "\u{EE02}前の語\u{EE00}キョウ\u{EE01}"
         );
+    }
+
+    #[test]
+    fn bos_symbol_counter_lexical_split_and_digit_counter_guards() {
+        use sweet_engine::{Conversion, Segment, Word};
+
+        assert!(super::adds_bos_symbol_counter(
+            "ぱーせんとに",
+            "",
+            "パーセントに",
+            "％に"
+        ));
+        assert!(!super::adds_bos_symbol_counter(
+            "ぱーせんとに",
+            "50",
+            "パーセントに",
+            "％に"
+        ));
+        assert!(!super::adds_bos_symbol_counter("%に", "", "%に", "％に"));
+
+        let make = |words: &[(&str, &str, i32)], cost: i32| Conversion {
+            segments: vec![Segment {
+                reading: words.iter().map(|(r, _, _)| *r).collect(),
+                surface: words.iter().map(|(_, s, _)| *s).collect(),
+                words: words
+                    .iter()
+                    .map(|&(r, s, c)| Word {
+                        reading: r.into(),
+                        surface: s.into(),
+                        lid: 0,
+                        rid: 0,
+                        cost: c,
+                        learned: false,
+                        user: false,
+                    })
+                    .collect(),
+            }],
+            cost,
+        };
+
+        // Splitting a >= 4-char lexicalized word into non-all-kanji/non-all-hira pieces triggers.
+        assert!(super::unsplits_lexical_word(
+            &make(&[("しょうるーむ", "ショウルーム", 7700)], 7700),
+            &make(&[("しょう", "省", 4500), ("るーむ", "ルーム", 4500)], 9000),
+        ));
+        assert!(super::unsplits_lexical_word(
+            &make(&[("ちゃんこばん", "ちゃんこ番", 8300)], 8300),
+            &make(
+                &[("ちゃん", "ちゃん", 4000), ("こばん", "小判", 6000)],
+                10000
+            ),
+        ));
+        // Rare 2-kanji compounds and pure-hiragana variants must NOT trigger.
+        assert!(!super::unsplits_lexical_word(
+            &make(&[("かんげん", "還元", 4500)], 4500),
+            &make(&[("かん", "乾", 5000), ("げん", "舷", 6000)], 11000),
+        ));
+        assert!(!super::unsplits_lexical_word(
+            &make(&[("わかりやすかった", "分かりやすかった", 5000)], 5000),
+            &make(
+                &[
+                    ("わかり", "わかり", 3000),
+                    ("やすかった", "やすかった", 3000)
+                ],
+                6000
+            ),
+        ));
+
+        // Replacing a digit+kanji counter with pure katakana adds a margin.
+        let counter = make(&[("にこ", "2個", 4000)], 4000);
+        let kata = make(&[("にこ", "ニコ", 5000)], 5000);
+        assert!(super::kanji_to_kana_margin(&counter, &kata) >= 2.5);
     }
 
     #[test]
@@ -4124,7 +4312,9 @@ mod tests {
         assert_eq!(reranker.effective_mix(20, false), reranker.mix * 0.5);
         let edit = |len, mid, surface| reranker.generated_edit_mix(len, mid, "青い花", surface);
         assert_eq!(edit(19, false, "赤い花"), reranker.mix);
-        assert_eq!(edit(20, true, "赤い花"), reranker.generation_mix(20, true));
+        // Out-of-pool mid-sentence generations keep the 0.5x floor rather than
+        // dropping to `generation_mix`'s 0.20 in-pool weight.
+        assert_eq!(edit(20, true, "赤い花"), reranker.mix * 0.5);
         assert_eq!(edit(20, false, "赤い花"), reranker.mix * 0.75);
         assert_eq!(edit(20, false, "赤い鳥"), reranker.mix);
         assert_eq!(edit(20, false, "赤い小鳥"), reranker.mix * 1.25);
