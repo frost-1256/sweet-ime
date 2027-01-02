@@ -21,7 +21,7 @@ Use stable Rust with MSVC on Windows. Run `rustup target add i686-pc-windows-msv
 - Build `data/system.dict` with `./scripts/build-dictionary.ps1 -Output data/system.dict` or copy it from `dist/system.dict`. Run `cargo test --locked --workspace --all-targets -- --test-threads=1` to match CI. Serial execution avoids CPU contention in dictionary-backed tests that exercise time-limited typo correction.
 - On Linux, `nix build` builds both frontends, the dictionary, and the settings app. Run `nix develop .#fcitx5-test --command sh crates/fcitx5/tests/run-dbus-harness.sh result` for fcitx5 or `nix develop .#ibus-test --command sh crates/ibus/tests/run-ibus-harness.sh result` for IBus.
 - Build the IBus engine with `cmake -S crates/ibus -B build-ibus` (needs `libibus-1.0-dev`). Install it and run `sh crates/ibus/tests/run-ibus-harness.sh <prefix> data/system.dict` to check it in a private ibus-daemon.
-- Build the Android APK with `powershell -ExecutionPolicy Bypass -File android/build.ps1`. Add `-Install` when testing on a connected device or emulator. See the README for the SDK and toolchain requirements.
+- Build the Android APK with `powershell -ExecutionPolicy Bypass -File android/build.ps1`, or `pwsh android/build.ps1` on Linux. Add `-Install` when testing on a connected device or emulator. See the README for the SDK and toolchain requirements.
 - After a release build, run `cargo run --locked --release -p sweet-tsf --example harness` for in-process Windows input checks. Set `SWEET_IME_DICT` and `SWEET_IME_ZENZ` to the generated dictionary and local model if needed.
 - Use GitHub Actions for full cross-platform builds and installer artifacts. Local Cargo builds and tests can regenerate the contents of `target/debug`.
 

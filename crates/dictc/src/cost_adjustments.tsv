@@ -19,13 +19,13 @@
 たごうら	田子浦	-2200
 # おんじょう is a rare Buddhist reading of 音声, but Mozc prices it like
 # おんせい, so it beat the common 温情.
-おんじょう	音声	5000
+おんじょう	音声	7000
 # Archaic reading たな of 店 copied みせ's low cost (382), beating 棚 (4518).
-たな	店	2400
+たな	店	3600
 # BOS->目の前(lid=1888) carries a +3242 penalty vs 眼の前(lid=1851) in Mozc's matrix.
 めのまえ	眼の前	800
 # Keep everyday 体 clearly ahead of 身体 (Mozc gap was only 160).
-からだ	身体	600
+からだ	身体	1100
 # Person name 響 (4355) beat common noun 響き (5433).
 ひびき	響	900
 # General noun 面 (4422) lost to 麺 (4133) in abstract contexts.
@@ -38,3 +38,41 @@
 そけん	祖堅	2400
 # Rare suffix reading しょう of 性 (POS 1970, cost 528) beat 焦点間 at BOS.
 しょう	性	3500
+# Literary 惹か (1874) was cheaper than everyday 引か (2217) only in this form.
+ひか	惹か	1200
+# 御指摘 (2785) was far cheaper than ご指摘 (3898), unlike ご確認/ご連絡/ご対応.
+ごしてき	御指摘	1300
+# Rare surnames 金原 (5268) and 兼原 (6397) beat common verb phrase 金払って.
+かねはら	金原	1600
+かねはら	兼原	1200
+# Common noun 寝顔 (5962) lost to 音 + がお.
+ねがお	寝顔	-1200
+# Established compound 総裁選 (6729) lost to 総裁 + 線.
+そうさいせん	総裁選	-2200
+# Rare ご寛容 (7391) beat 互換 + 用.
+ごかんよう	ご寛容	1800
+# Common noun 漫画 (3778) lost to マン + が.
+まんが	漫画	-400
+# Archaic からかさ (傘/唐傘/唐笠/からかさ) swallowed the particle から in 〜から傘.
+からかさ	傘	4000
+からかさ	からかさ	3000
+からかさ	唐笠	2200
+からかさ	唐傘	2200
+# Gaming slang サ終 (5987) beat business noun 査収 (6619) in ご査収ください.
+さしゅう	サ終	1200
+# Common compound 紙詰まり (7563) split into 上 + 詰まり.
+かみづまり	紙詰まり	-2200
+# Mozc multi-reading cost-copy bugs where a rare/secondary reading copied the
+# primary reading's low cost and beat an everyday homophone.
+くせ	曲	1500
+こわさ	強さ	1500
+きそん	既存	1200
+せいち	生地	1000
+こうしょく	黄色	1200
+さんまい	三昧	1200
+つきなみ	月次	1000
+しょたい	世帯	800
+# Standard orthography 合いの手 (7949) lost to 合の手 (6437), and rare Buddhist
+# reading あららぎ of 塔 (6215) beat アララギ (7029).
+あいのて	合の手	1800
+あららぎ	塔	2500

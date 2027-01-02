@@ -87,8 +87,9 @@ impl ContextStats {
         let h = key.wrapping_mul(0x9e3779b97f4a7c15);
         let tag = (h >> 16) as u32 & 0xffffff;
         let i = off + ((h >> (64 - bits)) as usize) * 4;
-        for slot in i..i + 4 {
-            let v = read(slot);
+        let bucket = &self.bytes[8 + i * 4..8 + (i + 4) * 4];
+        for slot in bucket.as_chunks::<4>().0 {
+            let v = u32::from_le_bytes(*slot);
             if v & 0xffffff == tag && v != 0 {
                 return self.levels[(v >> 24) as usize];
             }
@@ -146,14 +147,41 @@ impl ContextStats {
     }
 
     /// Incremental 4-gram score for appending `word` after up to 3 preceding
-    /// UTF-16 code units `hist3`, without heap allocation.
-    pub(super) fn score_step(&self, hist3: &[u16], word: &[u16]) -> f32 {
+    /// UTF-16 code units `hist3`, carrying suffix counts across word
+    /// boundaries to avoid repeating hash lookups for `hist3`.
+    pub(super) fn score_step_cached(
+        &self,
+        hist3: &[u16],
+        hist_counts: [f32; 3],
+        word: &[u16],
+    ) -> (f32, [f32; 3]) {
         let mut buf = [0u16; 64];
         let hlen = hist3.len().min(3);
         buf[..hlen].copy_from_slice(&hist3[hist3.len() - hlen..]);
-        let wlen = word.len().min(buf.len() - hlen);
+        let max_w = buf.len() - hlen;
+        let wlen = word.len().min(max_w);
         buf[hlen..hlen + wlen].copy_from_slice(&word[..wlen]);
-        self.score(&buf[..hlen + wlen], hlen)
+        let (total, last_counts) = self.score_with_prev(&buf[..hlen + wlen], hlen, hist_counts);
+        let next_counts = if wlen < word.len() {
+            [-1.0; 3]
+        } else {
+            last_counts
+        };
+        (total, next_counts)
+    }
+
+    /// Precomputes suffix counts for up to 3 trailing UTF-16 code units so
+    /// the first step of incremental scoring reuses them directly.
+    pub(super) fn suffix_counts(&self, hist3: &[u16]) -> [f32; 3] {
+        let hlen = hist3.len().min(3);
+        let tail = &hist3[hist3.len() - hlen..];
+        let mut counts = [-1.0f32; 3];
+        let mut key = 0u64;
+        for n in 0..hlen {
+            key |= (tail[hlen - 1 - n] as u64) << (16 * n);
+            counts[n] = self.count(key, n + 1);
+        }
+        counts
     }
 
     /// Score the same outside window for an original span and its alternatives
@@ -223,25 +251,48 @@ impl ContextStats {
     /// approximates the corpus size. The length term compensates for the
     /// bias of summed log probabilities towards shorter spellings.
     pub(super) fn score(&self, text: &[u16], start: usize) -> f32 {
+        self.score_with_prev(text, start, [-1.0; 3]).0
+    }
+
+    /// Scores `text[start..]` while reusing the suffix counts (`prev[n - 1]`
+    /// is the `n`-gram count ending at `i - 1`, or `< 0.0` if unknown) so
+    /// `context = self.count(key >> 16, n)` avoids duplicate table lookups.
+    pub(super) fn score_with_prev(
+        &self,
+        text: &[u16],
+        start: usize,
+        mut prev: [f32; 3],
+    ) -> (f32, [f32; 3]) {
         let mut total = 0.0;
         for i in start..text.len() {
             let mut key = text[i] as u64;
-            let mut p = (self.count(key, 1) + 1.0) / 4.0e9;
+            let c1 = self.count(key, 1);
+            let mut cur = [c1, -1.0, -1.0];
+            let mut p = (c1 + 1.0) / 4.0e9;
             for n in 1..=3.min(i) {
                 key |= (text[i - n] as u64) << (16 * n);
-                let context = self.count(key >> 16, n);
+                let cached = prev[n - 1];
+                let context = if cached >= 0.0 {
+                    cached
+                } else {
+                    self.count(key >> 16, n)
+                };
                 if context == 0.0 {
                     break;
                 }
                 let hits = self.count(key, n + 1);
+                if n < 3 {
+                    cur[n] = hits;
+                }
                 if hits > 0.0 || context > 1000.0 {
                     let a = (context * 0.5).clamp(10.0, 3000.0);
                     p = ((hits + a * p) / (context + a)).min(1.0);
                 }
             }
+            prev = cur;
             total += p.ln() + 3.5;
         }
-        total
+        (total, prev)
     }
 }
 
@@ -283,6 +334,16 @@ mod tests {
         assert_eq!(stats.connection(&[0x4e00], &[0x4e01]), 0.0);
         assert!(stats.score(&[0x4e00], 0) > stats.score(&[0x4e01], 0));
         assert_eq!(stats.count(u64::MAX, 4), 0.0);
+        // Cached suffix counts match fresh scoring across zero-count gaps.
+        let seq = [0x4e00, 0x4e01, 0x4e00, 0x4e00, 0x4e02, 0x4e00];
+        let full = stats.score(&seq, 2);
+        let left = stats.suffix_counts(&seq[..2]);
+        assert_eq!(stats.score_with_prev(&seq, 2, left).0, full);
+        let (s1, c1) = stats.score_step_cached(&seq[..2], left, &seq[2..4]);
+        assert_eq!(s1, stats.score(&seq[..4], 2));
+        let (s2, _) = stats.score_step_cached(&seq[1..4], c1, &seq[4..]);
+        assert_eq!(s2, stats.score(&seq[1..], 3));
+        assert!((s1 + s2 - full).abs() < 1e-5);
         drop(stats);
         std::fs::remove_file(file).unwrap();
     }
