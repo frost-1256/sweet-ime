@@ -286,42 +286,92 @@ impl Tokenizer {
             );
             return;
         }
-        // Intrusive doubly-linked list + cached adjacent pair ranks: each merge
-        // updates at most two neighbor pairs instead of rescanning the whole
-        // piece in O(L) HashMap lookups and shifting the Vec. Use stack
-        // storage for typical pieces (<= 64 bytes) to avoid heap allocations.
-        const STACK_CAP: usize = 64;
-        const NONE: u32 = u32::MAX;
-        let mut stack_prev = [NONE; STACK_CAP];
-        let mut stack_next = [NONE; STACK_CAP];
-        let mut stack_pairs = [(u32::MAX, 0u32); STACK_CAP];
-        let mut heap_prev = Vec::new();
-        let mut heap_next = Vec::new();
-        let mut heap_pairs = Vec::new();
-        let (prev, next, pairs): (&mut [u32], &mut [u32], &mut [(u32, u32)]) = if n <= STACK_CAP {
-            (
-                &mut stack_prev[..n],
-                &mut stack_next[..n],
-                &mut stack_pairs[..n],
-            )
+        if n <= u64::BITS as usize {
+            self.merge_short(parts, out);
         } else {
-            heap_prev.resize(n, NONE);
-            heap_next.resize(n, NONE);
-            heap_pairs.resize(n, (u32::MAX, 0));
-            (&mut heap_prev, &mut heap_next, &mut heap_pairs)
-        };
-        let lookup = |l: u32, r: u32| -> (u32, u32) {
-            if l == MISSING_ID || r == MISSING_ID {
-                return (u32::MAX, 0);
+            self.merge_long(parts, out);
+        }
+    }
+
+    #[inline]
+    fn pair_rank(&self, l: u32, r: u32) -> (u32, u32) {
+        if l == MISSING_ID || r == MISSING_ID {
+            return (u32::MAX, 0);
+        }
+        self.merges.get(&(l, r)).copied().unwrap_or((u32::MAX, 0))
+    }
+
+    fn merge_short(&self, parts: &mut [u32], out: &mut Vec<u32>) {
+        let n = parts.len();
+        debug_assert!((2..=64).contains(&n));
+        let mut pairs = [(u32::MAX, 0); 64];
+        // Set bits denote live byte positions. A merge keeps its left
+        // position and changes only the two incident pair ranks.
+        let mut live = u64::MAX >> (64 - n);
+        let mut mergeable = 0u64;
+        for i in 0..n - 1 {
+            pairs[i] = self.pair_rank(parts[i], parts[i + 1]);
+            if pairs[i].0 != u32::MAX {
+                mergeable |= 1 << i;
             }
-            self.merges.get(&(l, r)).copied().unwrap_or((u32::MAX, 0))
-        };
+        }
+        while mergeable != 0 {
+            // Visit only pairs with a merge rule. Ascending positions and
+            // a strict rank comparison preserve the leftmost tie break.
+            let mut candidates = mergeable;
+            let mut best = candidates.trailing_zeros() as usize;
+            candidates &= candidates - 1;
+            while candidates != 0 {
+                let i = candidates.trailing_zeros() as usize;
+                if pairs[i].0 < pairs[best].0 {
+                    best = i;
+                }
+                candidates &= candidates - 1;
+            }
+            let left = 1u64 << best;
+            let after = live & !(left | (left - 1));
+            debug_assert_ne!(after, 0);
+            let right = 1u64 << after.trailing_zeros();
+            live ^= right;
+            mergeable &= !(left | right);
+            parts[best] = pairs[best].1;
+            let rest = after ^ right;
+            if rest != 0 {
+                pairs[best] = self.pair_rank(parts[best], parts[rest.trailing_zeros() as usize]);
+                if pairs[best].0 != u32::MAX {
+                    mergeable |= left;
+                }
+            }
+            let before = live & (left - 1);
+            if before != 0 {
+                let prev = 63 - before.leading_zeros() as usize;
+                pairs[prev] = self.pair_rank(parts[prev], parts[best]);
+                mergeable &= !(1u64 << prev);
+                if pairs[prev].0 != u32::MAX {
+                    mergeable |= 1 << prev;
+                }
+            }
+        }
+        while live != 0 {
+            let id = parts[live.trailing_zeros() as usize];
+            out.push(if id == MISSING_ID { 0 } else { id });
+            live &= live - 1;
+        }
+    }
+
+    // Longer pieces use a linked list, with the same adjacent pair ranks.
+    fn merge_long(&self, parts: &mut [u32], out: &mut Vec<u32>) {
+        const NONE: u32 = u32::MAX;
+        let n = parts.len();
+        let mut prev = vec![NONE; n];
+        let mut next = vec![NONE; n];
+        let mut pairs = vec![(u32::MAX, 0); n];
         for i in 0..n {
             prev[i] = if i == 0 { NONE } else { (i - 1) as u32 };
             next[i] = if i + 1 < n { (i + 1) as u32 } else { NONE };
         }
         for i in 0..n - 1 {
-            pairs[i] = lookup(parts[i], parts[i + 1]);
+            pairs[i] = self.pair_rank(parts[i], parts[i + 1]);
         }
         pairs[n - 1] = (u32::MAX, 0);
         loop {
@@ -349,13 +399,13 @@ impl Tokenizer {
             next[bi] = rr_idx;
             if rr_idx != NONE {
                 prev[rr_idx as usize] = best_idx;
-                pairs[bi] = lookup(best_merged, parts[rr_idx as usize]);
+                pairs[bi] = self.pair_rank(best_merged, parts[rr_idx as usize]);
             } else {
                 pairs[bi] = (u32::MAX, 0);
             }
             let l_idx = prev[bi];
             if l_idx != NONE {
-                pairs[l_idx as usize] = lookup(parts[l_idx as usize], best_merged);
+                pairs[l_idx as usize] = self.pair_rank(parts[l_idx as usize], best_merged);
             }
         }
         let mut cur = 0u32;
@@ -413,16 +463,37 @@ impl Tokenizer {
         });
     }
 
+    // UTF-8 replacement characters and non-ASCII bytes both break a run.
+    // Inspect the original bytes so runs spanning tokens need no String.
+    pub(crate) fn has_ascii_run(&self, ids: &[u32], min: usize) -> bool {
+        let mut run = 0;
+        for &id in ids {
+            for b in self.piece_bytes(id) {
+                if b.is_ascii_alphabetic() {
+                    run += 1;
+                    if run >= min {
+                        return true;
+                    }
+                } else {
+                    run = 0;
+                }
+            }
+        }
+        false
+    }
+
+    pub(crate) fn piece_bytes(&self, id: u32) -> &[u8] {
+        let i = id as usize;
+        if i >= self.vocab_size() {
+            return &[];
+        }
+        &self.decoder_bytes[self.decoder_offs[i] as usize..self.decoder_offs[i + 1] as usize]
+    }
+
     pub fn decode(&self, ids: &[u32]) -> String {
         let mut bytes = Vec::with_capacity(ids.len() * 4);
-        let max_id = self.vocab_size();
         for &id in ids {
-            let idx = id as usize;
-            if idx < max_id {
-                let s = self.decoder_offs[idx] as usize;
-                let e = self.decoder_offs[idx + 1] as usize;
-                bytes.extend_from_slice(&self.decoder_bytes[s..e]);
-            }
+            bytes.extend_from_slice(self.piece_bytes(id));
         }
         String::from_utf8(bytes)
             .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
@@ -432,6 +503,21 @@ impl Tokenizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ascii_runs_cross_token_boundaries_and_stop_at_nonletters() {
+        let t = Tokenizer::from_strings(r#"{"Ab":0,"cDe":1,"1":2,"é":3}"#, "").unwrap();
+        assert!(t.has_ascii_run(&[0, 1], 5));
+        assert!(!t.has_ascii_run(&[0, 0], 5));
+        for ids in [&[0, 2, 1], &[1, 3, 0], &[1, u32::MAX, 0]] {
+            let decoded = t.decode(ids);
+            let expected = decoded
+                .as_bytes()
+                .split(|b| !b.is_ascii_alphabetic())
+                .any(|w| w.len() >= 5);
+            assert_eq!(t.has_ascii_run(ids, 5), expected);
+        }
+    }
 
     #[test]
     fn rejects_token_ids_outside_the_model_vocabulary() {
@@ -449,6 +535,36 @@ mod tests {
             Tokenizer::from_strings(r#"{"a": 4294967295}"#, ""),
             Err(error) if error.kind() == io::ErrorKind::InvalidData
         ));
+    }
+
+    #[test]
+    fn short_bpe_matches_linked_list_for_ties_and_changing_neighbors() {
+        let t = Tokenizer::from_strings(
+            r#"{"a":0,"b":1,"aa":2,"ab":3,"ba":4,"aaa":5,"aab":6,"aba":7,"aaaa":8}"#,
+            "a a\na b\nb a\naa a\naa b\nab a\naa aa",
+        )
+        .unwrap();
+        let mut state = 1234567u32;
+        for len in 2..=64 {
+            for mode in 0..16 {
+                let mut parts: Vec<_> = (0..len)
+                    .map(|i| {
+                        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                        match mode {
+                            0 => 0,
+                            1 => i % 2,
+                            2 if i % 5 == 0 => MISSING_ID,
+                            _ => state >> 31,
+                        }
+                    })
+                    .collect();
+                let mut expected = vec![99];
+                let mut got = expected.clone();
+                t.merge_long(&mut parts.clone(), &mut expected);
+                t.merge_short(&mut parts, &mut got);
+                assert_eq!(got, expected);
+            }
+        }
     }
 
     #[test]

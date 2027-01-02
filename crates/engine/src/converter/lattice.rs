@@ -1378,7 +1378,7 @@ impl Converter {
 
             let b = ws.offsets[i + 1];
             let end = (b + 3).min(ws.line.len());
-            let mut old: [Option<(f32, f32)>; 5] = [None; 5];
+            let mut old: [Option<(f32, f32, [f32; 3])>; 5] = [None; 5];
 
             for alt in lat.ends_at(base.end) {
                 let node = &lat.nodes[alt as usize];
@@ -1429,24 +1429,28 @@ impl Converter {
                             break;
                         }
                         ws.temp.extend_from_slice(&ws.line[b..end]);
-                        let new_ng = stats.score(&ws.temp, start);
+                        let line_kanji = &ws.line_kanji;
+                        let (orig_ng, orig_pair, left_counts) = *old[i - start_word]
+                            .get_or_insert_with(|| {
+                                let left_counts =
+                                    stats.suffix_counts(&ws.line[a.saturating_sub(3)..a]);
+                                (
+                                    stats.score_with_prev(&ws.line[..end], a, left_counts).0,
+                                    stats.span_connection_ids(
+                                        line_kanji,
+                                        ctx_end,
+                                        a,
+                                        b,
+                                        &line_kanji[a..b],
+                                        false,
+                                    ),
+                                    left_counts,
+                                )
+                            });
+                        let new_ng = stats.score_with_prev(&ws.temp, start, left_counts).0;
                         ws.temp_kanji.clear();
                         ws.temp_kanji
                             .extend(ws.temp[start..last].iter().map(|&c| stats.kanji_id(c)));
-                        let line_kanji = &ws.line_kanji;
-                        let (orig_ng, orig_pair) = *old[i - start_word].get_or_insert_with(|| {
-                            (
-                                stats.score(&ws.line[..end], a),
-                                stats.span_connection_ids(
-                                    line_kanji,
-                                    ctx_end,
-                                    a,
-                                    b,
-                                    &line_kanji[a..b],
-                                    false,
-                                ),
-                            )
-                        });
                         let new_pair = stats.span_connection_ids(
                             line_kanji,
                             ctx_end,

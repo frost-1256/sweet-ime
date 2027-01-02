@@ -1,5 +1,26 @@
 use super::*;
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[test]
+fn avx2_packed_bytes_preserve_lane_order() {
+    if !has_avx2_fma() {
+        return;
+    }
+    let mut source = std::array::from_fn::<_, GROUP, _>(|i| i as f32 - 16.);
+    source[GROUP - 1] = f32::from(activation_qmax());
+    for shift in [false, true] {
+        let mut q = [0; GROUP];
+        let mut scales = [0.];
+        // SAFETY: AVX2 is available and both outputs cover one full group.
+        unsafe {
+            quantize_rows_avx2(&source, 1, GROUP, GROUP, &mut q, &mut scales, shift);
+        }
+        assert_eq!(scales, [1.]);
+        let bias = if shift { 64 } else { 0 };
+        assert_eq!(q, source.map(|x| (x as i8).wrapping_add(bias)));
+    }
+}
+
 type Kernel = unsafe fn(&Product<Q8Matrix>, *mut f32, std::ops::Range<usize>);
 
 /// Every integer kernel this CPU can run, the portable one included.
@@ -558,7 +579,7 @@ fn q8_shifted_kernels_match_generic() {
     if !has_avx2_fma() {
         return;
     }
-    for m in (1..=15).chain([25, 49]) {
+    for m in (1..=15).chain([25, 26, 49]) {
         for (k, n) in [(64, 37), (128, 64), (768, 48), (2051, 17), (3072, 32)] {
             let (x, w, b) = test_matrix(m, k, n);
             let q = Q8Matrix::from_f32(&w, k, n);

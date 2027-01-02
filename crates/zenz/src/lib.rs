@@ -41,17 +41,44 @@ enum CachedGreedy {
     Exited { prefix: Vec<u32>, prefix_score: f32 },
 }
 
-// Keep one bounded result with its KV state. Generation replaces both so a
-// hit always has the corresponding greedy trace and draft scores available.
+// Retain a few recent scoring passes for edits without duplicating their KV
+// tensors. Only the newest pass can supply a greedy trace. Generation and
+// explicit release invalidate the whole history.
+const SCORE_HISTORY: usize = 4;
+
 struct ScoreSnapshot {
+    ids: Vec<u32>,
+    prompt_len: usize,
     candidates: Vec<Vec<u32>>,
     mode: (bool, bool, bool),
     scores: Vec<f32>,
     offset: f32,
+    trie: Option<ScoredTrie>,
 }
 
+/// Scores for every stopping point in a previously evaluated candidate trie.
+/// Only valid under the exact prompt and shared trunk. The root is the last
+/// prompt/trunk node, and the scores include EOS even at internal nodes.
+struct ScoredTrie {
+    root: usize,
+    children: tokenizer::PairMap<(u32, u32), usize>,
+    scores: Vec<f32>,
+}
+
+impl ScoredTrie {
+    fn lookup(&self, suffix: &[u32]) -> Option<f32> {
+        let mut node = self.root;
+        for &token in suffix {
+            node = *self.children.get(&(node as u32, token))?;
+        }
+        Some(self.scores[node - self.root])
+    }
+}
+
+const PRESSURE_KV_BYTES: usize = 1024 * 1024;
+
 struct PrefixCache {
-    snapshot: Option<ScoreSnapshot>,
+    history: std::collections::VecDeque<ScoreSnapshot>,
     tokens: Vec<u32>,
     /// Number of leading tokens in `tokens` that belong to the prompt itself
     /// (up to and including `OUTPUT_TAG`). Any trailing tokens in `tokens` are
@@ -89,6 +116,29 @@ pub struct Zenz {
     /// Multi-token encodings of the zenz prompt tags (`\u{EE00}..=\u{EE02}`)
     /// so degenerate generation that loops back into prompt tags stops at once.
     tag_seqs: [Vec<u32>; 3],
+}
+
+/// Fill just the unverified rows in the draft's preallocated buffer. Each
+/// row is independent, but the caller still sums scores in token order.
+fn finish_draft_norms(
+    norms: &mut Vec<(f32, f32)>,
+    rows: usize,
+    normalize: impl Fn(usize) -> (f32, f32) + Sync,
+) {
+    let start = norms.len();
+    if start == rows {
+        return;
+    }
+    if rows - start < 8 {
+        norms.extend((start..rows).map(normalize));
+    } else {
+        use rayon::prelude::*;
+        norms.resize(rows, (0., 0.));
+        norms[start..]
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(i, slot)| *slot = normalize(start + i));
+    }
 }
 
 /// Text on the current line before the composition. Line breaks start a new
@@ -141,6 +191,8 @@ struct DraftDecode<'a> {
     /// The candidate checked in batches (see [`Zenz::generate_with_draft`]).
     draft_ids: &'a [u32],
     alt_drafts: &'a [Vec<u32>],
+    /// Lattice tail outside the scoring window, needed only for resynchronization.
+    deferred_drafts: &'a [sweet_engine::Conversion],
     /// Sum the output's log-probability.
     track_score: bool,
     /// The draft's score when an earlier decode already found it.
@@ -497,6 +549,7 @@ impl Zenz {
             max_tokens,
             draft_ids,
             alt_drafts,
+            deferred_drafts,
             track_score,
             known_draft_score,
             min_margin,
@@ -788,7 +841,6 @@ impl Zenz {
                                 sc += lp;
                             }
                         }
-                        let matched_alt = mismatch.map_or(n_a, |(i, _, _, _, _, _)| i);
                         let (end_tok, _end_mx, end_ls) = if mismatch.is_none() && n_a < max_tokens {
                             let (t, mx, ls) = greedy_with_norm(row_at(tail_p - 1 + n_a));
                             (Some(t), mx, ls)
@@ -798,44 +850,11 @@ impl Zenz {
                         // Score full `spec_draft` using either shared trunk norms (`<= lcp`) or its branch (`> lcp`).
                         let (full_draft_lp, surv_vec) = {
                             if !norms.is_empty() {
-                                let rem_start = norms.len();
-                                if n_d + 1 > rem_start {
-                                    let mut par_norms: Vec<(f32, f32)> = if n_d + 1 - rem_start >= 8
-                                    {
-                                        use rayon::prelude::*;
-                                        (rem_start..=n_d)
-                                            .into_par_iter()
-                                            .map(|pos| {
-                                                if pos == matched_alt
-                                                    && pos <= lcp
-                                                    && let Some((_, _, _, _, mx, ls)) = mismatch
-                                                {
-                                                    (mx, ls)
-                                                } else {
-                                                    model::log_normalizer(row_at(draft_pred_node(
-                                                        pos,
-                                                    )))
-                                                }
-                                            })
-                                            .collect()
-                                    } else {
-                                        (rem_start..=n_d)
-                                            .map(|pos| {
-                                                if pos == matched_alt
-                                                    && pos <= lcp
-                                                    && let Some((_, _, _, _, mx, ls)) = mismatch
-                                                {
-                                                    (mx, ls)
-                                                } else {
-                                                    model::log_normalizer(row_at(draft_pred_node(
-                                                        pos,
-                                                    )))
-                                                }
-                                            })
-                                            .collect()
-                                    };
-                                    norms.append(&mut par_norms);
-                                }
+                                // Greedy verification saved all shared rows up to
+                                // and including the first divergent prediction.
+                                finish_draft_norms(&mut norms, n_d + 1, |i| {
+                                    model::log_normalizer(row_at(draft_pred_node(i)))
+                                });
                                 let mut cum = Vec::with_capacity(n_d + 1);
                                 cum.push(0.0f32);
                                 for j in 0..n_d {
@@ -1022,55 +1041,18 @@ impl Zenz {
                                     let prev = cum[j];
                                     cum.push(prev - norms[j].1);
                                 }
-                                let rem_start = matched;
-                                let extra_norms: Vec<(f32, f32)> = if n + 1 - rem_start >= 8 {
-                                    use rayon::prelude::*;
-                                    rows[rem_start * v..(n + 1) * v]
-                                        .par_chunks_exact(v)
-                                        .enumerate()
-                                        .map(|(off, row)| {
-                                            let i = rem_start + off;
-                                            if i == n && end_tok.is_some() {
-                                                (end_mx, end_ls)
-                                            } else if let Some((mi, _, _, _, mx, ls)) = mismatch
-                                                && i == mi
-                                            {
-                                                (mx, ls)
-                                            } else {
-                                                model::log_normalizer(row)
-                                            }
-                                        })
-                                        .collect()
-                                } else {
-                                    rows[rem_start * v..(n + 1) * v]
-                                        .chunks_exact(v)
-                                        .enumerate()
-                                        .map(|(off, row)| {
-                                            let i = rem_start + off;
-                                            if i == n && end_tok.is_some() {
-                                                (end_mx, end_ls)
-                                            } else if let Some((mi, _, _, _, mx, ls)) = mismatch
-                                                && i == mi
-                                            {
-                                                (mx, ls)
-                                            } else {
-                                                model::log_normalizer(row)
-                                            }
-                                        })
-                                        .collect()
-                                };
-                                for (off, (mx, ls)) in extra_norms.into_iter().enumerate() {
-                                    let i = rem_start + off;
-                                    if i < n {
-                                        if i >= norms.len() {
-                                            norms.push((mx, ls));
-                                        }
-                                        let row = &rows[i * v..(i + 1) * v];
-                                        let prev = cum[i];
-                                        cum.push(prev + (row[spec[i] as usize] - mx - ls));
-                                    } else {
-                                        norms.push((mx, ls));
-                                    }
+                                // On a mismatch its row is already in norms. A
+                                // complete match may also have predicted EOS.
+                                if end_tok.is_some() {
+                                    norms.push((end_mx, end_ls));
+                                }
+                                finish_draft_norms(&mut norms, n + 1, |i| {
+                                    model::log_normalizer(&rows[i * v..(i + 1) * v])
+                                });
+                                for i in matched..n {
+                                    let (mx, ls) = norms[i];
+                                    let row = &rows[i * v..(i + 1) * v];
+                                    cum.push(cum[i] + (row[spec[i] as usize] - mx - ls));
                                 }
                                 let end_row = &rows[n * v..(n + 1) * v];
                                 let (emx, els) = norms[n];
@@ -1229,12 +1211,26 @@ impl Zenz {
             }
             offs
         };
-        // A complete prefill or EOS needs no resynchronization tables.
+        // A draft already below the acceptance floor exits at the top of
+        // the loop. Avoid allocating offsets for all its alternatives.
         let mut all_drafts = Vec::new();
-        if !prefill_done && next != eos && out.len() < max_tokens {
-            all_drafts.reserve(1 + alt_drafts.len());
+        let mut deferred_ids = Vec::new();
+        if !prefill_done
+            && next != eos
+            && out.len() < max_tokens
+            && !score_floor.is_some_and(|floor| total_score + next_lp <= floor)
+        {
+            let mut parts = Vec::new();
+            for candidate in deferred_drafts {
+                let surface = candidate.surface();
+                let mut tokens = Vec::with_capacity(surface.len() / 2 + 2);
+                self.tokenizer
+                    .encode_into(&normalize(&surface), &mut tokens, &mut parts);
+                deferred_ids.push(tokens);
+            }
+            all_drafts.reserve(1 + alt_drafts.len() + deferred_ids.len());
             all_drafts.push((draft_ids, build_offs(draft_ids)));
-            for alt in alt_drafts {
+            for alt in alt_drafts.iter().chain(&deferred_ids) {
                 all_drafts.push((alt.as_slice(), build_offs(alt)));
             }
         }
@@ -1247,12 +1243,7 @@ impl Zenz {
         let draft_has_long_ascii = !all_drafts.is_empty()
             && max_chars.is_some()
             && !draft_ids.is_empty()
-            && self
-                .tokenizer
-                .decode(draft_ids)
-                .as_bytes()
-                .split(|b| !b.is_ascii_alphabetic())
-                .any(|w| w.len() >= 5);
+            && self.tokenizer.has_ascii_run(draft_ids, 5);
         let mut unsynced_ascii_steps = 0usize;
         let mut consecutive_full_resyncs = 0usize;
 
@@ -1315,6 +1306,9 @@ impl Zenz {
                         for pos in 1..d.len() {
                             if d[pos - 1] == prev && d[pos] == next {
                                 let dist = offs[pos].abs_diff(expected_chars);
+                                if dist == 0 {
+                                    return Some((di, pos));
+                                }
                                 if dist <= 16 && best_hit.is_none_or(|(bd, _, _)| dist < bd) {
                                     best_hit = Some((dist, di, pos));
                                 }
@@ -1336,6 +1330,9 @@ impl Zenz {
                             if d[pos] == next {
                                 let dist = offs[pos].abs_diff(expected_chars);
                                 let key = (dist, usize::from(di != cur_di));
+                                if key == (0, 0) {
+                                    return Some((di, pos));
+                                }
                                 if dist <= max_dist && best_hit.is_none_or(|(bk, _, _)| key < bk) {
                                     best_hit = Some((key, di, pos));
                                 }
@@ -1361,8 +1358,8 @@ impl Zenz {
                 &cur_draft[at..cur_draft.len().min(at + chunk)]
             } else {
                 let next_ascii_steps = if max_chars.is_some() && !draft_has_long_ascii {
-                    let piece = self.tokenizer.decode(&[next]);
-                    if !piece.is_empty() && piece.bytes().all(|b| b.is_ascii_alphabetic()) {
+                    let piece = self.tokenizer.piece_bytes(next);
+                    if !piece.is_empty() && piece.iter().all(u8::is_ascii_alphabetic) {
                         unsynced_ascii_steps + piece.len()
                     } else if unsynced_ascii_steps >= 5 {
                         out.push(next);
@@ -1584,11 +1581,7 @@ impl Zenz {
                 break;
             }
         }
-        // A cancelled pass leaves the cache incomplete; under memory pressure,
-        // release the KV cache instead of keeping it resident.
-        if sweet_engine::system_load::state().high_memory {
-            *self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        } else if prompt_cache_len > 0 && cache.len() >= prompt_cache_len && !cancelled() {
+        if prompt_cache_len > 0 && cache.len() >= prompt_cache_len && !cancelled() {
             let keep_out = (cache.len() - prompt_cache_len).min(out.len()).min(96);
             cache.truncate(prompt_cache_len + keep_out);
             cache.trim_excess(self.model.cfg.kv_dim());
@@ -1606,9 +1599,9 @@ impl Zenz {
                     cand_scores.push((out.clone(), total_score));
                 }
             }
-            *self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(PrefixCache {
+            self.store_prefix(PrefixCache {
                 tokens: cached_tokens,
-                snapshot: None,
+                history: Default::default(),
                 prompt_len: prompt_cache_len,
                 kv: cache,
                 next_greedy: (track_score && initial_prefix.is_none())
@@ -1687,6 +1680,24 @@ impl Zenz {
             .map(|(toks, _)| toks.clone())
             .collect();
         (cg, ds, alt_drafts)
+    }
+
+    fn store_prefix(&self, mut entry: PrefixCache) {
+        if sweet_engine::system_load::state().high_memory {
+            entry
+                .kv
+                .compact_prefix(self.model.cfg.kv_dim(), PRESSURE_KV_BYTES);
+            entry.tokens.truncate(entry.kv.len());
+            entry.tokens.shrink_to_fit();
+            entry.history = Default::default();
+            entry.cached_greedy = None;
+            entry.cand_scores = Vec::new();
+            if entry.tokens.len() < entry.prompt_len {
+                entry.next_greedy = None;
+            }
+        }
+        *self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            (!entry.kv.is_empty()).then_some(entry);
     }
 
     /// Counts raw non-UTF-8 byte-fallback tokens in `tokens`.
@@ -1791,22 +1802,44 @@ impl Zenz {
             p - 1
         };
         let mode = (relative, check_greedy, export_scores);
+        let mut reused = Vec::new();
         let cached = {
             let mut slot = self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = slot.as_ref()
-                && entry.prompt_len == prompt_len
-                && entry.tokens == ids
-                && let Some(last) = &entry.snapshot
-                && last.mode == mode
-                && last.candidates == toks
+                && !entry.history.is_empty()
                 && !sweet_engine::cancel::is_cancelled()
                 && !sweet_engine::system_load::state().high_memory
             {
-                return (last.scores.clone(), last.offset);
+                for (age, last) in entry.history.iter().enumerate() {
+                    // Greedy scoring also populates metadata tied to the current
+                    // KV state. Older entries are useful for scores only.
+                    if check_greedy && age != 0 {
+                        break;
+                    }
+                    if last.prompt_len != prompt_len || last.mode != mode || last.ids != ids {
+                        continue;
+                    }
+                    if last.candidates == toks {
+                        return (last.scores.clone(), last.offset);
+                    }
+                    if let Some(trie) = &last.trie
+                        && toks.len() <= 32
+                    {
+                        reused.resize(toks.len(), None);
+                        for (score, t) in reused.iter_mut().zip(toks) {
+                            if score.is_none() {
+                                *score = trie.lookup(&t[shared..]);
+                            }
+                        }
+                        if reused.iter().all(Option::is_some) {
+                            return (reused.into_iter().flatten().collect(), last.offset);
+                        }
+                    }
+                }
             }
             slot.take()
         };
-        let (mut cache, reuse) = match cached {
+        let (mut cache, reuse, mut history) = match cached {
             Some(mut entry) => {
                 let common = entry
                     .tokens
@@ -1815,9 +1848,9 @@ impl Zenz {
                     .take_while(|(a, b)| a == b)
                     .count();
                 entry.kv.truncate(common);
-                (entry.kv, common)
+                (entry.kv, common, entry.history)
             }
-            None => (self.model.new_cache(), 0),
+            None => (self.model.new_cache(), 0, Default::default()),
         };
         // Suffix of the prompt+shared chain that is not in `cache` yet.
         let tail_p = p - reuse;
@@ -1828,8 +1861,16 @@ impl Zenz {
         parents.extend((0..tail_p).map(|i| i.checked_sub(1)));
         let mut children: tokenizer::PairMap<(u32, u32), usize> =
             tokenizer::PairMap::with_capacity_and_hasher(cand_cap, Default::default());
-        let mut ends: Vec<Option<usize>> = Vec::with_capacity(toks.len());
-        for t in toks {
+        enum End {
+            Cached(f32),
+            Node(usize),
+        }
+        let mut ends = Vec::with_capacity(toks.len());
+        for (index, t) in toks.iter().enumerate() {
+            if let Some(&Some(score)) = reused.get(index) {
+                ends.push(End::Cached(score));
+                continue;
+            }
             let mut cur: Option<usize> = tail_p.checked_sub(1);
             for &tok in &t[shared..] {
                 let key = (cur.map_or(u32::MAX, |c| c as u32), tok);
@@ -1840,7 +1881,7 @@ impl Zenz {
                 });
                 cur = Some(next);
             }
-            ends.push(cur);
+            ends.push(End::Node(cur.expect("non-empty prompt")));
         }
         let save_kv_prefix = cacheable_len.saturating_sub(reuse);
         let v = self.model.cfg.vocab_size;
@@ -1856,6 +1897,12 @@ impl Zenz {
             tail_p - 1
         };
         let capture_first_greedy = check_greedy || (shared == 0 && p == prompt_len);
+        let pressure = sweet_engine::system_load::state().high_memory;
+        let snapshot_ok = !pressure
+            && toks.len() <= 32
+            && cand_cap <= 1024
+            && toks.iter().map(Vec::len).sum::<usize>() <= 1024;
+        let mut stopping_scores = None;
         let (scores, next_greedy, cached_greedy, cand_scores, shared_lp) =
             self.model.forward_tree_caching_with(
                 &nodes,
@@ -1899,11 +1946,18 @@ impl Zenz {
                         let par = parents[i].expect("candidate nodes have a parent");
                         cum[i] = cum[par] + log_prob(par, nodes[i] as usize);
                     }
+                    if snapshot_ok && !check_greedy {
+                        stopping_scores = Some(
+                            (tail_p - 1..nodes.len())
+                                .map(|i| cum[i] + log_prob(i, eos))
+                                .collect(),
+                        );
+                    }
                     let scores: Vec<f32> = ends
                         .iter()
-                        .map(|&end| {
-                            let end = end.expect("non-empty prompt");
-                            cum[end] + log_prob(end, eos)
+                        .map(|end| match *end {
+                            End::Cached(score) => score,
+                            End::Node(i) => cum[i] + log_prob(i, eos),
                         })
                         .collect();
                     // When `check_greedy` is set, trace the single greedy path
@@ -1972,24 +2026,31 @@ impl Zenz {
                     (scores, first_greedy, cached_greedy, cand_scores, shared_lp)
                 },
             );
-        if sweet_engine::system_load::state().high_memory {
-            *self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        } else if !cache.is_empty() && !sweet_engine::cancel::is_cancelled() {
+        if !cache.is_empty() && !sweet_engine::cancel::is_cancelled() {
             let cached_len = cache.len().min(p);
             cache.truncate(cached_len);
             cache.trim_excess(self.model.cfg.kv_dim());
             let has_full_prompt = cached_len >= prompt_len;
-            let snapshot = (cached_len == p
-                && toks.len() <= 32
-                && toks.iter().map(Vec::len).sum::<usize>() <= 1024)
-                .then(|| ScoreSnapshot {
+            if cached_len == p && snapshot_ok && p <= 1024 {
+                history.truncate(SCORE_HISTORY - 1);
+                history.push_front(ScoreSnapshot {
+                    ids: ids.clone(),
+                    prompt_len,
                     candidates: toks.to_vec(),
                     mode,
                     scores: scores.clone(),
                     offset: shared_lp,
+                    trie: stopping_scores.map(|scores| ScoredTrie {
+                        root: tail_p - 1,
+                        children,
+                        scores,
+                    }),
                 });
-            *self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(PrefixCache {
-                snapshot,
+            } else {
+                history.clear();
+            }
+            self.store_prefix(PrefixCache {
+                history,
                 tokens: ids[..cached_len].to_vec(),
                 prompt_len,
                 kv: cache,
@@ -3398,8 +3459,15 @@ impl sweet_engine::Reranker for ZenzReranker {
         let mut alt_drafts: Vec<Vec<u32>> = Vec::new();
         let mut alt_branches: Vec<(usize, u32, f32)> = Vec::new();
         let mut req_alt = f32::INFINITY;
-        for (idx, c) in cands.iter().enumerate().skip(1) {
-            let is_elig = c.cost <= first.cost.saturating_add(cost_window);
+        // Preserve lattice order even if costs are not sorted. Candidates
+        // beyond the last eligible branch are only used after a mismatch.
+        let cutoff = first.cost.saturating_add(cost_window);
+        let eager_end = cands.iter().rposition(|c| c.cost <= cutoff).unwrap_or(0) + 1;
+        let deferred_drafts = cands
+            .get(eager_end..cands.len().min(25))
+            .unwrap_or_default();
+        for (idx, c) in cands[..eager_end].iter().enumerate().skip(1) {
+            let is_elig = c.cost <= cutoff;
             if !is_elig && alt_drafts.len() >= 24 {
                 continue;
             }
@@ -3457,6 +3525,7 @@ impl sweet_engine::Reranker for ZenzReranker {
                 max_tokens,
                 draft_ids: &draft_ids,
                 alt_drafts: &alt_drafts,
+                deferred_drafts,
                 min_margin: Some(prune_margin),
                 max_chars: Some(reading_chars + 2),
                 alt_branches: (!alt_branches.is_empty()).then_some(alt_branches.as_slice()),
@@ -3776,6 +3845,22 @@ mod tests {
     use sweet_engine::{Converter, Dictionary, Reranker};
 
     #[test]
+    fn draft_normalization_only_fills_missing_rows_in_order() {
+        for remaining in [0, 1, 7, 8, 24] {
+            let mut norms = vec![(1., 2.); 3];
+            super::finish_draft_norms(&mut norms, 3 + remaining, |i| {
+                assert!(i >= 3);
+                (i as f32, -(i as f32))
+            });
+            assert_eq!(&norms[..3], &[(1., 2.); 3]);
+            assert_eq!(norms.len(), 3 + remaining);
+            for (i, &pair) in norms.iter().enumerate().skip(3) {
+                assert_eq!(pair, (i as f32, -(i as f32)));
+            }
+        }
+    }
+
+    #[test]
     fn mid_sentence_distinguishes_sentence_boundaries() {
         assert!(!is_mid_sentence(""));
         assert!(!is_mid_sentence("   "));
@@ -3921,6 +4006,95 @@ mod tests {
         let want = fresh.score_candidates(&p2, &c2, true);
         for (i, (g, w)) in got.iter().zip(&want).enumerate() {
             assert!((g - w).abs() < 1e-3, "cand {i}: cached={g} vs fresh={w}");
+        }
+    }
+
+    #[test]
+    fn editing_reuses_scores_without_replacing_the_latest_kv_or_greedy_trace() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../data/zenz-v3.1-xsmall.swz"
+        );
+        let Ok(z) = Zenz::load(path) else { return };
+        let a = z.encode_prompt(&Zenz::prompt("きょう", ""));
+        let b = z.encode_prompt(&Zenz::prompt("きょうは", ""));
+        let candidates = vec![vec![300, 301], vec![302]];
+        let original = z.score_tokens(a.clone(), &candidates, false, false);
+        let mut expanded = candidates.clone();
+        expanded.push(vec![303]);
+        z.score_tokens(a.clone(), &expanded, false, false);
+        z.score_tokens(b.clone(), &candidates, false, true);
+        let history_len = || {
+            z.prefix_cache
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map_or(0, |e| e.history.len())
+        };
+        if history_len() != 3 {
+            // Pressure can disable history independently of model availability.
+            assert!(sweet_engine::system_load::state().high_memory);
+            return;
+        }
+        assert_eq!(
+            z.score_tokens(a.clone(), &candidates, false, false),
+            original
+        );
+        // Assemble a response from two different passes without another forward.
+        let mixed = vec![vec![303], vec![300]];
+        let got = z.score_tokens(a.clone(), &mixed, false, false);
+        assert_eq!(history_len(), 3);
+        {
+            let guard = z.prefix_cache.lock().unwrap();
+            let entry = guard.as_ref().unwrap();
+            assert_eq!(entry.tokens, b);
+            assert!(entry.cached_greedy.is_some());
+        }
+        // A greedy request must update the current KV and trace even on a
+        // matching older greedy snapshot.
+        for ids in [&a, &b, &a] {
+            z.score_tokens(ids.clone(), &candidates, false, true);
+            let guard = z.prefix_cache.lock().unwrap();
+            let entry = guard.as_ref().unwrap();
+            assert_eq!(&entry.tokens, ids);
+            assert!(entry.history.len() <= super::SCORE_HISTORY);
+        }
+        z.release_memory();
+        assert_eq!(history_len(), 0);
+        let fresh = z.score_tokens(a, &mixed, false, false);
+        for (x, y) in got.iter().zip(fresh) {
+            assert!((x - y).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn cached_stopping_scores_cover_shortened_and_mixed_candidates() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../data/zenz-v3.1-xsmall.swz"
+        );
+        let Ok(z) = Zenz::load(path) else { return };
+        let prompt = z.encode_prompt(&Zenz::prompt("きょうは", "先ほど"));
+        let original = vec![vec![300, 301, 302], vec![300, 303]];
+        let mixed = vec![vec![300, 301], vec![304], vec![300, 303], vec![300, 301]];
+        let first = z.score_tokens(prompt.clone(), &original, false, false);
+        let got = z.score_tokens(prompt.clone(), &mixed, false, false);
+        assert_eq!(got[0], got[3]);
+        assert_eq!(got[2], first[1]);
+        z.release_memory();
+        let fresh = z.score_tokens(prompt.clone(), &mixed, false, false);
+        for (a, b) in got.iter().zip(fresh) {
+            assert!((a - b).abs() < 1e-3, "{a} vs {b}");
+        }
+        // Relative scores omit the common trunk. A longer common trunk
+        // changes the origin and must invalidate the old stopping scores.
+        z.score_tokens(prompt.clone(), &original, true, false);
+        let longer = vec![vec![300, 301], vec![300, 301, 302]];
+        let got = z.score_tokens(prompt.clone(), &longer, true, false);
+        z.release_memory();
+        let fresh = z.score_tokens(prompt, &longer, true, false);
+        for (a, b) in got.iter().zip(fresh) {
+            assert!((a - b).abs() < 1e-3);
         }
     }
 
